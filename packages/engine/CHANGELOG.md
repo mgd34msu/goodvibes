@@ -1,5 +1,28 @@
 # Changelog
 
+## [3.6.8] - 2026-11-28
+
+The full write-up is in
+[docs/releases/3.6.8.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.8/docs/releases/3.6.8.md).
+
+### Fixed
+
+- **Prevent fresh-worker requeue self-cancellation:** `requeueUnit` and
+  `stopForFix` now unconditionally add both `unit.activeAgentId` and the
+  orchestration item's `agentId` to `runtime.expectedCancels` before cancelling
+  or releasing a held worker, preventing fresh-agent swaps from being treated
+  as manual cancellations of the entire contract.
+- **Bound exhaustive per-file review inventory to feasible repo sizes:**
+  `shapeContract` now enables the exhaustive per-file `reviewInventory` gate
+  only for repositories up to `EXHAUSTIVE_REVIEW_INVENTORY_LIMIT` (80 files);
+  larger repositories use `defaultRepositoryMap` and subsystem-scoped review
+  units instead of forcing every sub-agent to read hundreds of files
+  individually until correction budgets exhaust.
+- **Recognize returned `sourceReads` in `unit-quality` (`unsupported_claims`):**
+  Updated `contract.unit-quality` criteria so read-only research/review units
+  backed by returned `sourceReads` are not falsely flagged as unsupported
+  claims for having empty `commands`/`diff`.
+
 ## [3.6.7] - 2026-11-28
 
 The full write-up is in

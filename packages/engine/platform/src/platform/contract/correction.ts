@@ -202,14 +202,16 @@ export function createCorrection(context: StepContext, escalations: Pick<Escalat
   function stopForFix(run: ContractRun, unit: ContractUnit): void {
     run.moveUnit(unit, 'fixing');
     const runtime = run.runtime(unit);
+    const agentId = unit.activeAgentId;
+    const itemAgentId = engineItem(run, unit.id)?.agentId;
+    if (agentId !== undefined) runtime.expectedCancels.add(agentId);
+    if (itemAgentId !== undefined) runtime.expectedCancels.add(itemAgentId);
     if (runtime.hold !== null) {
       run.releaseHold(unit);
       return;
     }
-    const agentId = unit.activeAgentId;
     const status = agentId === undefined ? undefined : context.getStatus(agentId)?.status;
     if (agentId !== undefined && (status === 'running' || status === 'pending')) {
-      runtime.expectedCancels.add(agentId);
       context.agentManager.cancel(agentId, 'kill');
     }
   }

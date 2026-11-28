@@ -87,6 +87,14 @@ export function reviewInventoryPlannerView(inventory: ReviewInventory, _budget?:
 export const PLANNER_INVENTORY_NAME_LIMIT = 400;
 
 /**
+ * Maximum repository file count for which an exhaustive per-file review inventory
+ * gate is enforced automatically. Beyond this size, sub-agents cannot open every
+ * file individually in one turn budget; reviews instead use the repository map
+ * and subsystem-scoped evidence-backed inspection.
+ */
+export const EXHAUSTIVE_REVIEW_INVENTORY_LIMIT = 80;
+
+/**
  * The inventory as the planner reads it: every name when it is small, else the
  * total and file counts per directory, with exact names available through the
  * planner's read-only tools. Coverage is still checked by the host against the

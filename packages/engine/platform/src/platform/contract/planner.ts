@@ -2,7 +2,7 @@ import { judgedOrNot } from './judged-or-not.js';
 import { bindContractPlanConsumer } from '../tools/agent/contract-binding.js';
 import { assertOwnedContractSource, checkOwnedSourcePlan, hasDerivedAcceptanceChecks } from './owned-source.js';
 import { nativeContractTaskSource } from './native-source.js';
-import { captureReviewInventory, assignedReviewPaths, reviewInventoryForPlanner, type ReviewInventory } from './review-inventory.js';
+import { captureReviewInventory, assignedReviewPaths, EXHAUSTIVE_REVIEW_INVENTORY_LIMIT, reviewInventoryForPlanner, type ReviewInventory } from './review-inventory.js';
 import { ContractInputReadDeniedError, withContractInputReadBatch, createContractInputAuthority, bindContractInputAuthority, assertContractInputAdmission, pinContractInputAdmission, authorizeContractInputPath, assertContractInputReadAccess, withContractInputAuthority, type ContractInputAuthority } from './input-authority.js';
 import { bindContractActionSource, getContractActionSource } from '../tools/agent/contract-binding.js';
 import { decidedWithoutModel, nativeContractActionSource } from './native-decisions.js';
@@ -467,7 +467,10 @@ export async function shapeContract(contract: Contract, deps: ContractPlannerDep
   const { shape, usage } = read;
   contract.shape = shape;
   if (shape.project_review?.verdict === 'yes' && (!contract.reviewInventory || contract.reviewInventory.errors.length > 0)) {
-    contract.reviewInventory = await captureReviewInventory(contract.projectRoot, options.signal);
+    const inventory = await captureReviewInventory(contract.projectRoot, options.signal);
+    if (inventory.paths.length <= EXHAUSTIVE_REVIEW_INVENTORY_LIMIT) {
+      contract.reviewInventory = inventory;
+    }
   }
   context.addJudgmentUsage({ calls: reusedShape || unread ? 0 : 1, ...usage });
   context.decide('shaped', unread ? (notJudged === undefined ? UNREAD_SHAPE_REASON : `${UNREAD_SHAPE_REASON_NOT_JUDGED}: ${notJudged}`) : describeShape(shape), shape.decisionIds);

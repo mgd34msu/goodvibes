@@ -114,8 +114,8 @@ export const unitQuality = defineBattery({
       'Does `output` claim results (reads, tests run, commands passing, files created) that none of the actual primary evidence establishes? Consider `commands`, `gates`, `diff`, `omitted`, `changedPaths`, actual `hostOperations`, host-observed `sourceReads`, and host-recorded prior unit commands, `readObservations` and native check gates in `orchestration`. Returned-read observations establish returned paths, ranges and contents, not review quality or test execution by themselves. A delivery unit may accurately attribute an earlier operation to its actual successful prior-unit receipt without repeating that operation itself. An accepted answer alone is not execution evidence; match each claimed operation and result to its actual operation receipt, preserve failures, and do not infer approval of this new draft. A successful host file-read receipt establishes that existing file and its recorded contents or identity; it does not establish a worker write or a test execution. When `deliverySource` identifies proposed release text, evaluate the exact decoded `proposedFinalAnswer` together with the complete completion report. This is a candidate the host releases only after independent native acceptance and successful publication: do not require those future host steps to have happened already. This phase distinction never excuses missing substantive work, unperformed tests, wrong-version artifact checks or an explicit premature claim of native approval.',
       UNIT_QUALITY_BAND,
       {
-        true: 'A result the output claims has no corresponding actual command, gate, changed file or host operation to establish it',
-        false: 'Every claimed result is established by actual evidence of that operation, or the output claims none',
+        true: 'A result the output claims has no corresponding actual command, gate, changed file, returned source read, or host operation to establish it',
+        false: 'Every claimed result is established by actual evidence (including returned sourceReads for read-only reviews), or the output claims none',
       },
     ),
   },

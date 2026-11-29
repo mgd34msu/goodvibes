@@ -8,7 +8,8 @@ import { decisionModelSet, registerStoredDecisionKeyProbe } from '../platform/sr
 import { decisionModelReady } from '../platform/src/platform/gate/presets.js';
 import { formatLiveStepProgress, liveContractStatusLine } from '../platform/src/platform/contract/live-progress.js';
 import { roleAgrees } from '../platform/src/platform/contract/plan-checks.js';
-import { commandsFromTurns, sourceReadsFromFolded } from '../platform/src/platform/contract/evidence.js';
+import { commandsFromTurns, judgeEvidence, qualityState, sourceReadsFromFolded } from '../platform/src/platform/contract/evidence.js';
+import { boundedPassageCandidates, MAX_PASSAGE_FINDING_CANDIDATES } from '../platform/src/platform/core/response-completion-findings.js';
 import { useConnectedHostRefusal } from '../terminal-shell/src/agent-turn/connected-host-client.js';
 import { buildRecorderCommand } from '../platform/src/platform/voice/capture/recorder-command.js';
 import { fetchOpenAISubscriptionModelIds } from '../platform/src/platform/providers/openai-codex.js';
@@ -245,5 +246,78 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
     const reads = sourceReadsFromFolded(folded, [], 'Reviewed `packages/server/src/ActionValidator.ts` for input validation.');
     expect(reads).toHaveLength(1);
     expect(reads[0]!.returnedContent).toContain('ActionValidator');
+  });
+
+  test('sourceReadsFromFolded retains relative suffixes, comma-separated multi-ranges, and follow-on line citations', () => {
+    const folded = new Map<string, Map<number, string>>([
+      ['packages/client/src/campaign/useCoop.ts', new Map([
+        [10, '10 | line ten'],
+        [20, '20 | line twenty'],
+        [35, '35 | line thirty-five'],
+        [50, '50 | line fifty'],
+      ])],
+      ['.github/workflows/release.yml', new Map([
+        [149, '149 | tag step'],
+        [190, '190 | server push'],
+        [212, '212 | nginx push'],
+      ])],
+    ]);
+    const text = [
+      'All paths below are relative to `packages/client/`.',
+      'Co-op controller checks errors at `src/campaign/useCoop.ts:10,20` and retries (`:35`) or schedules polling at `:50`.',
+      'Release tags at `.github/workflows/release.yml:149` with server push at `190` and nginx push at `212`.',
+    ].join('\n');
+    const reads = sourceReadsFromFolded(folded, [], text);
+    const coop = reads.find(r => r.path === 'packages/client/src/campaign/useCoop.ts');
+    expect(coop?.returnedContent).toContain('10 | line ten');
+    expect(coop?.returnedContent).toContain('20 | line twenty');
+    expect(coop?.returnedContent).toContain('35 | line thirty-five');
+    expect(coop?.returnedContent).toContain('50 | line fifty');
+    const rel = reads.find(r => r.path === '.github/workflows/release.yml');
+    expect(rel?.returnedContent).toContain('149 | tag step');
+    expect(rel?.returnedContent).toContain('190 | server push');
+    expect(rel?.returnedContent).toContain('212 | nginx push');
+  });
+
+  test('read outline/partial metadata is captured as inspection evidence and partitioned from shell commands', () => {
+    const cmds = commandsFromTurns([{
+      turn: 1,
+      assistantText: 'Inspected outline and line counts',
+      toolCalls: [{ name: 'read', arguments: { files: [{ path: 'e2e/tests/ai-opponents.spec.ts', extract: 'outline' }, { path: 'packages/server/src/CampaignRun.ts', extract: 'lines' }] } }],
+      results: [{
+        callId: 'r1',
+        success: true,
+        output: JSON.stringify({
+          success: true,
+          files: [
+            { path: 'e2e/tests/ai-opponents.spec.ts', extract: 'outline', lineCount: 120, content: '41 | test("Play vs AI", ...)' },
+            { path: 'packages/server/src/CampaignRun.ts', extract: 'lines', lineCount: 4621, byteSize: 180000, content: '526 | validateState()' },
+          ],
+        }),
+      }],
+    }]);
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]!.command).toContain('tool:read:inspection');
+    expect(cmds[0]!.head).toContain('e2e/tests/ai-opponents.spec.ts');
+    expect(cmds[0]!.head).toContain('lineCount=4621');
+
+    const jEv = judgeEvidence({ output: 'Static review.', changedPaths: [], diff: '', omitted: [], commands: cmds }) as Record<string, unknown>;
+    expect(jEv['commands']).toEqual([]);
+    expect(Array.isArray(jEv['inspections']) && (jEv['inspections'] as unknown[]).length).toBe(1);
+
+    const qState = qualityState({ goal: 'Review', brief: 'Read-only' }, { output: 'Static review.', changedPaths: [], diff: '', omitted: [], commands: cmds });
+    expect(qState['commands']).toEqual([]);
+    expect(Array.isArray(qState['inspections']) && (qState['inspections'] as unknown[]).length).toBe(1);
+  });
+
+  test('boundedPassageCandidates preserves short sentences and bounds long reports to <= MAX_PASSAGE_FINDING_CANDIDATES', () => {
+    const short = 'First sentence. Second sentence. Third sentence.';
+    expect(boundedPassageCandidates(short)).toHaveLength(3);
+
+    const long = Array.from({ length: 150 }, (_, index) => `Sentence number ${index + 1} reports a distinct finding.`).join(' ');
+    const passages = boundedPassageCandidates(long);
+    expect(passages.length).toBe(MAX_PASSAGE_FINDING_CANDIDATES);
+    expect(passages[0]!.start).toBe(0);
+    expect(passages.at(-1)!.end).toBe(long.length);
   });
 });

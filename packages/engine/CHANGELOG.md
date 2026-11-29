@@ -1,5 +1,33 @@
 # Changelog
 
+## [3.6.11] - 2026-11-28
+
+The full write-up is in
+[docs/releases/3.6.11.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.11/docs/releases/3.6.11.md).
+
+### Fixed
+
+- **Complete read-only inspection and citation evidence for contract checks:**
+  `sourceReadsFromFolded` (`platform/contract/evidence.ts`) now retains lines
+  cited via unique package-relative suffixes, comma-separated multi-ranges, and
+  same-line follow-on references; `commandsFromTurns` captures structural
+  `read` extracts (`outline`/`symbols`/`ast`) and partial-read `lineCount`
+  metadata with a 64 KB inspection cap; `judgeEvidence`/`qualityState`
+  partition read-only `tool:*` receipts into `inspections` separate from shell
+  `commands`; and `unit-quality` (`unsupported_claims`) explicitly recognizes
+  `inspections` and static present-tense code-review observations.
+- **Bound `responseFinding.select` candidate fan-out across all call sites:**
+  `boundedPassageCandidates` caps localization candidates to 12 balanced
+  sentence-aligned passages in `contract/check.ts`, `contract/completion.ts`,
+  and `core/response-completion-findings.ts`, preventing 100+ call bursts that
+  exhausted `contract.judgmentCallBudget`.
+- **Align native settlement verifier with `criterionVerdict`/`qualityVerdict`:**
+  `native-execution-verifier.ts` now validates genuine passing decision-log
+  readings (`probability <= 0.5`) with exact probability/verdict/outcome match
+  instead of rejecting genuine passes whose confidence outcome was `confirm` or
+  `escalate`, and `completion.ts` aligns `original-obligation-coverage` with
+  `criterionVerdict`.
+
 ## [3.6.10] - 2026-11-28
 
 The full write-up is in

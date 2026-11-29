@@ -167,11 +167,77 @@ export function foldTurnReads(folded: FoldedReads, turn: ContractTurnRecord): vo
   }
 }
 
+function uniquePathAliases(path: string, allPaths: readonly string[]): string[] {
+  const aliases = new Set<string>([path]);
+  const parts = path.split('/');
+  for (let index = 1; index < parts.length; index++) {
+    const suffix = parts.slice(index).join('/');
+    if (!suffix.includes('/') && !suffix.includes('.')) continue;
+    let matches = 0;
+    for (const candidate of allPaths) {
+      if (candidate === suffix || candidate.endsWith(`/${suffix}`)) matches += 1;
+      if (matches > 1) break;
+    }
+    if (matches === 1) aliases.add(suffix);
+  }
+  return [...aliases];
+}
+
+function parseLineRanges(text: string): [number, number][] {
+  const ranges: [number, number][] = [];
+  for (const match of text.matchAll(/L?(\d+)(?:\s*[-–]\s*L?(\d+))?/g)) {
+    const start = Number(match[1]);
+    const end = Number(match[2] ?? match[1]);
+    if (Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(end) && end >= start) {
+      ranges.push([start, end]);
+    }
+  }
+  return ranges;
+}
+
+function citedRangesForPath(path: string, allPaths: readonly string[], citationText: string): { readonly ranges: [number, number][]; readonly mentioned: boolean } {
+  if (citationText === '') return { ranges: [], mentioned: false };
+  const ranges: [number, number][] = [];
+  let mentioned = false;
+  for (const alias of uniquePathAliases(path, allPaths)) {
+    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pathPattern = new RegExp(`(?<![\\w./-])${escaped}(?![\\w./-])`, 'g');
+    for (const match of citationText.matchAll(pathPattern)) {
+      mentioned = true;
+      const tailStart = (match.index ?? 0) + match[0].length;
+      const after = citationText.slice(tailStart, tailStart + 320).split(/\r?\n|\|\s/)[0] ?? '';
+      // Direct attachment: path:10-20,30-40 / path#L10-L20 / path` (lines 10-20, 30-40)
+      const directColon = /^`?(?::|#L)(\d+(?:[-–]L?\d+)?(?:\s*,\s*L?\d+(?:[-–]L?\d+)?)*)/.exec(after);
+      let scanFrom = 0;
+      if (directColon) {
+        ranges.push(...parseLineRanges(directColon[1]!));
+        scanFrom = directColon[0].length;
+      } else {
+        const directLines = /^`?\s*\(?lines?\s+(\d+(?:\s*[-–]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-–]\s*\d+)?)*)\)?/i.exec(after);
+        if (directLines) {
+          ranges.push(...parseLineRanges(directLines[1]!));
+          scanFrom = directLines[0].length;
+        }
+      }
+      // Follow-on same-sentence/cell references before another file path is named:
+      // e.g. "(:396)", "at :415-419", "at 190-210", "(520-524)", "lines 72-92".
+      const remainder = after.slice(scanFrom);
+      for (const follow of remainder.matchAll(/(?:`?:|\bat\s+`?|\blines?\s+`?|\(`?)(\d+(?:[-–]\d+)?(?:\s*,\s*\d+(?:[-–]\d+)?)*)`?/gi)) {
+        const prefix = remainder.slice(0, follow.index ?? 0);
+        if (/[A-Za-z0-9_-]+\.[A-Za-z]{1,6}(?::|\b)/.test(prefix)) break;
+        ranges.push(...parseLineRanges(follow[1]!));
+      }
+    }
+  }
+  return { ranges, mentioned };
+}
+
 /** Count complete actual rows with host-bound offsets; retain legacy numbered
  * returns, never requested ranges, file totals or previews. Content is kept for
  * declared reference files and for lines `citationText` cites. */
 export function sourceReadsFromFolded(folded: FoldedReads, referencePaths: readonly string[] = [], citationText = ''): SourceReadEvidence[] {
   const references = new Set(referencePaths);
+  const allPaths = [...folded.keys()];
   return [...folded].map(([path, rows]) => {
     const lines = [...rows.keys()].sort((a, b) => a - b), returnedRanges: string[] = [];
     for (let index = 0; index < lines.length; index++) {
@@ -180,17 +246,12 @@ export function sourceReadsFromFolded(folded: FoldedReads, referencePaths: reado
       while (lines[index + 1] === end + 1) end = lines[++index]!;
       returnedRanges.push(start === end ? String(start) : `${start}-${end}`);
     }
-    const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const citations = references.has(path) || citationText === '' ? [] : [
-      ...citationText.matchAll(new RegExp('(?<![\\w./-])' + escaped + '(?::|#L)(\\d+)(?:[-–]L?(\\d+))?', 'g')),
-      ...citationText.matchAll(new RegExp('(?<![\\w./-])' + escaped + '`?\\s*\\(?lines?\\s+(\\d+)(?:\\s*[-–]\\s*(\\d+))?\\)?', 'gi')),
-    ].map(match => [Number(match[1]), Number(match[2] ?? match[1])] as const);
-    const citedByPathOnly = !references.has(path) && citationText !== '' && citations.length === 0
-      && lines.length <= 160
-      && new RegExp('(?<![\\w./-])' + escaped + '(?![\\w./-])').test(citationText);
+    const cited = references.has(path) ? { ranges: [], mentioned: false } : citedRangesForPath(path, allPaths, citationText);
+    const citedByPathOnly = !references.has(path) && citationText !== '' && cited.ranges.length === 0
+      && lines.length <= 160 && cited.mentioned;
     const kept = references.has(path) || citedByPathOnly
       ? lines
-      : lines.filter(line => citations.some(([start, end]) => line >= start && line <= end));
+      : lines.filter(line => cited.ranges.some(([start, end]) => line >= start && line <= end));
     return { path, returnedRanges, returnedLines: lines.length,
       ...(kept.length ? { returnedContent: kept.map(line => rows.get(line)!).join('\n'),
         contentKind: references.has(path) ? 'declared-reference' as const : 'cited-source' as const } : {}) };
@@ -260,13 +321,68 @@ export function headLines(text: string, count = COMMAND_HEAD_LINES): string {
 
 /** Read-only inspection tools whose outputs substantiate discovery, count, and search claims. */
 const INSPECTION_EVIDENCE_TOOLS: ReadonlySet<string> = new Set(['find', 'analyze', 'repo_map', 'inspect', 'symbols', 'outline']);
-/** Bound inspection tool output captured per receipt so large file listings stay concise. */
-const INSPECTION_OUTPUT_CAP_CHARS = 8_000;
+/** Generous bound per inspection receipt so large file inventories and search hits are not cut in the middle. */
+const INSPECTION_OUTPUT_CAP_CHARS = 64_000;
+/** Structural `read` extraction modes that `foldTurnReads` does not store as verbatim source lines. */
+const STRUCTURAL_READ_EXTRACTS: ReadonlySet<string> = new Set(['outline', 'symbols', 'ast']);
+
+function isInspectionReceipt(command: Pick<EvidenceCommand, 'command'>): boolean {
+  return command.command.startsWith('tool:');
+}
+
+function readInspectionEntry(result: ToolResult | undefined): EvidenceCommand | null {
+  if (!result?.success || !result.output) return null;
+  const body = readBodyWithHostEvidence(result) as { success?: boolean; files?: unknown[] } | undefined;
+  if (body?.success !== true || !Array.isArray(body.files)) return null;
+  const sections: string[] = [];
+  const paths: string[] = [];
+  for (const value of body.files) {
+    if (!value || typeof value !== 'object') continue;
+    const file = value as {
+      path?: unknown; extract?: unknown; content?: unknown; lineCount?: unknown;
+      byteSize?: unknown; error?: unknown; binary?: unknown; readObservation?: unknown;
+    };
+    if (typeof file.path !== 'string' || file.error) continue;
+    const extract = typeof file.extract === 'string' ? file.extract : 'content';
+    const lineCount = typeof file.lineCount === 'number' && Number.isSafeInteger(file.lineCount) ? file.lineCount : undefined;
+    const byteSize = typeof file.byteSize === 'number' && Number.isSafeInteger(file.byteSize) ? file.byteSize : undefined;
+    if (STRUCTURAL_READ_EXTRACTS.has(extract) && typeof file.content === 'string' && !file.binary) {
+      paths.push(file.path);
+      const meta = lineCount !== undefined ? `extract=${extract}, lineCount=${lineCount}` : `extract=${extract}`;
+      sections.push(`=== ${file.path} (${meta}) ===\n${file.content}`);
+      continue;
+    }
+    const returnedCount = typeof file.content === 'string'
+      ? returnedReadRows({ content: file.content, readObservation: file.readObservation }).length
+      : 0;
+    const isPartialOrMeta = file.binary === true
+      || typeof file.content !== 'string'
+      || (lineCount !== undefined && lineCount > 0 && returnedCount < lineCount);
+    if (isPartialOrMeta && (lineCount !== undefined || byteSize !== undefined || file.binary === true)) {
+      paths.push(file.path);
+      const parts = [
+        ...(lineCount !== undefined ? [`lineCount=${lineCount}`] : []),
+        ...(byteSize !== undefined ? [`byteSize=${byteSize}`] : []),
+        `extract=${extract}`,
+        ...(file.binary === true ? ['binary=true'] : []),
+      ];
+      sections.push(`${file.path}: ${parts.join(', ')}`);
+    }
+  }
+  if (sections.length === 0) return null;
+  const labelPaths = paths.length <= 4 ? paths.join(', ') : `${paths.slice(0, 4).join(', ')} (+${paths.length - 4} more)`;
+  return {
+    command: capLine(`tool:read:inspection ${labelPaths}`),
+    success: true,
+    head: headAndTail(sections.join('\n\n'), INSPECTION_OUTPUT_CAP_CHARS),
+  };
+}
 
 function inspectionToolEntry(
   call: { readonly name: string; readonly arguments: Record<string, unknown> },
   result: ToolResult | undefined,
 ): EvidenceCommand | null {
+  if (call.name === 'read') return readInspectionEntry(result);
   if (!INSPECTION_EVIDENCE_TOOLS.has(call.name)) return null;
   let argsText = '';
   try { argsText = JSON.stringify(call.arguments ?? {}); } catch { argsText = ''; }
@@ -302,7 +418,7 @@ export function commandsFromTurns(turns: readonly ContractTurnRecord[]): Evidenc
 export function commandReceiptsFromTurns(agentId: string, turns: readonly ContractTurnRecord[]): CommandExecutionReceipt[] {
   return turns.flatMap(turn => turn.toolCalls.flatMap((call, index) => {
     const result = turn.results[index];
-    if ((call.name !== 'exec' && !INSPECTION_EVIDENCE_TOOLS.has(call.name)) || !result) return [];
+    if ((call.name !== 'exec' && call.name !== 'read' && !INSPECTION_EVIDENCE_TOOLS.has(call.name)) || !result) return [];
     return commandsFromTurns([{ ...turn, toolCalls: [call], results: [result] }])
       .map(command => ({ ...command, agentId, turn: turn.turn, callIndex: index, callId: result.callId }));
   }));
@@ -653,8 +769,23 @@ function gateEvidence(gates: NonNullable<UnitEvidence['gates']>): JsonValue {
   });
 }
 
+function partitionedCommandEvidence(commands: readonly EvidenceCommand[]): {
+  readonly commands: JsonValue[];
+  readonly inspections?: JsonValue[];
+} {
+  const execCommands: JsonValue[] = [];
+  const inspections: JsonValue[] = [];
+  for (const command of commands) {
+    const observed = { ...commandObservation(command) } as JsonValue;
+    if (isInspectionReceipt(command)) inspections.push(observed);
+    else execCommands.push(observed);
+  }
+  return inspections.length > 0 ? { commands: execCommands, inspections } : { commands: execCommands };
+}
+
 export function judgeEvidence(evidence: UnitEvidence): JsonValue {
   const hostOperations = actualHostOperations(evidence);
+  const { commands, inspections } = partitionedCommandEvidence(evidence.commands);
   return {
     ...(hostOperations.length ? { hostOperations } : {}),
     ...(evidence.orchestration === undefined ? {} : { orchestration: evidence.orchestration }),
@@ -668,7 +799,8 @@ export function judgeEvidence(evidence: UnitEvidence): JsonValue {
     ...(evidence.gates === undefined
       ? {}
       : { gates: gateEvidence(evidence.gates) }),
-    commands: evidence.commands.map(command => ({ ...commandObservation(command) })),
+    commands,
+    ...(inspections === undefined ? {} : { inspections }),
   };
 }
 
@@ -692,6 +824,7 @@ export function judgeState(unit: Pick<ContractUnit, 'goal'>, evidence: UnitEvide
 export function qualityState(unit: Pick<ContractUnit, 'goal' | 'brief'>, evidence: UnitEvidence): CheckState {
   const hostOperations = actualHostOperations(evidence);
   const report = parseCompletionReport(evidence.output);
+  const { commands, inspections } = partitionedCommandEvidence(evidence.commands);
   return projectCheckEvidence({
     ...(hostOperations.length ? { hostOperations } : {}),
     ...(evidence.orchestration === undefined ? {} : { orchestration: evidence.orchestration }),
@@ -701,7 +834,8 @@ export function qualityState(unit: Pick<ContractUnit, 'goal' | 'brief'>, evidenc
     changedPaths: listedPaths(evidence.changedPaths),
     diff: evidence.diff,
     omitted: listedPaths(evidence.omitted),
-    commands: evidence.commands.map(command => ({ ...commandObservation(command) })),
+    commands,
+    ...(inspections === undefined ? {} : { inspections }),
     // A gate's result shows a claim such as "the tests pass" as well as a command the agent ran.
     ...(evidence.gates === undefined ? {} : { gates: gateEvidence(evidence.gates) }),
     output: evidence.output,

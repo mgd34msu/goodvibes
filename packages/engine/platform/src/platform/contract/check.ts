@@ -34,6 +34,7 @@ import { midRunNudgeItems, qualityVerdict, unitQuality, type QualityVerdict } fr
 import { unmetSeverity } from './batteries/unmet-severity.js';
 import { unmetGap, UNMET_GAP_SENTENCES } from './batteries/unmet-gap.js';
 import { responseFinding } from '../core/batteries/response-finding.js';
+import { boundedPassageCandidates } from '../core/response-completion-findings.js';
 import type { ContractAcceptanceStakes, ContractConfig } from './config.js';
 import { judgeState, qualityState, type UnitEvidence } from './evidence.js';
 import { failedGates, refreshGateResults, unverifiedGateAdvice, unverifiedGates } from './gates.js';
@@ -554,9 +555,10 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
   /** Where in the current answer an unmet unit goal shows, as the nudge paragraph that names it. */
   async function locateGoalIssue(): Promise<LocatedFinding | undefined> {
     const output = typeof state['output'] === 'string' ? state['output'] : evidence.output;
-    const candidates = [...new Intl.Segmenter(undefined, { granularity: 'sentence' }).segment(output)]
-      .filter(sentence => sentence.segment.trim()).map((sentence, index) => ({ id: `sentence-${index}`,
-        content: { reference: `current proposed answer at character ${sentence.index}`, quote: sentence.segment.trim() } }));
+    const candidates = boundedPassageCandidates(output).map((passage, index) => ({
+      id: `sentence-${index}`,
+      content: { reference: `current proposed answer at character ${passage.start}`, quote: passage.quote },
+    }));
     if (!candidates.length) return undefined;
     try {
       const site = 'contract.check.unit-goal-finding';
@@ -581,9 +583,10 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
 
   /** Where in the unit report an unsupported claim sits, as the nudge paragraph that names it. */
   async function locateUnsupportedClaim(): Promise<LocatedFinding | undefined> {
-    const candidates = [...new Intl.Segmenter(undefined, { granularity: 'sentence' }).segment(evidence.output)]
-      .filter(sentence => sentence.segment.trim()).map((sentence, index) => ({ id: `sentence-${index}`,
-        content: { reference: `current unit report at character ${sentence.index}`, quote: sentence.segment.trim() } }));
+    const candidates = boundedPassageCandidates(evidence.output).map((passage, index) => ({
+      id: `sentence-${index}`,
+      content: { reference: `current unit report at character ${passage.start}`, quote: passage.quote },
+    }));
     if (!candidates.length) return undefined;
     try {
       const site = 'contract.check.unit-quality-finding';

@@ -227,25 +227,28 @@ export async function verifyNativeWorkExecution(options: {
   }
   const units = contract.units.flatMap(unit => unit.attemptUnits?.length ? unit.attemptUnits.filter(attempt => attempt.status === 'passed') : [unit]);
   const object = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-  const rawNo = (value: unknown, band: YesNoBand): number | null => {
+  const judgeBand = UNIT_JUDGE_BANDS[options.settings.acceptanceStakes];
+  // Match criterionVerdict / qualityVerdict (<= 0.5 passes) while still verifying
+  // that every recorded probability, verdict, and confidence outcome matches the
+  // genuine decision-log entry byte for byte.
+  const rawClean = (value: unknown, band: YesNoBand) => {
     const answer = object(value); const probability = answer?.['noul'];
-    if (answer?.['type'] !== 'noul' || typeof probability !== 'number' || !Number.isFinite(probability) || probability < 0 || probability > 1) return null;
-    const reading = readYesNo({ type: 'noul', noul: probability }, band);
-    return reading.verdict === 'no' && reading.outcome === 'act' ? probability : null;
+    if (answer?.['type'] !== 'noul' || typeof probability !== 'number' || !Number.isFinite(probability) || probability < 0 || probability > 0.5) return null;
+    return readYesNo({ type: 'noul', noul: probability }, band);
   };
   function priorJudge(check: ContractView['checks'][number], criteria: ContractView['criteria'], site: string, ids = check.decisionIds.slice(0, 1)): boolean {
     const readings = nativeJudgeBatches(ids, criteria, site, options.decisionLog);
     if (!readings) return false;
     const originalGoal = readings.get('goal')!.answer;
-    const goal = rawNo(originalGoal, UNIT_JUDGE_BANDS.high);
-    if (goal === null || goal !== check.goal.probabilityUnmet) {
+    const goal = rawClean(originalGoal, judgeBand);
+    if (goal === null || goal.probability !== check.goal.probabilityUnmet || goal.outcome !== check.goal.outcome) {
       if (site !== 'contract.check.deliverable-judge' || !genuineGoalProof(check, ids, originalGoal.noul)) return false;
     }
     return criteria.filter(criterion => criterion.disposition === 'judged').every((criterion, index) => {
       const source = readings.get(`criterion_${index}`)!;
-      const raw = rawNo(source.answer, UNIT_JUDGE_BANDS.high);
+      const raw = rawClean(source.answer, judgeBand);
       const reading = criterion.readings.find(value => value.checkId === check.id && value.decisionId === source.decisionId);
-      return raw !== null && reading?.probabilityUnmet === raw && reading.verdict === 'met' && reading.outcome === 'act';
+      return raw !== null && reading?.probabilityUnmet === raw.probability && reading.verdict === 'met' && reading.outcome === raw.outcome;
     });
   }
   function genuineGoalProof(check: ContractView['checks'][number], sourceIds: readonly string[], sourceProbability: number): boolean {
@@ -260,7 +263,7 @@ export async function verifyNativeWorkExecution(options: {
     const entry = options.decisionLog.get(ids[0]);
     const battery = entry?.context.battery === GOAL_OBLIGATIONS.critical.name ? GOAL_OBLIGATIONS.critical : GOAL_OBLIGATIONS.high;
     const source = nativeQuestionBatches(ids, ['omitted'], 'contract.check.goal-obligations', options.decisionLog)?.get('omitted');
-    const initial = readYesNo({ type: 'noul', noul: sourceProbability }, UNIT_JUDGE_BANDS.high);
+    const initial = readYesNo({ type: 'noul', noul: sourceProbability }, judgeBand);
     const recordedInitial = object(proof['sourceGoal']), recorded = object(proof['reading']), policy = object(proof['policy']);
     if (!source || !entry || entry.context.battery !== battery.name || entry.context.batteryVersion !== battery.version
       || entry.stateHash !== proof['stateHash'] || typeof proof['literalSourceDigest'] !== 'string'
@@ -270,23 +273,29 @@ export async function verifyNativeWorkExecution(options: {
       || sourceProbability <= 0.5 || initial.outcome === 'act' || recordedInitial?.['probability'] !== sourceProbability
       || recordedInitial['verdict'] !== initial.verdict || recordedInitial['outcome'] !== initial.outcome
       || policy?.['name'] !== battery.name || policy['version'] !== battery.version) return false;
-    const probability = rawNo(source.answer, battery.items.omitted.band);
+    const omittedReading = rawClean(source.answer, battery.items.omitted.band);
+    if (omittedReading === null) return false;
     const actualPremises = nativeJudgeBatches(sourceIds, contract.criteria, 'contract.check.deliverable-judge', options.decisionLog);
-    const worstPremise = actualPremises ? Math.max(...contract.criteria.filter(criterion => criterion.disposition === 'judged')
-      .map((_, index) => actualPremises.get(`criterion_${index}`)!.answer.noul)) : Infinity;
-    return probability !== null && recorded?.['probability'] === probability && recorded['verdict'] === 'no' && recorded['outcome'] === 'act'
-      && check.goal.probabilityUnmet === Math.max(probability, worstPremise) && check.goal.verdict === 'met' && check.goal.outcome === 'act'
+    const premiseReadings = actualPremises ? contract.criteria.filter(criterion => criterion.disposition === 'judged')
+      .map((_, index) => rawClean(actualPremises.get(`criterion_${index}`)!.answer, judgeBand)) : [];
+    if (!actualPremises || premiseReadings.some(reading => reading === null)) return false;
+    const worst = [omittedReading, ...premiseReadings.filter((reading): reading is NonNullable<typeof reading> => reading !== null)]
+      .reduce((previous, current) => current.probability > previous.probability ? current : previous);
+    return recorded?.['probability'] === omittedReading.probability && recorded['verdict'] === omittedReading.verdict && recorded['outcome'] === omittedReading.outcome
+      && check.goal.probabilityUnmet === worst.probability && check.goal.verdict === 'met' && check.goal.outcome === worst.outcome
       && proof['literalSourceDigest'] === goalSourceCommitment() && proof['outputDigest'] === answerCommitment();
   }
   function genuine(unit: ContractView['units'][number]): boolean {
     const check = unit.checks.at(-1);
-    if (!check || check.result !== 'pass' || check.goal.verdict !== 'met' || check.goal.outcome !== 'act' || check.decisionIds.length !== 2
+    if (!check || check.result !== 'pass' || check.goal.verdict !== 'met' || check.decisionIds.length !== 2
       || !priorJudge(check, unit.criteria, CHECK_SITES.judge)) return false;
     const quality = options.decisionLog.get(check.decisionIds[1]!);
     if (!quality || quality.status !== 'answered' || quality.context.site !== CHECK_SITES.quality) return false;
     const answers = object(quality.answers);
-    return !!answers && Object.keys(answers).length === QUALITY_ITEMS.length && QUALITY_ITEMS.every(item => rawNo(answers[item], UNIT_QUALITY_BAND) !== null
-      && check.quality[item]?.verdict === 'no' && check.quality[item]?.outcome === 'act');
+    return !!answers && Object.keys(answers).length === QUALITY_ITEMS.length && QUALITY_ITEMS.every(item => {
+      const raw = rawClean(answers[item], UNIT_QUALITY_BAND);
+      return raw !== null && check.quality[item]?.verdict === raw.verdict && check.quality[item]?.outcome === raw.outcome;
+    });
   }
   if (units.length === 0 || units.some(unit => unit.status !== 'passed' || !genuine(unit))) fail('review-not-genuine', 'Native execution lacks genuine unit and quality checks');
   const deliverable = contract.checks.at(-1);
@@ -300,7 +309,7 @@ export async function verifyNativeWorkExecution(options: {
     ids.push(id); judgeGroups.set(entry.stateHash, ids);
   }
   const deliverableJudgeIds = deliverable ? [...judgeGroups.values()].find(ids => priorJudge(deliverable, contract.criteria, deliverableSite, ids)) : undefined;
-  if (!deliverable || deliverable.result !== 'pass' || deliverable.goal.verdict !== 'met' || deliverable.goal.outcome !== 'act'
+  if (!deliverable || deliverable.result !== 'pass' || deliverable.goal.verdict !== 'met'
     || !deliverableJudgeIds) fail('review-not-genuine', 'Native execution lacks a genuine deliverable check');
   // The independent content review is part of completion, not an extra ID that
   // makes an otherwise genuine requirements check invalid. Verify its actual
@@ -331,7 +340,7 @@ export async function verifyNativeWorkExecution(options: {
     if (typeof rawOverview !== 'number' || rawOverview <= 0.5 || overview?.['probability'] !== rawOverview
       || !isDeepStrictEqual(overviewQuestion?.question, battery.items.unsupported.question)
       || readYesNo({ type: 'noul', noul: rawOverview }, battery.items.unsupported.band).outcome === 'act') return false;
-    let worst = -1;
+    let worst: ReturnType<typeof rawClean> = null;
     for (const rawClaim of claims) {
       const claim = object(rawClaim)!, reading = object(claim['reading']);
       const id = claim['decisionId'] as string;
@@ -341,17 +350,18 @@ export async function verifyNativeWorkExecution(options: {
         || entry.stateHash !== claim['stateHash'] || entry.stateHash === content?.['stateHash']
         || !isDeepStrictEqual(actual.question, scopedClaimQuestion(battery.items.unsupported.question,
           rawClaim as AnswerClaimReview, answerCommitment()))) return false;
-      const raw = rawNo(actual.answer, battery.items.unsupported.band);
-      if (raw === null || reading?.['probability'] !== raw || reading['verdict'] !== 'no' || reading['outcome'] !== 'act') return false;
-      worst = Math.max(worst, raw);
+      const raw = rawClean(actual.answer, battery.items.unsupported.band);
+      if (raw === null || reading?.['probability'] !== raw.probability || reading['verdict'] !== raw.verdict || reading['outcome'] !== raw.outcome) return false;
+      if (worst === null || raw.probability > worst.probability) worst = raw;
     }
     const effective = object(contentReadings?.['unsupported']);
-    return effective?.['probability'] === worst && effective['verdict'] === 'no' && effective['outcome'] === 'act';
+    return worst !== null && effective?.['probability'] === worst.probability && effective['verdict'] === worst.verdict && effective['outcome'] === worst.outcome;
   }
   const goalDecision = [...contract.decisions].reverse().find(decision => decision.action === 'checked' && decision.targetId === `${contract.id}.goal-obligations`
     && decision.decisionIds.every(id => deliverable.decisionIds.includes(id)));
   const directGoal = nativeJudgeBatches(deliverableJudgeIds, contract.criteria, deliverableSite, options.decisionLog)?.get('goal');
-  const qualifiedGoalIds = directGoal && rawNo(directGoal.answer, UNIT_JUDGE_BANDS.high) === deliverable.goal.probabilityUnmet ? [] : goalDecision?.decisionIds ?? [];
+  const directGoalClean = directGoal ? rawClean(directGoal.answer, judgeBand) : null;
+  const qualifiedGoalIds = directGoalClean && directGoalClean.probability === deliverable.goal.probabilityUnmet && directGoalClean.outcome === deliverable.goal.outcome ? [] : goalDecision?.decisionIds ?? [];
   const originalDecision = [...contract.decisions].reverse().find(decision => decision.action === 'checked'
     && decision.targetId === `${contract.id}.original-obligations`);
   let original: Record<string, unknown> | null = null;
@@ -363,7 +373,7 @@ export async function verifyNativeWorkExecution(options: {
     ? ORIGINAL_OBLIGATION_COVERAGE.critical : ORIGINAL_OBLIGATION_COVERAGE.high;
   const originalQuestion = originalId ? nativeQuestionBatches([originalId], ['original_obligations_unmet'],
     'contract.check.original-obligation-coverage', options.decisionLog)?.get('original_obligations_unmet') : undefined;
-  const originalProbability = originalQuestion ? rawNo(originalQuestion.answer, originalBattery.items.original_obligations_unmet.band) : null;
+  const originalClean = originalQuestion ? rawClean(originalQuestion.answer, originalBattery.items.original_obligations_unmet.band) : null;
   const originalReading = object(original?.['reading']);
   const originalPolicy = object(original?.['policy']);
   // The v1 evidenceDigest was only a presence check, not an independent
@@ -375,8 +385,8 @@ export async function verifyNativeWorkExecution(options: {
     || originalEntry.status !== 'answered' || originalEntry.context.battery !== originalBattery.name
     || originalEntry.context.batteryVersion !== originalBattery.version || originalEntry.stateHash !== original['stateHash']
     || originalPolicy?.['name'] !== originalBattery.name || originalPolicy['version'] !== originalBattery.version
-    || !originalQuestion || originalProbability === null
-    || originalReading?.['probability'] !== originalProbability || originalReading['verdict'] !== 'no' || originalReading['outcome'] !== 'act'
+    || !originalQuestion || originalClean === null
+    || originalReading?.['probability'] !== originalClean.probability || originalReading['verdict'] !== originalClean.verdict || originalReading['outcome'] !== originalClean.outcome
     || !isDeepStrictEqual(originalQuestion.question, originalBattery.items.original_obligations_unmet.question)
     || !isDeepStrictEqual(originalDecision?.decisionIds, originalIds)
     || !deliverable.decisionIds.includes(originalId)
@@ -396,8 +406,8 @@ export async function verifyNativeWorkExecution(options: {
       const reading = object(contentReadings[key]); const item = battery.items[key as 'unfinished' | 'unsupported'];
       const source = contentQuestions.get(key)!;
       if (key === 'unsupported' && claims !== undefined) return genuineClaimsOnce();
-      const raw = rawNo(source.answer, item.band);
-      return raw !== null && reading?.['probability'] === raw && reading['verdict'] === 'no' && reading['outcome'] === 'act'
+      const raw = rawClean(source.answer, item.band);
+      return raw !== null && reading?.['probability'] === raw.probability && reading['verdict'] === raw.verdict && reading['outcome'] === raw.outcome
         && isDeepStrictEqual(source.question, item.question);
     }) || !Array.isArray(fulfillmentIds) || !fulfillmentIds.every(id => typeof id === 'string')
     || !nativeJudgeBatches(fulfillmentIds, contract.criteria, deliverableSite, options.decisionLog)

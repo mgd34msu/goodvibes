@@ -45,13 +45,62 @@ export function completionFinding(check: string): CompletionFinding {
   return { check, ...COMPLETION_ISSUES[check]!, resolvedWhen: RESOLVED_WHEN[check]! };
 }
 
+export const MAX_PASSAGE_FINDING_CANDIDATES = 12;
+
+export interface BoundedPassage {
+  readonly start: number;
+  readonly end: number;
+  readonly quote: string;
+}
+
+/**
+ * Segment `text` into at most `maxCandidates` contiguous sentence-aligned
+ * passages. Short texts keep one sentence per candidate; long reports group
+ * consecutive sentences into balanced blocks so `responseFinding.select`
+ * stays bounded in latency, tokens, and judgment-call budget.
+ */
+export function boundedPassageCandidates(text: string, maxCandidates = MAX_PASSAGE_FINDING_CANDIDATES): BoundedPassage[] {
+  const segments = [...new Intl.Segmenter(undefined, { granularity: 'sentence' }).segment(text)]
+    .map(segment => ({ start: segment.index, end: segment.index + segment.segment.length, quote: segment.segment.trim() }))
+    .filter(segment => segment.quote.length > 0);
+  if (segments.length <= maxCandidates || maxCandidates < 1) return segments;
+  const passages: BoundedPassage[] = [];
+  const total = segments.length;
+  for (let index = 0; index < maxCandidates; index++) {
+    const from = Math.floor((index * total) / maxCandidates);
+    const to = Math.floor(((index + 1) * total) / maxCandidates);
+    if (to <= from) continue;
+    const start = segments[from]!.start;
+    const end = segments[to - 1]!.end;
+    const quote = text.slice(start, end).trim();
+    if (quote.length > 0) passages.push({ start, end, quote });
+  }
+  return passages;
+}
+
 export async function completionFindings(port: JudgmentPort, evidence: unknown, checks: readonly string[], options: CallOptions): Promise<readonly CompletionFinding[]> {
   const state = evidence as { response: string; request: string; transcript: readonly { role: string; content: unknown }[];
     delegated: readonly { id?: string; output?: string }[] };
   const candidates: { id: string; content: { reference: string; quote: string } }[] = [];
-  const add = (reference: string, text: string) => {
-    for (const [line, quote] of text.split(/\r?\n/).entries()) if (quote.trim()) {
-      candidates.push({ id: `passage-${candidates.length}`, content: { reference: `${reference}, line ${line + 1}`, quote } });
+  const add = (reference: string, text: string, maxPerSource = MAX_PASSAGE_FINDING_CANDIDATES) => {
+    const lines = text.split(/\r?\n/).map((quote, line) => ({ line: line + 1, quote: quote.trim() })).filter(item => item.quote.length > 0);
+    if (lines.length <= maxPerSource) {
+      for (const item of lines) {
+        candidates.push({ id: `passage-${candidates.length}`, content: { reference: `${reference}, line ${item.line}`, quote: item.quote } });
+      }
+      return;
+    }
+    for (let index = 0; index < maxPerSource; index++) {
+      const from = Math.floor((index * lines.length) / maxPerSource);
+      const to = Math.floor(((index + 1) * lines.length) / maxPerSource);
+      if (to <= from) continue;
+      const first = lines[from]!.line;
+      const last = lines[to - 1]!.line;
+      const quote = lines.slice(from, to).map(item => item.quote).join('\n');
+      candidates.push({
+        id: `passage-${candidates.length}`,
+        content: { reference: first === last ? `${reference}, line ${first}` : `${reference}, lines ${first}-${last}`, quote },
+      });
     }
   };
   add(typeof state.response === 'string' ? 'current draft' : 'qualified answer evidence; retrieve the original before treating this as an exact draft quote', typeof state.response === 'string' ? state.response : JSON.stringify(state.response));

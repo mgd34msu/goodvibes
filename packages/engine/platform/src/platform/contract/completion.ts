@@ -72,7 +72,7 @@ import { DELIVERABLE_JUDGES } from './batteries/deliverable-judge.js';
 import { GROUP_JUDGES } from './batteries/group-judge.js';
 import { FINAL_ANSWER_REVIEWS } from './batteries/final-answer-review.js';
 import { responseFinding } from '../core/batteries/response-finding.js';
-import { completionFinding, type CompletionFinding } from '../core/response-completion-findings.js';
+import { boundedPassageCandidates, completionFinding, type CompletionFinding } from '../core/response-completion-findings.js';
 import { criterionVerdict, emptyJudgmentUsage, meteredPort, notJudgedRationale, UNCHECKED_RATIONALE } from './check.js';
 import { readContractConfig } from './config.js';
 import type { Correction } from './correction.js';
@@ -1018,20 +1018,17 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
             assertOwnedContractSource(contract);
             if (run.terminal) return null;
           }
-          const segments = new Intl.Segmenter(undefined, { granularity: 'sentence' });
           const passages = new Map<string, { reference: string; quote: string }>();
           const candidates: { id: string; content: { reference: string; quotePrefix: string; source: string; start: number; end: number } }[] = [];
           const addPassages = (text: string, source: string, reference: string) => {
-            for (const sentence of segments.segment(text)) {
-              const quote = sentence.segment.trim();
-              if (!quote) continue;
+            for (const passage of boundedPassageCandidates(text)) {
               const id = `passage-${candidates.length}`;
-              const location = `${reference} at character ${sentence.index}`;
-              passages.set(id, { reference: location, quote });
+              const location = `${reference} at character ${passage.start}`;
+              passages.set(id, { reference: location, quote: passage.quote });
               // Complete source text is already supplied in the shared state.
-              // A bounded search prefix avoids duplicating a very long sentence.
-              candidates.push({ id, content: { reference: location, quotePrefix: quote.slice(0, 200),
-                source, start: sentence.index, end: sentence.index + sentence.segment.length } });
+              // A bounded search prefix avoids duplicating a very long passage.
+              candidates.push({ id, content: { reference: location, quotePrefix: passage.quote.slice(0, 200),
+                source, start: passage.start, end: passage.end } });
             }
           };
           addPassages(evidence.output, 'context.evidence.output', 'current final answer');
@@ -1122,9 +1119,10 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
         if (passed) effectiveGoal = [result.readings.omitted, ...judgment.criteria]
           .reduce((worst, reading) => reading.probability > worst.probability ? reading : worst);
         else {
-          const segments = new Intl.Segmenter(undefined, { granularity: 'sentence' });
-          const candidates = [...segments.segment(contract.ask)].map((sentence, index) => ({ id: `obligation-${index}`,
-            content: { reference: `original request at character ${sentence.index}`, quote: sentence.segment.trim() } }));
+          const candidates = boundedPassageCandidates(contract.ask).map((passage, index) => ({
+            id: `obligation-${index}`,
+            content: { reference: `original request at character ${passage.start}`, quote: passage.quote },
+          }));
           const selected = await responseFinding.select(meteredPort(nativeContractPort(contract, context.native, judgmentPort('contract.check.goal-obligation-finding'), run.abort.signal), usage),
             { issue: 'The original goal contains an obligation not established by the literal checked criteria. Locate that exact original obligation; this does not prove its actual work is absent.', evidence: { originalSource: state, reading: goalProof.reading } },
             candidates, { site: 'contract.check.goal-obligation-finding', signal: run.abort.signal });
@@ -1179,7 +1177,7 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
           ...binding, ...(stateHash === undefined ? {} : { stateHash }),
           reading: { probability, verdict, outcome },
           decisionIds: [result.result.decisionId],
-          passed: verdict === 'no',
+          passed: criterionVerdict(result.readings.original_obligations_unmet) === 'met',
         };
         decideRecorded(run, 'checked', `${input.targetId}.original-obligations`, `original obligations: ${originalObligations.passed ? 'supported by the result' : 'unmet or unverified'}`,
           receiptRecord(originalObligations), [...originalObligations.decisionIds]);

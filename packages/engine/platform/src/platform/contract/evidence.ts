@@ -336,7 +336,7 @@ export function headLines(text: string, count = COMMAND_HEAD_LINES): string {
 /** Read-only inspection tools whose outputs substantiate discovery, count, and search claims. */
 const INSPECTION_EVIDENCE_TOOLS: ReadonlySet<string> = new Set(['find', 'analyze', 'repo_map', 'inspect', 'symbols', 'outline']);
 /** Keep inspection receipts concise so check states stay inside Jev's 32k normal-context window. */
-const INSPECTION_OUTPUT_CAP_CHARS = 3_000;
+const INSPECTION_OUTPUT_CAP_CHARS = 4_500;
 /** Structural `read` extraction modes that `foldTurnReads` does not store as verbatim source lines. */
 const STRUCTURAL_READ_EXTRACTS: ReadonlySet<string> = new Set(['outline', 'symbols', 'ast']);
 
@@ -347,17 +347,39 @@ function isInspectionReceipt(command: Pick<EvidenceCommand, 'command'>): boolean
 function summarizeStringPaths(items: readonly string[]): Record<string, unknown> {
   const dotfiles: string[] = [];
   const extensionless: string[] = [];
+  const byExtension = new Map<string, number>();
+  const byDirectory = new Map<string, number>();
+  let testFileCount = 0;
   for (const item of items) {
-    const base = item.slice(item.lastIndexOf('/') + 1);
-    if (base.startsWith('.')) dotfiles.push(item);
-    else if (!base.includes('.')) extensionless.push(item);
+    const slash = item.lastIndexOf('/');
+    const base = slash === -1 ? item : item.slice(slash + 1);
+    const dir = slash === -1 ? '.' : item.slice(0, slash);
+    // Group directories to at most 3 path segments so the breakdown stays compact.
+    const dirKey = dir.split('/').slice(0, 3).join('/');
+    byDirectory.set(dirKey, (byDirectory.get(dirKey) ?? 0) + 1);
+    if (/(?:^|\.)(?:test|spec)\.[^./]+$/i.test(base) || /(?:^|\/)__tests__\//.test(item)) testFileCount += 1;
+    if (base.startsWith('.')) {
+      dotfiles.push(item);
+    } else {
+      const dot = base.lastIndexOf('.');
+      if (dot <= 0) extensionless.push(item);
+      else {
+        const ext = base.slice(dot).toLowerCase();
+        byExtension.set(ext, (byExtension.get(ext) ?? 0) + 1);
+      }
+    }
   }
+  const topDirs = Object.fromEntries([...byDirectory.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20));
+  const topExts = Object.fromEntries([...byExtension.entries()].sort((a, b) => b[1] - a[1]).slice(0, 16));
   return {
     total: items.length,
+    testFileCount,
     dotfileCount: dotfiles.length,
     ...(dotfiles.length > 0 ? { sampleDotfiles: dotfiles.slice(0, 8) } : {}),
     extensionlessCount: extensionless.length,
     ...(extensionless.length > 0 ? { sampleExtensionless: extensionless.slice(0, 8) } : {}),
+    byDirectory: topDirs,
+    byExtension: topExts,
     sample: [...items.slice(0, 10), `... (${items.length} total) ...`, ...items.slice(-6)],
   };
 }

@@ -282,6 +282,7 @@ async function readNudgeRationales(input: {
 interface LocatedFinding {
   readonly decisionId: string | undefined;
   readonly text: string | undefined;
+  readonly nonePicked?: boolean;
 }
 
 function nudgedCriteria(findings: Findings, kinds: readonly NudgeKind[]): string[] {
@@ -500,7 +501,7 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
     stall = detectStall(unit, standingOf({ criteria: withReadings(unit, checkId, verdicts) }, baseCheck), regressions, settings) ?? undefined;
     if (stall !== undefined) result = 'stall';
   }
-  const check: UnitCheck = { ...baseCheck, result };
+  let check: UnitCheck = { ...baseCheck, result };
 
   let nudge: CheckNudge | undefined;
   let rationales: ReadonlyMap<string, string> = new Map();
@@ -527,29 +528,45 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
       decisionIds.push(...read.decisionIds);
     }
     for (const finding of [goalFinding, qualityFinding]) if (finding?.decisionId !== undefined) decisionIds.push(finding.decisionId);
-    const nudgeFindings: NudgeFindings = {
-      checkNumber: checkNumberOf(checkId),
-      kinds: chosen.nudgeKinds,
-      verdicts,
-      regressions,
-      goalVerdict,
-      qualityProblems: chosen.nudgeQuality,
-      qualityUnshown,
-      failedGates: failing,
-      ...(rationales.size === 0 ? {} : { rationales }),
-      ...(evidence.claims === undefined ? {} : { claims: { missingPaths: evidence.claims.missingPaths, noChanges: evidence.claims.missingPaths.length === 0 && claimsDidFail } }),
-    };
-    nudge = { text: buildNudge(unit, nudgeFindings), kinds: chosen.nudgeKinds, criterionIds: nudgedCriteria(findings, chosen.nudgeKinds) };
-    if (unverified.length) nudge = { ...nudge, text: nudge.text + '\n\nRequired checks still need current execution evidence:\n'
-      + unverified.map(gate => `- ${gate.gate}: ${unverifiedGateAdvice(gate)}`).join('\n') };
-    const host = evidence.orchestration;
-    const requirements = host && typeof host === 'object' && !Array.isArray(host) ? host['requirements'] : undefined;
-    const comparisons = requirements && typeof requirements === 'object' && !Array.isArray(requirements)
-      ? requirements['sourceJsonReferenceComparisons'] : undefined;
-    if (Array.isArray(comparisons) && comparisons.length) nudge = { ...nudge, text: nudge.text
-      + '\n\nActual native host arithmetic over complete byte-bound JSON references and retained returned observations (not semantic approval or worker script execution):\n'
-      + JSON.stringify(comparisons) };
-    for (const finding of [goalFinding, qualityFinding]) if (finding?.text !== undefined) nudge = { ...nudge, text: nudge.text + '\n\n' + finding.text };
+    // When every criterion, goal, gate, and other quality check passed and a
+    // broad non-decisive `unsupported_claims` reading (< act) cannot localize
+    // any unsupported passage in the report (`pick: 'none'`), resolve as pass
+    // instead of looping on an unactionable phantom suspicion.
+    const unlocalizedNonDecisiveUnsupported = input.trigger !== 'turn-end'
+      && chosen.nudgeKinds.length === 1 && chosen.nudgeKinds[0] === 'quality'
+      && chosen.nudgeQuality.length === 1 && chosen.nudgeQuality[0] === 'unsupported_claims'
+      && qualityReadings.unsupported_claims.outcome !== 'act'
+      && qualityFinding?.nonePicked === true
+      && (input.native === undefined || qualityFinding.decisionId !== undefined);
+    if (unlocalizedNonDecisiveUnsupported) {
+      result = 'pass';
+      stall = undefined;
+      check = { ...baseCheck, result: 'pass', problems: [], qualityProblems: [], decisionIds };
+    } else {
+      const nudgeFindings: NudgeFindings = {
+        checkNumber: checkNumberOf(checkId),
+        kinds: chosen.nudgeKinds,
+        verdicts,
+        regressions,
+        goalVerdict,
+        qualityProblems: chosen.nudgeQuality,
+        qualityUnshown,
+        failedGates: failing,
+        ...(rationales.size === 0 ? {} : { rationales }),
+        ...(evidence.claims === undefined ? {} : { claims: { missingPaths: evidence.claims.missingPaths, noChanges: evidence.claims.missingPaths.length === 0 && claimsDidFail } }),
+      };
+      nudge = { text: buildNudge(unit, nudgeFindings), kinds: chosen.nudgeKinds, criterionIds: nudgedCriteria(findings, chosen.nudgeKinds) };
+      if (unverified.length) nudge = { ...nudge, text: nudge.text + '\n\nRequired checks still need current execution evidence:\n'
+        + unverified.map(gate => `- ${gate.gate}: ${unverifiedGateAdvice(gate)}`).join('\n') };
+      const host = evidence.orchestration;
+      const requirements = host && typeof host === 'object' && !Array.isArray(host) ? host['requirements'] : undefined;
+      const comparisons = requirements && typeof requirements === 'object' && !Array.isArray(requirements)
+        ? requirements['sourceJsonReferenceComparisons'] : undefined;
+      if (Array.isArray(comparisons) && comparisons.length) nudge = { ...nudge, text: nudge.text
+        + '\n\nActual native host arithmetic over complete byte-bound JSON references and retained returned observations (not semantic approval or worker script execution):\n'
+        + JSON.stringify(comparisons) };
+      for (const finding of [goalFinding, qualityFinding]) if (finding?.text !== undefined) nudge = { ...nudge, text: nudge.text + '\n\n' + finding.text };
+    }
   }
 
   /** Where in the current answer an unmet unit goal shows, as the nudge paragraph that names it. */
@@ -597,8 +614,9 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
           evidence: qualityState(unit, evidence) }, candidates, { ...signal, site },
       );
       const passage = candidates.find(candidate => candidate.id === selected.chosen)?.content;
+      const nonePicked = selected.pick.choice === 'none' && passage === undefined;
       selected.recordAction('Localize an unsupported unit-report claim for correction; the quality hold and acceptance requirements are unchanged.');
-      return { decisionId: selected.decisionId, text: passage
+      return { decisionId: selected.decisionId, nonePicked, text: passage
         ? (selected.outcome === 'act' ? 'Specific claim to correct' : 'Candidate claim to investigate (localization is uncertain)')
           + ` at ${passage.reference}:\n${JSON.stringify(passage.quote)}\n`
           + 'Make this claim match the actual evidence. Attribute retained observations to the earlier work; claim new operations only when their actual execution records establish them. Preserve completed work and already-met criteria. This feedback grants no acceptance.'

@@ -10,6 +10,10 @@ import { formatLiveStepProgress, liveContractStatusLine } from '../platform/src/
 import { roleAgrees } from '../platform/src/platform/contract/plan-checks.js';
 import { commandsFromTurns, judgeEvidence, qualityState, sourceReadsFromFolded } from '../platform/src/platform/contract/evidence.js';
 import { boundedPassageCandidates, MAX_PASSAGE_FINDING_CANDIDATES } from '../platform/src/platform/core/response-completion-findings.js';
+import { runUnitCheck } from '../platform/src/platform/contract/check.js';
+import { choiceAnswer, fakePort, noulAnswer } from '@goodvibes/judgment/testing';
+import { emptyWorkItemUsage } from '../platform/src/platform/orchestration/types.js';
+import type { ContractUnit } from '../platform/src/platform/contract/types.js';
 import { useConnectedHostRefusal } from '../terminal-shell/src/agent-turn/connected-host-client.js';
 import { buildRecorderCommand } from '../platform/src/platform/voice/capture/recorder-command.js';
 import { fetchOpenAISubscriptionModelIds } from '../platform/src/platform/providers/openai-codex.js';
@@ -321,8 +325,9 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
     expect(passages.at(-1)!.end).toBe(long.length);
   });
 
-  test('commandsFromTurns compacts large find inventories with dotfile/extensionless counts and qualityState stays under normal-context target', () => {
-    const files = Array.from({ length: 400 }, (_, i) => `packages/server/src/mod${i}.ts`);
+  test('commandsFromTurns compacts large find inventories with dotfile/extensionless/test counts and qualityState stays under normal-context target', () => {
+    const files = Array.from({ length: 390 }, (_, i) => `packages/server/src/mod${i}.ts`);
+    for (let i = 0; i < 10; i++) files.push(`packages/server/src/mod${i}.test.ts`);
     files.push('packages/server/.env.example', 'packages/server/Makefile');
     const cmds = commandsFromTurns([{
       turn: 1,
@@ -331,10 +336,13 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
       results: [{ callId: 'f1', success: true, output: JSON.stringify({ results: [{ id: 'inv', files }] }) }],
     }]);
     expect(cmds).toHaveLength(1);
-    expect(cmds[0]!.head.length).toBeLessThanOrEqual(3_100);
+    expect(cmds[0]!.head.length).toBeLessThanOrEqual(4_600);
     expect(cmds[0]!.head).toContain('"total":402');
+    expect(cmds[0]!.head).toContain('"testFileCount":10');
     expect(cmds[0]!.head).toContain('"dotfileCount":1');
     expect(cmds[0]!.head).toContain('"extensionlessCount":1');
+    expect(cmds[0]!.head).toContain('"byDirectory"');
+    expect(cmds[0]!.head).toContain('"byExtension"');
 
     const hugeReads = Array.from({ length: 25 }, (_, i) => ({
       path: `packages/client/src/File${i}.tsx`,
@@ -348,5 +356,47 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
       { output: 'Static review.', changedPaths: [], diff: '', omitted: [], commands: cmds, sourceReads: hugeReads },
     );
     expect(JSON.stringify(state).length).toBeLessThan(85_000);
+  });
+
+  test('runUnitCheck passes non-decisive unsupported_claims when localization picks none, and still nudges decisive claims', async () => {
+    const makeUnit = (): ContractUnit => ({
+      id: 'u1', groupId: 'g1', title: 'Review', goal: 'Review code', brief: 'Static review',
+      role: 'research', dependsOn: [], files: [], attempts: 1,
+      criteria: [{ id: 'u1.c1', text: 'Grounded review', quote: 'review', origin: 'stated', serves: [], disposition: 'judged', status: 'unread', readings: [] }],
+      status: 'checking', agentIds: [], checks: [], nudges: [], fixRounds: 0, freshAgents: 0, transportRetries: 0, touchedPaths: [], usage: emptyWorkItemUsage(),
+    });
+    const evidence = { output: 'Static review of src/index.ts. No tests were run.', changedPaths: [], diff: '', omitted: [], commands: [] };
+    const settings = { acceptanceStakes: 'high' as const, evidenceNudgeLimit: 2, stallLimit: 3, maxNudgesPerUnit: 3 };
+
+    const nonDecisivePort = fakePort((name, question) => {
+      if (question.type === 'choice') return choiceAnswer(question, 'none', 0.9);
+      if (name === 'unsupported_claims') return noulAnswer(0.62);
+      return noulAnswer(0.05);
+    });
+    const passOutcome = await runUnitCheck({
+      contract: { shape: undefined, nativeSource: undefined }, unit: makeUnit(), trigger: 'completion',
+      evidence, settings, now: 1, checkPort: nonDecisivePort.port,
+    });
+    expect(passOutcome.discarded).toBe(false);
+    if (!passOutcome.discarded) {
+      expect(passOutcome.check.result).toBe('pass');
+      expect(passOutcome.nudge).toBeUndefined();
+      expect(passOutcome.check.qualityProblems).toEqual([]);
+    }
+
+    const decisivePort = fakePort((name, question) => {
+      if (question.type === 'choice') return choiceAnswer(question, 'none', 0.9);
+      if (name === 'unsupported_claims') return noulAnswer(0.95);
+      return noulAnswer(0.05);
+    });
+    const nudgeOutcome = await runUnitCheck({
+      contract: { shape: undefined, nativeSource: undefined }, unit: makeUnit(), trigger: 'completion',
+      evidence, settings, now: 2, checkPort: decisivePort.port,
+    });
+    expect(nudgeOutcome.discarded).toBe(false);
+    if (!nudgeOutcome.discarded) {
+      expect(nudgeOutcome.check.result).toBe('nudge');
+      expect(nudgeOutcome.check.qualityProblems).toEqual(['unsupported_claims']);
+    }
   });
 });

@@ -287,14 +287,33 @@ export async function verifyNativeWorkExecution(options: {
   }
   function genuine(unit: ContractView['units'][number]): boolean {
     const check = unit.checks.at(-1);
-    if (!check || check.result !== 'pass' || check.goal.verdict !== 'met' || check.decisionIds.length !== 2
+    if (!check || check.result !== 'pass' || check.goal.verdict !== 'met'
+      || (check.decisionIds.length !== 2 && check.decisionIds.length !== 3)
       || !priorJudge(check, unit.criteria, CHECK_SITES.judge)) return false;
     const quality = options.decisionLog.get(check.decisionIds[1]!);
     if (!quality || quality.status !== 'answered' || quality.context.site !== CHECK_SITES.quality) return false;
     const answers = object(quality.answers);
-    return !!answers && Object.keys(answers).length === QUALITY_ITEMS.length && QUALITY_ITEMS.every(item => {
+    if (!answers || Object.keys(answers).length !== QUALITY_ITEMS.length) return false;
+    const findingId = check.decisionIds[2];
+    let verifiedUnlocalizedUnsupported = false;
+    if (findingId !== undefined) {
+      const finding = options.decisionLog.get(findingId);
+      if (!finding || finding.status !== 'answered' || finding.context.site !== 'contract.check.unit-quality-finding') return false;
+      const pick = object(object(finding.answers)?.['pick']);
+      if (pick?.['type'] !== 'choice' || pick['choice'] !== 'none') return false;
+      verifiedUnlocalizedUnsupported = true;
+    }
+    return QUALITY_ITEMS.every(item => {
       const raw = rawClean(answers[item], UNIT_QUALITY_BAND);
-      return raw !== null && check.quality[item]?.verdict === raw.verdict && check.quality[item]?.outcome === raw.outcome;
+      if (raw !== null) return check.quality[item]?.verdict === raw.verdict && check.quality[item]?.outcome === raw.outcome;
+      if (item === 'unsupported_claims' && verifiedUnlocalizedUnsupported) {
+        const answer = object(answers[item]);
+        const probability = answer?.['noul'];
+        if (answer?.['type'] !== 'noul' || typeof probability !== 'number' || !Number.isFinite(probability) || probability <= 0.5 || probability > 1) return false;
+        const reading = readYesNo({ type: 'noul', noul: probability }, UNIT_QUALITY_BAND);
+        return reading.outcome !== 'act' && check.quality[item]?.verdict === reading.verdict && check.quality[item]?.outcome === reading.outcome;
+      }
+      return false;
     });
   }
   if (units.length === 0 || units.some(unit => unit.status !== 'passed' || !genuine(unit))) fail('review-not-genuine', 'Native execution lacks genuine unit and quality checks');

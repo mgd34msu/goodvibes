@@ -1,5 +1,24 @@
 # Changelog
 
+## [3.6.13] - 2026-11-28
+
+The full write-up is in
+[docs/releases/3.6.13.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.13/docs/releases/3.6.13.md).
+
+### Fixed
+
+- **Resolve unlocalized non-decisive `unsupported_claims` readings without stall loops:**
+  When every criterion, goal, gate, and other quality item passes,
+  `unsupported_claims` is below `act`, and `locateUnsupportedClaim` explicitly
+  selects `none` across the report, `runUnitCheck` (`platform/contract/check.ts`)
+  now passes with the recorded finding decision in `decisionIds` (verified by
+  `native-execution-verifier.ts`), while decisive or localized unsupported
+  claims continue to nudge.
+- **Include test/directory/extension breakdowns in compact `find` summaries and clarify fresh-worker recovery:**
+  `evidence.ts` adds `testFileCount`, `byDirectory`, and `byExtension` to
+  compact `find` inventory receipts, and `native-decisions.ts` explicitly
+  authorizes launching a routed fresh worker within budget.
+
 ## [3.6.12] - 2026-11-28
 
 The full write-up is in

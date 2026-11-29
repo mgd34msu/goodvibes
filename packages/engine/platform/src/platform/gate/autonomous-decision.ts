@@ -117,7 +117,9 @@ export async function decideAutonomous(input: AutonomousDecisionInput): Promise<
       ids.push(result.decisionId);
       const reading = autonomousRefusal.read(result);
       recorder.recordReadings(result.decisionId, { refusal: reading.verdict, probability: reading.probability, bandOutcome: reading.outcome });
-      if (reading.verdict !== 'yes' || reading.outcome !== 'act') throw new JudgmentError('invalid-response', 'Jev did not settle refusal and no permissible continuation exists');
+      // `act` was already ruled out and no continuation or defer condition exists;
+      // fail closed to `reject` rather than throwing `JudgmentError('invalid-response')`,
+      // which would falsely trip operation-wide Hybrid `unavailable` fallback.
       return { choice: 'reject', confidence: reading.probability, outcome: reading.outcome };
     }
     const result = await autonomousDisposition.ask(port, {

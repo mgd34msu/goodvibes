@@ -320,4 +320,33 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
     expect(passages[0]!.start).toBe(0);
     expect(passages.at(-1)!.end).toBe(long.length);
   });
+
+  test('commandsFromTurns compacts large find inventories with dotfile/extensionless counts and qualityState stays under normal-context target', () => {
+    const files = Array.from({ length: 400 }, (_, i) => `packages/server/src/mod${i}.ts`);
+    files.push('packages/server/.env.example', 'packages/server/Makefile');
+    const cmds = commandsFromTurns([{
+      turn: 1,
+      assistantText: 'Inventoried server files',
+      toolCalls: [{ name: 'find', arguments: { mode: 'files', path: 'packages/server' } }],
+      results: [{ callId: 'f1', success: true, output: JSON.stringify({ results: [{ id: 'inv', files }] }) }],
+    }]);
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]!.head.length).toBeLessThanOrEqual(3_100);
+    expect(cmds[0]!.head).toContain('"total":402');
+    expect(cmds[0]!.head).toContain('"dotfileCount":1');
+    expect(cmds[0]!.head).toContain('"extensionlessCount":1');
+
+    const hugeReads = Array.from({ length: 25 }, (_, i) => ({
+      path: `packages/client/src/File${i}.tsx`,
+      returnedRanges: ['1-200'],
+      returnedLines: 200,
+      returnedContent: Array.from({ length: 200 }, (_, ln) => `${ln + 1} | const line_${i}_${ln} = "payload";`).join('\n'),
+      contentKind: 'cited-source' as const,
+    }));
+    const state = qualityState(
+      { goal: 'Review client', brief: 'Read-only review' },
+      { output: 'Static review.', changedPaths: [], diff: '', omitted: [], commands: cmds, sourceReads: hugeReads },
+    );
+    expect(JSON.stringify(state).length).toBeLessThan(85_000);
+  });
 });

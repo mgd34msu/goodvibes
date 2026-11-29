@@ -1,5 +1,26 @@
 # Changelog
 
+## [3.6.12] - 2026-11-28
+
+The full write-up is in
+[docs/releases/3.6.12.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.12/docs/releases/3.6.12.md).
+
+### Fixed
+
+- **Prevent autonomous refusal readings from falsely tripping `unavailable` mode:**
+  `decideAutonomous` (`platform/gate/autonomous-decision.ts`) now fails closed
+  cleanly with `outcome: 'reject'` when `act` was ruled out and no continuation
+  exists, instead of throwing `JudgmentError('invalid-response')` and causing
+  `decisionOrClassic` to disable the decision model for the remainder of the
+  operation.
+- **Keep contract check evidence within Jev's 32k normal-context window:**
+  `evidence.ts` now compacts large `find` inventories with exact total,
+  dotfile, and extensionless counts (3 KB receipt cap), samples head+tail for
+  wide whole-file range citations (`> 120` lines), and fits oversized
+  `judgeState`/`qualityState` payloads under ~72 KB (~24k tokens) so checks
+  stay in fast, accurate normal-context mode instead of tipping into 190k-token
+  long-context mode.
+
 ## [3.6.11] - 2026-11-28
 
 The full write-up is in

@@ -232,6 +232,20 @@ function citedRangesForPath(path: string, allPaths: readonly string[], citationT
   return { ranges, mentioned };
 }
 
+/** Wide single-range citations (e.g. `App.tsx:161-1748` citing module size) keep head+tail instead of dumping 1,500 lines. */
+const WIDE_CITED_RANGE_LINES = 120;
+const WIDE_CITED_HEAD_LINES = 35;
+const WIDE_CITED_TAIL_LINES = 25;
+
+function lineMatchesCitedRanges(line: number, ranges: readonly (readonly [number, number])[]): boolean {
+  for (const [start, end] of ranges) {
+    if (line < start || line > end) continue;
+    if (end - start + 1 <= WIDE_CITED_RANGE_LINES) return true;
+    if (line < start + WIDE_CITED_HEAD_LINES || line > end - WIDE_CITED_TAIL_LINES) return true;
+  }
+  return false;
+}
+
 /** Count complete actual rows with host-bound offsets; retain legacy numbered
  * returns, never requested ranges, file totals or previews. Content is kept for
  * declared reference files and for lines `citationText` cites. */
@@ -251,7 +265,7 @@ export function sourceReadsFromFolded(folded: FoldedReads, referencePaths: reado
       && lines.length <= 160 && cited.mentioned;
     const kept = references.has(path) || citedByPathOnly
       ? lines
-      : lines.filter(line => cited.ranges.some(([start, end]) => line >= start && line <= end));
+      : lines.filter(line => lineMatchesCitedRanges(line, cited.ranges));
     return { path, returnedRanges, returnedLines: lines.length,
       ...(kept.length ? { returnedContent: kept.map(line => rows.get(line)!).join('\n'),
         contentKind: references.has(path) ? 'declared-reference' as const : 'cited-source' as const } : {}) };
@@ -321,13 +335,53 @@ export function headLines(text: string, count = COMMAND_HEAD_LINES): string {
 
 /** Read-only inspection tools whose outputs substantiate discovery, count, and search claims. */
 const INSPECTION_EVIDENCE_TOOLS: ReadonlySet<string> = new Set(['find', 'analyze', 'repo_map', 'inspect', 'symbols', 'outline']);
-/** Generous bound per inspection receipt so large file inventories and search hits are not cut in the middle. */
-const INSPECTION_OUTPUT_CAP_CHARS = 64_000;
+/** Keep inspection receipts concise so check states stay inside Jev's 32k normal-context window. */
+const INSPECTION_OUTPUT_CAP_CHARS = 3_000;
 /** Structural `read` extraction modes that `foldTurnReads` does not store as verbatim source lines. */
 const STRUCTURAL_READ_EXTRACTS: ReadonlySet<string> = new Set(['outline', 'symbols', 'ast']);
 
 function isInspectionReceipt(command: Pick<EvidenceCommand, 'command'>): boolean {
   return command.command.startsWith('tool:');
+}
+
+function summarizeStringPaths(items: readonly string[]): Record<string, unknown> {
+  const dotfiles: string[] = [];
+  const extensionless: string[] = [];
+  for (const item of items) {
+    const base = item.slice(item.lastIndexOf('/') + 1);
+    if (base.startsWith('.')) dotfiles.push(item);
+    else if (!base.includes('.')) extensionless.push(item);
+  }
+  return {
+    total: items.length,
+    dotfileCount: dotfiles.length,
+    ...(dotfiles.length > 0 ? { sampleDotfiles: dotfiles.slice(0, 8) } : {}),
+    extensionlessCount: extensionless.length,
+    ...(extensionless.length > 0 ? { sampleExtensionless: extensionless.slice(0, 8) } : {}),
+    sample: [...items.slice(0, 10), `... (${items.length} total) ...`, ...items.slice(-6)],
+  };
+}
+
+function compactInspectionHead(toolName: string, raw: string): string {
+  if (raw.length <= INSPECTION_OUTPUT_CAP_CHARS) return raw;
+  if (toolName === 'find') {
+    try {
+      const parsed = JSON.parse(raw);
+      const compact = JSON.stringify(parsed, (_key, value) => {
+        if (Array.isArray(value) && value.length > 20) {
+          if (value.every((entry): entry is string => typeof entry === 'string')) {
+            return summarizeStringPaths(value);
+          }
+          return [...value.slice(0, 10), `... (${value.length} total items) ...`, ...value.slice(-6)];
+        }
+        return value;
+      });
+      return headAndTail(compact, INSPECTION_OUTPUT_CAP_CHARS);
+    } catch {
+      return headAndTail(raw, INSPECTION_OUTPUT_CAP_CHARS);
+    }
+  }
+  return headAndTail(raw, INSPECTION_OUTPUT_CAP_CHARS);
 }
 
 function readInspectionEntry(result: ToolResult | undefined): EvidenceCommand | null {
@@ -390,7 +444,7 @@ function inspectionToolEntry(
   return {
     command: capLine(argsText && argsText !== '{}' ? `tool:${call.name} ${argsText}` : `tool:${call.name}`),
     success: result?.success === true,
-    head: headAndTail(raw, INSPECTION_OUTPUT_CAP_CHARS),
+    head: compactInspectionHead(call.name, raw),
   };
 }
 
@@ -807,38 +861,86 @@ export function judgeEvidence(evidence: UnitEvidence): JsonValue {
 /** A check request's state: one object of named JSON values. */
 export type CheckState = { [key: string]: JsonValue };
 
+/** Keep model-facing unit check states below Jev's 32k normal-context threshold (~24k tokens = ~72 KB JSON). */
+const MODEL_EVIDENCE_TARGET_CHARS = 72_000;
+
+function fitNormalContextEvidence(evidence: UnitEvidence): UnitEvidence {
+  const estimate = () => JSON.stringify({
+    output: evidence.output,
+    sourceReads: evidence.sourceReads,
+    commands: evidence.commands,
+    orchestration: evidence.orchestration,
+  }).length;
+  if (estimate() <= MODEL_EVIDENCE_TARGET_CHARS) return evidence;
+
+  let current = evidence;
+  const currentLength = () => JSON.stringify({
+    output: current.output,
+    sourceReads: current.sourceReads,
+    commands: current.commands,
+    orchestration: current.orchestration,
+  }).length;
+
+  // Step 1: tighten inspection heads first while preserving every receipt identity and summary.
+  if (current.commands.some(isInspectionReceipt)) {
+    current = {
+      ...current,
+      commands: current.commands.map(cmd => isInspectionReceipt(cmd) && cmd.head.length > 1_200
+        ? { ...cmd, head: headAndTail(cmd.head, 1_200) }
+        : cmd),
+    };
+    if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
+  }
+
+  // Step 2: cap oversized per-file returnedContent excerpts while preserving all paths, ranges, and line counts.
+  for (const perFileCap of [2_400, 1_400, 800]) {
+    if (!current.sourceReads?.length) break;
+    current = {
+      ...current,
+      sourceReads: current.sourceReads.map(read => read.returnedContent && read.returnedContent.length > perFileCap
+        ? { ...read, returnedContent: headAndTail(read.returnedContent, perFileCap) }
+        : read),
+    };
+    if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
+  }
+
+  return current;
+}
+
 /** The judge's whole state, as the judge pattern builds it: `{ goal, output, evidence }`. */
 export function judgeState(unit: Pick<ContractUnit, 'goal'>, evidence: UnitEvidence): CheckState {
-  const report = parseCompletionReport(evidence.output);
+  const fitted = fitNormalContextEvidence(evidence);
+  const report = parseCompletionReport(fitted.output);
   // Downstream native artifact checks consume raw judgeEvidence observations;
   // only this final model-facing state receives the lossless table view.
-  const projected = projectCheckEvidence(judgeEvidence(evidence) as CheckState);
+  const projected = projectCheckEvidence(judgeEvidence(fitted) as CheckState);
   if (typeof report?.finalAnswer === 'string') return { goal: unit.goal, output: report.finalAnswer,
     evidence: { ...projected, completionReport: report as unknown as JsonValue,
       deliverySource: { field: 'finalAnswer',
         meaning: 'output is the exact proposed user-facing finalAnswer from the current completion report. The complete parsed report remains supplied for criteria about its fields, supporting work and attribution. Report text is a proposal, never proof of execution or approval.' } } };
-  return { goal: unit.goal, output: evidence.output, evidence: projected };
+  return { goal: unit.goal, output: fitted.output, evidence: projected };
 }
 
 /** The quality battery's state (design 4.4). */
 export function qualityState(unit: Pick<ContractUnit, 'goal' | 'brief'>, evidence: UnitEvidence): CheckState {
-  const hostOperations = actualHostOperations(evidence);
-  const report = parseCompletionReport(evidence.output);
-  const { commands, inspections } = partitionedCommandEvidence(evidence.commands);
+  const fitted = fitNormalContextEvidence(evidence);
+  const hostOperations = actualHostOperations(fitted);
+  const report = parseCompletionReport(fitted.output);
+  const { commands, inspections } = partitionedCommandEvidence(fitted.commands);
   return projectCheckEvidence({
     ...(hostOperations.length ? { hostOperations } : {}),
-    ...(evidence.orchestration === undefined ? {} : { orchestration: evidence.orchestration }),
-    ...sourceReadState(evidence),
+    ...(fitted.orchestration === undefined ? {} : { orchestration: fitted.orchestration }),
+    ...sourceReadState(fitted),
     goal: unit.goal,
     brief: unit.brief,
-    changedPaths: listedPaths(evidence.changedPaths),
-    diff: evidence.diff,
-    omitted: listedPaths(evidence.omitted),
+    changedPaths: listedPaths(fitted.changedPaths),
+    diff: fitted.diff,
+    omitted: listedPaths(fitted.omitted),
     commands,
     ...(inspections === undefined ? {} : { inspections }),
     // A gate's result shows a claim such as "the tests pass" as well as a command the agent ran.
-    ...(evidence.gates === undefined ? {} : { gates: gateEvidence(evidence.gates) }),
-    output: evidence.output,
+    ...(fitted.gates === undefined ? {} : { gates: gateEvidence(fitted.gates) }),
+    output: fitted.output,
     ...(typeof report?.finalAnswer === 'string' ? { completionReport: report as unknown as JsonValue,
       proposedFinalAnswer: report.finalAnswer,
       deliverySource: { field: 'finalAnswer',

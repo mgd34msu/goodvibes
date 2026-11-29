@@ -264,9 +264,15 @@ async function readCriterionShapes(
 
 // ── Unit role and scope ───────────────────────────────────────────────────────
 
-/** Whether Jev's role reading agrees with the planner's role field. Integration units read as implement. */
-function roleAgrees(planned: string, read: UnitShapeRole): boolean {
-  if (read === 'implement') return planned === 'implement' || planned === 'integration';
+/**
+ * Whether Jev's role reading agrees with the planner's role field.
+ * `plan-schema` structurally mandates `role: "integration"` for the final
+ * combining unit of every multi-unit contract (whether it integrates code,
+ * design, research, or a read-only review), so `integration` agrees with any
+ * semantic role read from its brief.
+ */
+export function roleAgrees(planned: string, read: UnitShapeRole): boolean {
+  if (planned === 'integration') return true;
   // Reviewing, testing and verifying existing work are valid read-only
   // deliverables. They use the research execution role, not a veto on review.
   if (VERIFICATION_ROLES.includes(read)) return planned === 'research';

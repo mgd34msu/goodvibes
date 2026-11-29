@@ -7,6 +7,7 @@ import { createDaemonWorkDelegation, formatDelegatedWorkProgress } from '../term
 import { decisionModelSet, registerStoredDecisionKeyProbe } from '../platform/src/platform/config/decision-model-set.js';
 import { decisionModelReady } from '../platform/src/platform/gate/presets.js';
 import { formatLiveStepProgress, liveContractStatusLine } from '../platform/src/platform/contract/live-progress.js';
+import { roleAgrees } from '../platform/src/platform/contract/plan-checks.js';
 import { useConnectedHostRefusal } from '../terminal-shell/src/agent-turn/connected-host-client.js';
 import { buildRecorderCommand } from '../platform/src/platform/voice/capture/recorder-command.js';
 import { fetchOpenAISubscriptionModelIds } from '../platform/src/platform/providers/openai-codex.js';
@@ -216,5 +217,13 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
         { id: 'u2', title: 'Review frontend', status: 'running' },
       ],
     })).toBe('"review repo": 1/2 steps done · running: Review frontend');
+  });
+
+  test('roleAgrees accepts structurally required integration units for review, research, and implementation contracts', () => {
+    expect(roleAgrees('integration', 'review')).toBe(true);
+    expect(roleAgrees('integration', 'research')).toBe(true);
+    expect(roleAgrees('integration', 'implement')).toBe(true);
+    expect(roleAgrees('research', 'review')).toBe(true);
+    expect(roleAgrees('implement', 'review')).toBe(false);
   });
 });

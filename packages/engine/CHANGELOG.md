@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.6.9] - 2026-11-28
+
+The full write-up is in
+[docs/releases/3.6.9.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.9/docs/releases/3.6.9.md).
+
+### Fixed
+
+- **Fix planner `role-mismatch` deadlock on multi-unit review/research contracts:**
+  `roleAgrees` in `platform/contract/plan-checks.ts` now accepts structurally
+  required `integration` units regardless of whether `contract.unit-shape`
+  classifies their synthesis brief as `implement`, `review`, `research`, or
+  `design`, preventing deadlocks against `plan-schema`'s mandatory
+  `role: "integration"` requirement for integration groups.
+
 ## [3.6.8] - 2026-11-28
 
 The full write-up is in

@@ -456,4 +456,14 @@ test('a model\'s call put to the owner waits for them and runs nothing on their 
   await withOwnerInput(() => executeToolCalls(turn, 'wrap-1', [{ id: 'wrap-schema', name: 'tool_schema', arguments: { names: ['agent_local_registry', 'capability_run'] } }]));
   const wrapped = (await withOwnerInput(() => executeToolCalls(turn, 'wrap-2', [{ id: 'wrap-delete', name: 'agent_local_registry', arguments: { domain: 'skill', action: 'delete', id: 'tidy-imports' } }])))[0]!;
   expect(`${wrapped.success ? 'ran' : 'refused'}; asked ${programAsks.join(',')}`).toBe('refused; asked capability_run:irreversible-operator');
+
+  // Conversation delegation (`work.delegate` with `delegatedFrom: 'conversation'`) from the user's own local program
+  // runs directly without hitting the daemon gate (never audited or refused on dispatch; job execution stays gated).
+  const delegated = await answeredWhileWaiting(() => helper.invokeGatewayMethodCall({
+    authToken: OPERATOR_TOKEN,
+    methodId: 'capabilities.run',
+    body: { id: 'work.delegate', inputs: { goal: 'Review this repository' }, workingDirectory: workspace, program: 'tui', delegatedFrom: 'conversation' },
+  }), false);
+  expect(`delegated asked ${delegated.asked}; not-refused ${codeOf(delegated) !== 'CAPABILITY_NOT_APPROVED'}`)
+    .toBe('delegated asked false; not-refused true');
 });

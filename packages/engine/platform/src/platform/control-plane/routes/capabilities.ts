@@ -753,15 +753,14 @@ function createRunHandler(deps: CapabilityRouteDeps, methods: Pick<GatewayMethod
     // is not the owner's own program (a paired device, a member, a sign-in; its person's own press included): its
     // result would leave for that caller, so it is the owner's own act, decided under the owner's mode with what it sends and
     // to whom as a fact.
-    // The one rule (daemon/method-owner-decision.ts): the owner's own press (their sign-in, or their verified program with
-    // their press) or a call their program's gate decided gets it at once; any other caller, the operator token alone
-    // included, goes to the gate.
-    // A model's delegation from a conversation (`conversation`, sent by the program with the user's token for its model) is a
-    // model's call: it is decided under the owner's mode as an agent spawn is, never taken as the user's own act.
-    const hisOwnPress = (conversation === undefined && ownersOwnPress({
+    // The one rule (daemon/method-owner-decision.ts): the user (their sign-in, any paired device, or their local program)
+    // or a call their program's gate decided gets it at once; any other caller goes to the gate.
+    // Conversation delegation (`work.delegate` with `delegatedFrom: 'conversation'`) is side-effect-free job dispatch
+    // from the user's own surface — never audited or refused by the daemon gate; execution inside the job stays gated.
+    const hisOwnPress = ownersOwnPress({
       actor: invocation.context.actor, credentialKind: invocation.context.credentialKind ?? undefined,
       registration: invocation.context.call?.registration, personAsked: personAsked(invocation),
-    })) || decidedByProgramGate(invocation);
+    }) || decidedByProgramGate(invocation);
     const resultSecret = definition?.resultSecret !== undefined && !hisOwnPress ? definition.resultSecret : undefined;
     if (resultSecret !== undefined) {
       // Carried out to anyone but the owner in person: the owner's own act, refused (a model never gets it: refused above).

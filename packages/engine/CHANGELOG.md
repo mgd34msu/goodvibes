@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.6.17] - 2026-11-29
+
+The full write-up is in
+[docs/releases/3.6.17.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.17/docs/releases/3.6.17.md).
+
+### Fixed
+
+- **Admit owner-surface `work.delegate` directly without daemon-gate refusal:**
+  Removed the `conversation === undefined &&` carve-out from `hisOwnPress` in
+  `control-plane/routes/capabilities.ts` so `work.delegate` calls from the
+  user's own surfaces (`TUI`, `goodvibes-agent`, Web UI, paired devices) are not
+  mislabeled as outside callers or refused by Jev on side-effect-free job
+  dispatch, while execution inside the delegated job remains gated.
+
 ## [3.6.16] - 2026-11-29
 
 The full write-up is in

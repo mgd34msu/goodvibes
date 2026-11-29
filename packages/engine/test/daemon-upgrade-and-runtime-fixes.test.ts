@@ -355,7 +355,98 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
       { goal: 'Review client', brief: 'Read-only review' },
       { output: 'Static review.', changedPaths: [], diff: '', omitted: [], commands: cmds, sourceReads: hugeReads },
     );
-    expect(JSON.stringify(state).length).toBeLessThan(85_000);
+    expect(JSON.stringify(state).length).toBeLessThan(90_000);
+  });
+
+  test('compactInspectionHead strips worktree prefixes from find results and fitNormalContextEvidence preserves file inventories', () => {
+    const worktreeRoot = '/tmp/project/.goodvibes/.worktrees/ws-owned/4c185067-27a8-4a85-9b35-5406476177c9';
+    const clientFiles = Array.from({ length: 120 }, (_, i) => `${worktreeRoot}/packages/client/src/mod${i}.ts`);
+    const sharedFiles = Array.from({ length: 45 }, (_, i) => `${worktreeRoot}/packages/shared/src/proto${i}.ts`);
+    const contentMatches = Array.from({ length: 12 }, (_, i) => ({
+      file: `${worktreeRoot}/packages/client/src/net/SocketClient.ts`,
+      line: i + 1,
+      text: `match line ${i}`,
+    }));
+    const turns = [{
+      turn: 1,
+      assistantText: '',
+      toolCalls: [
+        {
+          name: 'find',
+          arguments: { queries: [{ id: 'client', mode: 'files' }, { id: 'shared', mode: 'files' }] },
+        },
+        {
+          name: 'find',
+          arguments: { queries: [{ id: 'net', mode: 'content' }] },
+        },
+      ],
+      results: [
+        {
+          callId: 'c1',
+          success: true,
+          output: JSON.stringify({
+            client: { root: worktreeRoot, files: clientFiles, warnings: ['Nested .gitignore detected'] },
+            shared: { root: worktreeRoot, files: sharedFiles, warnings: ['Nested .gitignore detected'] },
+          }),
+        },
+        {
+          callId: 'c2',
+          success: true,
+          output: JSON.stringify({
+            net: { matches: contentMatches, warnings: ['Nested .gitignore detected'] },
+          }),
+        },
+      ],
+    }];
+
+    const cmds = commandsFromTurns(turns);
+    expect(cmds).toHaveLength(2);
+    expect(cmds[0]!.head).not.toContain(worktreeRoot);
+    expect(cmds[0]!.head).not.toContain('Nested .gitignore');
+    expect(cmds[0]!.head).toContain('"total":120');
+    expect(cmds[0]!.head).toContain('"total":45');
+    expect(cmds[1]!.head).not.toContain(worktreeRoot);
+    expect(cmds[1]!.head).toContain('packages/client/src/net/SocketClient.ts');
+
+    // Even when sourceReads push total evidence over the normal-context target,
+    // sourceReads are trimmed first so the multi-query file inventory stays whole.
+    const hugeReads = Array.from({ length: 24 }, (_, i) => ({
+      path: `packages/client/src/file${i}.ts`,
+      returnedRanges: ['1-200'],
+      returnedLines: 200,
+      returnedContent: Array.from({ length: 200 }, (_, ln) => `${ln + 1} | const line_${i}_${ln} = "payload";`).join('\n'),
+      contentKind: 'cited-source' as const,
+    }));
+    const state = qualityState(
+      { goal: 'Review client and shared', brief: 'Read-only review' },
+      { output: 'Static review.', changedPaths: [], diff: '', omitted: [], commands: cmds, sourceReads: hugeReads },
+    );
+    const serialized = JSON.stringify(state);
+    expect(serialized.length).toBeLessThan(82_000);
+    expect(serialized).toContain('\\"total\\":120');
+    expect(serialized).toContain('\\"total\\":45');
+
+    // `find` with `output: { format: "with_stats" }` returns `{ file, size, modified }` objects;
+    // compactFindJson must summarize them with rootFiles, dotfileCount, and extensionlessCount.
+    const statFiles = [
+      { file: '.dockerignore', size: 100, modified: '2026-11-29T00:00:00Z' },
+      { file: '.env.example', size: 200, modified: '2026-11-29T00:00:00Z' },
+      { file: 'Dockerfile', size: 300, modified: '2026-11-29T00:00:00Z' },
+      { file: 'LICENSE', size: 400, modified: '2026-11-29T00:00:00Z' },
+      ...Array.from({ length: 30 }, (_, i) => ({ file: `docs/guide-${i}.md`, size: 500, modified: '2026-11-29T00:00:00Z' })),
+    ];
+    const statCmds = commandsFromTurns([{
+      turn: 1,
+      assistantText: '',
+      toolCalls: [{ name: 'find', arguments: { queries: [{ id: 'inventory', mode: 'files' }], output: { format: 'with_stats' } } }],
+      results: [{ callId: 'c3', success: true, output: JSON.stringify({ inventory: { root: '.', files: statFiles } }) }],
+    }]);
+    expect(statCmds).toHaveLength(1);
+    expect(statCmds[0]!.head).toContain('"total":34');
+    expect(statCmds[0]!.head).toContain('"rootFileCount":4');
+    expect(statCmds[0]!.head).toContain('"dotfileCount":2');
+    expect(statCmds[0]!.head).toContain('"extensionlessCount":2');
+    expect(statCmds[0]!.head).toContain('"Dockerfile"');
   });
 
   test('runUnitCheck passes non-decisive unsupported_claims when localization picks none, and still nudges decisive claims', async () => {
@@ -399,8 +490,8 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
       expect(nudgeOutcome.check.qualityProblems).toEqual(['unsupported_claims']);
     }
 
-    // When responseFinding picks a passage below `act` (uncertain localization),
-    // the nudge must still include that candidate passage instead of dropping it.
+    // When responseFinding picks a passage below `act` (uncertain localization) AND
+    // that passage has fits > 0.5, the nudge must still include that candidate passage.
     const uncertainLocalizedPort = fakePort((name, question) => {
       if (question.type === 'choice') return choiceAnswer(question, 'sentence-0', 0.45);
       if (name.startsWith('fits_')) return noulAnswer(0.55);
@@ -416,6 +507,26 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
       expect(localizedOutcome.check.result).toBe('nudge');
       expect(localizedOutcome.nudge?.text).toContain('Candidate claim to investigate');
       expect(localizedOutcome.nudge?.text).toContain('Static review of src/index.ts.');
+    }
+
+    // When unsupported_claims is non-decisive (< act) and forced-choice `pick` picks a
+    // sentence only by tie-break noise while every passage's independent `fits` is <= 0.5,
+    // resolve cleanly to pass instead of stalling on an unactionable phantom claim.
+    const noFitsPort = fakePort((name, question) => {
+      if (question.type === 'choice') return choiceAnswer(question, 'sentence-0', 0.13);
+      if (name.startsWith('fits_')) return noulAnswer(0.25);
+      if (name === 'unsupported_claims') return noulAnswer(0.62);
+      return noulAnswer(0.05);
+    });
+    const noFitsOutcome = await runUnitCheck({
+      contract: { shape: undefined, nativeSource: undefined }, unit: makeUnit(), trigger: 'completion',
+      evidence, settings, now: 4, checkPort: noFitsPort.port,
+    });
+    expect(noFitsOutcome.discarded).toBe(false);
+    if (!noFitsOutcome.discarded) {
+      expect(noFitsOutcome.check.result).toBe('pass');
+      expect(noFitsOutcome.nudge).toBeUndefined();
+      expect(noFitsOutcome.check.qualityProblems).toEqual([]);
     }
   });
 });

@@ -344,20 +344,42 @@ function isInspectionReceipt(command: Pick<EvidenceCommand, 'command'>): boolean
   return command.command.startsWith('tool:');
 }
 
+function commonDirectoryPrefix(items: readonly string[]): string {
+  if (items.length === 0) return '';
+  const firstParts = items[0]!.split('/');
+  // Only consider directory segments (exclude the filename itself).
+  let prefixLen = Math.max(0, firstParts.length - 1);
+  for (let i = 1; i < items.length && prefixLen > 0; i++) {
+    const parts = items[i]!.split('/');
+    const maxLen = Math.min(prefixLen, Math.max(0, parts.length - 1));
+    let matched = 0;
+    while (matched < maxLen && parts[matched] === firstParts[matched]) matched++;
+    prefixLen = matched;
+  }
+  return prefixLen > 0 ? firstParts.slice(0, prefixLen).join('/') : '';
+}
+
 function summarizeStringPaths(items: readonly string[]): Record<string, unknown> {
+  const rootFiles: string[] = [];
   const dotfiles: string[] = [];
   const extensionless: string[] = [];
   const byExtension = new Map<string, number>();
   const byDirectory = new Map<string, number>();
+  const prefix = commonDirectoryPrefix(items);
+  const stripPrefix = prefix.length > 0 ? `${prefix}/` : '';
   let testFileCount = 0;
   for (const item of items) {
     const slash = item.lastIndexOf('/');
     const base = slash === -1 ? item : item.slice(slash + 1);
-    const dir = slash === -1 ? '.' : item.slice(0, slash);
-    // Group directories to at most 3 path segments so the breakdown stays compact.
-    const dirKey = dir.split('/').slice(0, 3).join('/');
+    if (slash === -1) rootFiles.push(item);
+    const rel = stripPrefix.length > 0 && item.startsWith(stripPrefix) ? item.slice(stripPrefix.length) : item;
+    const relSlash = rel.lastIndexOf('/');
+    const relDir = relSlash === -1 ? '.' : rel.slice(0, relSlash);
+    // Group relative to the shared package/root prefix at 2 segments so source areas
+    // like `src/ai`, `src/net`, `src/replay`, `src/screens` remain visible.
+    const dirKey = relDir === '.' ? '.' : relDir.split('/').slice(0, 2).join('/');
     byDirectory.set(dirKey, (byDirectory.get(dirKey) ?? 0) + 1);
-    if (/(?:^|\.)(?:test|spec)\.[^./]+$/i.test(base) || /(?:^|\/)__tests__\//.test(item)) testFileCount += 1;
+    if (/(?:^|\.)(?:test|spec)\.[^./]+$/i.test(base)) testFileCount += 1;
     if (base.startsWith('.')) {
       dotfiles.push(item);
     } else {
@@ -369,40 +391,84 @@ function summarizeStringPaths(items: readonly string[]): Record<string, unknown>
       }
     }
   }
-  const topDirs = Object.fromEntries([...byDirectory.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20));
-  const topExts = Object.fromEntries([...byExtension.entries()].sort((a, b) => b[1] - a[1]).slice(0, 16));
+  const topDirs = Object.fromEntries([...byDirectory.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24));
+  const topExts = Object.fromEntries([...byExtension.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12));
   return {
     total: items.length,
+    ...(prefix.length > 0 ? { commonPrefix: prefix } : {}),
+    ...(rootFiles.length > 0 ? { rootFileCount: rootFiles.length, rootFiles: rootFiles.slice(0, 30) } : {}),
     testFileCount,
     dotfileCount: dotfiles.length,
-    ...(dotfiles.length > 0 ? { sampleDotfiles: dotfiles.slice(0, 8) } : {}),
+    ...(dotfiles.length > 0 ? { sampleDotfiles: dotfiles.slice(0, 12) } : {}),
     extensionlessCount: extensionless.length,
-    ...(extensionless.length > 0 ? { sampleExtensionless: extensionless.slice(0, 8) } : {}),
+    ...(extensionless.length > 0 ? { sampleExtensionless: extensionless.slice(0, 12) } : {}),
     byDirectory: topDirs,
     byExtension: topExts,
-    sample: [...items.slice(0, 10), `... (${items.length} total) ...`, ...items.slice(-6)],
+    sample: [...items.slice(0, 6), `... (${items.length} total) ...`, ...items.slice(-4)],
   };
 }
 
+const WORKTREE_ROOT_PREFIX_RE = /^.*?\/\.goodvibes\/\.worktrees\/[^/]+\/[^/]+\//;
+const WORKTREE_ROOT_EXACT_RE = /^.*?\/\.goodvibes\/\.worktrees\/[^/]+\/[^/]+\/?$/;
+
+function stripFindPathPrefix(value: string, rootPrefix: string | undefined): string {
+  if (rootPrefix !== undefined && value.startsWith(rootPrefix)) return value.slice(rootPrefix.length);
+  if (WORKTREE_ROOT_PREFIX_RE.test(value)) return value.replace(WORKTREE_ROOT_PREFIX_RE, '');
+  return value;
+}
+
+function isFileStatEntry(entry: unknown): entry is { readonly file: string } {
+  return entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+    && typeof (entry as { file?: unknown }).file === 'string'
+    && !('line' in entry);
+}
+
+function compactFindJson(value: unknown, rootPrefix?: string): unknown {
+  if (typeof value === 'string') return stripFindPathPrefix(value, rootPrefix);
+  if (Array.isArray(value)) {
+    const normalized = value.map(entry => compactFindJson(entry, rootPrefix));
+    if (normalized.length > 20) {
+      if (normalized.every((entry): entry is string => typeof entry === 'string')) {
+        return summarizeStringPaths(normalized);
+      }
+      if (normalized.every(isFileStatEntry)) {
+        return summarizeStringPaths(normalized.map(entry => entry.file));
+      }
+      return [...normalized.slice(0, 6), `... (${normalized.length} total items) ...`, ...normalized.slice(-4)];
+    }
+    return normalized;
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const rawRoot = typeof record['root'] === 'string' && record['root'].length > 0 ? record['root'] : undefined;
+    const nextPrefix = rawRoot !== undefined ? (rawRoot.endsWith('/') ? rawRoot : `${rawRoot}/`) : rootPrefix;
+    const hasData = 'files' in record || 'matches' in record || 'count' in record || 'total' in record;
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(record)) {
+      // Verbose tool hint warnings (e.g. nested .gitignore notices) bloat find receipts without substantiating claims.
+      if (key === 'warnings' && hasData) continue;
+      if (key === 'root' && typeof entry === 'string') {
+        out[key] = WORKTREE_ROOT_EXACT_RE.test(entry) ? '.' : entry;
+        continue;
+      }
+      out[key] = compactFindJson(entry, nextPrefix);
+    }
+    return out;
+  }
+  return value;
+}
+
 function compactInspectionHead(toolName: string, raw: string): string {
-  if (raw.length <= INSPECTION_OUTPUT_CAP_CHARS) return raw;
-  if (toolName === 'find') {
+  if (toolName === 'find' && raw.trimStart().startsWith('{')) {
     try {
       const parsed = JSON.parse(raw);
-      const compact = JSON.stringify(parsed, (_key, value) => {
-        if (Array.isArray(value) && value.length > 20) {
-          if (value.every((entry): entry is string => typeof entry === 'string')) {
-            return summarizeStringPaths(value);
-          }
-          return [...value.slice(0, 10), `... (${value.length} total items) ...`, ...value.slice(-6)];
-        }
-        return value;
-      });
+      const compact = JSON.stringify(compactFindJson(parsed));
       return headAndTail(compact, INSPECTION_OUTPUT_CAP_CHARS);
     } catch {
       return headAndTail(raw, INSPECTION_OUTPUT_CAP_CHARS);
     }
   }
+  if (raw.length <= INSPECTION_OUTPUT_CAP_CHARS) return raw;
   return headAndTail(raw, INSPECTION_OUTPUT_CAP_CHARS);
 }
 
@@ -883,8 +949,39 @@ export function judgeEvidence(evidence: UnitEvidence): JsonValue {
 /** A check request's state: one object of named JSON values. */
 export type CheckState = { [key: string]: JsonValue };
 
-/** Keep model-facing unit check states below Jev's 32k normal-context threshold (~24k tokens = ~72 KB JSON). */
-const MODEL_EVIDENCE_TARGET_CHARS = 72_000;
+/** Keep model-facing unit check states comfortably below Jev's 32k normal-context threshold (~23k tokens = ~70 KB JSON, leaving room for questions and passage candidates). */
+const MODEL_EVIDENCE_TARGET_CHARS = 70_000;
+
+function isFileInventoryReceipt(command: Pick<EvidenceCommand, 'command'>): boolean {
+  return command.command.startsWith('tool:find ') && command.command.includes('"mode":"files"');
+}
+
+function compactPeerInspectionCommands(orchestration: JsonValue | undefined, headCap: number): JsonValue | undefined {
+  if (!orchestration || typeof orchestration !== 'object' || Array.isArray(orchestration)) return orchestration;
+  const planned = orchestration['plannedUnits'];
+  if (!Array.isArray(planned)) return orchestration;
+  let changed = false;
+  const nextPlanned = planned.map(entry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+    const cmds = entry['commands'];
+    if (!Array.isArray(cmds)) return entry;
+    let unitChanged = false;
+    const nextCmds = cmds.map(cmd => {
+      if (!cmd || typeof cmd !== 'object' || Array.isArray(cmd)) return cmd;
+      const commandText = cmd['command'];
+      const headText = cmd['head'];
+      if (typeof commandText === 'string' && commandText.startsWith('tool:') && typeof headText === 'string' && headText.length > headCap) {
+        unitChanged = true;
+        return { ...cmd, head: headAndTail(headText, headCap) };
+      }
+      return cmd;
+    });
+    if (!unitChanged) return entry;
+    changed = true;
+    return { ...entry, commands: nextCmds };
+  });
+  return changed ? { ...orchestration, plannedUnits: nextPlanned } : orchestration;
+}
 
 function fitNormalContextEvidence(evidence: UnitEvidence): UnitEvidence {
   const estimate = () => JSON.stringify({
@@ -903,19 +1000,49 @@ function fitNormalContextEvidence(evidence: UnitEvidence): UnitEvidence {
     orchestration: current.orchestration,
   }).length;
 
-  // Step 1: tighten inspection heads first while preserving every receipt identity and summary.
-  if (current.commands.some(isInspectionReceipt)) {
+  // Step 0: on integration/dependent checks, trim verbose peer `tool:*` inspection dumps
+  // from already-passed units first so peer findings (`acceptedAnswer`) and current unit
+  // evidence stay whole inside normal context.
+  for (const peerCap of [800, 300]) {
+    const compacted = compactPeerInspectionCommands(current.orchestration, peerCap);
+    if (compacted !== undefined && compacted !== current.orchestration) {
+      current = { ...current, orchestration: compacted };
+      if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
+    }
+  }
+
+  // Step 1: trim oversized per-file returnedContent excerpts first so compact multi-query
+  // discovery/inventory receipts stay intact while verbose source dumps shrink cleanly.
+  for (const perFileCap of [3_000, 2_000]) {
+    if (!current.sourceReads?.length) break;
     current = {
       ...current,
-      commands: current.commands.map(cmd => isInspectionReceipt(cmd) && cmd.head.length > 1_200
-        ? { ...cmd, head: headAndTail(cmd.head, 1_200) }
-        : cmd),
+      sourceReads: current.sourceReads.map(read => read.returnedContent && read.returnedContent.length > perFileCap
+        ? { ...read, returnedContent: headAndTail(read.returnedContent, perFileCap) }
+        : read),
     };
     if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
   }
 
-  // Step 2: cap oversized per-file returnedContent excerpts while preserving all paths, ranges, and line counts.
-  for (const perFileCap of [2_400, 1_400, 800]) {
+  // Step 2: tighten verbose inspection heads (outlines, large content searches) while
+  // preserving compact file-inventory summaries up to 3,000 chars so batched tree counts remain whole.
+  if (current.commands.some(isInspectionReceipt)) {
+    for (const [otherCap, inventoryCap] of [[1_800, 3_000], [1_200, 2_400]] as const) {
+      current = {
+        ...current,
+        commands: current.commands.map(cmd => {
+          if (!isInspectionReceipt(cmd)) return cmd;
+          const cap = isFileInventoryReceipt(cmd) ? inventoryCap : otherCap;
+          return cmd.head.length > cap ? { ...cmd, head: headAndTail(cmd.head, cap) } : cmd;
+        }),
+      };
+      if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
+    }
+  }
+
+  // Step 3: if still over budget (e.g. units with 40+ read files), trim sourceReads further
+  // while preserving every path, returned range, and line count so Jev never crosses 32k tokens.
+  for (const perFileCap of [1_200, 700, 400]) {
     if (!current.sourceReads?.length) break;
     current = {
       ...current,

@@ -91,8 +91,10 @@ function commandView(contract: Pick<ContractView, 'id' | 'units'>, value: JsonVa
     retained.set(receipt.callId, matches);
   }
   return value.map(receipt => {
-    if (!object(receipt) || typeof receipt['callId'] !== 'string' || receipt['executionSucceeded'] !== true
-      || receipt['exitCode'] !== 0 || receipt['success'] !== true || typeof receipt['command'] !== 'string'
+    const isSuccessfulExec = receipt && object(receipt) && receipt['executionSucceeded'] === true && receipt['exitCode'] === 0;
+    const isSuccessfulInspection = receipt && object(receipt) && typeof receipt['command'] === 'string' && receipt['command'].startsWith('tool:');
+    if (!object(receipt) || typeof receipt['callId'] !== 'string' || (!isSuccessfulExec && !isSuccessfulInspection)
+      || receipt['success'] !== true || typeof receipt['command'] !== 'string'
       || typeof receipt['head'] !== 'string') return receipt;
     const id = receipt['callId'];
     if (new RegExp('(?<![\\w.-])' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w-]|\\.[\\w-])').test(text)) return receipt;

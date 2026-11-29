@@ -1,5 +1,32 @@
 # Changelog
 
+## [3.6.15] - 2026-11-28
+
+The full write-up is in
+[docs/releases/3.6.15.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.15/docs/releases/3.6.15.md).
+
+### Fixed
+
+- **Preserve `find` inventories, subdirectory structure, and normal-context budgets in check evidence:**
+  `compactFindJson` and `summarizeStringPaths` (`platform/contract/evidence.ts`)
+  now strip worktree prefixes and noisy `warnings`, summarize `with_stats` file
+  object arrays, preserve shared-prefix relative subdirectories and `rootFiles`,
+  and count `*.test.*`/`*.spec.*` files accurately. `fitNormalContextEvidence`
+  keeps check states inside a `70_000`-char normal-context budget (compacting
+  peer integration inspection dumps and oversized `sourceReads` before
+  file-inventory receipts), and `commandView`
+  (`platform/contract/final-answer-evidence.ts`) indexes successful `tool:*`
+  inspection receipts in final-answer review.
+- **Resolve unlocalized non-decisive `unsupported_claims` when no passage fits:**
+  `locateUnsupportedClaim` (`platform/contract/check.ts`) and
+  `native-execution-verifier.ts` now treat non-decisive `unsupported_claims`
+  checks as resolved when every candidate passage's independent `fits` reading
+  is `<= 0.5`, while still nudging (with the highest-fitting passage) whenever
+  any passage has `fits > 0.5`.
+- **Supply `latestCheck` and reason on native stall-recovery decisions:**
+  `freshUnit` and `targetFailed` (`platform/contract/correction.ts`) now pass
+  the latest check summary into their `readDecision` states.
+
 ## [3.6.14] - 2026-11-28
 
 The full write-up is in

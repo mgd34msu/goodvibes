@@ -530,8 +530,9 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
     for (const finding of [goalFinding, qualityFinding]) if (finding?.decisionId !== undefined) decisionIds.push(finding.decisionId);
     // When every criterion, goal, gate, and other quality check passed and a
     // broad non-decisive `unsupported_claims` reading (< act) cannot localize
-    // any unsupported passage in the report (`pick: 'none'`), resolve as pass
-    // instead of looping on an unactionable phantom suspicion.
+    // any unsupported passage in the report (`pick: 'none'` or every passage's
+    // independent `fits` probability is <= 0.5), resolve as pass instead of
+    // looping on an unactionable phantom suspicion.
     const unlocalizedNonDecisiveUnsupported = input.trigger !== 'turn-end'
       && chosen.nudgeKinds.length === 1 && chosen.nudgeKinds[0] === 'quality'
       && chosen.nudgeQuality.length === 1 && chosen.nudgeQuality[0] === 'unsupported_claims'
@@ -613,10 +614,17 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
         { issue: 'The current unit report claims performed actions or verified results that the actual evidence does not establish. Locate the specific unsupported claim, including attributing retained earlier operations to the current worker.',
           evidence: qualityState(unit, evidence) }, candidates, { ...signal, site },
       );
-      const passage = candidates.find(candidate => candidate.id === selected.pick.choice)?.content;
-      const nonePicked = selected.pick.choice === 'none' && passage === undefined;
+      const fitEntries = Object.entries(selected.fits);
+      const noCandidateFits = fitEntries.length > 0 && fitEntries.every(([, fit]) => fit.probability <= 0.5);
+      const pickedCandidate = candidates.find(candidate => candidate.id === selected.pick.choice);
+      const bestFittingId = !noCandidateFits && (pickedCandidate === undefined || (selected.fits[pickedCandidate.id]?.probability ?? 0) <= 0.5)
+        ? fitEntries.reduce<[string, number] | undefined>((best, [id, fit]) =>
+          fit.probability > 0.5 && (best === undefined || fit.probability > best[1]) ? [id, fit.probability] : best, undefined)?.[0]
+        : pickedCandidate?.id;
+      const passage = candidates.find(candidate => candidate.id === bestFittingId)?.content;
+      const nonePicked = (selected.pick.choice === 'none' && pickedCandidate === undefined) || noCandidateFits;
       selected.recordAction('Localize an unsupported unit-report claim for correction; the quality hold and acceptance requirements are unchanged.');
-      return { decisionId: selected.decisionId, nonePicked, text: passage
+      return { decisionId: selected.decisionId, nonePicked, text: !nonePicked && passage
         ? (selected.outcome === 'act' ? 'Specific claim to correct' : 'Candidate claim to investigate (localization is uncertain)')
           + ` at ${passage.reference}:\n${JSON.stringify(passage.quote)}\n`
           + 'Make this claim match the actual evidence. Attribute retained observations to the earlier work; claim new operations only when their actual execution records establish them. Preserve completed work and already-met criteria. This feedback grants no acceptance.'

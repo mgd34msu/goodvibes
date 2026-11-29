@@ -1,6 +1,6 @@
 {
   "name": "@goodvibes/engine",
-  "version": "3.6.14",
+  "version": "3.6.15",
   "description": "Shared platform services, clients, transports, and terminal components for GoodVibes.",
   "keywords": [
     "goodvibes",

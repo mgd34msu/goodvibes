@@ -514,9 +514,29 @@ export function createCorrection(context: StepContext, escalations: Pick<Escalat
       () => nativeContractRoute(context.routeSelector, run.contract, context.native, { purpose: 'fresh-unit', contract: run.contract, unit }, run.abort.signal));
     if (run.contract.nativeSource !== undefined) {
       const cost = itemClosed(run, unit) ? 2 : 1;
+      const lastCheck = unit.checks.at(-1);
       const decision = await readDecision(run, { stage: 'stall', targetId: unit.id, action: 'Start a fresh worker with this exact unit brief, criteria and selected route',
         allowAct: run.contract.sessionMode !== true && (config().maxFixRounds === 0 || unit.fixRounds + unit.freshAgents + cost <= config().maxFixRounds),
-        state: () => ({ goal: unit.goal, brief: unit.brief, criteria: unit.criteria.map(c => ({ id: c.id, text: c.text, status: c.status })), route, spent: unit.fixRounds + unit.freshAgents, limit: config().maxFixRounds === 0 ? null : config().maxFixRounds, cost }) as unknown as import('@goodvibes/judgment').EntryType,
+        state: () => ({
+          goal: unit.goal,
+          brief: unit.brief,
+          criteria: unit.criteria.map(c => ({ id: c.id, text: c.text, status: c.status })),
+          reason,
+          ...(lastCheck === undefined ? {} : {
+            latestCheck: {
+              id: lastCheck.id,
+              result: lastCheck.result,
+              ...(lastCheck.problems ? { problems: [...lastCheck.problems] } : {}),
+              ...(lastCheck.qualityProblems ? { qualityProblems: [...lastCheck.qualityProblems] } : {}),
+              goal: lastCheck.goal,
+              quality: lastCheck.quality,
+            },
+          }),
+          route,
+          spent: unit.fixRounds + unit.freshAgents,
+          limit: config().maxFixRounds === 0 ? null : config().maxFixRounds,
+          cost,
+        }) as unknown as import('@goodvibes/judgment').EntryType,
         continuations: [], decisionIds, signal: run.abort.signal });
       if (decision.decision.outcome !== 'act') { run.control.fail('other', decidedWithoutModel(decision) ? 'no fresh worker can start on this unit: its fix rounds are used up or the work must stay in the session, so the unmet criteria were not repaired' : 'the decision model would not start another worker on this unit, so the unmet criteria were not repaired'); return; }
       decision.recordClaim();
@@ -655,9 +675,29 @@ export function createCorrection(context: StepContext, escalations: Pick<Escalat
   async function targetFailed(run: ContractRun, scope: 'group' | 'deliverable', target: { readonly id: string; readonly goal: string; readonly criteria: readonly Criterion[]; readonly checks: readonly UnitCheck[]; fixRounds: number }, finding: TargetFinding): Promise<void> {
     const unmet = finding.unmet;
     if (run.contract.nativeSource !== undefined) {
+      const lastCheck = target.checks.at(-1);
       const decision = await readDecision(run, { stage: 'stall', targetId: target.id, action: 'Plan a bounded correction of this failed target, preserving all original criteria',
         allowAct: run.contract.sessionMode !== true && !exhausted(run, target.fixRounds),
-        state: () => ({ scope, goal: target.goal, criteria: target.criteria.map(c => ({ id: c.id, text: c.text, status: c.status })), unmet: [...finding.unmet], unshown: [...finding.unshown], spent: target.fixRounds, limit: config().maxFixRounds === 0 ? null : config().maxFixRounds, sessionMode: run.contract.sessionMode === true }),
+        state: () => ({
+          scope,
+          goal: target.goal,
+          criteria: target.criteria.map(c => ({ id: c.id, text: c.text, status: c.status })),
+          unmet: [...finding.unmet],
+          unshown: [...finding.unshown],
+          ...(lastCheck === undefined ? {} : {
+            latestCheck: {
+              id: lastCheck.id,
+              result: lastCheck.result,
+              ...(lastCheck.problems ? { problems: [...lastCheck.problems] } : {}),
+              ...(lastCheck.qualityProblems ? { qualityProblems: [...lastCheck.qualityProblems] } : {}),
+              goal: lastCheck.goal,
+              quality: lastCheck.quality,
+            },
+          }),
+          spent: target.fixRounds,
+          limit: config().maxFixRounds === 0 ? null : config().maxFixRounds,
+          sessionMode: run.contract.sessionMode === true,
+        }) as unknown as import('@goodvibes/judgment').EntryType,
         continuations: [], decisionIds: finding.decisionIds, signal: run.abort.signal });
       if (decision.decision.outcome !== 'act') { run.control.fail('other', decidedWithoutModel(decision) ? 'no correction of the unmet work can start: the fix rounds are used up or the work must stay in the session' : 'the decision model would not start another correction of the unmet work'); return; }
       decision.recordClaim(); target.fixRounds += 1;

@@ -299,8 +299,15 @@ export async function verifyNativeWorkExecution(options: {
     if (findingId !== undefined) {
       const finding = options.decisionLog.get(findingId);
       if (!finding || finding.status !== 'answered' || finding.context.site !== 'contract.check.unit-quality-finding') return false;
-      const pick = object(object(finding.answers)?.['pick']);
-      if (pick?.['type'] !== 'choice' || pick['choice'] !== 'none') return false;
+      const findingAnswers = object(finding.answers);
+      const pick = object(findingAnswers?.['pick']);
+      const pickedNone = pick?.['type'] === 'choice' && pick['choice'] === 'none';
+      const fitAnswers = findingAnswers
+        ? Object.entries(findingAnswers).filter(([key]) => key.startsWith('fits_')).map(([, value]) => object(value))
+        : [];
+      const noCandidateFits = fitAnswers.length > 0 && fitAnswers.every(answer =>
+        answer?.['type'] === 'noul' && typeof answer['noul'] === 'number' && Number.isFinite(answer['noul']) && answer['noul'] <= 0.5);
+      if (!pickedNone && !noCandidateFits) return false;
       verifiedUnlocalizedUnsupported = true;
     }
     return QUALITY_ITEMS.every(item => {

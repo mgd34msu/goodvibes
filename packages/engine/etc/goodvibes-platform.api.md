@@ -2269,7 +2269,7 @@ export { forSession as forSessionRuntime }
 // @public (undocumented)
 export const FOUNDATION_METADATA: {
     readonly productId: "goodvibes";
-    readonly productVersion: "3.6.9";
+    readonly productVersion: "3.6.10";
     readonly operatorMethodCount: 681;
     readonly operatorEventCount: 37;
     readonly peerEndpointCount: 6;

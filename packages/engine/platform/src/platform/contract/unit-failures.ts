@@ -210,7 +210,10 @@ export function createUnitFailureHandling(deps: UnitFailureDeps): UnitFailureHan
     if (deps.hostClosing?.() === true) return;
     for (const run of deps.runs()) {
       for (const runtime of run.unitRuntimes.values()) {
-        if (runtime.expectedCancels.delete(agentId)) return;
+        // An agentId is unique; once the runner itself initiates a cancel/requeue for it,
+        // repeated cancel notifications (e.g., abort + agentManager.cancel) must not trigger
+        // the operator-stop contract cancellation path.
+        if (runtime.expectedCancels.has(agentId)) return;
       }
     }
     // The owner record is the contract as parents and surfaces see it: stopping it stops the contract.

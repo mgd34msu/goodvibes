@@ -511,10 +511,12 @@ export function createGroupRunner(deps: GroupRunnerDeps): GroupRunner {
     const runtime = run.runtime(unit);
     const agentId = unit.activeAgentId;
     const itemAgentId = engineItem(run, unit.id)?.agentId;
-    // Mark any current or held agent id as an expected runner-initiated cancel so
-    // `requeueItem` / `cancel` never trips the operator-stop contract cancellation path.
+    // Mark every current, held, or settling agent id as an expected runner-initiated cancel
+    // so `releaseHold` / `requeueItem` / `cancel` never trips the operator-stop cancellation path.
     if (agentId !== undefined) runtime.expectedCancels.add(agentId);
     if (itemAgentId !== undefined) runtime.expectedCancels.add(itemAgentId);
+    if (runtime.hold !== null) runtime.expectedCancels.add(runtime.hold.agentId);
+    if (runtime.settlement !== null) runtime.expectedCancels.add(runtime.settlement.agentId);
     if (runtime.check !== null) {
       runtime.check.superseded = true;
       runtime.check.abort.abort();

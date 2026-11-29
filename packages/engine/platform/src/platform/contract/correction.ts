@@ -206,6 +206,8 @@ export function createCorrection(context: StepContext, escalations: Pick<Escalat
     const itemAgentId = engineItem(run, unit.id)?.agentId;
     if (agentId !== undefined) runtime.expectedCancels.add(agentId);
     if (itemAgentId !== undefined) runtime.expectedCancels.add(itemAgentId);
+    if (runtime.hold !== null) runtime.expectedCancels.add(runtime.hold.agentId);
+    if (runtime.settlement !== null) runtime.expectedCancels.add(runtime.settlement.agentId);
     if (runtime.hold !== null) {
       run.releaseHold(unit);
       return;

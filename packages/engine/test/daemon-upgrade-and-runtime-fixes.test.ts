@@ -8,6 +8,7 @@ import { decisionModelSet, registerStoredDecisionKeyProbe } from '../platform/sr
 import { decisionModelReady } from '../platform/src/platform/gate/presets.js';
 import { formatLiveStepProgress, liveContractStatusLine } from '../platform/src/platform/contract/live-progress.js';
 import { roleAgrees } from '../platform/src/platform/contract/plan-checks.js';
+import { commandsFromTurns, sourceReadsFromFolded } from '../platform/src/platform/contract/evidence.js';
 import { useConnectedHostRefusal } from '../terminal-shell/src/agent-turn/connected-host-client.js';
 import { buildRecorderCommand } from '../platform/src/platform/voice/capture/recorder-command.js';
 import { fetchOpenAISubscriptionModelIds } from '../platform/src/platform/providers/openai-codex.js';
@@ -225,5 +226,24 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
     expect(roleAgrees('integration', 'implement')).toBe(true);
     expect(roleAgrees('research', 'review')).toBe(true);
     expect(roleAgrees('implement', 'review')).toBe(false);
+  });
+
+  test('commandsFromTurns captures read-only find/analyze tool receipts and sourceReadsFromFolded keeps cited file content', () => {
+    const cmds = commandsFromTurns([{
+      turn: 1,
+      assistantText: 'Found 393 files',
+      toolCalls: [{ name: 'find', arguments: { mode: 'files', path: 'packages/server' } }],
+      results: [{ callId: 'c1', success: true, output: '{"total":393,"files":["packages/server/src/index.ts"]}' }],
+    }]);
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]!.command).toContain('tool:find');
+    expect(cmds[0]!.head).toContain('"total":393');
+
+    const folded = new Map<string, Map<number, string>>([
+      ['packages/server/src/ActionValidator.ts', new Map([[1, '1 | export class ActionValidator {}'], [2, '2 | // ok']])],
+    ]);
+    const reads = sourceReadsFromFolded(folded, [], 'Reviewed `packages/server/src/ActionValidator.ts` for input validation.');
+    expect(reads).toHaveLength(1);
+    expect(reads[0]!.returnedContent).toContain('ActionValidator');
   });
 });

@@ -181,9 +181,16 @@ export function sourceReadsFromFolded(folded: FoldedReads, referencePaths: reado
       returnedRanges.push(start === end ? String(start) : `${start}-${end}`);
     }
     const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const citations = references.has(path) || citationText === '' ? [] : [...citationText.matchAll(new RegExp('(?<![\\w./-])' + escaped + '(?::|#L)(\\d+)(?:[-–]L?(\\d+))?', 'g'))]
-      .map(match => [Number(match[1]), Number(match[2] ?? match[1])] as const);
-    const kept = references.has(path) ? lines : lines.filter(line => citations.some(([start, end]) => line >= start && line <= end));
+    const citations = references.has(path) || citationText === '' ? [] : [
+      ...citationText.matchAll(new RegExp('(?<![\\w./-])' + escaped + '(?::|#L)(\\d+)(?:[-–]L?(\\d+))?', 'g')),
+      ...citationText.matchAll(new RegExp('(?<![\\w./-])' + escaped + '`?\\s*\\(?lines?\\s+(\\d+)(?:\\s*[-–]\\s*(\\d+))?\\)?', 'gi')),
+    ].map(match => [Number(match[1]), Number(match[2] ?? match[1])] as const);
+    const citedByPathOnly = !references.has(path) && citationText !== '' && citations.length === 0
+      && lines.length <= 160
+      && new RegExp('(?<![\\w./-])' + escaped + '(?![\\w./-])').test(citationText);
+    const kept = references.has(path) || citedByPathOnly
+      ? lines
+      : lines.filter(line => citations.some(([start, end]) => line >= start && line <= end));
     return { path, returnedRanges, returnedLines: lines.length,
       ...(kept.length ? { returnedContent: kept.map(line => rows.get(line)!).join('\n'),
         contentKind: references.has(path) ? 'declared-reference' as const : 'cited-source' as const } : {}) };
@@ -251,17 +258,41 @@ export function headLines(text: string, count = COMMAND_HEAD_LINES): string {
   return text.split('\n').slice(0, count).map(capLine).join('\n');
 }
 
-/** Every `exec` call in the turns: its commands, whether the call succeeded, and the head of its output. */
+/** Read-only inspection tools whose outputs substantiate discovery, count, and search claims. */
+const INSPECTION_EVIDENCE_TOOLS: ReadonlySet<string> = new Set(['find', 'analyze', 'repo_map', 'inspect', 'symbols', 'outline']);
+/** Bound inspection tool output captured per receipt so large file listings stay concise. */
+const INSPECTION_OUTPUT_CAP_CHARS = 8_000;
+
+function inspectionToolEntry(
+  call: { readonly name: string; readonly arguments: Record<string, unknown> },
+  result: ToolResult | undefined,
+): EvidenceCommand | null {
+  if (!INSPECTION_EVIDENCE_TOOLS.has(call.name)) return null;
+  let argsText = '';
+  try { argsText = JSON.stringify(call.arguments ?? {}); } catch { argsText = ''; }
+  const raw = result?.output ?? result?.error ?? '';
+  return {
+    command: capLine(argsText && argsText !== '{}' ? `tool:${call.name} ${argsText}` : `tool:${call.name}`),
+    success: result?.success === true,
+    head: headAndTail(raw, INSPECTION_OUTPUT_CAP_CHARS),
+  };
+}
+
+/** Every `exec` and read-only inspection tool call in the turns: its invocation, success, and captured output. */
 export function commandsFromTurns(turns: readonly ContractTurnRecord[]): EvidenceCommand[] {
   const commands: EvidenceCommand[] = [];
   for (const turn of turns) {
     turn.toolCalls.forEach((call, index) => {
-      if (call.name !== 'exec') return;
-      const items = Array.isArray(call.arguments['commands']) ? (call.arguments['commands'] as unknown[]) : [];
-      const text = items.map(commandText).filter((value): value is string => value !== null).join('\n');
-      if (text.length === 0) return;
       const result = turn.results[index];
-      commands.push({ command: capLine(text), success: result?.success === true, head: headLines(result?.output ?? result?.error ?? '') });
+      if (call.name === 'exec') {
+        const items = Array.isArray(call.arguments['commands']) ? (call.arguments['commands'] as unknown[]) : [];
+        const text = items.map(commandText).filter((value): value is string => value !== null).join('\n');
+        if (text.length === 0) return;
+        commands.push({ command: capLine(text), success: result?.success === true, head: headLines(result?.output ?? result?.error ?? '') });
+        return;
+      }
+      const inspection = inspectionToolEntry(call, result);
+      if (inspection !== null) commands.push(inspection);
     });
   }
   return commands;
@@ -271,7 +302,7 @@ export function commandsFromTurns(turns: readonly ContractTurnRecord[]): Evidenc
 export function commandReceiptsFromTurns(agentId: string, turns: readonly ContractTurnRecord[]): CommandExecutionReceipt[] {
   return turns.flatMap(turn => turn.toolCalls.flatMap((call, index) => {
     const result = turn.results[index];
-    if (call.name !== 'exec' || !result) return [];
+    if ((call.name !== 'exec' && !INSPECTION_EVIDENCE_TOOLS.has(call.name)) || !result) return [];
     return commandsFromTurns([{ ...turn, toolCalls: [call], results: [result] }])
       .map(command => ({ ...command, agentId, turn: turn.turn, callIndex: index, callId: result.callId }));
   }));

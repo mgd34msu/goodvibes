@@ -1,5 +1,25 @@
 # Changelog
 
+## [3.6.10] - 2026-11-28
+
+The full write-up is in
+[docs/releases/3.6.10.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.10/docs/releases/3.6.10.md).
+
+### Fixed
+
+- **Capture read-only inspection tool receipts in contract evidence:**
+  `commandsFromTurns` and `commandReceiptsFromTurns` in
+  `platform/contract/evidence.ts` now retain bounded receipts for `find`,
+  `analyze`, `repo_map`, `inspect`, `symbols`, and `outline` calls alongside
+  `exec`, and `sourceReadsFromFolded` retains content for `(lines N-M)` and
+  path-cited compact reads (`<= 160` lines), eliminating false
+  `unsupported_claims` nudges when review agents report discovery results.
+- **Prevent double-cancel races from cancelling contracts on fresh-worker requeue:**
+  `unit-failures.ts` now uses `expectedCancels.has(agentId)` instead of
+  one-shot `delete(agentId)` (and `requeueUnit` / `stopForFix` also record
+  `runtime.hold?.agentId` and `runtime.settlement?.agentId`), so duplicate
+  cancel notifications for a superseded worker never cancel the contract.
+
 ## [3.6.9] - 2026-11-28
 
 The full write-up is in

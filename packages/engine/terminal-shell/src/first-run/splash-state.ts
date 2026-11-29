@@ -73,7 +73,7 @@ let pendingRecoveryLine: string | undefined;
  * in Notices (or the activity feed) as well. At most a few, in the order said, each once.
  */
 const startLines: string[] = [];
-const START_LINE_PREFIXES = ['[Startup]', '[Daemon]', '[Workspace]', '[Local] Restored', '[Recovery] Restored'];
+const START_LINE_PREFIXES = ['[Startup]', '[Workspace]', '[Local] Restored', '[Recovery] Restored'];
 const MOST_START_LINES = 4;
 
 /** A line a program said: kept for the splash when it is one said at start and the conversation is still empty. */

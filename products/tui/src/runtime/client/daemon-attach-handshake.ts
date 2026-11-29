@@ -61,8 +61,10 @@ export interface DaemonAttachHandshakeDeps {
   readonly recordRefusal: (status: HostServiceStatus) => void;
   /** Bring the session and memory spines up against this daemon (or take them down). */
   readonly adopt: (status: HostServiceStatus, daemonToken: string) => void;
-  /** Where a daemon notice is shown to the owner. */
+  /** Where an actionable daemon notice (e.g. build incompatibility / restart required) is shown to the owner. */
   readonly notify: (text: string) => void;
+  /** Where passive historical daemon receipts (e.g. crash-restart / update receipts) are routed; defaults to `notify`. */
+  readonly notifyReceipt?: ((text: string) => void) | undefined;
   /** This terminal's own floor on the daemon; defaults to the shipped one. */
   readonly daemonFloor?: string | undefined;
   /** This terminal's own SemVer version, checked against the daemon on reprobe after a boot-time incompatibility. */
@@ -205,7 +207,8 @@ export function createDaemonAttachHandshake(deps: DaemonAttachHandshakeDeps): Da
       // The read acknowledged these receipts at the daemon, so this is the only
       // place they can still be shown. They render before recording or adopting
       // so a throw there cannot lose them.
-      for (const receipt of answer.notices) deps.notify(receipt);
+      const deliverReceipt = deps.notifyReceipt ?? deps.notify;
+      for (const receipt of answer.notices) deliverReceipt(receipt);
       // Whether to adopt is the platform's decision, the same one the Agent reads.
       if (!verdict.adopt) {
         const refused: HostServiceStatus = { ...daemonStatus, mode: 'incompatible', reason: verdict.message };

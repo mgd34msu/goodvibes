@@ -114,7 +114,11 @@ export function wireAgentExternalServices(options: {
   services.daemonReceiptFeed.attach((receipt) => {
     // A settings notice this Agent already showed for the same file and key (one formatter writes both) is said once.
     if (!firstShowingOfSettingsNotice(receipt.text)) return;
-    systemMessageRouter.high(`[Connected host] ${receipt.text}`);
+    const actionable = receipt.id.startsWith('daemon-build-floor:')
+      || receipt.id.startsWith('client-build-floor:')
+      || receipt.id.startsWith('channel-route-withdraw:');
+    if (actionable) systemMessageRouter.high(`[Connected host] ${receipt.text}`);
+    else systemMessageRouter.panel(`[Connected host] ${receipt.text}`);
     requestRender();
   });
 

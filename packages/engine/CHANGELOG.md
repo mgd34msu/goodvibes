@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.6.16] - 2026-11-29
+
+The full write-up is in
+[docs/releases/3.6.16.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.16/docs/releases/3.6.16.md).
+
+### Fixed
+
+- **Keep daemon lifecycle receipts off the splash screen and main transcript:**
+  Removed `'[Daemon]'` from `START_LINE_PREFIXES` (`terminal-shell/first-run/splash-state.ts`),
+  gated `noteSplashStartLine` on conversation-routed lines, added
+  `TerminalSystemMessageRouter.panel(message)` (`terminal-shell/system-message-router.ts`),
+  and routed passive daemon receipts (such as crash-restart notices) to the
+  notifications panel / activity feed in both TUI and Agent while keeping
+  actionable compatibility warnings high-priority.
+
 ## [3.6.15] - 2026-11-28
 
 The full write-up is in

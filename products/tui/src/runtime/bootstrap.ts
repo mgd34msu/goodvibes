@@ -645,6 +645,10 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
       systemMessageRouter.high(`[Daemon] ${text}`);
       requestRender();
     },
+    notifyReceipt: (text) => {
+      systemMessageRouter.panel(`[Daemon] ${text}`);
+      requestRender();
+    },
   });
   // A checkpoint this terminal makes, prunes or removes is announced only in this process; the
   // adopted daemon passes it on to its subscribed clients (sessions.checkpoints.changed). Sent while

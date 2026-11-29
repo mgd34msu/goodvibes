@@ -130,8 +130,6 @@ export class TerminalSystemMessageRouter<Feed extends SystemMessageActivityFeed 
     // log, the Health tab, /model). Dropped noise is drop-from-the-feed, not delete.
     const verdict = classifyNoise(message, this.noiseDeps, this.presentation.suppressCapturedOutput);
     if (verdict.action === 'drop') return;
-    // A line said at start is also drawn under the splash while it shows (first-run/splash-state.ts).
-    noteSplashStartLine(message);
     if (verdict.action === 'foldProviderReplay') {
       this.bufferProviderReplay(message);
       return;
@@ -157,6 +155,8 @@ export class TerminalSystemMessageRouter<Feed extends SystemMessageActivityFeed 
       panel?.push(message, priority, activityKindFor(message, kind, runtimeEvent));
     }
     if (toConversation) {
+      // Only lines routed to the main conversation are eligible to appear under the splash.
+      noteSplashStartLine(message);
       if (runtimeEvent === undefined) this.addDeclared(message, priority, this.presentation.typedConversation ? kind : undefined, level);
       // A line restating a runtime event takes that event's declared level.
       else if (this.presentation.typedConversation) this.conversation.addTypedSystemMessage(message, kind, runtimeEvent);
@@ -228,6 +228,15 @@ export class TerminalSystemMessageRouter<Feed extends SystemMessageActivityFeed 
   /** Bookkeeping the person may look up but need not read now: the activity feed only, never the conversation. */
   activity(message: string): void {
     this.feed?.push(message, 'low', activityKindFor(message));
+  }
+  /** Passive notice recorded in the notifications panel / activity feed without interrupting the splash or main transcript. */
+  panel(message: string): void {
+    const verdict = classifyNoise(message, this.noiseDeps, this.presentation.suppressCapturedOutput);
+    if (verdict.action === 'drop') return;
+    const kind = classifySystemMessageKind(message);
+    const target = this.feed ?? this.presentation.targetPanel ?? null;
+    if (target) target.push(message, 'low', activityKindFor(message, kind));
+    else logger.info(message, { activity: activityKindFor(message, kind) });
   }
   /** A local receipt bypasses ambient noise and delivery preferences. */
   userReceipt(message: string, level?: NoticeLevel | undefined): void {

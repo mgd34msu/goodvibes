@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { restartDaemonAfterSuiteUpdate } from '../terminal-shell/src/release-update-preflight.js';
+import { TerminalSystemMessageRouter } from '../terminal-shell/src/system-message-router.js';
+import { installSplashAdditions, readSplashAdditions } from '../terminal-shell/src/first-run/splash-state.js';
 import { createDaemonWorkDelegation, formatDelegatedWorkProgress } from '../terminal-shell/src/agent-turn/daemon-work-delegation.js';
 import { decisionModelSet, registerStoredDecisionKeyProbe } from '../platform/src/platform/config/decision-model-set.js';
 import { decisionModelReady } from '../platform/src/platform/gate/presets.js';
@@ -528,5 +530,44 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
       expect(noFitsOutcome.nudge).toBeUndefined();
       expect(noFitsOutcome.check.qualityProblems).toEqual([]);
     }
+  });
+
+  test('TerminalSystemMessageRouter.panel keeps daemon receipts off the splash screen and conversation transcript', () => {
+    installSplashAdditions({
+      configManager: { get: () => undefined, subscribe: () => () => {} } as unknown as Parameters<typeof installSplashAdditions>[0]['configManager'],
+      setupWhere: 'System > Setup',
+      splashShowing: () => true,
+      renderRequest: () => {},
+    });
+    const conversationNotices: string[] = [];
+    const panelNotices: string[] = [];
+    const router = new TerminalSystemMessageRouter(
+      {
+        addEventNotice: (m) => conversationNotices.push(m),
+        addTypedSystemMessage: (m) => conversationNotices.push(m),
+        addNotice: (m) => conversationNotices.push(m),
+      },
+      null,
+      () => 'panel',
+      {},
+      {
+        typedConversation: true,
+        forceConversationPrefixes: ['[Error]'],
+        targetPanel: { push: (m) => panelNotices.push(m) },
+        conversationFeedsPanel: true,
+        targetChosen: () => false,
+      },
+    );
+
+    const crashReceipt = '[Daemon] restarted after a crash at 2026-11-28 23:37';
+    router.panel(crashReceipt);
+    expect(panelNotices).toEqual([crashReceipt]);
+    expect(conversationNotices).toEqual([]);
+    expect(readSplashAdditions()?.startLines ?? []).not.toContain(crashReceipt);
+
+    // Even a high-priority [Daemon] notice (e.g. build mismatch) must not pollute the splash banner.
+    const mismatchNotice = '[Daemon] build mismatch test';
+    router.high(mismatchNotice);
+    expect(readSplashAdditions()?.startLines ?? []).not.toContain(mismatchNotice);
   });
 });

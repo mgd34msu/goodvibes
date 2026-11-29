@@ -398,5 +398,24 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
       expect(nudgeOutcome.check.result).toBe('nudge');
       expect(nudgeOutcome.check.qualityProblems).toEqual(['unsupported_claims']);
     }
+
+    // When responseFinding picks a passage below `act` (uncertain localization),
+    // the nudge must still include that candidate passage instead of dropping it.
+    const uncertainLocalizedPort = fakePort((name, question) => {
+      if (question.type === 'choice') return choiceAnswer(question, 'sentence-0', 0.45);
+      if (name.startsWith('fits_')) return noulAnswer(0.55);
+      if (name === 'unsupported_claims') return noulAnswer(0.8);
+      return noulAnswer(0.05);
+    });
+    const localizedOutcome = await runUnitCheck({
+      contract: { shape: undefined, nativeSource: undefined }, unit: makeUnit(), trigger: 'completion',
+      evidence, settings, now: 3, checkPort: uncertainLocalizedPort.port,
+    });
+    expect(localizedOutcome.discarded).toBe(false);
+    if (!localizedOutcome.discarded) {
+      expect(localizedOutcome.check.result).toBe('nudge');
+      expect(localizedOutcome.nudge?.text).toContain('Candidate claim to investigate');
+      expect(localizedOutcome.nudge?.text).toContain('Static review of src/index.ts.');
+    }
   });
 });

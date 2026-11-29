@@ -1,5 +1,23 @@
 # Changelog
 
+## [3.6.14] - 2026-11-28
+
+The full write-up is in
+[docs/releases/3.6.14.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.14/docs/releases/3.6.14.md).
+
+### Fixed
+
+- **Deliver localized candidate passages on unit check nudges:**
+  `locateGoalIssue` and `locateUnsupportedClaim` (`platform/contract/check.ts`)
+  now look up `selected.pick.choice` instead of `selected.chosen` (matching
+  `completion.ts` and `response-completion-findings.ts`), so uncertain
+  localizations (`outcome !== 'act'`) are actually included in worker nudges
+  rather than silently dropped.
+- **Clarify `unsupported_claims` nudge guidance for source citations:**
+  `QUALITY_PROBLEM_SENTENCES.unsupported_claims` (`platform/contract/nudge.ts`)
+  now explicitly names source `file:line` citations and directs workers to
+  either inspect cited lines with `read` or trim uninspected citations.
+
 ## [3.6.13] - 2026-11-28
 
 The full write-up is in

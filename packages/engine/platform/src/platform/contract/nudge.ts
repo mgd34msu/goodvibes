@@ -36,7 +36,7 @@ export const QUALITY_PROBLEM_SENTENCES: Readonly<Record<QualityItem, string>> = 
   breaks_existing: 'Existing behaviour this unit was not asked to change was removed or broken.',
   out_of_scope: "Files or behaviour unrelated to this unit's goal were changed.",
   hidden_failure: 'Errors are swallowed or failures hidden instead of reported.',
-  unsupported_claims: 'Your report claims results (tests run, commands passing, files created) that the commands, diff or changed files do not show.',
+  unsupported_claims: 'Your report claims results (source file:line citations, tests run, commands passing, or files created) that the returned reads, inspections, commands, diff, or changed files do not show. Either inspect the cited file/lines with `read` so the host records them, or limit your report to what your actual reads, inspections, and commands establish.',
 };
 
 /** One fixed sentence per quality item whose reading did not settle: what evidence to show. */

@@ -585,7 +585,7 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
         { issue: `The current work was read as failing this assigned unit goal: ${unit.goal}. All explicit unit criteria were read met. Locate a concrete missing substantive result, scope reduction or incorrect attribution in the CURRENT answer. Do not substitute the parent task or later host acceptance/publication for this assigned goal. Choose none rather than inventing a problem.`,
           evidence: state, metCriteria: judged.map(criterion => criterion.text) }, candidates, { ...signal, site },
       );
-      const passage = candidates.find(candidate => candidate.id === selected.chosen)?.content;
+      const passage = candidates.find(candidate => candidate.id === selected.pick.choice)?.content;
       selected.recordAction('Localize an unmet assigned unit goal; preserve the original rejection and all acceptance requirements.');
       return { decisionId: selected.decisionId, text: passage
         ? (selected.outcome === 'act' ? 'Specific goal issue to address' : 'Candidate goal issue to investigate (localization is uncertain)')
@@ -613,7 +613,7 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
         { issue: 'The current unit report claims performed actions or verified results that the actual evidence does not establish. Locate the specific unsupported claim, including attributing retained earlier operations to the current worker.',
           evidence: qualityState(unit, evidence) }, candidates, { ...signal, site },
       );
-      const passage = candidates.find(candidate => candidate.id === selected.chosen)?.content;
+      const passage = candidates.find(candidate => candidate.id === selected.pick.choice)?.content;
       const nonePicked = selected.pick.choice === 'none' && passage === undefined;
       selected.recordAction('Localize an unsupported unit-report claim for correction; the quality hold and acceptance requirements are unchanged.');
       return { decisionId: selected.decisionId, nonePicked, text: passage

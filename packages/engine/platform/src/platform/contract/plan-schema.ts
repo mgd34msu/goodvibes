@@ -543,13 +543,16 @@ export interface UnitToolContract {
 }
 
 /**
- * Implementation and integration units keep the write and exec tools unless
- * the user forbade writing (a yes at act); research and design units, and
- * every unit of a contract that forbids writing, get the planner's read-only
- * tool set as a hard restriction.
+ * Implementation units keep the write and exec tools unless the user forbade
+ * writing (a yes at act); integration units also keep them except on
+ * project-review contracts where integration synthesizes read-only findings.
+ * Research and design units, and every unit of a contract that forbids writing,
+ * get the planner's read-only tool set as a hard restriction.
  */
 export function unitToolContract(role: UnitRole, shape: RequestShape): UnitToolContract {
-  const writes = (role === 'implement' || role === 'integration') && !saysYesAtAct(shape.forbids_writing);
+  const writingForbidden = saysYesAtAct(shape.forbids_writing);
+  const isProjectReview = shape.project_review !== undefined && saysYesAtAct(shape.project_review);
+  const writes = !writingForbidden && (role === 'implement' || (role === 'integration' && !isProjectReview));
   return writes
     ? { readOnly: false, restrictTools: false }
     : { readOnly: true, tools: PLANNER_DECOMPOSITION_TOOLS, restrictTools: true };

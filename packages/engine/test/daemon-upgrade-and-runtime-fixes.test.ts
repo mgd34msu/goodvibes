@@ -10,9 +10,12 @@ import { decisionModelSet, registerStoredDecisionKeyProbe } from '../platform/sr
 import { decisionModelReady } from '../platform/src/platform/gate/presets.js';
 import { formatLiveStepProgress, liveContractStatusLine } from '../platform/src/platform/contract/live-progress.js';
 import { roleAgrees } from '../platform/src/platform/contract/plan-checks.js';
-import { commandsFromTurns, judgeEvidence, qualityState, sourceReadsFromFolded } from '../platform/src/platform/contract/evidence.js';
+import { commandsFromTurns, compactCompletionCommands, judgeEvidence, judgeState, qualityState, sourceReadsFromFolded } from '../platform/src/platform/contract/evidence.js';
 import { boundedPassageCandidates, MAX_PASSAGE_FINDING_CANDIDATES } from '../platform/src/platform/core/response-completion-findings.js';
-import { runUnitCheck } from '../platform/src/platform/contract/check.js';
+import { runUnitCheck, unitMustWrite } from '../platform/src/platform/contract/check.js';
+import { detectStall, standingOf } from '../platform/src/platform/contract/progress.js';
+import { unitToolContract } from '../platform/src/platform/contract/plan-schema.js';
+import { decideAutonomous } from '../platform/src/platform/gate/autonomous-decision.js';
 import { choiceAnswer, fakePort, noulAnswer } from '@goodvibes/judgment/testing';
 import { emptyWorkItemUsage } from '../platform/src/platform/orchestration/types.js';
 import type { ContractUnit } from '../platform/src/platform/contract/types.js';
@@ -449,6 +452,35 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
     expect(statCmds[0]!.head).toContain('"dotfileCount":2');
     expect(statCmds[0]!.head).toContain('"extensionlessCount":2');
     expect(statCmds[0]!.head).toContain('"Dockerfile"');
+
+    // Stress case: 65 read files + 45 inspection receipts must still stay comfortably under 32k tokens (~75 KB JSON)
+    // while preserving every read path/range and unique file inventory receipt.
+    const manyReads = Array.from({ length: 65 }, (_, i) => ({
+      path: `packages/shared/src/mod${i}.ts`,
+      returnedRanges: ['1-180'],
+      returnedLines: 180,
+      returnedContent: Array.from({ length: 120 }, (_, ln) => `${ln + 1} | export const v_${i}_${ln} = "payload";`).join('\n'),
+      contentKind: 'cited-source' as const,
+    }));
+    const manyCmds = [
+      ...statCmds,
+      ...Array.from({ length: 44 }, (_, i) => ({
+        command: `tool:read:inspection packages/shared/src/mod${i}.ts`,
+        success: true,
+        head: `=== packages/shared/src/mod${i}.ts (extract=outline, lineCount=180) ===\n${'x'.repeat(1_800)}`,
+      })),
+    ];
+    const stressState = qualityState(
+      { goal: 'Review shared', brief: 'Read-only review' },
+      { output: 'Static review citing packages/shared/src/mod0.ts:1-10.', changedPaths: [], diff: '', omitted: [], commands: manyCmds, sourceReads: manyReads },
+    );
+    const stressSerialized = JSON.stringify(stressState);
+    expect(stressSerialized.length).toBeLessThan(75_000);
+    expect(stressSerialized).toContain('packages/shared/src/');
+    expect(stressSerialized).toContain('mod64.ts');
+    expect(stressSerialized).toContain('\\"total\\":34');
+    // Cited file keeps substantive source content instead of being crushed alongside 64 uncited reads.
+    expect(stressSerialized).toContain('export const v_0_50');
   });
 
   test('runUnitCheck passes non-decisive unsupported_claims when localization picks none, and still nudges decisive claims', async () => {
@@ -530,6 +562,89 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
       expect(noFitsOutcome.nudge).toBeUndefined();
       expect(noFitsOutcome.check.qualityProblems).toEqual([]);
     }
+
+    // When another criterion is unmet alongside a non-decisive unlocalized unsupported_claims
+    // reading (every passage's fits <= 0.5), strip the phantom quality problem so the nudge
+    // focuses strictly on the real unmet criterion instead of distracting the worker.
+    const mixedUnlocalizedPort = fakePort((name, question) => {
+      if (question.type === 'choice' && name === 'pick') return choiceAnswer(question, 'sentence-0', 0.12);
+      if (question.type === 'choice' && name === 'gap') return choiceAnswer(question, 'partial', 0.7);
+      if (name.startsWith('fits_')) return noulAnswer(0.28);
+      if (name === 'criterion_0') return noulAnswer(0.6);
+      if (name === 'unsupported_claims') return noulAnswer(0.58);
+      return noulAnswer(0.05);
+    });
+    const mixedOutcome = await runUnitCheck({
+      contract: { shape: undefined, nativeSource: undefined }, unit: makeUnit(), trigger: 'completion',
+      evidence, settings, now: 5, checkPort: mixedUnlocalizedPort.port,
+    });
+    expect(mixedOutcome.discarded).toBe(false);
+    if (!mixedOutcome.discarded) {
+      expect(mixedOutcome.check.result).toBe('nudge');
+      expect(mixedOutcome.check.qualityProblems).toEqual([]);
+      expect(mixedOutcome.nudge?.kinds).toEqual(['unmet']);
+      expect(mixedOutcome.nudge?.text).not.toContain('Quality problems:');
+    }
+  });
+
+  test('decideAutonomous accepts 0.90 act under medium stakes for internal orchestration while keeping high stakes strict', async () => {
+    const binding = {
+      sourceId: 'src-1',
+      inputRevision: 'rev-1',
+      actionId: 'ctr-1:stall:u1',
+      actionRevision: 'act-1',
+      authorityId: 'auth-1',
+      authorityRevision: 'auth-rev-1',
+      scopeId: 'scope-1',
+      scopeRevision: 'scope-rev-1',
+    };
+    let seq = 0;
+    const makePort = (): typeof fakePort extends (...args: never[]) => infer R ? R extends { port: infer P } ? P : never : never => {
+      const inner = fakePort((name, question) => {
+        if (question.type === 'choice' && name === 'disposition') return choiceAnswer(question, 'act', 0.72);
+        return noulAnswer(0.8);
+      }).port;
+      return {
+        ...inner,
+        ask: (async (request) => ({
+          ...(await inner.ask(request)),
+          decisionId: `dec-test-${++seq}`,
+        })) as typeof inner.ask,
+        recorder: { recordReadings() {}, recordAction() {} },
+      };
+    };
+    const lowPort = makePort();
+    const low = await decideAutonomous({
+      port: lowPort,
+      site: 'contract.native.stall',
+      instructions: 'Decide stall recovery.',
+      actionDescription: 'Start a fresh worker for the stalled unit.',
+      binding,
+      state: { spent: 0, limit: 2 },
+      evidence: [{ id: 'ev-1', revision: 'rev-1' }],
+      continuations: [],
+      conditions: [],
+      allowAct: true,
+      stakes: 'low',
+      assertCurrent: () => {},
+    });
+    expect(low.decision.outcome).toBe('act');
+
+    const highPort = makePort();
+    const high = await decideAutonomous({
+      port: highPort,
+      site: 'engine.gate.autonomous-tool',
+      instructions: 'Decide tool call.',
+      actionDescription: 'Run shell command.',
+      binding,
+      state: { tool: 'exec' },
+      evidence: [{ id: 'ev-1', revision: 'rev-1' }],
+      continuations: [],
+      conditions: [],
+      allowAct: true,
+      assertCurrent: () => {},
+    });
+    expect(high.decision.outcome).toBe('reject');
   });
 
   test('TerminalSystemMessageRouter.panel keeps daemon receipts off the splash screen and conversation transcript', () => {
@@ -569,5 +684,210 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
     const mismatchNotice = '[Daemon] build mismatch test';
     router.high(mismatchNotice);
     expect(readSplashAdditions()?.startLines ?? []).not.toContain(mismatchNotice);
+  });
+
+  test('fitNormalContextEvidence collapses passed-sibling bloat, preserves cited lines, and compactCompletionCommands strips redundant inspections', () => {
+    // 1. Line-targeted excerpting keeps cited middle lines (e.g. line 140) even when trimmed under budget.
+    const bigReads = Array.from({ length: 45 }, (_, i) => ({
+      path: `packages/server/src/mod${i}.ts`,
+      returnedRanges: ['1-240'],
+      returnedLines: 240,
+      returnedContent: Array.from({ length: 240 }, (_, ln) => `${ln + 1} | export const sym_${i}_${ln + 1} = "payload_${i}_${ln + 1}";`).join('\n'),
+      contentKind: 'cited-source' as const,
+    }));
+    const output = Array.from({ length: 25 }, (_, i) => `Finding ${i}: packages/server/src/mod${i}.ts:140 has an issue.`).join('\n');
+    // Passed unrelated sibling unit with 80 readObservations and 55 retained command indices (~28 KB).
+    const orchestration = {
+      contractId: 'ctr-test',
+      plannedUnits: [
+        {
+          id: 'u3',
+          title: 'Shared review',
+          goal: 'Review shared',
+          role: 'research',
+          status: 'passed',
+          readObservations: Array.from({ length: 80 }, (_, i) => ({ path: `packages/shared/src/f${i}.ts`, returnedRanges: ['1-100'], returnedLines: 100 })),
+          commands: Array.from({ length: 55 }, (_, i) => ({
+            callId: `c${i}`,
+            observationKind: 'retained-command-receipt-index',
+            commandBytes: 200,
+            captureBytes: 1500,
+            bodySource: { storage: 'native-contract-store', contractId: 'ctr-test', unitId: 'u3', field: 'commandEvidence', index: i },
+          })),
+        },
+      ],
+    };
+    const jst = judgeState({ goal: 'Review server' }, {
+      output,
+      changedPaths: [],
+      diff: '',
+      omitted: [],
+      commands: [],
+      sourceReads: bigReads,
+      orchestration,
+    });
+    const serialized = JSON.stringify(jst);
+    expect(serialized.length).toBeLessThan(72_000);
+    // Cited line 140 survives trimming instead of being dropped by head+tail!
+    expect(serialized).toContain('sym_0_140');
+    expect(serialized).toContain('sym_24_140');
+    // Unrelated passed sibling readObservations/commands collapsed to compact counts.
+    expect(serialized).toContain('"readObservationCount":80');
+    expect(serialized).toContain('"retainedCommandCount":55');
+
+    // 2. compactCompletionCommands preserves exec + exec failures + unique mode:files inventories,
+    //    drops superseded failed tool:find typos and count-only stubs, deduplicates alias-keyed
+    //    inventories, and distills verbose content-grep / read:inspection dumps into summary ledgers.
+    const compacted = compactCompletionCommands([
+      { command: 'bun test', success: true, head: '12 pass' },
+      { command: 'bun run typecheck', success: false, head: 'TS2322: error' },
+      { command: 'tool:find {"mode":"content","pattern":"foo"}', success: true, head: 'matches...' },
+      { command: 'tool:read:inspection src/a.ts', success: true, head: 'src/a.ts: lineCount=500, extract=lines' },
+      { command: 'tool:find {"mode":"files","path":"src"}', success: true, head: '{"s":{"total":42,"byDirectory":{"src/a.ts":1}}}' },
+      { command: 'tool:find {"mode":"files","path":"src","id":"dup"}', success: true, head: '{"inventory":{"total":42,"byDirectory":{"src/a.ts":1}}}' },
+      { command: 'tool:find {"mode":"files","path":"src","id":"stub"}', success: true, head: '{"all":{"count":42}}' },
+      { command: 'tool:find {"mode":"content","pattern":"bad"}', success: false, head: 'error: invalid regex' },
+    ]);
+    expect(compacted.map(c => c.command)).toEqual([
+      'bun test',
+      'bun run typecheck',
+      'tool:find {"mode":"files","path":"src"}',
+      'tool:read:inspection-summary (1 files structurally/metadata-inspected)',
+      'tool:find:content-summary (1 content searches executed)',
+    ]);
+    expect(compacted[3]!.head).toContain('src/a.ts (lineCount=500, extract=lines)');
+    expect(compacted[4]!.head).toContain('"pattern":"foo"');
+
+    // 3. On >80-read units, projectCheckEvidence keeps cited reads as plain objects with full paths
+    //    and groups metadata-only reads into lossless additionalVerifiedReadsByDirectory.
+    const hugeReads = Array.from({ length: 95 }, (_, i) => ({
+      path: `packages/server/src/mod/file${i}.ts`,
+      returnedRanges: ['1-100'] as const,
+      returnedLines: 100,
+      ...(i < 20 ? { returnedContent: Array.from({ length: 100 }, (_, ln) => `  ${ln + 1} | export const v_${i}_${ln + 1} = ${ln + 1};`).join('\n'), contentKind: 'cited-source' as const } : {}),
+    }));
+    const hugeCmds = [
+      ...Array.from({ length: 6 }, (_, i) => ({
+        command: `tool:find {"queries":[{"id":"q${i}","mode":"files","path":"packages/server/src/d${i}"}]}`,
+        success: true,
+        head: `{"q${i}":{"root":".","files":{"total":${20 + i},"commonPrefix":"packages/server/src/d${i}","dotfileCount":0}}}`,
+      })),
+      ...Array.from({ length: 30 }, (_, i) => ({
+        command: `tool:read:inspection packages/server/src/mod/file${i}.ts`,
+        success: true,
+        head: `=== packages/server/src/mod/file${i}.ts (lineCount=100, extract=content) ===`,
+      })),
+    ];
+    const hugeOut = `${'Findings summary. '.repeat(2200)} ${Array.from({ length: 20 }, (_, i) => `packages/server/src/mod/file${i}.ts:42`).join(' ')}`;
+    const hugeState = judgeState({ goal: 'Review huge server domain' }, {
+      output: hugeOut,
+      changedPaths: [],
+      diff: '',
+      omitted: [],
+      commands: hugeCmds,
+      sourceReads: hugeReads,
+    });
+    const evObj = hugeState['evidence'] as Record<string, unknown>;
+    expect(Array.isArray(evObj['sourceReads'])).toBe(true);
+    expect((evObj['sourceReads'] as Array<Record<string, unknown>>).every(r => typeof r['path'] === 'string')).toBe(true);
+    expect(evObj['additionalVerifiedReadsByDirectory']).toBeDefined();
+    const byDir = evObj['additionalVerifiedReadsByDirectory'] as Record<string, string[]>;
+    expect(byDir['packages/server/src/mod/']?.length).toBe(75);
+    const inspList = evObj['inspections'] as Array<Record<string, unknown>>;
+    expect(inspList.some(c => String(c['command']).startsWith('tool:read:inspection-summary (30 files'))).toBe(true);
+    expect(inspList.some(c => String(c['command']).startsWith('tool:find:files-summary (6 unique'))).toBe(true);
+  });
+
+  test('unitMustWrite and unitToolContract treat integration units on project_review contracts as read-only while keeping implement units writable', () => {
+    const reviewShape = {
+      project_review: { verdict: 'yes' as const, probability: 0.97, outcome: 'act' as const },
+      forbids_delegation: { verdict: 'no' as const, probability: 0.05, outcome: 'act' as const },
+      requests_parallel_agents: { verdict: 'no' as const, probability: 0.05, outcome: 'act' as const },
+      forbids_writing: { verdict: 'yes' as const, probability: 0.69, outcome: 'confirm' as const },
+      asks_for_attempts: { verdict: 'no' as const, probability: 0.03, outcome: 'act' as const },
+      decisionIds: [],
+    };
+    const buildShape = {
+      ...reviewShape,
+      project_review: { verdict: 'no' as const, probability: 0.04, outcome: 'act' as const },
+      forbids_writing: { verdict: 'no' as const, probability: 0.05, outcome: 'act' as const },
+    };
+    // Integration synthesis on a project_review contract must NOT require file writes or get write tools.
+    expect(unitMustWrite({ shape: reviewShape }, { role: 'integration' })).toBe(false);
+    expect(unitToolContract('integration', reviewShape).readOnly).toBe(true);
+    // Explicit implement units still require writes unless forbids_writing is yes at act.
+    expect(unitMustWrite({ shape: reviewShape }, { role: 'implement' })).toBe(true);
+    expect(unitToolContract('implement', reviewShape).readOnly).toBe(false);
+    // Non-review integration units still require writes and keep write tools.
+    expect(unitMustWrite({ shape: buildShape }, { role: 'integration' })).toBe(true);
+    expect(unitToolContract('integration', buildShape).readOnly).toBe(false);
+  });
+
+  test('detectStall resets non-progress streak after a prior stall so a fresh replacement worker receives its own nudges', () => {
+    const makeCheck = (id: string, result: 'nudge' | 'stall') => ({
+      id, at: 1, trigger: 'completion' as const,
+      goal: { probabilityUnmet: 0.6, verdict: 'unmet' as const, outcome: 'confirm' as const },
+      quality: {}, result, problems: ['unmet' as const], qualityProblems: [], decisionIds: [],
+    });
+    const unit = {
+      criteria: [{
+        id: 'u1.c1', text: 'Account for all files', quote: 'all files', origin: 'stated' as const,
+        serves: [], disposition: 'judged' as const, status: 'unmet' as const,
+        readings: ['u1.k1', 'u1.k2', 'u1.k3', 'u1.k4'].map((checkId, idx) => ({
+          checkId, at: 1, probabilityUnmet: 0.6, verdict: 'unmet' as const, outcome: 'confirm' as const, decisionId: `dec-${idx}`,
+        })),
+      }],
+      checks: [
+        makeCheck('u1.k1', 'nudge'),
+        makeCheck('u1.k2', 'nudge'),
+        makeCheck('u1.k3', 'nudge'),
+        makeCheck('u1.k4', 'stall'),
+      ],
+      nudges: [],
+    };
+    const k5 = makeCheck('u1.k5', 'nudge');
+    const unitWithK5 = {
+      ...unit,
+      criteria: [{
+        ...unit.criteria[0]!,
+        readings: [...unit.criteria[0]!.readings, { checkId: 'u1.k5', at: 2, probabilityUnmet: 0.6, verdict: 'unmet' as const, outcome: 'confirm' as const, decisionId: 'dec-4' }],
+      }],
+    };
+    // First check of fresh worker after u1.k4 stall must NOT instant-stall!
+    expect(detectStall(unit, standingOf(unitWithK5, k5), [], { stallLimit: 3, maxNudgesPerUnit: 0 })).toBeNull();
+  });
+
+  test('judgeState and qualityState deduplicate completionReport.finalAnswer instead of repeating large answers 2-3x', () => {
+    const bigMarkdown = `# Review\n\n${'Finding row with evidence and concrete fix. '.repeat(750)}`;
+    expect(bigMarkdown.length).toBeGreaterThan(30_000);
+    const wrapped = `\`\`\`json\n${JSON.stringify({
+      version: 1,
+      archetype: 'engineer',
+      summary: 'Consolidated findings from u1-u4.',
+      appliedChanges: [],
+      filesCreated: [],
+      filesModified: [],
+      filesDeleted: [],
+      finalAnswer: bigMarkdown,
+    })}\n\`\`\``;
+    const ev = {
+      output: wrapped,
+      changedPaths: [],
+      diff: '',
+      omitted: [],
+      commands: [],
+      sourceReads: [],
+    };
+    const jst = judgeState({ goal: 'Synthesize review' }, ev);
+    const qst = qualityState({ goal: 'Synthesize review', brief: 'Synthesize review' }, ev);
+    const jSerialized = JSON.stringify(jst);
+    const qSerialized = JSON.stringify(qst);
+    expect(jst['output']).toBe(bigMarkdown);
+    expect(qst['output']).toBe(bigMarkdown);
+    // Single copy of bigMarkdown (~33 KB), never 2x (~68 KB) or 3x (~102 KB).
+    expect(jSerialized.length).toBeLessThan(bigMarkdown.length + 6_000);
+    expect(qSerialized.length).toBeLessThan(bigMarkdown.length + 6_000);
+    expect(jSerialized).toContain('[supplied verbatim in output');
+    expect(qSerialized).toContain('[supplied verbatim in output');
   });
 });

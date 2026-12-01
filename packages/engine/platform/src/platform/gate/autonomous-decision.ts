@@ -37,6 +37,8 @@ export interface AutonomousDecisionInput {
   readonly continuations: readonly AutonomousContinuation[];
   readonly conditions: readonly AutonomousCondition[];
   readonly allowAct: boolean;
+  /** Decision confidence band: 'high' (default) for side-effecting tool execution; 'low'/'medium' for internal budgeted orchestration. */
+  readonly stakes?: 'low' | 'medium' | 'high' | undefined;
   readonly assertCurrent: () => void;
   readonly signal?: AbortSignal | undefined;
   readonly onRetry?: ((progress: JudgmentRetryProgress) => void) | undefined;
@@ -130,7 +132,7 @@ export async function decideAutonomous(input: AutonomousDecisionInput): Promise<
     active();
     if (!result.decisionId) throw new JudgmentError('unrecorded', 'autonomous decisions require recorded call provenance');
     ids.push(result.decisionId);
-    const reading = autonomousDisposition.read(result, criteria);
+    const reading = autonomousDisposition.read(result, criteria, input.stakes ?? 'high');
     recorder.recordReadings(result.decisionId, { choice: reading.choice, confidence: reading.confidence, bandOutcome: reading.outcome });
     return reading;
   };

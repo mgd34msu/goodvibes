@@ -55,6 +55,7 @@ export function regressionCounts(unit: Pick<ContractUnit, 'criteria'>): Map<stri
 export interface CheckStanding {
   readonly checkId: string;
   readonly trigger: UnitCheck['trigger'];
+  readonly result?: UnitCheck['result'] | undefined;
   /** Ids of the criteria that read met at this check. */
   readonly met: ReadonlySet<string>;
   readonly failingGates: number;
@@ -68,6 +69,7 @@ export function standingOf(unit: Pick<ContractUnit, 'criteria'>, check: UnitChec
   return {
     checkId: check.id,
     trigger: check.trigger,
+    result: check.result,
     met,
     failingGates: failedGates(check.gates).length,
     qualityProblems: check.qualityProblems?.length ?? 0,
@@ -125,9 +127,12 @@ export function detectStall(
   if (current.trigger !== 'turn-end') settled.push(current);
   let run = 0;
   for (let index = settled.length - 1; index >= 0; index -= 1) {
-    // An explicit amendment starts a new correction round. The worker must
-    // receive the revised instructions before its next effort can stall.
-    if (settled[index]!.trigger === 'owner-amend' || madeProgress(settled[index]!, settled[index - 1])) break;
+    // An explicit amendment or a prior stall (which handed off to a fresh worker)
+    // starts a new correction round so the replacement worker receives its own
+    // nudges instead of instant-stalling on its very first check.
+    if (settled[index]!.trigger === 'owner-amend'
+      || (index > 0 && settled[index - 1]!.result === 'stall')
+      || madeProgress(settled[index]!, settled[index - 1])) break;
     run += 1;
   }
   return limits.stallLimit > 0 && run >= limits.stallLimit ? { kind: 'no-progress', checks: run } : null;

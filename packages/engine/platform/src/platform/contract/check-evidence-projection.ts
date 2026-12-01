@@ -54,13 +54,94 @@ function pathReferences(value: JsonValue | undefined, files: readonly JsonObject
 }
 
 /**
- * The one rendering of a check state for judgment: current-file rows and the
- * review inventory's file rows become lossless tables. Native evidence objects
- * are left untouched.
+ * Lossless human-readable projection for large source-read ledgers (> 80 reads):
+ * keep every read carrying `returnedContent` as a plain object with its full path
+ * (zero directory-index indirection), and group metadata-only reads by directory so
+ * every read path, range, and line count remains directly readable without bloating
+ * normal-context check budgets.
+ */
+function projectLargeSourceReads(rawReads: readonly JsonObject[]): {
+  readonly sourceReads: JsonValue;
+  readonly additionalVerifiedReadsByDirectory?: JsonObject;
+  readonly additionalVerifiedReadsMeaning?: string;
+} {
+  const withContent: JsonObject[] = [];
+  const byDir = new Map<string, string[]>();
+  let metadataCount = 0;
+
+  for (const read of rawReads) {
+    const content = read['returnedContent'];
+    if (typeof content === 'string' && content.length > 0) {
+      withContent.push(read);
+      continue;
+    }
+    const path = read['path'];
+    if (typeof path !== 'string') {
+      withContent.push(read);
+      continue;
+    }
+    const slash = path.lastIndexOf('/');
+    const dir = slash >= 0 ? path.slice(0, slash + 1) : './';
+    const base = slash >= 0 ? path.slice(slash + 1) : path;
+    const ranges = Array.isArray(read['returnedRanges'])
+      ? (read['returnedRanges'] as JsonValue[]).filter((r): r is string => typeof r === 'string')
+      : [];
+    const lines = typeof read['returnedLines'] === 'number' ? read['returnedLines'] : undefined;
+    const rangeText = ranges.join(',');
+    const suffix = ranges.length === 1 && lines !== undefined && ranges[0] === `1-${lines}`
+      ? ` (1-${lines})`
+      : rangeText && lines !== undefined
+        ? ` (${rangeText}; ${lines}L)`
+        : lines !== undefined
+          ? ` (${lines}L)`
+          : rangeText
+            ? ` (${rangeText})`
+            : '';
+    const list = byDir.get(dir);
+    if (list) list.push(`${base}${suffix}`);
+    else byDir.set(dir, [`${base}${suffix}`]);
+    metadataCount += 1;
+  }
+
+  if (metadataCount === 0) {
+    return { sourceReads: rawReads as JsonValue };
+  }
+
+  const grouped: JsonObject = {};
+  for (const [dir, entries] of byDir) grouped[dir] = entries;
+  return {
+    sourceReads: withContent,
+    additionalVerifiedReadsByDirectory: grouped,
+    additionalVerifiedReadsMeaning:
+      `Lossless directory index of ${metadataCount} additional verified host read-tool observations in this unit whose bodies were omitted for context budget (concatenate directory key and basename; parentheses list returned line ranges and line count). Every listed file was actually read by the unit.`,
+  };
+}
+
+/**
+ * The one rendering of a check state for judgment: large source-read ledgers
+ * (> 80 rows) keep cited reads with `returnedContent` as plain objects with full
+ * paths and group metadata-only reads into a lossless directory map; current-file
+ * rows and the review inventory's file rows become lossless tables when smaller.
  */
 export function projectCheckEvidence(state: JsonObject): JsonObject {
-  const host = state['orchestration'];
-  if (!object(host)) return state;
+  const rawReads = state['sourceReads'];
+  const projectedReads = Array.isArray(rawReads) && rawReads.length > 80 && rawReads.every(object)
+    ? projectLargeSourceReads(rawReads)
+    : undefined;
+  const baseWithReads: JsonObject = projectedReads === undefined
+    ? state
+    : {
+        ...state,
+        sourceReads: projectedReads.sourceReads,
+        ...(projectedReads.additionalVerifiedReadsByDirectory === undefined
+          ? {}
+          : {
+              additionalVerifiedReadsByDirectory: projectedReads.additionalVerifiedReadsByDirectory,
+              additionalVerifiedReadsMeaning: projectedReads.additionalVerifiedReadsMeaning!,
+            }),
+      };
+  const host = baseWithReads['orchestration'];
+  if (!object(host)) return baseWithReads;
   const currentFiles = observationTable(host['currentFiles']);
   const inventory = host['reviewInventory'];
   let reviewInventory = inventory;
@@ -70,6 +151,9 @@ export function projectCheckEvidence(state: JsonObject): JsonObject {
       ...(inventory['remainingFiles'] === undefined ? {} : { remainingFiles: pathReferences(inventory['remainingFiles'], inventory['files'])! }),
       ...(inventory['versionChecksPending'] === undefined ? {} : { versionChecksPending: pathReferences(inventory['versionChecksPending'], inventory['files'])! }) };
   }
-  return { ...state, orchestration: { ...host,
-    ...(currentFiles === undefined ? {} : { currentFiles }), ...(reviewInventory === undefined ? {} : { reviewInventory }) } };
+  return {
+    ...baseWithReads,
+    orchestration: { ...host,
+      ...(currentFiles === undefined ? {} : { currentFiles }), ...(reviewInventory === undefined ? {} : { reviewInventory }) },
+  };
 }

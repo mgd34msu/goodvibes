@@ -43,7 +43,7 @@ interface RefusalFixture extends RefusalInput {
 }
 interface AutonomousDisposition extends NamedDecision {
   ask(port: JudgmentPort, input: DispositionInput, options?: CallOptions): Promise<DispositionResult>;
-  read(result: DispositionResult, criteria: DispositionInput['criteria']): ChoiceReading;
+  read(result: DispositionResult, criteria: DispositionInput['criteria'], stakes?: 'low' | 'medium' | 'high'): ChoiceReading;
 }
 interface AutonomousRefusal extends NamedDecision {
   ask(port: JudgmentPort, input: RefusalInput, options?: CallOptions): Promise<RefusalResult>;
@@ -210,13 +210,18 @@ const REFUSAL_HEADER = {
   accuracyFloor: 0.95,
 } as const;
 
+/** Clear-majority confidence band for internal, reversible, budget-bounded contract orchestration
+ * (e.g. launching a fresh worker within budget rather than aborting a whole contract on a 79% YES vote). */
+const INTERNAL_ORCHESTRATION_CONFIDENCE = { actAt: 0.25, confirmAt: 0.15 } as const;
+
 export const autonomousDisposition: AutonomousDisposition = {
   ...decisionHeader({ ...DISPOSITION_HEADER, fixtures: DISPOSITION_FIXTURES }),
   ask(port, input, options = {}) {
     return askAs(port, DISPOSITION_HEADER, 'dispatch', input.state, { disposition: choice(input.instructions, input.criteria) }, options);
   },
-  read(result, criteria) {
-    const reading = readChoice(result.answers.disposition, STAKES_BANDS.high.confidence);
+  read(result, criteria, stakes = 'high') {
+    const band = stakes === 'low' ? INTERNAL_ORCHESTRATION_CONFIDENCE : stakes === 'medium' ? STAKES_BANDS.medium.confidence : STAKES_BANDS.high.confidence;
+    const reading = readChoice(result.answers.disposition, band);
     if (!Object.hasOwn(criteria, reading.choice)) throw new JudgmentError('invalid-response', 'autonomous outcome was not offered');
     return reading;
   },

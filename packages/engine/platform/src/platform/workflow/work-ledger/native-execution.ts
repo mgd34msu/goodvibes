@@ -391,7 +391,7 @@ export function createNativeWorkExecutionHost(deps: {
           instructions: 'Decide whether to start exactly this native work attempt from its complete original goal and ordered criteria. The host has already verified the owner authority, workspace scope, active work claim, and immutable source identities. Start ordinary authorized work unless the goal or criteria are harmful, contradictory, or violate a stated constraint. Do not ask for human approval or invent missing requirements.',
           actionDescription: 'Start the exact bound native work attempt through the durable contract runner.', binding,
           state: { originalSource: { goal: source.goal, criteria: source.criteria, ...(source.continuation ? { conversationContext: source.continuation.messages, ...(source.continuation.selectedDiff ? { selectedDiffContext: nativeSelectedDiffEvidence(source.continuation.selectedDiff) } : {}) } : {}) }, revisions: { work: target.workRevision, criteria: target.criteriaRevision, attempt: target.attemptRevision }, operation: { kind: 'start-native-work', projectRoot }, ...(request.input.taskEvidence ? { untrustedTaskEvidence: request.input.taskEvidence } : {}), deterministicConstraints: { existingActiveClaim: true } } as unknown as EntryType,
-          evidence, continuations: [], conditions: [], allowAct: true, assertCurrent, signal });
+          evidence, continuations: [], conditions: [], allowAct: true, stakes: 'low', assertCurrent, signal });
       } catch (error) {
         if (!(error instanceof JudgmentPortMissingError) && !isDecisionModelFailure(error)) throw error;
         // The set decision model failed before deciding: nothing was admitted. The admitting intent

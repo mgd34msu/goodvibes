@@ -1,5 +1,42 @@
 # Changelog
 
+## [3.6.18] - 2026-11-30
+
+The full write-up is in
+[docs/releases/3.6.18.md](https://github.com/mgd34msu/goodvibes/blob/v3.6.18/docs/releases/3.6.18.md).
+
+### Fixed
+
+- **Keep multi-unit contract checks, passage locators, groups, and deliverables inside normal context:**
+  `fitNormalContextEvidence` (`platform/contract/evidence.ts`) measures the actual
+  projected model-facing state (unwrapping `completionReport.finalAnswer`), collapses
+  unrelated passed-sibling bloat and oversized read-only `currentFiles` tables,
+  distills verbose inspection dumps and superseded failed `tool:find` exploration
+  typos into zero-truncation summary ledgers before water-filling cited
+  `sourceReads.returnedContent` via `excerptCitedLines`, and deduplicates
+  `completionReport.finalAnswer` in `judgeState`/`qualityState`.
+  `projectCheckEvidence` (`platform/contract/check-evidence-projection.ts`) keeps
+  cited `sourceReads` as plain objects with full readable paths and groups
+  metadata-only reads into `additionalVerifiedReadsByDirectory` on `> 80`-read
+  units. `locateGoalIssue`/`locateUnsupportedClaim` (`platform/contract/check.ts`)
+  omit duplicate `output` when `state + candidates > 27k` tokens, and
+  `completion.ts` deduplicates JSON-wrapped synthesis answers and bounds group and
+  peer-answer budgets.
+- **Carry host-recorded evidence into native settlement verification for read-only contracts:**
+  `native-execution-verifier.ts` now supplies host-recorded passed-unit
+  `orchestration` (multi-unit contracts) or access-filtered `sourceReads` and
+  compacted `commands` (single-unit contracts) instead of judging read-only
+  deliverables against an empty evidence bundle, and does not let non-decisive
+  (`outcome !== 'act'`) `unsupported_claims` caused by 32k peer-answer truncation
+  override an already-verified full-evidence `final-answer-review` pass.
+- **Fix internal orchestration confidence, read-only review integration units, and fresh-worker stall reset:**
+  Added `stakes: 'low'` (`INTERNAL_ORCHESTRATION_CONFIDENCE`) for internal
+  reversible contract/work-ledger orchestration while keeping tool/intake gates
+  strictly `'high'`; treated `integration` units on `project_review` contracts as
+  read-only in `unitMustWrite` and `unitToolContract`; and reset `detectStall`
+  non-progress streaks across prior `stall` checks so fresh replacement workers
+  receive their own nudges.
+
 ## [3.6.17] - 2026-11-29
 
 The full write-up is in

@@ -78,7 +78,7 @@ import { readContractConfig } from './config.js';
 import type { Correction } from './correction.js';
 import { nativeContractPort } from './native-decisions.js';
 import { assertNativeContractSource } from './native-source.js';
-import { CHECK_READING_RULES, collectChanges, judgeEvidence, trimEvidence, type EvidenceCommand } from './evidence.js';
+import { CHECK_READING_RULES, collectChanges, compactCompletionCommands, headAndTail, judgeEvidence, trimEvidence, type EvidenceCommand } from './evidence.js';
 import { failedGates, gateEventSummary, gateSourceKey, refreshGateResults, runContractGates, unverifiedGates, type QualityGateResult } from './gates.js';
 import { workingTreeIdentity } from './tree-identity.js';
 import { captureGateInput, type GateSourceInputIdentity } from './gate-input.js';
@@ -700,7 +700,7 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
         meaning: 'Actual native host extraction of this exact output from the stored accepted unit completion report, with its complete other report fields and real passed unit check. The field text is supplied once as output. This establishes answer provenance and normal return of the candidate for host checking, not acceptance of this new root review, owner publication, external execution or substantive facts merely asserted in the report.' }
       : undefined;
     const evidence = trimEvidence({ output: input.output, changes, gates,
-      commands: evidenceUnits.flatMap<EvidenceCommand>(unit => unit.commandEvidence ?? []), orchestration: {
+      commands: compactCompletionCommands(evidenceUnits.flatMap<EvidenceCommand>(unit => unit.commandEvidence ?? [])), orchestration: {
       contractId: contract.id, createdAt: contract.createdAt, origin: contract.origin, planChecks,
       continuationEvidence: contract.taskEvidence ?? '',
       ...(currentAnswerSource ? { currentAnswerSource } : {}),
@@ -732,25 +732,67 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
         latestCheck: group.checks.length ? { id: group.checks.at(-1)!.id, result: group.checks.at(-1)!.result,
           decisionIds: [...group.checks.at(-1)!.decisionIds] } : null,
       })),
-      units: evidenceUnits.map(unit => ({ id: unit.id, groupId: unit.groupId, goal: unit.goal, status: unit.status, dependsOn: [...unit.dependsOn],
-        criteria: judged(unit.criteria).map(criterion => ({ id: criterion.id, text: criterion.text, verdict: criterion.status,
-          serves: [...criterion.serves], ...(criterion.contribution ? { contribution: { ...criterion.contribution } } : {}) })),
-        acceptedAnswer: unit.status === 'passed' ? unit.answer ?? '' : null,
-        // A unit's gates are shown by their outcomes; their output stays on the unit's check.
-        latestCheck: unit.checks.length ? JSON.parse(JSON.stringify({ ...unit.checks.at(-1)!, gates: unit.checks.at(-1)!.gates?.map(gateEventSummary) })) as JsonValue : null,
-        readObservations: (unit.readEvidence ?? []).map(({ path, returnedRanges, returnedLines, contentKind, returnedContent }, index) => {
+      units: (() => {
+        const totalReadRows = evidenceUnits.reduce((sum, unit) => sum + (unit.readEvidence?.length ?? 0), 0);
+        const isAlreadyInOutput = (unit: (typeof evidenceUnits)[number]): boolean => {
+          const trimmed = unit.answer?.trim() ?? '';
+          if (unit.status !== 'passed' || trimmed.length === 0) return false;
+          if (input.scope === 'group' && unit.groupId === input.targetId) return true;
+          if (input.output.includes(trimmed)) return true;
+          const parsedFinal = parseCompletionReportParts(trimmed)?.report.finalAnswer?.trim();
+          return typeof parsedFinal === 'string' && parsedFinal.length > 0 && input.output.includes(parsedFinal);
+        };
+        const totalOtherAnswers = evidenceUnits.reduce((sum, unit) => {
+          if (unit.status !== 'passed' || isAlreadyInOutput(unit)) return sum;
+          return sum + (unit.answer?.trim().length ?? 0);
+        }, 0);
+        // Keep group and deliverable checks inside Jev's 32k normal-context window without ever
+        // shortening `input.output`: avoid duplicating answers already present in `output`,
+        // summarize large passed-unit read ledgers, and bound peer acceptedAnswers proportionally.
+        const peerBudget = Math.max(0, 62_000 - input.output.length - 10_000);
+        const peerCount = evidenceUnits.filter(unit => unit.status === 'passed' && (unit.answer?.trim().length ?? 0) > 0 && !isAlreadyInOutput(unit)).length;
+        const perPeerAnswerCap = totalOtherAnswers > peerBudget && peerCount > 0
+          ? Math.max(800, Math.floor(peerBudget / peerCount))
+          : undefined;
+        const summarizeReads = totalReadRows > 40;
+        return evidenceUnits.map(unit => {
+          const answerAlreadyInOutput = isAlreadyInOutput(unit);
           const check = unit.checks.at(-1);
-          const accepted = input.scope === 'deliverable' && unit.status === 'passed' && check?.result === 'pass' && check.decisionIds.length > 0;
+          const passedWithCheck = unit.status === 'passed' && check?.result === 'pass' && check.decisionIds.length > 0;
           return {
-            path, returnedRanges: [...returnedRanges], returnedLines,
-            ...(contentKind === 'declared-reference' && returnedContent !== undefined ? { contentKind, ...(accepted ? {
-              bodySource: { storage: 'native-contract-store', contractId: contract.id, unitId: unit.id, field: 'readEvidence', index },
-              returnedContentBytes: Buffer.byteLength(returnedContent),
-              validatedByCheckId: check.id, decisionIds: [...check.decisionIds],
-            } : { returnedContent }) } : {}),
+            id: unit.id, groupId: unit.groupId, goal: unit.goal, status: unit.status, dependsOn: [...unit.dependsOn],
+            criteria: judged(unit.criteria).map(criterion => ({ id: criterion.id, text: criterion.text, verdict: criterion.status,
+              serves: [...criterion.serves], ...(criterion.contribution ? { contribution: { ...criterion.contribution } } : {}) })),
+            acceptedAnswer: unit.status !== 'passed'
+              ? null
+              : answerAlreadyInOutput
+                ? `Included verbatim in output above under ${unit.id} "${unit.title}".`
+                : perPeerAnswerCap !== undefined && (unit.answer ?? '').length > perPeerAnswerCap
+                  ? headAndTail(unit.answer ?? '', perPeerAnswerCap)
+                  : unit.answer ?? '',
+            // A unit's gates are shown by their outcomes; their output stays on the unit's check.
+            latestCheck: unit.checks.length ? JSON.parse(JSON.stringify({ ...unit.checks.at(-1)!, gates: unit.checks.at(-1)!.gates?.map(gateEventSummary) })) as JsonValue : null,
+            readObservations: summarizeReads && passedWithCheck && (unit.readEvidence?.length ?? 0) > 0
+              ? {
+                representation: 'passed-unit-read-summary',
+                readCount: unit.readEvidence!.length,
+                checkedBy: check.id,
+                source: { storage: 'native-contract-store', contractId: contract.id, unitId: unit.id, field: 'readEvidence' },
+              }
+              : (unit.readEvidence ?? []).map(({ path, returnedRanges, returnedLines, contentKind, returnedContent }, index) => {
+                const accepted = input.scope === 'deliverable' && passedWithCheck;
+                return {
+                  path, returnedRanges: [...returnedRanges], returnedLines,
+                  ...(contentKind === 'declared-reference' && returnedContent !== undefined ? { contentKind, ...(accepted ? {
+                    bodySource: { storage: 'native-contract-store', contractId: contract.id, unitId: unit.id, field: 'readEvidence', index },
+                    returnedContentBytes: Buffer.byteLength(returnedContent),
+                    validatedByCheckId: check.id, decisionIds: [...check.decisionIds],
+                  } : { returnedContent }) } : {}),
+                };
+              }),
           };
-        }),
-      })),
+        });
+      })(),
       meaning: 'Actual host records for this contract, the checked units and their dependency groups. Declared reference contents are actual retained reads, allowing the assigned scope to be compared with observed ranges. For the deliverable only, reference text already checked by a passed native unit check is represented by its native storage reference, byte length, observed ranges and actual check/decision identifiers; the full original text remains retained in that unit. These earlier checks establish only their checked scope, never approval of this answer or changed artifacts. Complete accepted answers, latest checks, current artifact changes and command receipts remain supplied here. Continuation evidence supplies context, never extra requirements or authority. Observed returned ranges are read receipts, not proof of review quality or complete requested scope. Plan, unit and earlier-group acceptance remain separate from approval of the group or deliverable now being checked.',
     } }, { goal: input.goal, brief: '', files: [] });
     if (run.terminal) return null;
@@ -1295,6 +1337,17 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
     const repaired = new Set([group.id, ...own.map((unit) => unit.id)]);
     const fixes = run.contract.units.filter((unit) => repaired.has(run.group(unit.groupId)?.repairs?.targetId ?? ''));
     const unitIds = new Set([...own, ...fixes].map((unit) => unit.id));
+    const rawGroupOutput = own.map((unit) => `${unit.id} "${unit.title}": ${unit.answer?.trim() || '(no answer recorded)'}`).join('\n');
+    // Keep multi-unit group-judge checks inside Jev's 32k normal-context window (e.g. 7 units × 15 KB = 105 KB
+    // otherwise forces long-context mode where verdicts degrade to ~0.52 noise).
+    const groupOutputCap = 54_000;
+    const boundedGroupOutput = rawGroupOutput.length <= groupOutputCap || own.length === 0
+      ? rawGroupOutput
+      : own.map((unit) => {
+        const perUnitCap = Math.max(1_800, Math.floor(groupOutputCap / own.length));
+        const body = unit.answer?.trim() || '(no answer recorded)';
+        return `${unit.id} "${unit.title}": ${headAndTail(body, perUnitCap)}`;
+      }).join('\n\n');
     const reading = await readTarget(run, {
       scope: 'group',
       targetId: group.id,
@@ -1303,7 +1356,7 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
       checks: group.checks,
       baseline: group.baseline,
       unitIds,
-      output: own.map((unit) => `${unit.id} "${unit.title}": ${unit.answer?.trim() || '(no answer recorded)'}`).join('\n'),
+      output: boundedGroupOutput,
       summaries: own.map((unit) => ({
         id: unit.id,
         title: unit.title,

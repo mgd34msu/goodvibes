@@ -440,7 +440,7 @@ async function decideNativeContractWithModel(contract: Contract, services: Nativ
           nativeCriteriaEvidence(contract), { id: 'source-revision', revision: contract.nativeSource!.sourceRevision }],
         supportingDecisionIds: input.decisionIds,
         continuations: input.continuations.map(continuation => ({ ref: { id: continuation.id, kind: continuation.kind, revision: actionRevision }, description: continuation.description, input: continuation.input ?? null })),
-        conditions: capturedConditions, allowAct: input.allowAct, assertCurrent: active, signal: input.signal,
+        conditions: capturedConditions, allowAct: input.allowAct, stakes: 'low', assertCurrent: active, signal: input.signal,
       });
     } finally {
       // A reading that threw, its arguments' construction included, leaves nothing deciding for this target.

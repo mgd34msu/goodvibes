@@ -26,7 +26,7 @@ import { nativeContractPort, type NativeContractServices } from './native-decisi
 import { assignedReviewPaths, reviewProjectPath } from './review-inventory.js';
 import { reviewedFileFromObservation } from './review-file-observations.js';
 import type { Contract } from './types.js';
-import { hashState, type EntryType, type JudgmentPort, type YesNoReading } from '@goodvibes/judgment';
+import { estimateTokens, hashState, type EntryType, type JudgmentPort, type YesNoReading } from '@goodvibes/judgment';
 import { judgmentPort } from '@goodvibes/engine/errors';
 import { saysYesAtAct } from './batteries/request-shape.js';
 import { criterionVerdict, UNIT_JUDGES } from './batteries/unit-judge.js';
@@ -89,11 +89,16 @@ export function checkSettings(config: ContractConfig): CheckSettings {
 // The mappings live beside the bands; re-exported for the modules that read verdicts through this one.
 export { criterionVerdict, qualityVerdict, type QualityVerdict };
 
-/** Whether a unit has to change files: implementation and integration units do, unless the request forbids writing (yes at act). */
+/** Whether a unit has to change files: implementation units do (unless writing is forbidden),
+ * and integration units do unless writing is forbidden or the contract is a project review
+ * (where integration synthesizes read-only review findings without mutating repository files). */
 export function unitMustWrite(contract: Pick<ContractView, 'shape'>, unit: Pick<ContractUnit, 'role'>): boolean {
   const forbidsWriting = contract.shape?.forbids_writing;
   const writingForbidden = forbidsWriting !== undefined && saysYesAtAct(forbidsWriting);
-  return (unit.role === 'implement' || unit.role === 'integration') && !writingForbidden;
+  if (writingForbidden) return false;
+  if (unit.role === 'implement') return true;
+  const isProjectReview = contract.shape?.project_review !== undefined && saysYesAtAct(contract.shape.project_review);
+  return unit.role === 'integration' && !isProjectReview;
 }
 
 // ── Usage ─────────────────────────────────────────────────────────────────────
@@ -528,35 +533,51 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
       decisionIds.push(...read.decisionIds);
     }
     for (const finding of [goalFinding, qualityFinding]) if (finding?.decisionId !== undefined) decisionIds.push(finding.decisionId);
-    // When every criterion, goal, gate, and other quality check passed and a
-    // broad non-decisive `unsupported_claims` reading (< act) cannot localize
-    // any unsupported passage in the report (`pick: 'none'` or every passage's
-    // independent `fits` probability is <= 0.5), resolve as pass instead of
-    // looping on an unactionable phantom suspicion.
+    // When a broad non-decisive `unsupported_claims` reading (< act) cannot
+    // localize any unsupported passage in the report (`pick: 'none'` or every
+    // passage's independent `fits` probability is <= 0.5), drop that phantom
+    // quality problem: if nothing else failed, resolve as `pass`; if real unmet
+    // criteria remain, keep the nudge focused on those criteria instead of
+    // distracting the worker with an unlocalized phantom claim.
     const unlocalizedNonDecisiveUnsupported = input.trigger !== 'turn-end'
-      && chosen.nudgeKinds.length === 1 && chosen.nudgeKinds[0] === 'quality'
-      && chosen.nudgeQuality.length === 1 && chosen.nudgeQuality[0] === 'unsupported_claims'
+      && chosen.nudgeQuality.includes('unsupported_claims')
       && qualityReadings.unsupported_claims.outcome !== 'act'
       && qualityFinding?.nonePicked === true
       && (input.native === undefined || qualityFinding.decisionId !== undefined);
-    if (unlocalizedNonDecisiveUnsupported) {
+    const effectiveNudgeQuality = unlocalizedNonDecisiveUnsupported
+      ? chosen.nudgeQuality.filter(item => item !== 'unsupported_claims')
+      : chosen.nudgeQuality;
+    const effectiveQualityProblems = unlocalizedNonDecisiveUnsupported
+      ? qualityProblems.filter(item => item !== 'unsupported_claims')
+      : qualityProblems;
+    const dropQualityKind = unlocalizedNonDecisiveUnsupported && effectiveNudgeQuality.length === 0;
+    const effectiveNudgeKinds = dropQualityKind
+      ? chosen.nudgeKinds.filter(kind => kind !== 'quality')
+      : chosen.nudgeKinds;
+    const effectiveProblems = dropQualityKind
+      ? kinds.filter(kind => kind !== 'quality')
+      : kinds;
+    if (unlocalizedNonDecisiveUnsupported && effectiveNudgeKinds.length === 0) {
       result = 'pass';
       stall = undefined;
       check = { ...baseCheck, result: 'pass', problems: [], qualityProblems: [], decisionIds };
     } else {
+      if (unlocalizedNonDecisiveUnsupported) {
+        check = { ...check, problems: effectiveProblems, qualityProblems: effectiveQualityProblems };
+      }
       const nudgeFindings: NudgeFindings = {
         checkNumber: checkNumberOf(checkId),
-        kinds: chosen.nudgeKinds,
+        kinds: effectiveNudgeKinds,
         verdicts,
         regressions,
         goalVerdict,
-        qualityProblems: chosen.nudgeQuality,
+        qualityProblems: effectiveNudgeQuality,
         qualityUnshown,
         failedGates: failing,
         ...(rationales.size === 0 ? {} : { rationales }),
         ...(evidence.claims === undefined ? {} : { claims: { missingPaths: evidence.claims.missingPaths, noChanges: evidence.claims.missingPaths.length === 0 && claimsDidFail } }),
       };
-      nudge = { text: buildNudge(unit, nudgeFindings), kinds: chosen.nudgeKinds, criterionIds: nudgedCriteria(findings, chosen.nudgeKinds) };
+      nudge = { text: buildNudge(unit, nudgeFindings), kinds: effectiveNudgeKinds, criterionIds: nudgedCriteria(findings, effectiveNudgeKinds) };
       if (unverified.length) nudge = { ...nudge, text: nudge.text + '\n\nRequired checks still need current execution evidence:\n'
         + unverified.map(gate => `- ${gate.gate}: ${unverifiedGateAdvice(gate)}`).join('\n') };
       const host = evidence.orchestration;
@@ -566,7 +587,7 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
       if (Array.isArray(comparisons) && comparisons.length) nudge = { ...nudge, text: nudge.text
         + '\n\nActual native host arithmetic over complete byte-bound JSON references and retained returned observations (not semantic approval or worker script execution):\n'
         + JSON.stringify(comparisons) };
-      for (const finding of [goalFinding, qualityFinding]) if (finding?.text !== undefined) nudge = { ...nudge, text: nudge.text + '\n\n' + finding.text };
+      for (const finding of [goalFinding, unlocalizedNonDecisiveUnsupported ? undefined : qualityFinding]) if (finding?.text !== undefined) nudge = { ...nudge, text: nudge.text + '\n\n' + finding.text };
     }
   }
 
@@ -580,11 +601,16 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
     if (!candidates.length) return undefined;
     try {
       const site = 'contract.check.unit-goal-finding';
+      // Keep full `output` when state + candidates fit comfortably inside Jev's 32k single-call
+      // budget; only replace the duplicate `output` copy when duplicating it would trigger 20-40 call tournaments.
+      const goalEvidence = estimateTokens(state) + estimateTokens(candidates) > 27_000
+        ? { ...state, output: 'See candidates[] below: the complete current proposed answer segmented into contiguous passages.' }
+        : state;
       const selected = await responseFinding.select(
         meteredPort(input.checkPort ?? (input.native === undefined ? judgmentPort(site)
           : nativeContractPort(input.native.contract, input.native.services, judgmentPort(site), input.signal)), usage),
         { issue: `The current work was read as failing this assigned unit goal: ${unit.goal}. All explicit unit criteria were read met. Locate a concrete missing substantive result, scope reduction or incorrect attribution in the CURRENT answer. Do not substitute the parent task or later host acceptance/publication for this assigned goal. Choose none rather than inventing a problem.`,
-          evidence: state, metCriteria: judged.map(criterion => criterion.text) }, candidates, { ...signal, site },
+          evidence: goalEvidence, metCriteria: judged.map(criterion => criterion.text) }, candidates, { ...signal, site },
       );
       const passage = candidates.find(candidate => candidate.id === selected.pick.choice)?.content;
       selected.recordAction('Localize an unmet assigned unit goal; preserve the original rejection and all acceptance requirements.');
@@ -608,11 +634,21 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
     if (!candidates.length) return undefined;
     try {
       const site = 'contract.check.unit-quality-finding';
+      const qState = qualityState(unit, evidence);
+      const qualityEvidence = estimateTokens(qState) + estimateTokens(candidates) > 27_000
+        ? {
+          ...qState,
+          output: 'See candidates[] below: the complete current unit report segmented into contiguous passages.',
+          ...(typeof qState['proposedFinalAnswer'] === 'string'
+            ? { proposedFinalAnswer: 'See candidates[] below.' }
+            : {}),
+        }
+        : qState;
       const selected = await responseFinding.select(
         meteredPort(input.checkPort ?? (input.native === undefined ? judgmentPort(site)
           : nativeContractPort(input.native.contract, input.native.services, judgmentPort(site), input.signal)), usage),
         { issue: 'The current unit report claims performed actions or verified results that the actual evidence does not establish. Locate the specific unsupported claim, including attributing retained earlier operations to the current worker.',
-          evidence: qualityState(unit, evidence) }, candidates, { ...signal, site },
+          evidence: qualityEvidence }, candidates, { ...signal, site },
       );
       const fitEntries = Object.entries(selected.fits);
       const noCandidateFits = fitEntries.length > 0 && fitEntries.every(([, fit]) => fit.probability <= 0.5);

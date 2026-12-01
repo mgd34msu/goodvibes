@@ -949,111 +949,633 @@ export function judgeEvidence(evidence: UnitEvidence): JsonValue {
 /** A check request's state: one object of named JSON values. */
 export type CheckState = { [key: string]: JsonValue };
 
-/** Keep model-facing unit check states comfortably below Jev's 32k normal-context threshold (~23k tokens = ~70 KB JSON, leaving room for questions and passage candidates). */
-const MODEL_EVIDENCE_TARGET_CHARS = 70_000;
+/** Keep model-facing projected unit check states comfortably below Jev's 32k normal-context
+ * threshold (~23.5k estimated tokens = ~70.5 KB projected JSON ≈ 23k-26k real tokens, leaving
+ * headroom for prompt wrapper, criteria, unitQuality, and single-call passage localization). */
+const MODEL_EVIDENCE_TARGET_TOKENS = 23_500;
+const MODEL_EVIDENCE_TARGET_CHARS = MODEL_EVIDENCE_TARGET_TOKENS * 3;
 
 function isFileInventoryReceipt(command: Pick<EvidenceCommand, 'command'>): boolean {
   return command.command.startsWith('tool:find ') && command.command.includes('"mode":"files"');
 }
 
-function compactPeerInspectionCommands(orchestration: JsonValue | undefined, headCap: number): JsonValue | undefined {
+function isPureFileInventoryReceipt(command: Pick<EvidenceCommand, 'command'>): boolean {
+  return isFileInventoryReceipt(command) && !command.command.includes('"mode":"content"');
+}
+
+/**
+ * Distill verbose `tool:read:inspection` (outline/symbols/ast/binary/lineCount) and
+ * `tool:find` content-search receipts into compact, zero-truncation-noise ledger entries
+ * so `unit-quality` always sees proof of structural/binary/search inspections without
+ * 20-30 KB of truncated body dumps poisoning `unit-judge`.
+ */
+function summarizeNonInventoryInspections(
+  commands: readonly EvidenceCommand[],
+  options: { readonly readCap?: number; readonly searchCap?: number } = {},
+): EvidenceCommand[] {
+  const readCap = options.readCap ?? 2_600;
+  const searchCap = options.searchCap ?? 1_400;
+  const inspectedFiles = new Map<string, string>();
+  const contentSearches = new Set<string>();
+
+  for (const cmd of commands) {
+    if (!cmd.success) continue;
+    if (cmd.command.startsWith('tool:read:inspection-summary ')) {
+      for (const line of cmd.head.split('\n')) {
+        const match = /^([^\s(][^\n(]*?) \(([^)]+)\)$/.exec(line.trim());
+        if (match && !inspectedFiles.has(match[1]!)) inspectedFiles.set(match[1]!, match[2]!);
+      }
+      continue;
+    }
+    if (cmd.command.startsWith('tool:find:content-summary ')) {
+      for (const line of cmd.head.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed) contentSearches.add(trimmed);
+      }
+      continue;
+    }
+    if (cmd.command.startsWith('tool:read:inspection ')) {
+      for (const match of cmd.head.matchAll(/^=== ([^\n]+) \(([^)]+)\) ===/gm)) {
+        inspectedFiles.set(match[1]!, match[2]!);
+      }
+      for (const match of cmd.head.matchAll(/^([^\s:][^\n:]*): ((?:lineCount|byteSize|extract|binary)[^\n]*)$/gm)) {
+        if (!inspectedFiles.has(match[1]!)) inspectedFiles.set(match[1]!, match[2]!);
+      }
+      continue;
+    }
+    if (cmd.command.startsWith('tool:find ') && cmd.command.includes('"mode":"content"')) {
+      contentSearches.add(cmd.command.slice('tool:find '.length, 240));
+    }
+  }
+
+  const summaries: EvidenceCommand[] = [];
+  if (inspectedFiles.size > 0) {
+    const lines: string[] = [];
+    let chars = 0;
+    for (const [path, meta] of inspectedFiles) {
+      const line = `${path} (${meta})`;
+      if (lines.length > 0 && chars + line.length + 1 > readCap) {
+        lines.push(`(+${inspectedFiles.size - lines.length} more inspected files)`);
+        break;
+      }
+      lines.push(line);
+      chars += line.length + 1;
+    }
+    summaries.push({
+      command: `tool:read:inspection-summary (${inspectedFiles.size} files structurally/metadata-inspected)`,
+      success: true,
+      head: lines.join('\n'),
+    });
+  }
+  if (contentSearches.size > 0) {
+    const lines: string[] = [];
+    let chars = 0;
+    for (const query of contentSearches) {
+      if (lines.length > 0 && chars + query.length + 1 > searchCap) {
+        lines.push(`(+${contentSearches.size - lines.length} more content searches)`);
+        break;
+      }
+      lines.push(query);
+      chars += query.length + 1;
+    }
+    summaries.push({
+      command: `tool:find:content-summary (${contentSearches.size} content searches executed)`,
+      success: true,
+      head: lines.join('\n'),
+    });
+  }
+  return summaries;
+}
+
+function isCountOnlyOrTinyInventory(head: string): boolean {
+  const trimmed = head.trim();
+  if (trimmed.length < 45) return true;
+  if (trimmed.length < 140 && !trimmed.includes('/') && !/\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|py|rs|go|sh|ya?ml)\b/.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function inventoryDedupKey(head: string): string {
+  // Normalize out the outer single-query alias key (e.g. `{"s":{...}}` vs `{"inventory":{...}}`)
+  // so identical `mode: "files"` inventories returned under different query IDs collapse to one.
+  return head.trim().replace(/^\{\s*"[^"]+"\s*:/, '{":":');
+}
+
+function summarizeFileInventories(inventories: readonly EvidenceCommand[], cap = 1_600): EvidenceCommand[] {
+  if (inventories.length === 0) return [];
+  const lines: string[] = [];
+  let chars = 0;
+  for (const inv of inventories) {
+    const queryPreview = inv.command.startsWith('tool:find ')
+      ? inv.command.slice('tool:find '.length, 180)
+      : inv.command.slice(0, 180);
+    const totalMatch = /"total"\s*:\s*(\d+)/.exec(inv.head);
+    const prefixMatch = /"commonPrefix"\s*:\s*"([^"]+)"/.exec(inv.head);
+    const dotMatch = /"dotfileCount"\s*:\s*(\d+)/.exec(inv.head);
+    const testMatch = /"testFileCount"\s*:\s*(\d+)/.exec(inv.head);
+    const meta = [
+      totalMatch ? `total=${totalMatch[1]}` : '',
+      prefixMatch ? `prefix=${prefixMatch[1]}` : '',
+      testMatch ? `tests=${testMatch[1]}` : '',
+      dotMatch ? `dotfiles=${dotMatch[1]}` : '',
+    ].filter(Boolean).join(', ');
+    const line = meta ? `${queryPreview} => ${meta}` : `${queryPreview} => ${inv.head.slice(0, 120).replace(/\s+/g, ' ')}`;
+    if (lines.length > 0 && chars + line.length + 1 > cap) {
+      lines.push(`(+${inventories.length - lines.length} more file-inventory queries)`);
+      break;
+    }
+    lines.push(line);
+    chars += line.length + 1;
+  }
+  return [{
+    command: `tool:find:files-summary (${inventories.length} unique file-inventory queries executed)`,
+    success: true,
+    head: lines.join('\n'),
+  }];
+}
+
+/** Deduplicate and bound inspection receipts while preserving every shell `exec` command, shell failure,
+ * unique `mode: "files"` inventories, and compact structural/binary/content-search ledgers. */
+export function compactCompletionCommands(
+  commands: readonly EvidenceCommand[],
+  options: {
+    readonly perInventoryCap?: number;
+    readonly totalInventoryCap?: number;
+    readonly maxInventories?: number;
+    readonly readSummaryCap?: number;
+    readonly searchSummaryCap?: number;
+    readonly summarizeInventories?: boolean;
+    readonly keepFailedInspections?: boolean;
+  } = {},
+): EvidenceCommand[] {
+  const perInventoryCap = options.perInventoryCap ?? 1_800;
+  const totalInventoryCap = options.totalInventoryCap ?? 8_000;
+  const maxInventories = options.maxInventories ?? (totalInventoryCap <= 3_600 ? 2 : 4);
+  const hasPopulatedInventory = commands.some(cmd => cmd.success && isFileInventoryReceipt(cmd) && !isCountOnlyOrTinyInventory(cmd.head));
+  const hasSuccessfulInspection = hasPopulatedInventory
+    || commands.some(cmd => cmd.success && isInspectionReceipt(cmd));
+  const seenInventoryKeys = new Set<string>();
+  const keptInventories: EvidenceCommand[] = [];
+  const execAndFailed: EvidenceCommand[] = [];
+  for (const cmd of commands) {
+    if (!isInspectionReceipt(cmd)) {
+      // Shell exec commands (passing or failing) are always preserved verbatim.
+      execAndFailed.push(cmd);
+      continue;
+    }
+    if (!cmd.success) {
+      // Transient tool:find / tool:read exploration hiccups (e.g. regex typos or symlink warnings)
+      // are dropped once subsequent successful inspections exist so they never poison acceptance.
+      if (options.keepFailedInspections === true || !hasSuccessfulInspection) {
+        execAndFailed.push(cmd);
+      }
+      continue;
+    }
+    if (!isFileInventoryReceipt(cmd)) continue;
+    if (hasPopulatedInventory && isCountOnlyOrTinyInventory(cmd.head)) continue;
+    const headKey = inventoryDedupKey(cmd.head);
+    if (seenInventoryKeys.has(headKey)) continue;
+    seenInventoryKeys.add(headKey);
+    keptInventories.push(cmd.head.length > perInventoryCap ? { ...cmd, head: headAndTail(cmd.head, perInventoryCap) } : cmd);
+  }
+  // Prefer pure mode:files inventories first, then most recent unique inventories within totalInventoryCap.
+  const orderedInventories = [
+    ...keptInventories.filter(isPureFileInventoryReceipt),
+    ...keptInventories.filter(cmd => !isPureFileInventoryReceipt(cmd)),
+  ];
+  const boundedInventories: EvidenceCommand[] = options.summarizeInventories === true
+    ? summarizeFileInventories(orderedInventories, Math.min(totalInventoryCap, 1_600))
+    : (() => {
+        const result: EvidenceCommand[] = [];
+        let invChars = 0;
+        for (const inv of orderedInventories) {
+          if (result.length >= maxInventories) break;
+          const cost = inv.command.length + inv.head.length;
+          if (result.length > 0 && invChars + cost > totalInventoryCap) continue;
+          result.push(inv);
+          invChars += cost;
+        }
+        return result;
+      })();
+  const summaries = summarizeNonInventoryInspections(commands, {
+    ...(options.readSummaryCap === undefined ? {} : { readCap: options.readSummaryCap }),
+    ...(options.searchSummaryCap === undefined ? {} : { searchCap: options.searchSummaryCap }),
+  });
+  return [...execAndFailed, ...boundedInventories, ...summaries];
+}
+
+/** Extract compact windows around cited line ranges from numbered `returnedContent`, falling back to head+tail. */
+function excerptCitedLines(content: string, ranges: readonly (readonly [number, number])[], cap: number): string {
+  if (content.length <= cap) return content;
+  if (ranges.length === 0) return headAndTail(content, cap);
+  const rows = content.split('\n');
+  const parsed = rows.map(row => {
+    const match = /^[ \t]*(\d+)\s*\|/.exec(row);
+    return { row, line: match ? Number(match[1]) : null };
+  });
+  const matchedRows: string[] = [];
+  const used = new Set<number>();
+  // First pass: exact cited lines (with small +-1 context), spreading budget across distinct ranges.
+  const perRangeBudget = Math.max(120, Math.floor(cap / Math.min(ranges.length, 6)));
+  let totalChars = 0;
+  for (const [start, end] of ranges) {
+    let rangeChars = 0;
+    let lastIncluded = -2;
+    for (let i = 0; i < parsed.length; i++) {
+      const item = parsed[i]!;
+      if (item.line === null || item.line < start - 1 || item.line > end + 1) continue;
+      if (used.has(i)) continue;
+      const lineText = item.row.length > 180 ? `${item.row.slice(0, 177)}...` : item.row;
+      if (rangeChars > 0 && rangeChars + lineText.length + 1 > perRangeBudget) break;
+      if (totalChars + lineText.length + 1 > cap) break;
+      if (matchedRows.length > 0 && i > lastIncluded + 1 && lastIncluded >= 0) {
+        matchedRows.push('...');
+        totalChars += 4;
+      }
+      matchedRows.push(lineText);
+      used.add(i);
+      lastIncluded = i;
+      rangeChars += lineText.length + 1;
+      totalChars += lineText.length + 1;
+    }
+    if (totalChars >= cap) break;
+  }
+  if (matchedRows.length === 0) return headAndTail(content, cap);
+  const joined = matchedRows.join('\n');
+  return joined.length <= cap ? joined : headAndTail(joined, cap);
+}
+
+function compactOrchestrationForModel(
+  orchestration: JsonValue | undefined,
+  mode: 'peer-inspections' | 'sibling-summaries' | 'integration-compact',
+  peerAnswerCap?: number,
+): JsonValue | undefined {
   if (!orchestration || typeof orchestration !== 'object' || Array.isArray(orchestration)) return orchestration;
   const planned = orchestration['plannedUnits'];
-  if (!Array.isArray(planned)) return orchestration;
   let changed = false;
-  const nextPlanned = planned.map(entry => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
-    const cmds = entry['commands'];
-    if (!Array.isArray(cmds)) return entry;
-    let unitChanged = false;
-    const nextCmds = cmds.map(cmd => {
-      if (!cmd || typeof cmd !== 'object' || Array.isArray(cmd)) return cmd;
-      const commandText = cmd['command'];
-      const headText = cmd['head'];
-      if (typeof commandText === 'string' && commandText.startsWith('tool:') && typeof headText === 'string' && headText.length > headCap) {
-        unitChanged = true;
-        return { ...cmd, head: headAndTail(headText, headCap) };
+  let nextOrchestration: Record<string, JsonValue> = orchestration;
+
+  if (Array.isArray(planned)) {
+    const nextPlanned = planned.map(entry => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+      const isDependentOrIntegration = typeof entry['acceptedAnswer'] === 'string';
+      let nextEntry: Record<string, JsonValue> = entry;
+      let entryChanged = false;
+
+      // Strip noisy peer `tool:*` content-grep / read:inspection dumps from peer commands.
+      // On unrelated siblings or tight `integration-compact` budgets, collapse verbose peer
+      // command lists (retaining any actual shell exec commands on integration peers).
+      if (Array.isArray(nextEntry['commands'])) {
+        const cmds = nextEntry['commands'] as JsonValue[];
+        if ((!isDependentOrIntegration && mode !== 'peer-inspections')
+          || (mode === 'integration-compact' && peerAnswerCap !== undefined && peerAnswerCap <= 2_000)) {
+          if (cmds.length > 0) {
+            const execOnly = isDependentOrIntegration
+              ? cmds.filter(cmd => cmd && typeof cmd === 'object' && !Array.isArray(cmd)
+                && typeof cmd['command'] === 'string' && !cmd['command'].startsWith('tool:'))
+              : [];
+            const { commands: _omit, ...rest } = nextEntry;
+            nextEntry = {
+              ...rest,
+              retainedCommandCount: cmds.length,
+              ...(execOnly.length > 0 ? { commands: execOnly } : {}),
+            };
+            entryChanged = true;
+          }
+        } else {
+          const filtered: JsonValue[] = [];
+          const seenInv = new Set<string>();
+          for (const cmd of cmds) {
+            if (!cmd || typeof cmd !== 'object' || Array.isArray(cmd)) { filtered.push(cmd); continue; }
+            const commandText = cmd['command'];
+            const headText = cmd['head'];
+            const ok = cmd['success'] !== false;
+            if (typeof commandText === 'string' && commandText.startsWith('tool:') && ok) {
+              const isInv = commandText.startsWith('tool:find ') && commandText.includes('"mode":"files"') && !commandText.includes('"mode":"content"');
+              if (!isInv) { entryChanged = true; continue; }
+              const key = typeof headText === 'string' ? headText.trim() : commandText;
+              if (seenInv.has(key)) { entryChanged = true; continue; }
+              seenInv.add(key);
+              if (typeof headText === 'string' && headText.length > 800) {
+                filtered.push({ ...cmd, head: headAndTail(headText, 800) });
+                entryChanged = true;
+                continue;
+              }
+            }
+            filtered.push(cmd);
+          }
+          if (entryChanged) nextEntry = { ...nextEntry, commands: filtered };
+        }
       }
-      return cmd;
+
+      // Collapse verbose passed sibling `readObservations` (e.g. 76 files from unrelated u3)
+      // when over budget so sibling units keep full budget for their own cited sourceReads.
+      if (Array.isArray(nextEntry['readObservations'])) {
+        const obs = nextEntry['readObservations'] as JsonValue[];
+        if (!isDependentOrIntegration && mode !== 'peer-inspections' && obs.length > 0) {
+          const { readObservations: _omit, ...rest } = nextEntry;
+          nextEntry = { ...rest, readObservationCount: obs.length };
+          entryChanged = true;
+        } else if (isDependentOrIntegration && mode === 'integration-compact' && obs.length > 12) {
+          const { readObservations: _omit, ...rest } = nextEntry;
+          if (peerAnswerCap !== undefined && peerAnswerCap <= 1_500) {
+            nextEntry = { ...rest, readObservationCount: obs.length };
+          } else {
+            const paths = obs.flatMap(o => o && typeof o === 'object' && !Array.isArray(o) && typeof o['path'] === 'string' ? [o['path']] : []);
+            nextEntry = { ...rest, readObservationCount: obs.length, readObservationPaths: listedPaths(paths) };
+          }
+          entryChanged = true;
+        }
+      }
+
+      if (mode === 'integration-compact' && peerAnswerCap !== undefined && typeof nextEntry['acceptedAnswer'] === 'string' && nextEntry['acceptedAnswer'].length > peerAnswerCap) {
+        nextEntry = { ...nextEntry, acceptedAnswer: headAndTail(nextEntry['acceptedAnswer'], peerAnswerCap) };
+        entryChanged = true;
+      }
+
+      if (entryChanged) changed = true;
+      return entryChanged ? nextEntry : entry;
     });
-    if (!unitChanged) return entry;
-    changed = true;
-    return { ...entry, commands: nextCmds };
-  });
-  return changed ? { ...orchestration, plannedUnits: nextPlanned } : orchestration;
+    if (changed) nextOrchestration = { ...nextOrchestration, plannedUnits: nextPlanned };
+  }
+
+  // On large reviews, strip full file text from `currentFiles` observations when compacting;
+  // when still over budget on read-only units (no changed paths), collapse large SHA-256
+  // `currentFiles` tables (e.g. 160-220 rows = 8-12 KB of hashes) to a concise summary so
+  // cited `sourceReads.returnedContent` gets that budget instead of being wiped to 0.
+  if (mode !== 'peer-inspections' && Array.isArray(nextOrchestration['currentFiles'])) {
+    const cf = nextOrchestration['currentFiles'] as JsonValue[];
+    if (mode === 'integration-compact' && cf.length > 20) {
+      const okCount = cf.filter(row => row && typeof row === 'object' && !Array.isArray(row) && row['success'] === true).length;
+      changed = true;
+      nextOrchestration = {
+        ...nextOrchestration,
+        currentFiles: {
+          representation: 'current-files-summary',
+          observedCount: cf.length,
+          verifiedCount: okCount,
+          meaning: 'Summary of native host current-file observations for this read-only unit; complete per-file hashes remain in the native evidence record.',
+        },
+      };
+    } else {
+      let cfChanged = false;
+      const nextCf = cf.map(row => {
+        if (row && typeof row === 'object' && !Array.isArray(row) && typeof row['text'] === 'string') {
+          cfChanged = true;
+          const { text: _omit, ...meta } = row;
+          return meta;
+        }
+        return row;
+      });
+      if (cfChanged) {
+        changed = true;
+        nextOrchestration = { ...nextOrchestration, currentFiles: nextCf };
+      }
+    }
+  }
+
+  return changed ? nextOrchestration : orchestration;
 }
 
 function fitNormalContextEvidence(evidence: UnitEvidence): UnitEvidence {
-  const estimate = () => JSON.stringify({
-    output: evidence.output,
-    sourceReads: evidence.sourceReads,
-    commands: evidence.commands,
-    orchestration: evidence.orchestration,
-  }).length;
-  if (estimate() <= MODEL_EVIDENCE_TARGET_CHARS) return evidence;
-
   let current = evidence;
-  const currentLength = () => JSON.stringify({
-    output: current.output,
-    sourceReads: current.sourceReads,
-    commands: current.commands,
-    orchestration: current.orchestration,
-  }).length;
+  // Measure the ACTUAL projected model-facing state (after observationTable compresses
+  // `currentFiles`, `reviewInventory`, and `sourceReads`), not raw unprojected JSON where
+  // 160-220 `currentFiles` rows inflate size by +35-45 KB before table projection.
+  const projectedChars = (candidate: UnitEvidence): number => {
+    const parsedReport = parseCompletionReport(candidate.output);
+    const effectiveOutput = typeof parsedReport?.finalAnswer === 'string' ? parsedReport.finalAnswer : candidate.output;
+    return JSON.stringify({
+      output: effectiveOutput,
+      evidence: projectCheckEvidence(judgeEvidence(candidate) as CheckState),
+    }).length;
+  };
+  const estimateCurrentTokens = (): number => Math.ceil(projectedChars(current) / 3);
 
-  // Step 0: on integration/dependent checks, trim verbose peer `tool:*` inspection dumps
-  // from already-passed units first so peer findings (`acceptedAnswer`) and current unit
-  // evidence stay whole inside normal context.
-  for (const peerCap of [800, 300]) {
-    const compacted = compactPeerInspectionCommands(current.orchestration, peerCap);
+  // Always replace verbose content-grep / `read:inspection` dumps and deduplicate repeated
+  // inventories when `sourceReads` already carries actual read files, so `unit-quality` gets
+  // clean structural/binary/search ledgers without duplicate or truncated inspection noise.
+  // Always compact from raw `evidence.commands` (never re-compacting an already-summarized list).
+  if (current.sourceReads?.length && evidence.commands.some(isInspectionReceipt)) {
+    current = {
+      ...current,
+      commands: compactCompletionCommands(evidence.commands, { perInventoryCap: 1_500, totalInventoryCap: 4_500, maxInventories: 3 }),
+    };
+  }
+
+  if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
+
+  // Step 0: compact peer orchestration data FIRST:
+  // (a) strip noisy peer tool:* inspection dumps,
+  // (b) collapse unrelated passed sibling readObservations/commands to counts so one passing
+  //     sibling (e.g. 76 reads + 51 commands) never pushes remaining units into 150k-token mode.
+  for (const mode of ['peer-inspections', 'sibling-summaries'] as const) {
+    const compacted = compactOrchestrationForModel(current.orchestration, mode);
     if (compacted !== undefined && compacted !== current.orchestration) {
       current = { ...current, orchestration: compacted };
-      if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
+      if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
     }
   }
 
-  // Step 1: trim oversized per-file returnedContent excerpts first so compact multi-query
-  // discovery/inventory receipts stay intact while verbose source dumps shrink cleanly.
-  for (const perFileCap of [3_000, 2_000]) {
-    if (!current.sourceReads?.length) break;
+  // Classify sourceReads into line-cited (Tier 1), path-only cited (Tier 2), and uncited (Tier 3).
+  const allReadPaths = (current.sourceReads ?? []).map(read => read.path);
+  const readInfo = (current.sourceReads ?? []).map(read => {
+    const cited = citedRangesForPath(read.path, allReadPaths, current.output);
+    const outLower = current.output.toLowerCase();
+    const base = read.path.split('/').pop()?.toLowerCase() ?? '';
+    const mentioned = cited.mentioned || outLower.includes(read.path.toLowerCase()) || (base.length > 0 && outLower.includes(base));
+    return { read, ranges: cited.ranges, mentioned };
+  });
+
+  // Step 1: drop `returnedContent` on UNCITED reads FIRST (preserving every path,
+  // returnedRanges, and returnedLines for coverage accounting).
+  if (readInfo.some(info => info.read.returnedContent && !info.mentioned && info.ranges.length === 0)) {
     current = {
       ...current,
-      sourceReads: current.sourceReads.map(read => read.returnedContent && read.returnedContent.length > perFileCap
-        ? { ...read, returnedContent: headAndTail(read.returnedContent, perFileCap) }
-        : read),
+      sourceReads: readInfo.map(info => {
+        if (!info.read.returnedContent || info.mentioned || info.ranges.length > 0) return info.read;
+        const { returnedContent: _omit, contentKind: _kind, ...meta } = info.read;
+        return meta;
+      }),
     };
-    if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
+    if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
   }
 
-  // Step 2: tighten verbose inspection heads (outlines, large content searches) while
-  // preserving compact file-inventory summaries up to 3,000 chars so batched tree counts remain whole.
-  if (current.commands.some(isInspectionReceipt)) {
-    for (const [otherCap, inventoryCap] of [[1_800, 3_000], [1_200, 2_400]] as const) {
+  // Step 2: deduplicate and bound `inspections` BEFORE shrinking cited source code — keep all
+  // shell `exec` commands, all failures, and unique deduplicated `mode: "files"` inventories.
+  if (evidence.commands.some(isInspectionReceipt)) {
+    current = {
+      ...current,
+      commands: compactCompletionCommands(evidence.commands, { perInventoryCap: 1_500, totalInventoryCap: 4_500, maxInventories: 3 }),
+    };
+    if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
+  }
+
+  // Step 3: if still over budget, drop `returnedContent` on path-only mentioned reads (Tier 2)
+  // before touching line-cited finding files (Tier 1).
+  const hasTier1 = readInfo.some(info => info.read.returnedContent && info.ranges.length > 0);
+  if (hasTier1 && readInfo.some(info => info.read.returnedContent && info.ranges.length === 0)) {
+    current = {
+      ...current,
+      sourceReads: (current.sourceReads ?? []).map((read, index) => {
+        if (!read.returnedContent || readInfo[index]!.ranges.length > 0) return read;
+        const { returnedContent: _omit, contentKind: _kind, ...meta } = read;
+        return meta;
+      }),
+    };
+    if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
+  }
+
+  // Step 4: dynamically allocate the remaining normal-context budget across cited reads using
+  // line-targeted excerpts (`excerptCitedLines`) so cited findings KEEP real source lines
+  // instead of ever being wiped wholesale to 0.
+  const step4Reads = current.sourceReads;
+  if (step4Reads?.some(read => read.returnedContent)) {
+    const metadataOnlyReads = step4Reads.map(read => {
+      if (!read.returnedContent) return read;
+      const { returnedContent: _omit, contentKind: _kind, ...meta } = read;
+      return meta;
+    });
+    let fixedChars = projectedChars({ ...current, sourceReads: metadataOnlyReads });
+    // Before starving cited source lines, tighten `inspections` first (always from raw
+    // `evidence.commands` so inspection counts stay exact, summarizing overlapping `mode: "files"`
+    // inventories on huge >80-read units so mid-JSON truncated inventories never crowd out cited code).
+    if (MODEL_EVIDENCE_TARGET_CHARS - fixedChars < 24_000 && evidence.commands.some(isInspectionReceipt)) {
       current = {
         ...current,
-        commands: current.commands.map(cmd => {
-          if (!isInspectionReceipt(cmd)) return cmd;
-          const cap = isFileInventoryReceipt(cmd) ? inventoryCap : otherCap;
-          return cmd.head.length > cap ? { ...cmd, head: headAndTail(cmd.head, cap) } : cmd;
+        commands: compactCompletionCommands(evidence.commands, {
+          perInventoryCap: 1_000,
+          totalInventoryCap: 2_200,
+          maxInventories: 2,
+          readSummaryCap: 1_400,
+          searchSummaryCap: 800,
+          summarizeInventories: step4Reads.length > 80,
         }),
       };
-      if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
+      fixedChars = projectedChars({ ...current, sourceReads: metadataOnlyReads });
+    }
+    // On large read-only units (160-220 reads), a massive SHA-256 `currentFiles` table can eat
+    // 8-12 KB and starve cited `returnedContent`; collapse it to a summary when remaining space
+    // for cited source code would otherwise drop below 15 KB.
+    if (current.changedPaths.length === 0 && MODEL_EVIDENCE_TARGET_CHARS - fixedChars < 15_000) {
+      const compactedCf = compactOrchestrationForModel(current.orchestration, 'integration-compact');
+      if (compactedCf !== undefined && compactedCf !== current.orchestration) {
+        current = { ...current, orchestration: compactedCf };
+        fixedChars = projectedChars({ ...current, sourceReads: metadataOnlyReads });
+      }
+    }
+    const activeIndices = step4Reads
+      .map((read, index) => ({ index, read, rangeCount: readInfo[index]!.ranges.length }))
+      .filter(entry => Boolean(entry.read.returnedContent));
+    // On >80-read units, reads carrying returnedContent are emitted as full plain objects
+    // while metadata-only reads are grouped by directory (~85 chars/read structural delta).
+    const plainObjectDelta = step4Reads.length > 80 ? activeIndices.length * 85 : 0;
+    const remainingChars = Math.max(0, MODEL_EVIDENCE_TARGET_CHARS - fixedChars - plainObjectDelta - 1_200);
+
+    if (activeIndices.length > 0 && remainingChars >= 300) {
+      const minUsefulExcerpt = 320;
+      let chosen = activeIndices;
+      if (Math.floor(remainingChars / chosen.length) < minUsefulExcerpt) {
+        // Too many cited files to fit every one at >=280 chars: keep real excerpts on the most
+        // heavily cited files rather than wiping all of them to 0.
+        const maxFiles = Math.max(1, Math.floor(remainingChars / minUsefulExcerpt));
+        chosen = [...activeIndices]
+          .sort((a, b) => b.rangeCount - a.rangeCount || a.index - b.index)
+          .slice(0, maxFiles);
+      }
+      const chosenSet = new Set(chosen.map(entry => entry.index));
+      // Water-filling allocation: short cited files keep 100% of their returnedContent first and
+      // donate their unused share to longer cited files so no normal-context budget is wasted.
+      const sortedByLen = [...chosen].sort((a, b) => (a.read.returnedContent?.length ?? 0) - (b.read.returnedContent?.length ?? 0));
+      let pool = remainingChars;
+      let left = sortedByLen.length;
+      const capByIndex = new Map<number, number>();
+      for (const entry of sortedByLen) {
+        const share = Math.max(minUsefulExcerpt, Math.floor(pool / left));
+        const len = entry.read.returnedContent?.length ?? 0;
+        const allocated = Math.min(len, share);
+        capByIndex.set(entry.index, share);
+        pool = Math.max(0, pool - allocated);
+        left -= 1;
+      }
+      current = {
+        ...current,
+        sourceReads: step4Reads.map((read, index) => {
+          if (!read.returnedContent) return read;
+          if (!chosenSet.has(index)) {
+            const { returnedContent: _omit, contentKind: _kind, ...meta } = read;
+            return meta;
+          }
+          const perFileCap = capByIndex.get(index) ?? minUsefulExcerpt;
+          if (read.returnedContent.length <= perFileCap) return read;
+          return { ...read, returnedContent: excerptCitedLines(read.returnedContent, readInfo[index]!.ranges, perFileCap) };
+        }),
+      };
+      if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
     }
   }
 
-  // Step 3: if still over budget (e.g. units with 40+ read files), trim sourceReads further
-  // while preserving every path, returned range, and line count so Jev never crosses 32k tokens.
-  for (const perFileCap of [1_200, 700, 400]) {
-    if (!current.sourceReads?.length) break;
+  // Step 5 (hard normal-context guarantee for huge integration/multi-unit states):
+  // compact integration peer observations/answers and tighten inventory/excerpt caps so no
+  // unit check ever crosses Jev's 32k normal-context ceiling.
+  if (evidence.commands.some(isInspectionReceipt)) {
     current = {
       ...current,
-      sourceReads: current.sourceReads.map(read => read.returnedContent && read.returnedContent.length > perFileCap
-        ? { ...read, returnedContent: headAndTail(read.returnedContent, perFileCap) }
+      commands: compactCompletionCommands(evidence.commands, {
+        perInventoryCap: 900,
+        totalInventoryCap: 2_000,
+        maxInventories: 2,
+        readSummaryCap: 1_200,
+        searchSummaryCap: 700,
+        summarizeInventories: (current.sourceReads?.length ?? 0) > 80,
+      }),
+    };
+    if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
+  }
+
+  for (const peerAnswerCap of [6_000, 3_500, 2_000, 1_200, 600]) {
+    const compacted = compactOrchestrationForModel(current.orchestration, 'integration-compact', peerAnswerCap);
+    if (compacted !== undefined && compacted !== current.orchestration) {
+      current = { ...current, orchestration: compacted };
+      if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
+    }
+  }
+
+  for (const perFileCap of [400, 240]) {
+    if (!current.sourceReads?.some(read => read.returnedContent)) break;
+    current = {
+      ...current,
+      sourceReads: current.sourceReads.map((read, index) => read.returnedContent && read.returnedContent.length > perFileCap
+        ? { ...read, returnedContent: excerptCitedLines(read.returnedContent, readInfo[index]!.ranges, perFileCap) }
         : read),
     };
-    if (currentLength() <= MODEL_EVIDENCE_TARGET_CHARS) return current;
+    if (estimateCurrentTokens() <= MODEL_EVIDENCE_TARGET_TOKENS) return current;
+  }
+
+  if (estimateCurrentTokens() > MODEL_EVIDENCE_TARGET_TOKENS && current.sourceReads?.some(read => read.returnedContent)) {
+    current = {
+      ...current,
+      sourceReads: current.sourceReads.map(read => {
+        if (!read.returnedContent) return read;
+        const { returnedContent: _omit, contentKind: _kind, ...meta } = read;
+        return meta;
+      }),
+    };
   }
 
   return current;
+}
+
+/** Avoid duplicating a large `finalAnswer` body inside `completionReport` when it is already
+ * supplied verbatim in `output`, keeping integration-unit checks inside Jev's 32k context window. */
+function completionReportMetadata(report: NonNullable<ReturnType<typeof parseCompletionReport>>): JsonValue {
+  if (typeof report.finalAnswer !== 'string') return report as unknown as JsonValue;
+  const { finalAnswer: _dup, ...rest } = report;
+  return {
+    ...rest,
+    finalAnswer: `[supplied verbatim in output (${report.finalAnswer.length} chars)]`,
+  } as unknown as JsonValue;
 }
 
 /** The judge's whole state, as the judge pattern builds it: `{ goal, output, evidence }`. */
@@ -1064,9 +1586,9 @@ export function judgeState(unit: Pick<ContractUnit, 'goal'>, evidence: UnitEvide
   // only this final model-facing state receives the lossless table view.
   const projected = projectCheckEvidence(judgeEvidence(fitted) as CheckState);
   if (typeof report?.finalAnswer === 'string') return { goal: unit.goal, output: report.finalAnswer,
-    evidence: { ...projected, completionReport: report as unknown as JsonValue,
+    evidence: { ...projected, completionReport: completionReportMetadata(report),
       deliverySource: { field: 'finalAnswer',
-        meaning: 'output is the exact proposed user-facing finalAnswer from the current completion report. The complete parsed report remains supplied for criteria about its fields, supporting work and attribution. Report text is a proposal, never proof of execution or approval.' } } };
+        meaning: 'output is the exact proposed user-facing finalAnswer from the current completion report. The complete parsed report metadata remains supplied for criteria about its fields, supporting work and attribution. Report text is a proposal, never proof of execution or approval.' } } };
   return { goal: unit.goal, output: fitted.output, evidence: projected };
 }
 
@@ -1076,6 +1598,7 @@ export function qualityState(unit: Pick<ContractUnit, 'goal' | 'brief'>, evidenc
   const hostOperations = actualHostOperations(fitted);
   const report = parseCompletionReport(fitted.output);
   const { commands, inspections } = partitionedCommandEvidence(fitted.commands);
+  const hasFinalAnswer = typeof report?.finalAnswer === 'string';
   return projectCheckEvidence({
     ...(hostOperations.length ? { hostOperations } : {}),
     ...(fitted.orchestration === undefined ? {} : { orchestration: fitted.orchestration }),
@@ -1089,12 +1612,11 @@ export function qualityState(unit: Pick<ContractUnit, 'goal' | 'brief'>, evidenc
     ...(inspections === undefined ? {} : { inspections }),
     // A gate's result shows a claim such as "the tests pass" as well as a command the agent ran.
     ...(fitted.gates === undefined ? {} : { gates: gateEvidence(fitted.gates) }),
-    output: fitted.output,
-    ...(typeof report?.finalAnswer === 'string' ? { completionReport: report as unknown as JsonValue,
-      proposedFinalAnswer: report.finalAnswer,
+    output: hasFinalAnswer ? report.finalAnswer! : fitted.output,
+    ...(hasFinalAnswer ? { completionReport: completionReportMetadata(report),
       deliverySource: { field: 'finalAnswer',
         phase: 'candidate-before-native-acceptance-and-publication',
-        meaning: 'The exact parsed finalAnswer is proposed release text, not an already published response or proof of performed work. The complete raw and parsed completion report remain supplied. The host releases this text only after separate native checks and successful owner publication; the current unit need not perform those future host steps. Every claimed substantive result, read, test or other execution still needs its actual relevant evidence. Internal pending-check metadata is not a claim that task work was omitted; explicit premature claims of native approval remain unsupported. No approval is granted by this state.' } } : {}),
+        meaning: 'output is the exact parsed proposed release finalAnswer, not an already published response or proof of performed work. The parsed completion report metadata remains supplied without repeating the full text. The host releases this text only after separate native checks and successful owner publication; the current unit need not perform those future host steps. Every claimed substantive result, read, test or other execution still needs its actual relevant evidence. Internal pending-check metadata is not a claim that task work was omitted; explicit premature claims of native approval remain unsupported. No approval is granted by this state.' } } : {}),
   });
 }
 

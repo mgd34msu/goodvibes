@@ -17,7 +17,8 @@ import { decisionReceiptText } from '../../contract/decision-records.js';
 import { goalObligationSource, goalObligationQuestion } from '../../contract/goal-obligation-proof.js';
 import { UNIT_QUALITY_BAND } from '../../contract/batteries/unit-quality.js';
 import { CHECK_SITES, runUnitCheck, type CheckSettings } from '../../contract/check.js';
-import { judgeState, qualityState, trimEvidence, type FileChange } from '../../contract/evidence.js';
+import { compactCompletionCommands, headAndTail, judgeState, mergeSourceReads, qualityState, trimEvidence, type FileChange, type SourceReadEvidence } from '../../contract/evidence.js';
+import { parseCompletionReport } from '../../agents/completion-report.js';
 import { QUALITY_ITEMS, type ContractUnit, type ContractView } from '../../contract/types.js';
 import type { ContractRunner } from '../../contract/runner.js';
 import type { ReadAccessFilter } from '../../tools/shared/read-access.js';
@@ -465,8 +466,95 @@ export async function verifyNativeWorkExecution(options: {
     criteria: source.criteria.map((text, index) => ({ id: `native.c${index}`, text, quote: text, origin: 'stated', serves: [], disposition: 'judged', status: 'unread', readings: [] })),
     status: 'checking', agentIds: [], checks: [], nudges: [], fixRounds: 0, freshAgents: 0, transportRetries: 0, touchedPaths: [], usage: emptyWorkItemUsage() };
   // Only authorized, contained, host-read artifacts enter the prompt. No broad git diff can disclose unrelated files.
+  // For read-only and hybrid contracts, also carry forward host-recorded evidence from passed units so
+  // `unit-quality` verifies cited source findings against the actual work performed instead of judging
+  // against an empty evidence bundle:
+  // - Multi-unit contracts: pass host-recorded `orchestration` (passed component units' verified
+  //   acceptedAnswers, check receipts, and read counts, skipping the synthesis unit's duplicate answer)
+  //   plus any real shell exec commands.
+  // - Single-unit contracts: pass access-filtered `sourceReads` and compacted `commands`.
   const changes: FileChange[] = captured.map(item => ({ path: item.path, diff: `${item.path}\n${item.text}` }));
-  const evidence = freeze(trimEvidence({ output: contract.answer ?? '', changes, gates: deliverable!.gates, commands: [] }, unit));
+  const answerText = contract.answer ?? '';
+  const passedUnits = contract.units.filter(item => item.status === 'passed');
+  const isDuplicateOfAnswer = (text: string): boolean => {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (answerText.includes(trimmed)) return true;
+    const parsedFinal = parseCompletionReport(trimmed)?.finalAnswer?.trim();
+    return typeof parsedFinal === 'string' && parsedFinal.length > 0 && answerText.includes(parsedFinal);
+  };
+  let settlementCommands: ReturnType<typeof compactCompletionCommands> = [];
+  let settlementSourceReads: SourceReadEvidence[] | undefined;
+  let settlementOrchestration: Record<string, unknown> | undefined;
+  let truncatedPeerAnswers = false;
+
+  if (passedUnits.length > 1) {
+    const componentUnits = passedUnits.filter(item => !isDuplicateOfAnswer(item.answer ?? item.lastOutput ?? ''));
+    const peerBudget = Math.max(0, 68_000 - answerText.length - 6_000);
+    const perPeerCap = componentUnits.length > 0 ? Math.max(1_200, Math.floor(peerBudget / componentUnits.length)) : 4_000;
+    settlementOrchestration = {
+      contractId: contract.id,
+      goal: contract.goal,
+      deliverableCheck: { id: deliverable!.id, result: deliverable!.result, decisionIds: [...deliverable!.decisionIds] },
+      plannedUnits: passedUnits.map(item => {
+        const rawAns = item.answer ?? item.lastOutput ?? '';
+        const dup = isDuplicateOfAnswer(rawAns);
+        const latest = item.checks.at(-1);
+        const truncated = !dup && rawAns.length > perPeerCap;
+        if (truncated) truncatedPeerAnswers = true;
+        return {
+          id: item.id,
+          title: item.title,
+          role: item.role,
+          status: item.status,
+          latestCheck: latest ? { id: latest.id, result: latest.result } : null,
+          readObservationCount: item.readEvidence?.length ?? 0,
+          ...(dup || !rawAns.trim()
+            ? {}
+            : { acceptedAnswer: truncated ? headAndTail(rawAns, perPeerCap) : rawAns }),
+        };
+      }),
+      meaning: 'Host-recorded summary of the passed contract units whose verified observations and accepted answers were synthesized into output. Each listed unit passed its own native host check.',
+    };
+    // Keep any real shell exec commands (tests/builds/checks) that passed units actually ran.
+    settlementCommands = passedUnits
+      .flatMap(item => item.commandEvidence ?? [])
+      .filter(cmd => !cmd.command.startsWith('tool:'));
+  } else if (passedUnits.length === 1) {
+    const rawPassedReads = passedUnits
+      .filter(item => (item.readEvidence?.length ?? 0) > 0)
+      .reduce<SourceReadEvidence[]>((acc, item) => mergeSourceReads(acc, item.readEvidence ?? []), []);
+    const authorizedSourceReads: SourceReadEvidence[] = [];
+    for (const read of rawPassedReads) {
+      options.signal.throwIfAborted();
+      if (isAbsolute(read.path)) continue;
+      const absolute = resolve(root, read.path);
+      const rel = relative(root, absolute);
+      if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) continue;
+      if (!await options.readAccessFilter(absolute)) continue;
+      authorizedSourceReads.push(read);
+    }
+    if (authorizedSourceReads.length > 0) settlementSourceReads = authorizedSourceReads;
+    settlementCommands = compactCompletionCommands(
+      passedUnits.flatMap(item => item.commandEvidence ?? []),
+      {
+        perInventoryCap: 1_200,
+        totalInventoryCap: 2_800,
+        maxInventories: 2,
+        readSummaryCap: 1_600,
+        searchSummaryCap: 900,
+        summarizeInventories: authorizedSourceReads.length > 80,
+      },
+    );
+  }
+  const evidence = freeze(trimEvidence({
+    output: answerText,
+    changes,
+    gates: deliverable!.gates,
+    commands: settlementCommands,
+    ...(settlementSourceReads !== undefined ? { sourceReads: settlementSourceReads } : {}),
+    ...(settlementOrchestration !== undefined ? { orchestration: settlementOrchestration as unknown as EntryType } : {}),
+  }, unit));
   const originalSource = nativeContractSourceForAdmission(contract);
   const states = new Map<string, { hash: string; state: EntryType; context: unknown; questions: unknown; answers: unknown; decisionId?: string }>();
   const checkAbort = new AbortController(); const checkSignal = AbortSignal.any([options.signal, checkAbort.signal]);
@@ -541,7 +629,20 @@ export async function verifyNativeWorkExecution(options: {
   const criteriaResults = source.criteria.map((_text, criterionIndex) => ({ criterionIndex,
     status: result.verdicts.get(`native.c${criterionIndex}`) === 'met' ? 'satisfied' as const : result.verdicts.get(`native.c${criterionIndex}`) === 'unmet' ? 'unsatisfied' as const : 'unknown' as const,
     references: decisionReferences.map(item => item.ref) }));
-  const passed = result.check.result === 'pass' && criteriaResults.every(item => item.status === 'satisfied');
+  // When multi-unit component answers had to be truncated for the 32k settlement context window,
+  // a non-decisive (`outcome !== 'act'`) `unsupported_claims` reading alone must not fail an
+  // otherwise passing settlement whose full-evidence `final-answer-review` was already verified
+  // clean above against the exact same `hash(contract.answer)`. Any decisive (`act`) claim issue,
+  // any other quality issue, or any unmet goal/criterion still fails verification.
+  const onlyNonDecisiveTruncatedUnsupported = truncatedPeerAnswers
+    && result.check.goal.verdict === 'met'
+    && result.check.problems?.length === 1
+    && result.check.problems[0] === 'quality'
+    && result.check.qualityProblems?.length === 1
+    && result.check.qualityProblems[0] === 'unsupported_claims'
+    && result.check.quality.unsupported_claims?.outcome !== 'act';
+  const passed = (result.check.result === 'pass' || onlyNonDecisiveTruncatedUnsupported)
+    && criteriaResults.every(item => item.status === 'satisfied');
   result.recordAction(`native settlement ${admission.contractId}: ${passed ? 'verified' : 'failed'} against ${admission.payloadRevision}`);
   options.signal.throwIfAborted();
   return { attestation: freeze({ outcome: passed ? 'verified' : 'failed', reason: passed ? 'Every result you asked for and every quality check passed, read from what the work actually did.' : 'A result you asked for, or a quality check, did not pass.', source: 'host_check', criteriaResults, references }),

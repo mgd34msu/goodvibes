@@ -65,7 +65,7 @@ export interface PaletteShortcut {
 
 interface CuratedEntry {
   readonly title: string;
-  readonly group: Exclude<PaletteGroup, 'Suggested' | 'Commands'>;
+  readonly group: Exclude<PaletteGroup, 'Pinned' | 'Recent' | 'Suggested' | 'Commands'>;
   readonly keywords?: readonly string[];
   readonly right?: string;
 }
@@ -87,7 +87,7 @@ const CURATED: ReadonlyArray<readonly [string, CuratedEntry]> = [
 ];
 
 /** Rows that run a command with words already given, placed in a curated group. */
-const CURATED_LINES: ReadonlyArray<{ readonly id: string; readonly command: string; readonly args: readonly string[]; readonly title: string; readonly summary: string; readonly group: Exclude<PaletteGroup, 'Suggested' | 'Commands' | 'Keyboard shortcuts'>; readonly keywords: readonly string[] }> = [
+const CURATED_LINES: ReadonlyArray<{ readonly id: string; readonly command: string; readonly args: readonly string[]; readonly title: string; readonly summary: string; readonly group: Exclude<PaletteGroup, 'Pinned' | 'Recent' | 'Suggested' | 'Commands' | 'Keyboard shortcuts'>; readonly keywords: readonly string[] }> = [
   {
     id: 'settings:permissions.mode', command: 'settings', args: ['open', 'permissions.mode'],
     title: 'Change when GoodVibes asks', summary: 'Opens settings at your setting for when GoodVibes asks: Ask me, Jev decides, Just vibes or YOLO.',
@@ -144,14 +144,45 @@ export function commandTaskGroup(category: string, name?: string): string {
 /** The Suggested group before there is any usage to learn from. */
 const DEFAULT_SUGGESTED = ['changes', 'model', 'compact'];
 const SUGGESTED_COUNT = 3;
+const RECENT_COUNT = 6;
+const RECENCY_HALF_LIFE_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** How often each command was run from the palette: loaded from the app's usage file, kept across restarts. */
-const usage = new Map<string, number>();
-/** The file the counts are kept in (beside input history), and whether it has been read. */
+interface PaletteUsageRecord {
+  readonly count: number;
+  readonly lastUsedAt: number;
+}
+
+/** How often and how recently each command was run from the palette, plus pinned command IDs. */
+const usage = new Map<string, PaletteUsageRecord>();
+const pinned = new Set<string>();
+/** The file the counts and pins are kept in (beside input history), and whether it has been read. */
 let usageFile: string | undefined;
 let usageLoaded = false;
 
-/** Read the kept counts once per process; a missing or unreadable file starts from none. */
+function recencyFrequencyScore(record: PaletteUsageRecord, now: number): number {
+  const ageMs = Math.max(0, now - record.lastUsedAt);
+  const decay = 1 / (1 + ageMs / RECENCY_HALF_LIFE_MS);
+  return record.count * decay;
+}
+
+function persistPaletteUsage(): void {
+  if (usageFile === undefined) return;
+  try {
+    const now = Date.now();
+    // Keep the top 50 by recency-weighted frequency plus all pinned entries so the file stays small.
+    const keptUsage = Object.fromEntries(
+      [...usage.entries()]
+        .sort((a, b) => recencyFrequencyScore(b[1], now) - recencyFrequencyScore(a[1], now) || b[1].lastUsedAt - a[1].lastUsedAt)
+        .slice(0, 50),
+    );
+    const payload = { version: 2, usage: keptUsage, pinned: [...pinned] };
+    writeFileAtomic(usageFile, `${JSON.stringify(payload)}\n`, { mkdirp: true });
+  } catch (error) {
+    logger.warn('Command palette usage was not saved', { error: summarizeError(error) });
+  }
+}
+
+/** Read the kept counts and pins once per process; supports both v1 `{ id: count }` and v2 `{ version: 2, usage, pinned }`. */
 function loadPaletteUsage(path: string | undefined): void {
   if (path === undefined || (usageLoaded && usageFile === path)) return;
   usageFile = path;
@@ -159,28 +190,59 @@ function loadPaletteUsage(path: string | undefined): void {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
     if (typeof parsed !== 'object' || parsed === null) return;
-    for (const [id, count] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof count === 'number' && Number.isFinite(count) && count > 0) usage.set(id, Math.max(usage.get(id) ?? 0, Math.floor(count)));
+    const obj = parsed as Record<string, unknown>;
+    if (obj['version'] === 2 && typeof obj['usage'] === 'object' && obj['usage'] !== null) {
+      for (const [id, raw] of Object.entries(obj['usage'] as Record<string, unknown>)) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const rec = raw as Record<string, unknown>;
+        const count = typeof rec['count'] === 'number' && Number.isFinite(rec['count']) && rec['count'] > 0 ? Math.floor(rec['count']) : 0;
+        const lastUsedAt = typeof rec['lastUsedAt'] === 'number' && Number.isFinite(rec['lastUsedAt']) ? rec['lastUsedAt'] : 0;
+        if (count > 0) {
+          const prev = usage.get(id);
+          usage.set(id, { count: Math.max(prev?.count ?? 0, count), lastUsedAt: Math.max(prev?.lastUsedAt ?? 0, lastUsedAt) });
+        }
+      }
+      if (Array.isArray(obj['pinned'])) {
+        for (const id of obj['pinned']) {
+          if (typeof id === 'string' && id.trim().length > 0) pinned.add(id);
+        }
+      }
+      return;
+    }
+    // Backwards compatibility with v1 flat `{ "<id>": count }` files.
+    for (const [id, count] of Object.entries(obj)) {
+      if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+        const prev = usage.get(id);
+        usage.set(id, { count: Math.max(prev?.count ?? 0, Math.floor(count)), lastUsedAt: prev?.lastUsedAt ?? 0 });
+      }
     }
   } catch { /* no file yet, or not JSON: Suggested starts from its default set */ }
 }
 
-/** Count one run from the palette; with a usage file, the counts are written there (one small file, on this keypress only). */
-export function recordPaletteUse(id: string): void {
-  usage.set(id, (usage.get(id) ?? 0) + 1);
-  if (usageFile === undefined) return;
-  try {
-    // The 50 most used: the file stays small whatever is run.
-    const kept = Object.fromEntries([...usage.entries()].sort((a, b) => b[1] - a[1]).slice(0, 50));
-    writeFileAtomic(usageFile, `${JSON.stringify(kept)}\n`, { mkdirp: true });
-  } catch (error) {
-    logger.warn('Command palette usage was not saved', { error: summarizeError(error) });
-  }
+/** Count one run from the palette; with a usage file, the counts and pins are persisted atomically. */
+export function recordPaletteUse(id: string, now = Date.now()): void {
+  const prev = usage.get(id);
+  usage.set(id, { count: (prev?.count ?? 0) + 1, lastUsedAt: now });
+  persistPaletteUsage();
+}
+
+/** Toggle pin status for a command id, returning true when now pinned. */
+export function togglePalettePin(id: string): boolean {
+  if (pinned.has(id)) pinned.delete(id);
+  else pinned.add(id);
+  persistPaletteUsage();
+  return pinned.has(id);
+}
+
+/** Whether a command id is currently pinned in the palette. */
+export function isPalettePinned(id: string): boolean {
+  return pinned.has(id);
 }
 
 /** Test hook. */
 export function resetPaletteUsageForTests(): void {
   usage.clear();
+  pinned.clear();
   usageFile = undefined;
   usageLoaded = false;
 }
@@ -369,26 +431,60 @@ export class CommandPalette implements SurfaceModal, PaletteView {
     return this.options.describe?.(id);
   }
 
+  isPinned(id: string): boolean {
+    return isPalettePinned(id);
+  }
+
   /** The groups shown for the current query. */
   sections(): PaletteSection[] {
     if (this.sectionsCache?.query === this.query) return this.sectionsCache.sections;
     const sections: PaletteSection[] = [];
+    const now = Date.now();
     if (this.query.trim().length === 0) {
       const byId = new Map(this.entries.map((e) => [e.id, e]));
-      const learned = [...usage.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
-      const suggested: PaletteEntry[] = [];
-      for (const id of [...learned, ...DEFAULT_SUGGESTED]) {
+      const topEntries = new Set<PaletteEntry>();
+      const pinnedEntries: PaletteEntry[] = [];
+      for (const id of pinned) {
         const entry = byId.get(id);
-        if (entry && !suggested.includes(entry)) suggested.push(entry);
-        if (suggested.length >= SUGGESTED_COUNT) break;
+        if (entry && entry.kind === 'command' && !topEntries.has(entry)) {
+          pinnedEntries.push(entry);
+          topEntries.add(entry);
+        }
       }
-      if (suggested.length > 0) sections.push({ group: 'Suggested', entries: suggested });
+      if (pinnedEntries.length > 0) sections.push({ group: 'Pinned', entries: pinnedEntries });
+
+      const learned = [...usage.entries()]
+        .sort((a, b) => recencyFrequencyScore(b[1], now) - recencyFrequencyScore(a[1], now) || b[1].lastUsedAt - a[1].lastUsedAt)
+        .map(([id]) => id);
+      if (learned.length > 0) {
+        const recent: PaletteEntry[] = [];
+        for (const id of learned) {
+          const entry = byId.get(id);
+          if (entry && entry.kind === 'command' && !topEntries.has(entry)) {
+            recent.push(entry);
+            topEntries.add(entry);
+          }
+          if (recent.length >= RECENT_COUNT) break;
+        }
+        if (recent.length > 0) sections.push({ group: 'Recent', entries: recent });
+      } else {
+        const suggested: PaletteEntry[] = [];
+        for (const id of DEFAULT_SUGGESTED) {
+          const entry = byId.get(id);
+          if (entry && !topEntries.has(entry)) {
+            suggested.push(entry);
+            topEntries.add(entry);
+          }
+          if (suggested.length >= SUGGESTED_COUNT) break;
+        }
+        if (suggested.length > 0) sections.push({ group: 'Suggested', entries: suggested });
+      }
       for (const group of ['Session', 'Views', 'Settings'] as const) {
-        const entries = this.entries.filter((e) => e.group === group && !suggested.includes(e));
+        const entries = this.entries.filter((e) => e.group === group && !topEntries.has(e));
         if (entries.length > 0) sections.push({ group, entries });
       }
       // Every other command under the task it serves, in one order, not one long alphabetical list.
-      const rest = this.entries.filter((e) => e.group === 'Commands' && !suggested.includes(e));
+      const rest = this.entries.filter((e) => e.group === 'Commands' && !topEntries.has(e));
       for (const task of [...TASK_ORDER, MORE_COMMANDS]) {
         const entries = rest.filter((e) => commandTaskGroup(e.category, e.id) === task);
         if (entries.length > 0) sections.push({ group: 'Commands', title: task, entries });
@@ -397,7 +493,14 @@ export class CommandPalette implements SurfaceModal, PaletteView {
       if (keys.length > 0) sections.push({ group: 'Keyboard shortcuts', entries: keys });
     } else {
       const ranked = this.entries
-        .map((entry, index) => ({ entry, index, score: paletteScore(entry, this.query) }))
+        .map((entry, index) => {
+          const base = paletteScore(entry, this.query);
+          if (base <= 0) return { entry, index, score: 0 };
+          const pinBoost = entry.kind === 'command' && pinned.has(entry.id) ? 25 : 0;
+          const rec = entry.kind === 'command' ? usage.get(entry.id) : undefined;
+          const useBoost = rec ? Math.min(15, Math.round(recencyFrequencyScore(rec, now) * 2)) : 0;
+          return { entry, index, score: base + pinBoost + useBoost };
+        })
         .filter((r) => r.score > 0)
         .sort((a, b) => b.score - a.score || a.index - b.index)
         .map((r) => r.entry);
@@ -514,6 +617,15 @@ export class CommandPalette implements SurfaceModal, PaletteView {
     // terminal can send it apart from Esc (the kitty keyboard protocol).
     if (token.ctrl && (key === ']' || key === '[')) {
       this.jumpGroup(key === ']' ? 1 : -1);
+      return;
+    }
+    if (token.ctrl && key === 'f') {
+      const entry = this.getSelected();
+      if (entry && entry.kind === 'command') {
+        togglePalettePin(entry.id);
+        this.sectionsCache = null;
+        this.options.onChanged?.();
+      }
       return;
     }
     if (key === 'up') this.move(-1);

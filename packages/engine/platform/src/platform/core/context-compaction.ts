@@ -126,6 +126,12 @@ export const SMALL_WINDOW_KEEP_RECENT = 10;
 
 const compactionEvents: CompactionEvent[] = [];
 
+/** Append a compaction event to the process-wide bounded compaction log. */
+export function recordCompactionEvent(event: CompactionEvent): void {
+  compactionEvents.push(event);
+  if (compactionEvents.length > 50) compactionEvents.shift();
+}
+
 export function getCompactionEvents(): readonly CompactionEvent[] {
   return compactionEvents;
 }
@@ -284,7 +290,12 @@ export const SMALL_WINDOW_DROP_SECTION = 'small-window-drop';
 export function recordSmallWindowCompaction(
   before: ProviderMessage[],
   after: ProviderMessage[],
-  meta: { readonly modelId: string; readonly trigger: 'auto' | 'manual'; readonly sessionId?: string | undefined },
+  meta: {
+    readonly modelId: string;
+    readonly trigger: 'auto' | 'manual';
+    readonly sessionId?: string | undefined;
+    readonly snapshotId?: string | undefined;
+  },
 ): CompactionEvent {
   const event: CompactionEvent = {
     timestamp: Date.now(),
@@ -295,12 +306,12 @@ export function recordSmallWindowCompaction(
     modelId: meta.modelId,
     trigger: meta.trigger,
     ...(meta.sessionId !== undefined ? { sessionId: meta.sessionId } : {}),
+    ...(meta.snapshotId !== undefined ? { snapshotId: meta.snapshotId } : {}),
     sectionsIncluded: [SMALL_WINDOW_DROP_SECTION],
     validationPassed: true,
     instructionsReinjected: false,
   };
-  compactionEvents.push(event);
-  if (compactionEvents.length > 50) compactionEvents.shift();
+  recordCompactionEvent(event);
   return event;
 }
 

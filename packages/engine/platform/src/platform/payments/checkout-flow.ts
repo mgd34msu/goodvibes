@@ -1053,6 +1053,7 @@ async function runOwnedCheckout(request: PurchaseRequest, reading: RawCheckoutRe
     // WITHIN BUDGET AND RECOURSE ESTABLISHED. Silence PROCEEDS. Undeliverable
     // PROCEEDS.
     let state: VetoState;
+    let heldByOwner = false;
     if (resumedHeldReply) {
       // The veto window already ended on a reply that was not a go-ahead; only
       // its follow-up approval is resumed below.
@@ -1072,11 +1073,14 @@ async function runOwnedCheckout(request: PurchaseRequest, reading: RawCheckoutRe
           state = advanceVeto(state, { kind: 'deadline' });
         } else {
           answeredBy = run.answer.channel;
+          if (run.answer.answer === 'hold') heldByOwner = true;
           state = advanceVeto(state, run.answer.answer === 'object' || run.answer.answer === 'deny'
             ? { kind: 'object', channel: run.answer.channel }
-            : run.answer.answer === 'not-understood'
-              ? { kind: 'not-understood', channel: run.answer.channel }
-              : { kind: 'acknowledge', channel: run.answer.channel });
+            : run.answer.answer === 'hold'
+              ? { kind: 'hold', channel: run.answer.channel }
+              : run.answer.answer === 'not-understood'
+                ? { kind: 'not-understood', channel: run.answer.channel }
+                : { kind: 'acknowledge', channel: run.answer.channel });
         }
       }
     }
@@ -1092,13 +1096,16 @@ async function runOwnedCheckout(request: PurchaseRequest, reading: RawCheckoutRe
       };
     }
     if (state === 'held-reply-not-understood') {
-      // The owner answered in time with something that was not a go-ahead.
-      // That is never silence: the timer is stopped and the same purchase is
-      // put to them as an explicit approval, where silence means no.
+      // The owner paused the countdown or answered in time with something that
+      // was not a go-ahead. That is never silence: the timer is stopped and the
+      // same purchase is put to them as an explicit approval, where silence means no.
       // Journalled as an approval marked as this follow-up, so a restart
       // resumes it with the same notice and the same silence-denies rule.
+      const lead = heldByOwner
+        ? 'You held this purchase to review it, so the auto-purchase countdown stopped; nothing is bought unless you say yes.\n\n'
+        : 'I did not take your reply as a go-ahead, so nothing is bought unless you say yes.\n\n';
       const followUp = (resumedHeldReply ? resumption?.checkpoint.record.windowNotice : undefined)
-        ?? 'I did not take your reply as a go-ahead, so nothing is bought unless you say yes.\n\n'
+        ?? lead
           + renderPurchaseNotice({ facts, mode: 'approval', expiresInMinutes: deps.approvalMinutes, merchantReason: merchantVerdict.reason });
       const approval = await awaitApproval(followUp, resumedHeldReply, true);
       if ('done' in approval) return approval.done;
@@ -1108,8 +1115,8 @@ async function runOwnedCheckout(request: PurchaseRequest, reading: RawCheckoutRe
         return refused('held-reply-not-understood', approval.state === 'denied-explicit'
           ? 'Refused: you said no.'
           : approval.state === 'denied-undeliverable'
-            ? 'Refused: I did not take your reply as a go-ahead and could not reach you to ask again. Nothing was bought.'
-            : 'Refused: I did not take your reply as a go-ahead, and no yes came before the approval window closed. Nothing was bought.');
+            ? 'Refused: I could not reach you for explicit approval after holding this purchase. Nothing was bought.'
+            : 'Refused: no yes came before the explicit approval window closed. Nothing was bought.');
       }
     }
   }

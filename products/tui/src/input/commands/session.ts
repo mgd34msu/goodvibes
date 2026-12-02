@@ -6,6 +6,7 @@
  * branches and the cross-session task graph.
  */
 import { existsSync } from 'node:fs';
+import { getCompactionSnapshot } from '@goodvibes/engine/platform/platform/core';
 import { createSessionGraphHandler } from '@goodvibes/engine/terminal-shell/session-graph-command';
 import { createSessionCommands } from '@goodvibes/engine/terminal-shell/session-command';
 import { commandRefusal } from '@goodvibes/engine/terminal-shell/command-confirmation';
@@ -109,7 +110,33 @@ const commands = createSessionCommands<CommandContext>({
     // With a block's key the conversation moves to it; the model asking for the list gets it as words, not a picker on the person's screen.
     bookmarks: (ctx, block, asWords) => block ? jumpToBookmarkedBlock(ctx, () => requireBookmarkManager(ctx), block)
       : handleBookmarks(asWords ? { print: ctx.print } : ctx, () => requireBookmarkManager(ctx)),
-    compactions: (ctx) => { ctx.print(buildCompactionHistoryText()); ctx.renderRequest(); },
+    compactions: (ctx) => { ctx.print(buildCompactionHistoryText(ctx.session.runtime.sessionId)); ctx.renderRequest(); },
+    restoreCompaction(ctx, ref) {
+      refuseWhileGenerating(ctx, 'nothing was restored');
+      const sessionId = ctx.session.runtime.sessionId;
+      const snapshot = getCompactionSnapshot(ref, sessionId) ?? getCompactionSnapshot(ref);
+      if (!snapshot) {
+        throw commandRefusal(
+          `No pre-compaction snapshot matched "${ref}".`,
+          'Run /session compactions to list available snapshots.',
+        );
+      }
+      const conversation = ctx.session.conversationManager;
+      conversation.fromJSON(snapshot.before as Parameters<typeof conversation.fromJSON>[0]);
+      conversation.rebuildHistory();
+      if (snapshot.lineage && ctx.session.sessionLineageTracker) {
+        ctx.session.sessionLineageTracker.restoreState(snapshot.lineage.originalTask, snapshot.lineage.entries);
+      }
+      const currentModel = ctx.provider.providerRegistry.getCurrentModel();
+      const contextWindow = ctx.provider.providerRegistry.getKnownContextWindowForModel(currentModel) ?? 0;
+      const nearLimit = contextWindow > 0 && snapshot.tokensBeforeEstimate >= Math.floor(contextWindow * 0.85)
+        ? ` Note: restored context (~${snapshot.tokensBeforeEstimate.toLocaleString()} tok) is near the current model's window (${contextWindow.toLocaleString()} tok) and may auto-compact on the next turn.`
+        : '';
+      ctx.print(
+        `[Context] Restored pre-compaction snapshot ${snapshot.snapshotId} (${snapshot.messagesBefore} messages, ~${snapshot.tokensBeforeEstimate.toLocaleString()} tok).${nearLimit}`,
+      );
+      ctx.renderRequest();
+    },
   },
   graphOwnTasksOnly: undefined,
   graph(ctx, input) {

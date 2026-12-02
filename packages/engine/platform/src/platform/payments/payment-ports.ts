@@ -112,8 +112,8 @@ export interface PaymentNotifier {
     readonly deadlineMs: number;
     readonly signal?: AbortSignal | undefined;
   }): Promise<{
-    /** `not-understood` (veto windows only): an on-time reply that was not a go-ahead; see `readPaymentReply`. */
-    readonly answer: 'approve' | 'deny' | 'acknowledge' | 'object' | 'not-understood';
+    /** `hold` / `not-understood` (veto windows only): stops the auto-purchase countdown and asks for an explicit yes. */
+    readonly answer: 'approve' | 'deny' | 'acknowledge' | 'object' | 'hold' | 'not-understood';
     readonly channel: PaymentAnswerChannel;
   } | null>;
 }

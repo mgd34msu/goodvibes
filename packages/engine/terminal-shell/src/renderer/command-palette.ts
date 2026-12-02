@@ -39,8 +39,9 @@ function rowsFor(palette: PaletteView): KitRow[] {
     if (!searching || section.group === 'Keyboard shortcuts') rows.push({ header: section.title ?? section.group });
     for (const entry of section.entries) {
       const live = entry.kind === 'command' ? palette.describe(entry.id) : undefined;
+      const star = entry.kind === 'command' && palette.isPinned?.(entry.id) ? '★ ' : '';
       rows.push({
-        label: live ? `${entry.title}  ${live}` : entry.title,
+        label: live ? `${star}${entry.title}  ${live}` : `${star}${entry.title}`,
         right: entry.right,
         selected: entry === selected,
       });
@@ -89,12 +90,19 @@ export function renderCommandPalette(palette: PaletteView, screenWidth: number, 
   // The commands that remain are few: everything else is a control in a place, reached from the menu, named by its
   // key as bound (the key table's `open-menu` shortcut row).
   const menuKey = palette.entries.find((entry) => entry.kind === 'shortcut' && /menu of every place/i.test(entry.title))?.right;
+  const selectedPinned = selected?.kind === 'command' && Boolean(palette.isPinned?.(selected.id));
   const f = beginModal(screenWidth, screenHeight, {
     title: 'Commands',
     sub: `everything else: ${menuKey ? menuKey.toLowerCase() : 'the menu key'} opens the menu`,
     hints: selected?.kind === 'shortcut'
       ? [['↑↓', 'move']]
-      : [['↑↓', 'move'], ['⏎', 'run'], ['tab', 'fill composer'], ...(palette.query.trim() ? [] : [['ctrl+]', 'next group'] as [string, string]])],
+      : [
+          ['↑↓', 'move'],
+          ['⏎', 'run'],
+          ['tab', 'fill composer'],
+          ['ctrl+f', selectedPinned ? 'unpin' : 'pin'],
+          ...(palette.query.trim() ? [] : [['ctrl+]', 'next group'] as [string, string]]),
+        ],
   });
   // Every count here is of listed rows (commands and keys), the same rows the "more" count below counts.
   const total = palette.entries.length;

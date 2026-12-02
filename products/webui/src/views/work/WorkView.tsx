@@ -152,9 +152,10 @@ function BoardRowItem({ row, selected, child, onSelect, answer, now }: {
       <span>{row.title}</span>
     </span>
   ) : row.title;
-  const meta = row.meta.full || spent !== undefined ? (
+  const metaText = selected && urgency && row.meta.short ? row.meta.short : row.meta.full;
+  const meta = metaText || spent !== undefined ? (
     <>
-      {row.meta.full}
+      {metaText}
       {spent !== undefined && (
         <span className="work-row__bar" aria-hidden="true"><span style={{ width: `${Math.round(spent * 100)}%` }} /></span>
       )}

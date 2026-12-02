@@ -55,6 +55,10 @@ export const WEB_SEARCH_TOOL_SCHEMA = {
       enum: ['raw', 'text', 'json', 'markdown', 'readable', 'code_blocks', 'links', 'metadata', 'structured', 'tables', 'pdf', 'summary'],
       description: 'Fetch extraction mode to use for evidence fetches.',
     },
+    fresh: {
+      type: 'boolean',
+      description: 'When true, bypasses local and cluster peer caches to force a live search and refreshes the cache.',
+    },
   },
   required: ['query'],
 } as const;

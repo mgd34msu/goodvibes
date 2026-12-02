@@ -2,6 +2,7 @@ import { modelFamilyReadings, type ModelFamily } from './model-family.js';
 import { getQualityTier, getQualityTierFromScore, type BenchmarkStore, type QualityTier } from './model-benchmarks.js';
 import type { ProviderRuntimeMetadata, ProviderRuntimeMetadataDeps } from './interface.js';
 import { isProviderAuthRouteUsable } from './runtime-metadata.js';
+import { providerDisplayLabel } from './provider-labels.js';
 import type { ModelDefinition, ProviderRegistry } from './registry.js';
 import type { LLMProvider } from './interface.js';
 
@@ -43,6 +44,7 @@ export interface ProviderModelSnapshot {
 
 export interface ProviderRuntimeSnapshot {
   readonly providerId: string;
+  readonly label?: string | undefined;
   readonly active: boolean;
   readonly modelCount: number;
   readonly runtime: ProviderRuntimeMetadata;
@@ -185,6 +187,7 @@ async function buildSnapshotForProvider(
   const models = catalog.map((model) => toModelSnapshot(model, providerRegistry, enrichFamilies));
   return {
     providerId,
+    label: providerDisplayLabel(providerId),
     active: currentModel?.provider === providerId,
     modelCount: models.length,
     runtime: withConfiguredFromRoutes(resolvedRuntime),

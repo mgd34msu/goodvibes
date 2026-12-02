@@ -48,6 +48,8 @@ export interface SharedShellFooterOptions {
   readonly unreadNotices?: number | undefined;
   /** The newest unread notice's title, shown beside the count while the status row has room. */
   readonly newestNotice?: string | undefined;
+  /** Highest severity among unread notices so warning/critical notices stand out in the footer. */
+  readonly newestNoticeLevel?: ('info' | 'warning' | 'critical') | undefined;
   /** The key that opens the notifications, as bound ("ctrl+n"). */
   readonly noticesKey?: string | undefined;
   /** The model's context window; null when it is unknown (the meter says "unknown"). */
@@ -143,6 +145,40 @@ export function newestUnreadNoticeTitle<Entry extends { readonly title: string; 
   const words = (newest.body ?? '').trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return undefined;
   return words.length > 8 ? `${words.slice(0, 8).join(' ')}…` : words.join(' ');
+}
+
+/** Highest severity across unread notices (`critical` > `warning` > `info`); undefined when none unread. */
+export function highestUnreadNoticeLevel<Entry extends { readonly level?: string | undefined }>(
+  feed: { list(): readonly Entry[]; isUnread(entry: Entry): boolean },
+): 'info' | 'warning' | 'critical' | undefined {
+  let highest: 'info' | 'warning' | 'critical' | undefined;
+  for (const entry of feed.list()) {
+    if (!feed.isUnread(entry)) continue;
+    if (entry.level === 'critical') return 'critical';
+    if (entry.level === 'warning') highest = 'warning';
+    else if (highest === undefined) highest = 'info';
+  }
+  return highest;
+}
+
+const STALE_DAEMON_OFFLINE_PATTERNS = [
+  /no goodvibes daemon is running/i,
+  /not connected to a goodvibes host/i,
+  /daemon.*(?:offline|unreachable|not running|incompatible|connection refused|disconnected|could not connect)/i,
+] as const;
+
+/** Dismiss state-bound daemon-offline/refusal notices once a daemon connection succeeds. */
+export function dismissStaleDaemonOfflineNotices<Entry extends { readonly key: string; readonly title: string; readonly body?: string | undefined }>(
+  feed: { list(): readonly Entry[]; dismiss(key: string): boolean },
+): number {
+  let dismissed = 0;
+  for (const entry of feed.list()) {
+    const text = `${entry.title}\n${entry.body ?? ''}`;
+    if (STALE_DAEMON_OFFLINE_PATTERNS.some((pattern) => pattern.test(text))) {
+      if (feed.dismiss(entry.key)) dismissed += 1;
+    }
+  }
+  return dismissed;
 }
 
 export function createShellFooter<Options extends SharedShellFooterOptions>(ports: {
@@ -253,7 +289,9 @@ export function createShellFooter<Options extends SharedShellFooterOptions>(port
           state: options.composerPendingRisk === 'approval-wait' ? 'waiting' : options.turnRunning ? 'working' : null,
           asks,
           chips,
-          notices: options.unreadNotices && options.unreadNotices > 0 ? { count: options.unreadNotices, key: options.noticesKey, subject: options.newestNotice } : null,
+          notices: options.unreadNotices && options.unreadNotices > 0
+            ? { count: options.unreadNotices, key: options.noticesKey, subject: options.newestNotice, level: options.newestNoticeLevel }
+            : null,
           notice: options.showExitNotice
             ? { text: 'Press Ctrl+C again to exit', tone: 'error' }
             : copied

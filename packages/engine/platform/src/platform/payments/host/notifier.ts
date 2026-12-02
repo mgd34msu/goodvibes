@@ -117,7 +117,7 @@ type NotifierAnswer = Awaited<ReturnType<PaymentNotifier['awaitAnswer']>>;
 /** One word each, so an option can also be typed as the answer. */
 const INBOX_OPTIONS: Readonly<Record<PaymentWindowKind, readonly string[]>> = {
   approval: ['approve', 'deny'],
-  veto: ['go', 'stop'],
+  veto: ['go', 'hold', 'stop'],
 };
 
 const INBOX_TITLES: Readonly<Record<PaymentWindowKind | 'notice', string>> = {
@@ -134,7 +134,10 @@ const INBOX_DETAIL_CHARS = 4000;
 /** An owner-inbox answer to a purchase window, as the reply a channel would carry; null when it is neither option. */
 export function inboxAnswer(kind: PaymentWindowKind, option: string | undefined): NonNullable<NotifierAnswer>['answer'] | null {
   if (kind === 'approval') return option === 'approve' ? 'approve' : option === 'deny' ? 'deny' : null;
-  return option === 'go' ? 'acknowledge' : option === 'stop' ? 'object' : null;
+  if (option === 'go') return 'acknowledge';
+  if (option === 'hold' || option === 'pause') return 'hold';
+  if (option === 'stop') return 'object';
+  return null;
 }
 
 /** The key a purchase's window item is posted under; a restart finds the item, and its answer, by it. */

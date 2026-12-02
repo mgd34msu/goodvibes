@@ -14,6 +14,9 @@ interface MemoryRecordRowProps {
   selected?: boolean;
   highlighted?: boolean;
   onOpen: (record: MemoryRecord) => void;
+  /** Optional 1-click inline toggle to promote a record into answers or mute it below the recall floor. */
+  onToggleRecall?: (record: MemoryRecord, includeInAnswers: boolean) => void;
+  togglingRecall?: boolean;
 }
 
 /**
@@ -33,7 +36,15 @@ export function useRatedBy(record: MemoryRecord): string {
  * (MemoryView), in plain sight rather than on hover. Never renders `detail`
  * (the detail pane's job), so the list stays scannable.
  */
-export function MemoryRecordRow({ record, recallFloor, selected = false, highlighted = false, onOpen }: MemoryRecordRowProps) {
+export function MemoryRecordRow({
+  record,
+  recallFloor,
+  selected = false,
+  highlighted = false,
+  onOpen,
+  onToggleRecall,
+  togglingRecall = false,
+}: MemoryRecordRowProps) {
   const belowFloor = recallFloor !== undefined && isBelowRecallFloor(record, recallFloor);
   const flagged = isFlaggedReviewState(record.reviewState);
   const ratedBy = useRatedBy(record);
@@ -56,9 +67,25 @@ export function MemoryRecordRow({ record, recallFloor, selected = false, highlig
           <span className="memory-rating__bar" aria-hidden="true"><span style={{ width: `${String(percent)}%` }} /></span>
           <span className="memory-rating__value"><span className="gv-sr-only">Rated </span>{formatConfidence(record.confidence)}</span>
           {recallFloor !== undefined && (
-            <span className={`memory-rating__tag${belowFloor ? ' memory-rating__tag--out' : ''}`}>
-              {belowFloor ? 'below floor' : 'in answers'}
-            </span>
+            onToggleRecall ? (
+              <button
+                type="button"
+                className={`memory-rating__tag memory-rating__tag--toggle${belowFloor ? ' memory-rating__tag--out' : ''}`}
+                disabled={togglingRecall}
+                title={belowFloor ? 'Include this record in agent answers' : 'Exclude this record from agent answers'}
+                aria-label={belowFloor ? `Include "${record.summary}" in answers` : `Exclude "${record.summary}" from answers`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onToggleRecall(record, belowFloor);
+                }}
+              >
+                {belowFloor ? 'excluded' : 'in answers'}
+              </button>
+            ) : (
+              <span className={`memory-rating__tag${belowFloor ? ' memory-rating__tag--out' : ''}`}>
+                {belowFloor ? 'below floor' : 'in answers'}
+              </span>
+            )
           )}
         </span>
       )}

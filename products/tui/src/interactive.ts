@@ -123,7 +123,7 @@ import { setStatusMenuKey } from './renderer/status-line.ts';
 import { setConfigModalLeaderLabel } from './input/config-modal-keys.ts';
 import { setTurnFailureKeys } from '@goodvibes/engine/terminal-shell/turn-failure-actions';
 import { setMemoryProvenanceKey, setModelPickerGroupKey } from '@goodvibes/engine/terminal-shell/leader-key';
-import { newestUnreadNoticeTitle } from '@goodvibes/engine/terminal-shell/shell-footer';
+import { highestUnreadNoticeLevel, newestUnreadNoticeTitle } from '@goodvibes/engine/terminal-shell/shell-footer';
 import { drawSplashAdditions } from '@goodvibes/engine/terminal-shell/first-run';
 import { getSharedNotificationFeed } from './views/notifications-feed.ts';
 import { keepAwakeHolding } from './core/power-status.ts';
@@ -1063,7 +1063,8 @@ async function main(prepared: PreparedShellCliRuntime) {
     activityAnimation.setActive(throbberActivity !== null && !orchestrator.isThinking, reduceMotion);
     conversation.workTree.reduceMotion = reduceMotion;
     const activityFrame = reduceMotion ? 0 : orchestrator.isThinking ? orchestrator.thinkingFrame : activityAnimation.frame;
-    const throbber = throbberActivity
+    // Suppress the redundant throbber row when the centered approval modal is already open on screen.
+    const throbber = throbberActivity && pendingPermission === null
       ? { spinner: reduceMotion ? STILL_SPINNER : SPINNER_FRAMES[activityFrame % SPINNER_FRAMES.length]!, frame: activityFrame, activity: throbberActivity }
       : null;
     // The status line's `ctrl+g m menu` and the config screens' leader keycaps, as bound.
@@ -1108,6 +1109,7 @@ async function main(prepared: PreparedShellCliRuntime) {
       modeFlash: getSharedModeFlash().active(),
       unreadNotices: getSharedNotificationFeed().unreadCount(),
       newestNotice: newestUnreadNoticeTitle(getSharedNotificationFeed()),
+      newestNoticeLevel: highestUnreadNoticeLevel(getSharedNotificationFeed()),
       noticesKey: keycapLabel(ctx.services.keybindingsManager.getComboLabel('open-notifications')),
       contextWindow: knownContextWindow,
       contextStatusHint,

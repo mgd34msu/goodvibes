@@ -220,6 +220,11 @@ export interface CompactionEvent {
    * receipt so a stripped-instructions regression is visible in the log.
    */
   instructionsReinjected?: boolean | undefined;
+  /**
+   * Identifier of the pre-compaction conversation snapshot captured immediately
+   * before this compaction replaced the transcript, when available for rollback.
+   */
+  snapshotId?: string | undefined;
 }
 
 /**
@@ -284,6 +289,8 @@ export interface CompactionReceipt {
   outcome: 'applied' | 'kept-original' | 'failed';
   /** Human-readable failure detail when outcome is `kept-original` / `failed`. */
   detail?: string | undefined;
+  /** Pre-compaction snapshot id that can restore the conversation before this compaction. */
+  snapshotId?: string | undefined;
 }
 
 /**

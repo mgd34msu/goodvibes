@@ -240,7 +240,7 @@
 }
 
 .shell-header--phone .chat-project__chooser {
-  display: none;
+  max-width: 18ch;
 }
 
 .chat-title-button {

@@ -21,6 +21,7 @@ import { PHONE_QUERY, useMediaQuery } from '../ui/overlay';
 import { client as platformClient } from '../../lib/goodvibes';
 import { formatError } from '../../lib/errors';
 import { readPath } from '../../lib/object';
+import { providerOptionsFromResponse } from '../../lib/provider-models';
 import { useToast } from '../../lib/toast';
 import { EmptyState } from '../feedback/EmptyState';
 import { ErrorState } from '../feedback/ErrorState';
@@ -129,6 +130,12 @@ export function ModelWorkspaceModal({ open, onClose }: ModelWorkspaceModalProps)
 
   const allModels = useMemo(() => modelsFromProvidersResponse(providers.data), [providers.data]);
   const providerIds = useMemo(() => providerIdsFromProvidersResponse(providers.data), [providers.data]);
+  const providerLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const option of providerOptionsFromResponse(providers.data)) map.set(option.id, option.label);
+    return map;
+  }, [providers.data]);
+  const providerLabel = (id: string) => providerLabelById.get(id) ?? id;
   const configuredProviderIds = useMemo(
     () => configuredProviderIdsFromProvidersResponse(providers.data),
     [providers.data],
@@ -271,7 +278,7 @@ export function ModelWorkspaceModal({ open, onClose }: ModelWorkspaceModalProps)
                 aria-label="Provider"
                 value={providerFilter || 'all'}
                 onChange={(next) => setProviderFilter(next === 'all' ? '' : next)}
-                options={[{ value: 'all', label: 'All' }, ...providerIds.map((id) => ({ value: id, label: id }))]}
+                options={[{ value: 'all', label: 'All' }, ...providerIds.map((id) => ({ value: id, label: providerLabel(id) }))]}
               />
             </div>
 
@@ -363,13 +370,13 @@ export function ModelWorkspaceModal({ open, onClose }: ModelWorkspaceModalProps)
                   key={id}
                   className="model-workspace-row"
                   selected={isCurrent}
-                  title={id}
+                  title={providerLabel(id)}
                   trailing={
                     <Button
                       size="sm"
                       variant={isCurrent ? 'ghost' : 'secondary'}
                       disabled={isCurrent || useModel.isPending}
-                      onClick={() => useModel.mutate({ id: '', registryKey: '', provider: id, label: id })}
+                      onClick={() => useModel.mutate({ id: '', registryKey: '', provider: id, label: providerLabel(id) })}
                     >
                       {isCurrent ? 'Current' : 'Use'}
                     </Button>

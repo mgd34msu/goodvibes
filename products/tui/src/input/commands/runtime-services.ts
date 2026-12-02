@@ -52,7 +52,7 @@ export const {
 } = createCommandServiceAccessors<CommandContext>();
 export const { requireEcosystemCatalogPaths } = createCommandPathAccessors(GOODVIBES_TUI_SURFACE_ROOT);
 import type { CommandContext } from '../command-registry.ts';
-import { compactSmallWindow, getLastCompactionEvent, NOTHING_TO_COMPACT_YET, NothingToCompactError, recordSmallWindowCompaction, SMALL_WINDOW_KEEP_RECENT, SMALL_WINDOW_THRESHOLD } from '@goodvibes/engine/platform/platform/core';
+import { compactSmallWindow, estimateConversationTokens, getLastCompactionEvent, NOTHING_TO_COMPACT_YET, NothingToCompactError, recordCompactionSnapshot, recordSmallWindowCompaction, SMALL_WINDOW_KEEP_RECENT, SMALL_WINDOW_THRESHOLD } from '@goodvibes/engine/platform/platform/core';
 import type { CompactionContext, CompactionEvent } from '@goodvibes/engine/platform/platform/core';
 import { recordCompactionQualityScore } from '../../renderer/compaction-quality.ts';
 import type { CompactionQualityScore } from '../../renderer/compaction-quality.ts';
@@ -148,13 +148,31 @@ export async function compactConversation(context: CommandContext): Promise<Comp
       return { kind: 'unchanged', reason: `the conversation has ${before.length} message(s), and this model's small window keeps the last ${SMALL_WINDOW_KEEP_RECENT} as they are` };
     }
     const compacted = compactSmallWindow(before, SMALL_WINDOW_KEEP_RECENT);
+    const beforeJson = conversationManager.toJSON() as Record<string, unknown>;
+    const lineageTracker = context.session.sessionLineageTracker;
+    const preLineage = lineageTracker
+      ? { originalTask: lineageTracker.getOriginalTask(), entries: lineageTracker.getEntries() }
+      : undefined;
     conversationManager.replaceMessagesForLLM(compacted);
+    const snap = recordCompactionSnapshot({
+      sessionId: context.session.runtime.sessionId,
+      timestamp: Date.now(),
+      trigger: 'manual',
+      strategy: 'small-window',
+      messagesBefore: before.length,
+      messagesAfter: compacted.length,
+      tokensBeforeEstimate: estimateConversationTokens(before),
+      tokensAfterEstimate: estimateConversationTokens(compacted),
+      before: beforeJson,
+      ...(preLineage ? { lineage: preLineage } : {}),
+    });
     const event = recordSmallWindowCompaction(before, compacted, {
       modelId: context.session.runtime.model,
       trigger: 'manual',
       sessionId: context.session.runtime.sessionId,
+      snapshotId: snap.snapshotId,
     });
-    context.session.sessionLineageTracker?.addCompactionEntry(`small window: dropped ${before.length - SMALL_WINDOW_KEEP_RECENT} earlier message(s) without a summary`);
+    lineageTracker?.addCompactionEntry(`small window: dropped ${before.length - SMALL_WINDOW_KEEP_RECENT} earlier message(s) without a summary`);
     return { kind: 'dropped', event, dropped: before.length - SMALL_WINDOW_KEEP_RECENT, kept: SMALL_WINDOW_KEEP_RECENT };
   }
 

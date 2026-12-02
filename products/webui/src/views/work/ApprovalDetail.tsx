@@ -29,7 +29,7 @@ import { queryKeys } from '../../lib/queries';
 import { DetailPane } from '../../components/data-view/DataView';
 import { Button } from '../../components/ui/Button';
 import { StatusDot } from '../../components/ui/StatusDot';
-import { AskCard, askedWhen, countdownWords, originWords } from './AskCard';
+import { AskCard, askedWhen, originWords } from './AskCard';
 import type { ApprovalActions } from './useApprovalActions';
 import type { AskActions } from './useAskActions';
 
@@ -63,7 +63,7 @@ export function ApprovalDetail({ ask, approvalActions, askActions, now, onClose 
 
   const stateLine = reading ? readingStateLine(reading) : 'Waiting for you';
   const tone = !reading || reading.phase === 'waiting' ? 'warn' : reading.decision?.disposition === 'denied' ? 'bad' : reading.phase === 'decided' ? 'ok' : 'idle';
-  const lead = [originWords(ask), askedWhen(ask, now), ask.presentation.kind === 'purchase' ? countdownWords(ask, now) : undefined].filter(Boolean).join(' · ');
+  const lead = [originWords(ask), askedWhen(ask, now)].filter(Boolean).join(' · ');
 
   const extraDetails: { label: string; value: string }[] = [];
   if (record) {

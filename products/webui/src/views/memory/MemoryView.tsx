@@ -168,6 +168,20 @@ export function MemoryView({ query = '', onAddMemory, onServedChange, showCopies
               recallFloor={list.data.recallFloor}
               selected={record.id === selected?.id}
               onOpen={(r) => setSelectedId(r.id)}
+              togglingRecall={saveReview.isPending && saveReview.variables?.id === record.id}
+              onToggleRecall={(r, includeInAnswers) => {
+                const floor = list.data.recallFloor;
+                const confidence = includeInAnswers
+                  ? Math.max(80, floor)
+                  : Math.max(0, floor - 20);
+                saveReview.mutate({
+                  id: r.id,
+                  input: {
+                    state: 'reviewed',
+                    confidence,
+                  },
+                });
+              }}
             />
           ))}
         </RowGroup>

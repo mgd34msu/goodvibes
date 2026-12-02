@@ -155,6 +155,8 @@ export function createAgentAutonomyScheduleTool(
         additionalProperties: false,
       },
       sideEffects: ['network', 'state'],
+      // Folded into the unified `schedule` tool (`action:"create"`), which calls this nested.
+      nestedOnly: true,
       // A webhook target is chosen in the call: one the owner has not configured or allowed is theirs to decide.
       subjects: { recipients: ['deliveryWebhook'] },
     },

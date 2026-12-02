@@ -63,6 +63,8 @@ export interface WebSearchRequest {
   readonly evidenceTopN?: number | undefined;
   readonly evidenceExtract?: FetchExtractMode | undefined;
   readonly blockedHosts?: readonly string[] | undefined;
+  /** Bypass local and peer caches and fetch fresh results from the search provider. */
+  readonly fresh?: boolean | undefined;
   readonly metadata?: Record<string, unknown> | undefined;
 }
 

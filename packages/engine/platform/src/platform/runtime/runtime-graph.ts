@@ -85,7 +85,14 @@ import { createRemoteBackendHost } from './remote/host/backend-host.js';
 import { AZURE_CREDENTIAL_SHAPE } from './remote/host/peer-registry.js';
 import { IntegrationHelperService } from './integration/helpers.js';
 import { VoiceProviderRegistry, VoiceService, ensureBuiltinVoiceProviders } from '../voice/index.js';
-import { WebSearchProviderRegistry, WebSearchService } from '../web-search/index.js';
+import {
+  WebSearchCache,
+  WebSearchProviderRegistry,
+  WebSearchService,
+  createRegistrySearchEmbedder,
+  readWebSearchCachePolicy,
+  readWebSearchFallbackProviders,
+} from '../web-search/index.js';
 import { createConfiguredFetchDeps } from '../tools/fetch/index.js';
 import type { LocalhostFetchApproval } from './permissions/localhost-fetch-approval.js';
 import { MemoryEmbeddingProviderRegistry } from '../state/memory-embeddings.js';
@@ -597,9 +604,23 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
   });
   // The approval handlers are built further down; a loopback search evidence fetch reads them when it happens.
   let localhostFetchApprovalForSearch: LocalhostFetchApproval | undefined;
-  const webSearchService = new WebSearchService(webSearchProviders, createConfiguredFetchDeps({
-    serviceRegistry, featureFlags, configManager, localhostFetchApprovalSource: () => localhostFetchApprovalForSearch,
-  }));
+  const webSearchCache = new WebSearchCache({
+    dbPath: shellPaths.resolveUserPath(DAEMON_STATE_SURFACE_ROOT, 'web-search-cache.sqlite'),
+    embedder: createRegistrySearchEmbedder(memoryEmbeddingRegistry),
+  });
+  cacheRegistry.register('web-search-cache', webSearchCache);
+  scope.registry.add('web search cache', () => webSearchCache.close());
+  const webSearchService = new WebSearchService(
+    webSearchProviders,
+    createConfiguredFetchDeps({
+      serviceRegistry, featureFlags, configManager, localhostFetchApprovalSource: () => localhostFetchApprovalForSearch,
+    }),
+    {
+      cache: webSearchCache,
+      cachePolicy: () => readWebSearchCachePolicy((key) => configManager.get(key as never)),
+      fallbackProviders: () => readWebSearchFallbackProviders((key) => configManager.get(key as never)),
+    },
+  );
   for (const [semantic, ingest] of [
     [wikiSemanticService, wikiService] as const,
     ...(agentKnowledgeSemanticService ? [[agentKnowledgeSemanticService, agentKnowledgeService] as const] : []),
@@ -1299,6 +1320,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     voiceProviders,
     voiceService,
     webSearchProviders,
+    webSearchCache,
     webSearchService,
     mediaProviders,
     multimodalService,

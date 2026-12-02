@@ -99,7 +99,12 @@ import { PluginManager } from '../plugins/manager.js';
 import { DAEMON_STATE_SURFACE_ROOT } from '../daemon/lifecycle-marker.js';
 import { SessionManager } from '../sessions/manager.js';
 import { CrossSessionTaskRegistry } from '../sessions/orchestration/index.js';
-import { WebSearchProviderRegistry, WebSearchService } from '../web-search/index.js';
+import {
+  WebSearchProviderRegistry,
+  WebSearchService,
+  readWebSearchCachePolicy,
+  readWebSearchFallbackProviders,
+} from '../web-search/index.js';
 import { createConfiguredFetchDeps } from '../tools/fetch/index.js';
 import { PermissionManager } from '../permissions/manager.js';
 import { bindPermissionModeChangeEvent } from '../permissions/mode-change-emitter.js';
@@ -652,9 +657,16 @@ function composeClientRuntimeServices(
   const webSearchProviders = new WebSearchProviderRegistry({ env: process.env, serviceRegistry }, {
     defaultProvider: () => configManager.get('webSearch.defaultProvider'),
   });
-  const webSearchService = new WebSearchService(webSearchProviders, createConfiguredFetchDeps({
-    serviceRegistry, featureFlags, configManager, localhostFetchApproval: approvalHandlers.localhostFetchApproval,
-  }));
+  const webSearchService = new WebSearchService(
+    webSearchProviders,
+    createConfiguredFetchDeps({
+      serviceRegistry, featureFlags, configManager, localhostFetchApproval: approvalHandlers.localhostFetchApproval,
+    }),
+    {
+      cachePolicy: () => readWebSearchCachePolicy((key) => configManager.get(key as never)),
+      fallbackProviders: () => readWebSearchFallbackProviders((key) => configManager.get(key as never)),
+    },
+  );
 
   // The sandboxes this composition's own commands are confined to. Its tool servers are its project's, from its host.
   const sandboxSessionRegistry = new SandboxSessionRegistry(workingDirectory);

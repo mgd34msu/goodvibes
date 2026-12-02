@@ -160,6 +160,7 @@ export type VetoEvent =
   | { readonly kind: 'undeliverable' }
   | { readonly kind: 'acknowledge'; readonly channel: PaymentAnswerChannel }
   | { readonly kind: 'object'; readonly channel: PaymentAnswerChannel }
+  | { readonly kind: 'hold'; readonly channel: PaymentAnswerChannel }
   | { readonly kind: 'not-understood'; readonly channel: PaymentAnswerChannel }
   | { readonly kind: 'deadline' }
   | { readonly kind: 'total-changed' };
@@ -215,8 +216,9 @@ export function advanceVeto(state: VetoState, event: VetoEvent): VetoState {
       return state === 'open' ? 'proceeding-acknowledged' : state;
     case 'object':
       return 'cancelled';
+    case 'hold':
     case 'not-understood':
-      // An on-time answer that is not a go-ahead is never silence.
+      // An explicit hold or an on-time answer that is not a go-ahead is never silence.
       return state === 'open' ? 'held-reply-not-understood' : state;
     case 'deadline':
       return 'proceeding-silent';

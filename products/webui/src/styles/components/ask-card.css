@@ -271,7 +271,7 @@
   flex: none;
   align-items: center;
   gap: 10px;
-  margin: 8px 16px 0;
+  margin: 8px 16px 8px;
   padding: 8px 8px 8px 12px;
   color: var(--text);
   background: var(--warn-soft);
@@ -279,6 +279,12 @@
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
   line-height: var(--leading-meta);
+}
+
+@media (max-width: 899px) {
+  .chat-elsewhere {
+    margin: 8px 12px 8px;
+  }
 }
 
 .chat-elsewhere__text {

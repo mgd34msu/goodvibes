@@ -175700,6 +175700,9 @@ Execute a provider-backed web search and return normalized ranked results.
     },
     "evidenceExtract": {
       "type": "string"
+    },
+    "fresh": {
+      "type": "boolean"
     }
   },
   "required": [

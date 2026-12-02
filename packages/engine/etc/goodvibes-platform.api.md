@@ -2269,7 +2269,7 @@ export { forSession as forSessionRuntime }
 // @public (undocumented)
 export const FOUNDATION_METADATA: {
     readonly productId: "goodvibes";
-    readonly productVersion: "3.6.18";
+    readonly productVersion: "3.7.0";
     readonly operatorMethodCount: 681;
     readonly operatorEventCount: 37;
     readonly peerEndpointCount: 6;
@@ -9215,6 +9215,7 @@ export interface OperatorMethodInputMap {
         includeEvidence?: boolean;
         evidenceTopN?: number;
         evidenceExtract?: string;
+        fresh?: boolean;
     } & {
         readonly [key: string]: unknown;
     });

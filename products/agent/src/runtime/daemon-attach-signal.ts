@@ -8,6 +8,9 @@
  * closed it), and the next call registers again (platform runtime/client/call-context.ts).
  */
 
+import { dismissStaleDaemonOfflineNotices } from '@goodvibes/engine/terminal-shell/shell-footer';
+import { getSharedNotificationFeed } from '../core/notifications-feed.ts';
+
 type Listener = () => void;
 
 const listeners = new Set<Listener>();
@@ -20,6 +23,11 @@ export function onDaemonAttached(listener: Listener): () => void {
 
 /** The adoption edge: the connected daemon answers (again). */
 export function announceDaemonAttached(): void {
+  try {
+    dismissStaleDaemonOfflineNotices(getSharedNotificationFeed());
+  } catch {
+    // Clearing stale offline notices never blocks attach listeners.
+  }
   for (const listener of [...listeners]) {
     try {
       listener();

@@ -2,7 +2,8 @@ import type { ConversationManager } from './conversation.js';
 import type { ConfigManager } from '../config/manager.js';
 import type { ModelDefinition, ProviderRegistry } from '../providers/registry.js';
 import { logger } from '../utils/logger.js';
-import { estimateConversationTokens, COMPACTION_BUFFER_TOKENS, SMALL_WINDOW_THRESHOLD, SMALL_WINDOW_KEEP_RECENT, compactSmallWindow, getAutoCompactDecision, readAutoCompactThreshold } from './context-compaction.js';
+import { estimateConversationTokens, COMPACTION_BUFFER_TOKENS, SMALL_WINDOW_THRESHOLD, SMALL_WINDOW_KEEP_RECENT, compactSmallWindow, getAutoCompactDecision, readAutoCompactThreshold, recordSmallWindowCompaction } from './context-compaction.js';
+import { recordCompactionSnapshot } from './compaction-snapshots.js';
 import type { CompactionContext } from './context-compaction.js';
 import type { SessionMemoryStore } from './session-memory.js';
 import type { SessionLineageTracker } from './session-lineage.js';
@@ -620,15 +621,41 @@ export async function handlePostTurnContextMaintenance(
               lifetime.assertCurrent();
               const compactedMsgs = compactSmallWindow(currentMsgs, SMALL_WINDOW_KEEP_RECENT);
               lifetime.assertCurrent();
+              const tokensBefore = estimateConversationTokens(currentMsgs);
+              const tokensAfter = estimateConversationTokens(compactedMsgs);
+              const beforeJson = deps.conversation.toJSON() as Record<string, unknown>;
+              const preLineage = deps.sessionLineageTracker
+                ? { originalTask: deps.sessionLineageTracker.getOriginalTask(), entries: deps.sessionLineageTracker.getEntries() }
+                : undefined;
               deps.conversation.replaceMessagesForLLM(compactedMsgs);
+              const snap = recordCompactionSnapshot({
+                sessionId: deps.sessionId,
+                timestamp: Date.now(),
+                trigger: 'auto',
+                strategy: 'small-window',
+                messagesBefore: currentMsgs.length,
+                messagesAfter: compactedMsgs.length,
+                tokensBeforeEstimate: tokensBefore,
+                tokensAfterEstimate: tokensAfter,
+                before: beforeJson,
+                ...(preLineage ? { lineage: preLineage } : {}),
+              });
+              recordSmallWindowCompaction(currentMsgs, compactedMsgs, {
+                modelId: currentModel.registryKey,
+                trigger: 'auto',
+                sessionId: deps.sessionId,
+                snapshotId: snap.snapshotId,
+              });
               return {
                 trigger: 'auto', strategy: 'small-window',
-                tokensBefore: estimateConversationTokens(currentMsgs),
-                tokensAfter: estimateConversationTokens(compactedMsgs),
+                tokensBefore,
+                tokensAfter,
                 messagesBefore: currentMsgs.length, messagesAfter: compactedMsgs.length,
                 qualityScore: 1, qualityGrade: 'A', lowQuality: false,
                 instructionsReinjected: false, validationPassed: true,
-                sectionsIncluded: [], outcome: 'applied', detail: `small window: kept last ${SMALL_WINDOW_KEEP_RECENT} messages`,
+                sectionsIncluded: [], outcome: 'applied',
+                snapshotId: snap.snapshotId,
+                detail: `small window: kept last ${SMALL_WINDOW_KEEP_RECENT} messages`,
               };
             },
           );

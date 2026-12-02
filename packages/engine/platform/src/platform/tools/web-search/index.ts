@@ -40,6 +40,7 @@ export function createWebSearchTool(service: WebSearchService): Tool {
         ...(typeof args.includeEvidence === 'boolean' ? { includeEvidence: args.includeEvidence } : {}),
         ...(typeof args.evidenceTopN === 'number' && Number.isFinite(args.evidenceTopN) ? { evidenceTopN: Math.min(10, Math.max(1, Math.floor(args.evidenceTopN))) } : {}),
         ...(typeof args.evidenceExtract === 'string' ? { evidenceExtract: args.evidenceExtract as import('../fetch/schema.js').FetchExtractMode } : {}),
+        ...(typeof args.fresh === 'boolean' ? { fresh: args.fresh } : {}),
       }, { signal });
       // The signal stops the provider request and the evidence fetches; the
       // turn also stops waiting at once instead of when they notice.

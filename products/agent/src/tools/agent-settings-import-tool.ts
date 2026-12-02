@@ -33,9 +33,10 @@ export function createAgentSettingsImportTool(registry: ToolRegistry): Tool {
       },
       sideEffects: ['state'],
       // It only routes to the capability (a nested capability_run judged by the capability's own risk): classed a read,
-      // so the capability's question is the only one.
+      // so the capability's question is the only one. Folded into `settings` (`action:"import"`) so models see one settings tool.
       category: 'read',
       concurrency: 'serial',
+      nestedOnly: true,
     },
     execute: async (rawArgs: unknown, options) => {
       const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>;

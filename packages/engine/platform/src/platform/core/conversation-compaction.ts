@@ -2,8 +2,9 @@ import { OwnedJudgmentWork } from '../runtime/owned-judgment-work.js';
 import type { ProviderMessage } from '../providers/interface.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import { logger } from '../utils/logger.js';
-import { compactMessages } from './context-compaction.js';
+import { compactMessages, recordCompactionEvent } from './context-compaction.js';
 import type { CompactionContext } from './context-compaction.js';
+import { recordCompactionSnapshot } from './compaction-snapshots.js';
 import type { CompactionReceipt, CompactionResult, CompactionStrategyChoice } from './compaction-types.js';
 import { ALREADY_AS_SHORT_AS_IT_GETS, CompactionQualityError, NOTHING_TO_COMPACT_YET, NothingToCompactError } from './compaction-types.js';
 import { distillConversation, DistillerUnavailableError } from './distiller-compaction.js';
@@ -128,7 +129,9 @@ export interface ConversationCompactionHost {
   getMessagesForLLM(): ProviderMessage[];
   replaceMessagesForLLM(newMessages: ProviderMessage[]): void;
   getSessionMemoryStore(): Pick<SessionMemoryStore, 'list'> | null;
-  getSessionLineageTracker(): Pick<SessionLineageTracker, 'addCompactionEntry'>;
+  getSessionLineageTracker(): Pick<SessionLineageTracker, 'addCompactionEntry'> & Partial<Pick<SessionLineageTracker, 'getOriginalTask' | 'getEntries'>>;
+  /** Optional full conversation serializer used to persist pre-compaction rollback snapshots. */
+  toJSON?(): object;
   /** The conversation's revision; with it, "did the conversation change" is an integer compare instead of a re-serialisation. */
   readonly revisionSource?: RevisionSource | undefined;
 }
@@ -243,11 +246,44 @@ export async function compactConversation(
     }
 
     work.assertCurrent();
+    // Capture a full pre-compaction snapshot immediately before replacing messages
+    // so the user can inspect and roll back compaction if needed.
+    const beforeSnapshotJson = typeof host.toJSON === 'function'
+      ? (host.toJSON() as Record<string, unknown>)
+      : undefined;
+    const preLineageTracker = beforeSnapshotJson ? host.getSessionLineageTracker() : undefined;
+    const preLineage = preLineageTracker && typeof preLineageTracker.getOriginalTask === 'function' && typeof preLineageTracker.getEntries === 'function'
+      ? { originalTask: preLineageTracker.getOriginalTask(), entries: preLineageTracker.getEntries() }
+      : undefined;
+
     host.replaceMessagesForLLM(result.messages);
     applied = true;
+
+    let snapshotId: string | undefined;
+    if (beforeSnapshotJson) {
+      const snap = recordCompactionSnapshot({
+        sessionId: compactionContext.sessionId ?? '',
+        timestamp: result.event.timestamp,
+        trigger,
+        strategy: produced.strategy,
+        messagesBefore: result.event.messagesBeforeCompaction,
+        messagesAfter: result.event.messagesAfterCompaction,
+        tokensBeforeEstimate: result.tokensBeforeEstimate,
+        tokensAfterEstimate: result.tokensAfterEstimate,
+        before: beforeSnapshotJson,
+        ...(preLineage ? { lineage: preLineage } : {}),
+      });
+      snapshotId = snap.snapshotId;
+      result.event.snapshotId = snapshotId;
+    }
+    if (produced.strategy === 'distiller') {
+      recordCompactionEvent(result.event);
+    }
+
     const receipt: CompactionReceipt = {
       ...receiptBase,
       outcome: 'applied',
+      ...(snapshotId ? { snapshotId } : {}),
       ...(quality === null ? { detail: 'Compaction without a decision model: no independent semantic quality score was taken.' } : { quality }),
     };
     // The conversation is already replaced. A failure in the bookkeeping below

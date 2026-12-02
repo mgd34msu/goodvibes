@@ -620,6 +620,18 @@
   background: var(--bad-soft);
 }
 
+/* Preserve visible active-row selection on urgent waiting asks (higher specificity than tone fills). */
+.work-row--countdown.gv-row--selected,
+.work-row--weakens.gv-row--selected {
+  box-shadow: inset 3px 0 0 var(--warn), inset 0 0 0 1px var(--accent);
+  background: var(--surface-2);
+}
+
+.work-row--cannot-undo.gv-row--selected {
+  box-shadow: inset 3px 0 0 var(--bad), inset 0 0 0 1px var(--accent);
+  background: var(--surface-2);
+}
+
 .work-row__titled {
   display: inline-flex;
   flex-wrap: wrap;

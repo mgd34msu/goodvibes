@@ -42,6 +42,12 @@ export class SessionLineageTracker {
     this.entries = [];
   }
 
+  /** Restore lineage state from a pre-compaction snapshot. */
+  restoreState(originalTask: string | null, entries: readonly string[]): void {
+    this.originalTask = originalTask;
+    this.entries = [...entries];
+  }
+
   /** Get the number of compactions performed. */
   getCompactionCount(): number {
     return this.entries.length;

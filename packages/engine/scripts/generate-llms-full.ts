@@ -35,6 +35,10 @@ const PARTS_DIR = join(REPO_ROOT, 'docs/llms');
 const OUTPUT = join(REPO_ROOT, 'docs/llms-full.txt');
 /** The small index of the parts, beside the full file (partsIndex). */
 const INDEX_OUTPUT = join(REPO_ROOT, 'docs/llms.txt');
+/** Machine-seekable heading & byte-offset map into docs/llms-full.txt. */
+const HEADING_INDEX_OUTPUT = join(REPO_ROOT, 'docs/llms-index.json');
+/** Compact (<15k token) quick-reference cheat sheet for agents. */
+const COMPACT_OUTPUT = join(REPO_ROOT, 'docs/llms-compact.txt');
 const CHECK_ONLY = process.argv.includes('--check');
 const PLATFORM = join(ENGINE_ROOT, 'platform/src/platform');
 const PART_NAME = /^\d\d-[a-z0-9-]+\.md$/;
@@ -1943,7 +1947,150 @@ function firstDifference(current: string, next: string): string {
  * file" describes the whole full file, not the part, so that part is listed by
  * its title alone.
  */
-function partsIndex(fullBytes: number): string {
+interface LlmsHeadingEntry {
+  readonly id: string;
+  readonly heading: string;
+  readonly level: 1 | 2;
+  readonly partTitle: string;
+  readonly normative: boolean;
+  readonly lineStart: number;
+  readonly lineEnd: number;
+  readonly byteStart: number;
+  readonly byteEnd: number;
+  readonly estTokens: number;
+}
+
+const NORMATIVE_PART_PREFIXES = ['10-', '40-', '60-', '70-', '90-'] as const;
+const NORMATIVE_HEADING_RE = /\b(permission|decision|policy|api|reference|exit code|setting|cli|command|error|security|install|daemon|tool|scope|hook)\b/i;
+
+function isNormativePart(partName: string): boolean {
+  return NORMATIVE_PART_PREFIXES.some((prefix) => partName.startsWith(prefix));
+}
+
+function slugifyHeading(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'section';
+}
+
+/** Build a deterministic byte-offset heading index over docs/llms-full.txt so agents can seek directly. */
+function buildHeadingIndex(fullText: string): {
+  readonly json: string;
+  readonly sections: readonly LlmsHeadingEntry[];
+} {
+  const lines = fullText.split('\n');
+  const lineByteOffsets: number[] = [];
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    lineByteOffsets.push(offset);
+    offset += Buffer.byteLength(lines[i]!, 'utf8') + (i < lines.length - 1 ? 1 : 0);
+  }
+  const totalBytes = Buffer.byteLength(fullText, 'utf8');
+
+  let inFence = false;
+  let currentPartTitle = 'GoodVibes';
+  const rawHeadings: Array<{
+    heading: string;
+    level: 1 | 2;
+    partTitle: string;
+    lineIdx: number;
+  }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^(?:```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = /^(#{1,2})\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const level = m[1]!.length as 1 | 2;
+    const heading = m[2]!.trim();
+    if (level === 1) currentPartTitle = heading;
+    rawHeadings.push({ heading, level, partTitle: currentPartTitle, lineIdx: i });
+  }
+
+  const seenIds = new Map<string, number>();
+  const sections: LlmsHeadingEntry[] = rawHeadings.map((item, idx) => {
+    // Section ends just before the next heading of the same or higher level (or EOF).
+    let endLineIdx = lines.length;
+    for (let j = idx + 1; j < rawHeadings.length; j++) {
+      if (rawHeadings[j]!.level <= item.level) {
+        endLineIdx = rawHeadings[j]!.lineIdx;
+        break;
+      }
+    }
+    const byteStart = lineByteOffsets[item.lineIdx]!;
+    const byteEnd = endLineIdx < lines.length ? lineByteOffsets[endLineIdx]! : totalBytes;
+    const baseSlug = slugifyHeading(item.heading);
+    const seen = seenIds.get(baseSlug) ?? 0;
+    seenIds.set(baseSlug, seen + 1);
+    const id = seen === 0 ? baseSlug : `${baseSlug}-${seen + 1}`;
+    const normative = NORMATIVE_HEADING_RE.test(item.heading) || NORMATIVE_HEADING_RE.test(item.partTitle);
+    return {
+      id,
+      heading: item.heading,
+      level: item.level,
+      partTitle: item.partTitle,
+      normative,
+      lineStart: item.lineIdx + 1,
+      lineEnd: endLineIdx,
+      byteStart,
+      byteEnd,
+      estTokens: Math.ceil((byteEnd - byteStart) / 4),
+    };
+  });
+
+  const payload = {
+    version: 1,
+    fullFile: 'docs/llms-full.txt',
+    compactFile: 'docs/llms-compact.txt',
+    fullBytes: totalBytes,
+    estTotalTokens: Math.ceil(totalBytes / 4),
+    guidance: 'Read docs/llms.txt or docs/llms-compact.txt first. Seek exact byte ranges in docs/llms-full.txt using this index (or run `goodvibes docs <topic> --limit-tokens 4000`). Never load docs/llms-full.txt whole into a context window.',
+    sections,
+  };
+  return { json: `${JSON.stringify(payload, null, 2)}\n`, sections };
+}
+
+/** Build docs/llms-compact.txt (<15k tokens): overview + compact section map + retrieval contract. */
+function buildCompactCheatSheet(sections: readonly LlmsHeadingEntry[], fullBytes: number): string {
+  const overviewPath = join(PARTS_DIR, '00-overview.md');
+  const overviewRaw = existsSync(overviewPath)
+    ? readFileSync(overviewPath, 'utf8').replace(/\r\n/g, '\n').replace(/<!-- generated:[^>]+-->/g, '').trim()
+    : '# GoodVibes Overview';
+  // Keep overview concise (<= 24 KB) so the full compact cheat sheet stays comfortably < 15k tokens.
+  const overviewTrimmed = overviewRaw.length > 24_000 ? `${overviewRaw.slice(0, 24_000).trimEnd()}\n\n_(truncated; see docs/llms/00-overview.md)_` : overviewRaw;
+
+  const mapLines = sections.map((sec) => {
+    const indent = sec.level === 2 ? '  - ' : '- ';
+    const tag = sec.normative ? '[normative]' : '[descriptive]';
+    return `${indent}\`${sec.id}\` — ${sec.heading} ${tag} (~${sec.estTokens} tok, bytes ${sec.byteStart}..${sec.byteEnd})`;
+  });
+
+  return [
+    '# GoodVibes — Compact Agent Reference (`llms-compact.txt`)',
+    '',
+    '> **Retrieval contract:** Read this file or `docs/llms.txt` first. Never load `docs/llms-full.txt` whole '
+      + `(${fullBytes} bytes / ~${Math.ceil(fullBytes / 4)} tokens). `
+      + 'Fetch individual parts from `docs/llms/`, seek byte ranges via `docs/llms-index.json`, or run `goodvibes docs <topic> --limit-tokens 4000`.',
+    '',
+    '## Quick Retrieval Commands',
+    '',
+    '- `goodvibes docs --list` — list all indexed topics with token estimates and normative/descriptive markers.',
+    '- `goodvibes docs <topic> [--limit-tokens 4000] [--offset 0]` — return a bounded slice of matching documentation with a `next:` continuation pointer.',
+    '- `goodvibes docs <topic> --json` — machine-readable JSON slice with matched section metadata and byte offsets.',
+    '',
+    '## Overview',
+    '',
+    overviewTrimmed,
+    '',
+    '## Seekable Section Map (`docs/llms-index.json`)',
+    '',
+    ...mapLines,
+    '',
+  ].join('\n');
+}
+
+function partsIndex(fullBytes: number, compactBytes: number, indexBytes: number): string {
   const parts = existsSync(PARTS_DIR) ? readdirSync(PARTS_DIR).filter((name) => PART_NAME.test(name)).sort(byText) : [];
   const entries: string[] = [];
   for (const part of parts) {
@@ -1962,20 +2109,26 @@ function partsIndex(fullBytes: number): string {
     }
     const sentence = /^(.+?[.!?])(?:\s|$)/.exec(opening.join(' '))?.[1];
     const covers = sentence === undefined || /^This file\b/.test(sentence) ? '' : `: ${sentence}`;
-    entries.push(`- [${title}](llms/${part})${covers}`);
+    const tag = isNormativePart(part) ? ' `[normative]`' : ' `[descriptive]`';
+    entries.push(`- [${title}](llms/${part})${tag}${covers}`);
   }
   return [
     '# GoodVibes',
     '',
-    '> How to install, configure and operate GoodVibes, written for a language model that operates it for a person. Each part below is one file in `llms/`; `llms-full.txt` is all of them in order, with every `<!-- generated: ... -->` line of a part replaced by the complete list the code holds (settings, commands, slash commands, tools, operator API methods, events, errors, environment variables).',
+    '> How to install, configure and operate GoodVibes, written for a language model that operates it for a person. Read this index or `llms-compact.txt` first; fetch individual parts on demand, seek exact byte ranges via `llms-index.json`, or run `goodvibes docs <topic> --limit-tokens 4000`. Do not load `llms-full.txt` whole into a context window.',
+    '',
+    '## Quick start & seekable index',
+    '',
+    `- [Compact agent reference](llms-compact.txt): overview, retrieval contract, and section map in under 15k tokens (${compactBytes} bytes).`,
+    `- [Seekable heading & byte-offset index](llms-index.json): JSON map of every heading in \`llms-full.txt\` with exact \`byteStart\`/\`byteEnd\`, token estimate, and \`normative\` flag (${indexBytes} bytes).`,
     '',
     '## Parts',
     '',
     ...entries,
     '',
-    '## Everything in one file',
+    '## Everything in one file (seekable corpus)',
     '',
-    `- [GoodVibes, complete](llms-full.txt): every part above in one file, with the generated lists filled in (${fullBytes} bytes).`,
+    `- [GoodVibes, complete](llms-full.txt): every part above in one file, with the generated lists filled in (${fullBytes} bytes — seek via \`llms-index.json\` or \`goodvibes docs <topic>\`).`,
     '',
   ].join('\n');
 }
@@ -1984,32 +2137,41 @@ let exitCode = 0;
 try {
   const output = await assemble();
   if (output.includes(SCRATCH) || output.includes(REPO_ROOT)) problems.push('the output contains a path on this machine');
+  const fullBytes = Buffer.byteLength(output, 'utf8');
+  const headingIndex = buildHeadingIndex(output);
+  const compact = buildCompactCheatSheet(headingIndex.sections, fullBytes);
+  const index = partsIndex(fullBytes, Buffer.byteLength(compact, 'utf8'), Buffer.byteLength(headingIndex.json, 'utf8'));
+
   const current = existsSync(OUTPUT) ? readFileSync(OUTPUT, 'utf8') : null;
-  const index = partsIndex(Buffer.byteLength(output, 'utf8'));
   const currentIndex = existsSync(INDEX_OUTPUT) ? readFileSync(INDEX_OUTPUT, 'utf8') : null;
+  const currentHeadingIndex = existsSync(HEADING_INDEX_OUTPUT) ? readFileSync(HEADING_INDEX_OUTPUT, 'utf8') : null;
+  const currentCompact = existsSync(COMPACT_OUTPUT) ? readFileSync(COMPACT_OUTPUT, 'utf8') : null;
   for (const problem of problems) console.error(`[llms-full] ${problem}`);
   if (problems.length > 0) exitCode = 1;
   if (CHECK_ONLY) {
-    if (current === null) {
-      console.error('[llms-full] docs/llms-full.txt does not exist; run `bun run llms:generate`');
-      exitCode = 1;
-    } else if (current !== output) {
-      console.error(`[llms-full] docs/llms-full.txt is out of step with docs/llms and the registries (${firstDifference(current, output)}); run \`bun run llms:generate\` and commit docs/llms-full.txt`);
-      exitCode = 1;
-    }
-    if (currentIndex === null) {
-      console.error('[llms-full] docs/llms.txt does not exist; run `bun run llms:generate`');
-      exitCode = 1;
-    } else if (currentIndex !== index) {
-      console.error(`[llms-full] docs/llms.txt is out of step with docs/llms (${firstDifference(currentIndex, index)}); run \`bun run llms:generate\` and commit docs/llms.txt`);
-      exitCode = 1;
-    }
-    if (exitCode === 0) console.log('[llms-full] docs/llms-full.txt and docs/llms.txt are up to date');
+    const checkArtifact = (label: string, committed: string | null, generated: string) => {
+      if (committed === null) {
+        console.error(`[llms-full] ${label} does not exist; run \`bun run llms:generate\``);
+        exitCode = 1;
+      } else if (committed !== generated) {
+        console.error(`[llms-full] ${label} is out of step (${firstDifference(committed, generated)}); run \`bun run llms:generate\` and commit ${label}`);
+        exitCode = 1;
+      }
+    };
+    checkArtifact('docs/llms-full.txt', current, output);
+    checkArtifact('docs/llms.txt', currentIndex, index);
+    checkArtifact('docs/llms-index.json', currentHeadingIndex, headingIndex.json);
+    checkArtifact('docs/llms-compact.txt', currentCompact, compact);
+    if (exitCode === 0) console.log('[llms-full] docs/llms-full.txt, docs/llms.txt, docs/llms-compact.txt, and docs/llms-index.json are up to date');
   } else {
     if (current !== output) writeFileSync(OUTPUT, output, 'utf8');
     if (currentIndex !== index) writeFileSync(INDEX_OUTPUT, index, 'utf8');
-    console.log(`[llms-full] ${current === output ? 'unchanged' : 'wrote'} docs/llms-full.txt (${Buffer.byteLength(output, 'utf8')} bytes, ${output.split('\n').length} lines)`);
+    if (currentHeadingIndex !== headingIndex.json) writeFileSync(HEADING_INDEX_OUTPUT, headingIndex.json, 'utf8');
+    if (currentCompact !== compact) writeFileSync(COMPACT_OUTPUT, compact, 'utf8');
+    console.log(`[llms-full] ${current === output ? 'unchanged' : 'wrote'} docs/llms-full.txt (${fullBytes} bytes, ${output.split('\n').length} lines)`);
     console.log(`[llms-full] ${currentIndex === index ? 'unchanged' : 'wrote'} docs/llms.txt (${index.split('\n').length} lines)`);
+    console.log(`[llms-full] ${currentCompact === compact ? 'unchanged' : 'wrote'} docs/llms-compact.txt (${Buffer.byteLength(compact, 'utf8')} bytes, ~${Math.ceil(Buffer.byteLength(compact, 'utf8') / 4)} tokens)`);
+    console.log(`[llms-full] ${currentHeadingIndex === headingIndex.json ? 'unchanged' : 'wrote'} docs/llms-index.json (${headingIndex.sections.length} headings, ${Buffer.byteLength(headingIndex.json, 'utf8')} bytes)`);
     for (const [name, count] of [...counts].sort(([a], [b]) => byText(a, b))) console.log(`[llms-full]   ${name}: ${count}`);
     if (missingDescriptions.size > 0) {
       console.log(`[llms-full] entries a registry leaves without a description (${missingDescriptions.size}):`);

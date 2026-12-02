@@ -11,6 +11,15 @@ import { createSearxngSearchProvider } from './providers/searxng.js';
 import { createTavilySearchProvider } from './providers/tavily.js';
 import type { SearchProviderContext } from './providers/shared.js';
 
+/** Parse a comma-separated fallback provider setting into clean lower-case ids. */
+export function parseFallbackProviders(raw: unknown): string[] {
+  if (typeof raw !== 'string') return [];
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0 && entry !== AUTO_WEB_SEARCH_PROVIDER);
+}
+
 /** The value of `webSearch.defaultProvider` that means the built-in rule, not one provider. */
 export const AUTO_WEB_SEARCH_PROVIDER = 'auto';
 
@@ -88,5 +97,38 @@ export class WebSearchProviderRegistry {
   /** The id of the provider a search without an id would use now, or null when none is registered. */
   defaultProviderId(): string | null {
     return this.find()?.id ?? null;
+  }
+
+  /**
+   * Ordered failover chain for a search that did not pin a single provider:
+   * primary (`find()`) first, then configured entries from `fallbackIds`, then
+   * any remaining configured providers in registration order, ending with the
+   * built-in keyless provider. When `providerId` is explicitly supplied, only
+   * that provider is returned so an explicit choice never silently swaps vendors.
+   */
+  resolveChain(providerId?: string, fallbackIds: readonly string[] = []): WebSearchProvider[] {
+    if (providerId) {
+      const explicit = this.get(providerId);
+      return explicit ? [explicit] : [];
+    }
+    const ordered: WebSearchProvider[] = [];
+    const seen = new Set<string>();
+    const addIfConfigured = (candidate: WebSearchProvider | null | undefined): void => {
+      if (!candidate || seen.has(candidate.id)) return;
+      if (candidate.descriptor?.().configured === false) return;
+      seen.add(candidate.id);
+      ordered.push(candidate);
+    };
+
+    addIfConfigured(this.find());
+    for (const id of fallbackIds) {
+      addIfConfigured(this.get(id));
+    }
+    const all = [...this.providers.values()];
+    for (const provider of all.slice(1)) {
+      addIfConfigured(provider);
+    }
+    addIfConfigured(all[0]);
+    return ordered;
   }
 }

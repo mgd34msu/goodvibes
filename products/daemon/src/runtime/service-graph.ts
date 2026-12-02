@@ -59,6 +59,7 @@ import { installDaemonGoogleRepair } from './google-repair-composition.js';
 import { createClusterServices, startClusterServices } from './cluster-group-composition.js';
 import { GOODVIBES_DAEMON_SURFACE_ROOT } from '../config/surface.js';
 import { resolveNodeIdentity } from '@goodvibes/engine/platform/platform/cluster';
+import { WebSearchClusterCacheTenant } from '@goodvibes/engine/platform/platform/web-search';
 import { observeNativeStartupPhase } from './startup-observation.js';
 import { emitListChanged, emitNativeRequestChanged, onListChanged } from '@goodvibes/engine/platform/platform/runtime/emitters';
 import { serveDaemonToNetwork } from './serve-to-network.js';
@@ -344,6 +345,21 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
     const approvalRelay = new ApprovalRelay(clusterGroup.runtime.tenantHost(), approvalBroker);
     approvalBroker.useRelay(approvalRelay);
     disposalScope.registry.add('approval relay', () => { approvalBroker.useRelay(null); approvalRelay.close(); });
+    // In a cluster group, live peer daemons share normalized public web search cache hits over
+    // the signed cluster channel (250 ms pull-through budget) before hitting external search APIs.
+    if (graph.webSearchCache) {
+      const webSearchClusterCache = new WebSearchClusterCacheTenant(
+        clusterGroup.runtime.tenantHost(),
+        graph.webSearchCache,
+        { isSharingEnabled: () => Boolean(configManager.get('webSearch.cache.shareWithPeers')) },
+      );
+      webSearchClusterCache.start();
+      graph.webSearchService.setPeerLookup(webSearchClusterCache);
+      disposalScope.registry.add('web search cluster cache', () => {
+        graph.webSearchService.setPeerLookup(null);
+        webSearchClusterCache.close();
+      });
+    }
     disposalScope.registry.add('cluster coordinator', () => clusterCoordinator.stop('runtime closing'));
     // Browser composition fills this shared holder before async host registration.
     const browserCheckoutSeam = createBrowserCheckoutSeamHolder();

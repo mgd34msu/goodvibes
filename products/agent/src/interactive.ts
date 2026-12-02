@@ -65,7 +65,7 @@ import { createModeWordsSource, getSharedModeFlash } from '@goodvibes/engine/ter
 import { terminalAskFacts, type TerminalAskContext } from '@goodvibes/engine/terminal-shell/permission-prompt-facts';
 import { OwnerQuestionCard, ownerQuestionInbox, withOwnerQuestionCard } from '@goodvibes/engine/terminal-shell/question-card';
 import { keycapLabel } from '@goodvibes/engine/terminal-shell/status-line';
-import { newestUnreadNoticeTitle } from '@goodvibes/engine/terminal-shell/shell-footer';
+import { highestUnreadNoticeLevel, newestUnreadNoticeTitle } from '@goodvibes/engine/terminal-shell/shell-footer';
 import { drawSplashAdditions, openModeSegment, setSplashRecoveryLine } from '@goodvibes/engine/terminal-shell/first-run';
 import { GitStatusProvider, type GitHeaderInfo } from '@goodvibes/engine/terminal-shell/git-status';
 import { describeExecutionModeWords } from './permissions/execution-mode.ts';
@@ -1152,7 +1152,10 @@ async function main(prepared: PreparedShellCliRuntime) {
       streamToolPreview: remoteConversation.hostedToolPreview() ?? sessionSnapshot.streamToolPreview,
       approvalPending: mainPermissionAsk(pendingPermission) !== null, // a background agent's ask is not main's activity
     };
-    const throbber = throbberSource.state({ ...thinkingDeps, width, pendingApproval: mainPermissionAsk(pendingPermission) }); // what main is doing: the row above the input area
+    // Suppress the redundant throbber row when the centered approval modal is already open on screen.
+    const throbber = pendingPermission !== null
+      ? null
+      : throbberSource.state({ ...thinkingDeps, width, pendingApproval: mainPermissionAsk(pendingPermission) }); // what main is doing: the row above the input area
     const runningAgentCount = activeAgents.length;
     const { runningProcessCount, cw, promptInfo, commandArgsHint } = readShellFrameFacts(
       processManager,
@@ -1208,6 +1211,7 @@ async function main(prepared: PreparedShellCliRuntime) {
       modeFlash: getSharedModeFlash().active(),
       unreadNotices: getSharedNotificationFeed().unreadCount(),
       newestNotice: newestUnreadNoticeTitle(getSharedNotificationFeed()),
+      newestNoticeLevel: highestUnreadNoticeLevel(getSharedNotificationFeed()),
       noticesKey: keycapLabel(ctx.services.keybindingsManager.getComboLabel('open-notifications')),
       view: viewFrame?.footer ?? null,
       contextWindow: providerRegistry.getKnownContextWindowForModel(currentModel), // null: unknown, the meter says so

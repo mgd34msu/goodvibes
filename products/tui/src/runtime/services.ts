@@ -32,7 +32,8 @@ import { createWorkspaceCheckpointing } from './workspace-checkpointing.ts';
 import { createShellPathService } from '@goodvibes/engine/platform/platform/runtime/shell-paths';
 import { createViewPanelAdapter } from '../views/view-panel-adapter.ts';
 import { KeybindingsManager } from '../input/keybindings.ts';
-import { startReplayRecording } from '@goodvibes/engine/platform/platform/core';
+import { configureCompactionSnapshotDir, startReplayRecording } from '@goodvibes/engine/platform/platform/core';
+import { createDaemonWebSearchDelegate } from '@goodvibes/engine/platform/platform/web-search';
 import { WorkspaceTrustDecisionUnsettledError, type WorkspaceTrustLevel } from '@goodvibes/engine/platform/platform/runtime/operations';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -304,6 +305,12 @@ export function createRuntimeServices(options: RuntimeServicesOptions): RuntimeS
       // Conversation-scope rewind, from ANY surface. The daemon holds the
       // checkpoint store and answers the files half; the messages live in this
       // process, so this offers them. Started on adoption (bootstrap.ts).
+      // Persist pre-compaction rollback snapshots beside rewind-undo snapshots.
+      configureCompactionSnapshotDir(join(surface.sessionsDir, 'compaction-snapshots'));
+      // Route web_search calls through the adopted daemon so local surfaces share one warm
+      // exact/semantic cache and cluster peer pool, degrading seamlessly to local when offline.
+      base.webSearchService.setRemoteSearch(createDaemonWebSearchDelegate(verbs));
+      scope.registry.add('daemon web search delegation', () => base.webSearchService.setRemoteSearch(null));
       const conversationRewindHost = createConversationRewindHost({
         verbs,
         // Undo snapshots beside the sessions, so a rewind can still be undone after a restart.

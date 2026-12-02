@@ -28,6 +28,15 @@ if (readerDescription !== undefined) {
   // Reader checks, help and version answered above; nothing else runs from an image that could not be admitted.
   process.stderr.write(`${installedDataWriterAdmission.message}\n`);
   process.exitCode = 1;
+} else if (process.argv[2] === 'docs') {
+  const { runDocsCommand } = await import('./cli/docs-command.ts');
+  const code = runDocsCommand({
+    args: process.argv.slice(3),
+    cwd: process.cwd(),
+    stdout: (line) => { process.stdout.write(`${line}\n`); },
+    stderr: (line) => { process.stderr.write(`${line}\n`); },
+  });
+  process.exit(code);
 } else if (process.argv[2] === 'acp') {
   // An ACP agent server owns stdout for protocol frames, so it never reaches
   // the interactive entry's config, gitignore and migration side effects.

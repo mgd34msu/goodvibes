@@ -33,6 +33,7 @@ export const NATIVE_PROVIDER_LABELS: Readonly<Record<string, string>> = {
   comfy: 'ComfyUI',
   runway: 'Runway',
   alibaba: 'Alibaba Cloud',
+  aihubmix: 'AIHubMix',
   synthetic: 'Synthetic (Local)',
 };
 

@@ -50,6 +50,8 @@ export interface ConversationRecord {
   blocks(type: string, fold: boolean): Promise<string>;
   /** What compaction removed so far; undefined where this program keeps no such record. */
   readonly compactions: (() => Promise<string>) | undefined;
+  /** Roll back to a captured pre-compaction snapshot (`latest`, `#N`, or snapshot id). */
+  readonly restoreCompaction?: ((snapshot: string) => Promise<string>) | undefined;
 }
 
 /** What the conversation's model is given and how hard it thinks. */
@@ -282,13 +284,39 @@ export const SESSION_COLLAPSE: CapabilityDefinition<RecordServices> = {
 export const SESSION_COMPACTIONS: CapabilityDefinition<RecordServices> = {
   capability: { id: 'session.compactions', group: 'conversation', home: 'session', repeat: 'safe' },
   actionId: 'compactions', label: 'See what compaction removed', word: 'compactions', inputs: [],
-  sentence: 'Lists each compaction of this session: when, how much it removed and what it kept.', done: '',
+  sentence: 'Lists each compaction of this session: when, how much it removed, what it kept, and its snapshot id for restore.', done: '',
   touches: 'reads', lasts: 'not-a-change', risk: 'none', example: {},
   available: (services) => services.record?.compactions !== undefined,
   async run(_values, services) {
     const compactions = need(services.record, 'A record of compactions').compactions;
     if (!compactions) throw new CapabilityRefusal('This program keeps no record of compactions.', 'Compacting the conversation says what it removed when it runs');
     return { text: await compactions() };
+  },
+};
+
+export const SESSION_COMPACTION_RESTORE: CapabilityDefinition<RecordServices> = {
+  capability: { id: 'session.compactions.restore', group: 'conversation', home: 'session', repeat: 'unsafe' },
+  actionId: 'compaction-restore', label: 'Restore conversation before a compaction', word: 'compaction-restore',
+  inputs: [
+    {
+      id: 'snapshot',
+      label: 'Snapshot',
+      help: 'A compaction number (#1, 1), "latest", or snapshot id (cmp_...)',
+      kind: 'text',
+      freeTextReason: 'a compaction number, "latest", or snapshot id from /session compactions',
+      required: { default: 'latest', defaultMeans: 'the most recent pre-compaction snapshot' },
+      typed: { position: 1 },
+    },
+  ],
+  sentence: 'Restores the conversation messages and lineage captured right before compaction snapshot {snapshot}.', done: '',
+  touches: 'this-machine', lasts: 'kept', risk: 'none', example: { snapshot: 'latest' },
+  available: (services) => services.record?.restoreCompaction !== undefined,
+  async run(values, services) {
+    refuseWhileTurnRuns(services.conversation, 'nothing was restored');
+    const restore = need(services.record, 'Restoring a compaction snapshot').restoreCompaction;
+    if (!restore) throw new CapabilityRefusal('This program does not support restoring pre-compaction snapshots.');
+    const target = (values.snapshot ?? '').trim() || 'latest';
+    return { text: await restore(target), data: { snapshot: target } };
   },
 };
 
@@ -727,6 +755,7 @@ export const CONVERSATION_CONTROLS: readonly { readonly definition: CapabilityDe
   { definition: SESSION_EXPAND, command: SESSION },
   { definition: SESSION_COLLAPSE, command: SESSION },
   { definition: SESSION_COMPACTIONS, command: SESSION },
+  { definition: SESSION_COMPACTION_RESTORE, command: SESSION },
   { definition: GUIDANCE_REVIEW, command: GUIDANCE },
   { definition: GUIDANCE_DISMISS, command: GUIDANCE },
   { definition: GUIDANCE_RESET, command: GUIDANCE },

@@ -1,5 +1,46 @@
 # Changelog
 
+## [3.7.0] - 2026-12-01
+
+The full write-up is in
+[docs/releases/3.7.0.md](https://github.com/mgd34msu/goodvibes/blob/v3.7.0/docs/releases/3.7.0.md).
+
+### Added
+
+- **Daemon-owned exact + semantic web search cache, failover, and LAN cluster peer sharing:**
+  Added `WebSearchCache` (`platform/web-search/cache.ts`, registered with `CacheRegistry` as
+  `web-search-cache`), tiered TTLs (1 h general, 30 m `week` exact-only, 10 m `day` exact-only,
+  6 h public evidence fetches, `fresh: true` bypass), optional neural cosine-similarity matching
+  strictly scoped to `embeddingSpace`, automatic provider failover via `webSearch.fallbackProviders`,
+  signed LAN cluster pull-through sharing via `WebSearchClusterCacheTenant`, and TUI/Agent
+  delegation to the adopted daemon's `web_search.query` endpoint. Every cached or peer-shared hit
+  still records into `getProcessUntrustedContentLedger()`.
+- **Pre-compaction snapshot persistence and rollback:**
+  Added bounded atomic pre-compaction snapshot capture (`platform/core/compaction-snapshots.ts`)
+  and `SESSION_COMPACTION_RESTORE` (`/session compaction-restore <#|latest|snapshot-id>`).
+- **Compact LLMs docs and offline `goodvibes docs` CLI:**
+  Generated `docs/llms-compact.txt` (~10.5k tokens) and `docs/llms-index.json` (165 headings) and
+  added `goodvibes docs [topic] [--list] [--limit-tokens N] [--offset BYTES] [--json]`.
+- **Command Palette v2 usage ordering and pinning:**
+  Added `Pinned` and recency-weighted `Recent` groups, `Ctrl+F` pin/unpin persistence, and v1
+  usage file backwards compatibility.
+- **Payment veto "Hold for approval":**
+  Added `'hold'` (`Hold for approval`, key `h`) on veto asks to pause the countdown and switch to
+  an explicit-approval window where silence denies, preserving `APPROVAL_GATE` and `VETO_WINDOW`
+  silence invariants.
+
+### Changed & Fixed
+
+- Marked internal nested-dispatch helpers `agent_autonomy_schedule`, `agent_reminder_schedule`,
+  `agent_schedule_edit`, and `import_goodvibes_settings` as `nestedOnly: true`.
+- Added severity coloring and `! ` prefix for warning/critical status-line notices, auto-dismissed
+  stale daemon-offline notices on reconnect, and hid the duplicate approval throbber row when the
+  permission modal is open.
+- Added `AIHubMix` and human provider labels to `ProviderRuntimeSnapshot` / `ModelWorkspaceModal`,
+  fixed urgent Work card selection highlight & duplicated prose, improved mobile banner spacing and
+  project chooser visibility, added 1-click inline Library recall toggles, and cleaned up WebUI
+  known-limitations docs.
+
 ## [3.6.18] - 2026-11-30
 
 The full write-up is in

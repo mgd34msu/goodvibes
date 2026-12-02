@@ -56,7 +56,7 @@ import type { RemoteRunnerRegistry, RemoteSupervisor } from './remote/index.js';
 import type { IntegrationHelperService } from './integration/helpers.js';
 import type { VoiceProviderRegistry, VoiceService } from '../voice/index.js';
 import type { VoiceSetupService } from './voice-setup.js';
-import type { WebSearchProviderRegistry, WebSearchService } from '../web-search/index.js';
+import type { WebSearchCache, WebSearchProviderRegistry, WebSearchService } from '../web-search/index.js';
 import type { MemoryEmbeddingProviderRegistry } from '../state/memory-embeddings.js';
 import type { HookActivityTracker } from '../hooks/activity.js';
 import type { HookDispatcher, HookWorkbench } from '../hooks/index.js';
@@ -497,6 +497,7 @@ export interface RuntimeServices {
   readonly voiceProviders: VoiceProviderRegistry;
   readonly voiceService: VoiceService;
   readonly webSearchProviders: WebSearchProviderRegistry;
+  readonly webSearchCache?: WebSearchCache | undefined;
   readonly webSearchService: WebSearchService;
   readonly mediaProviders: MediaProviderRegistry;
   readonly multimodalService: MultimodalService;

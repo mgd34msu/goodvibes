@@ -46,13 +46,15 @@ export interface RegisteredCache {
 export type MemoryCacheId =
   | 'knowledge-store'
   | 'session-union'
-  | 'event-replay-ring';
+  | 'event-replay-ring'
+  | 'web-search-cache';
 
 /** The canonical membership set. Adding a cache means adding its id here. */
 export const KNOWN_MEMORY_CACHES: readonly MemoryCacheId[] = [
   'knowledge-store',
   'session-union',
   'event-replay-ring',
+  'web-search-cache',
 ];
 
 const KNOWN_MEMORY_CACHE_SET: ReadonlySet<string> = new Set(KNOWN_MEMORY_CACHES);

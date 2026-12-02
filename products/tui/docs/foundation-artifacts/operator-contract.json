@@ -3,7 +3,7 @@
   "product": {
     "id": "goodvibes",
     "surface": "operator",
-    "version": "3.6.18"
+    "version": "3.7.0"
   },
   "auth": {
     "modes": [
@@ -179116,6 +179116,9 @@
             },
             "evidenceExtract": {
               "type": "string"
+            },
+            "fresh": {
+              "type": "boolean"
             }
           },
           "required": [

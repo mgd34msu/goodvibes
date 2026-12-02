@@ -103,6 +103,8 @@ export interface StatusNotices {
     readonly key?: string | undefined;
     /** The newest unread notice's subject, shown beside the count while the row has room. */
     readonly subject?: string | undefined;
+    /** Highest unread notice severity, coloring the count and adding a `!` prefix for warning/critical. */
+    readonly level?: ('info' | 'warning' | 'critical') | undefined;
 }
 
 /** The longest the newest notice's subject is shown beside the count. */
@@ -283,14 +285,16 @@ function noticeSubject(notices: StatusNotices): string | undefined {
     const subject = notices.subject?.replace(/\s+/g, ' ').trim();
     if (!subject)
         return undefined;
-    return getDisplayWidth(subject) <= NOTICE_SUBJECT_MAX ? subject : `${[...subject].slice(0, NOTICE_SUBJECT_MAX - 1).join('')}…`;
+    return getDisplayWidth(subject) <= NOTICE_SUBJECT_MAX ? subject : truncateDisplay(subject, NOTICE_SUBJECT_MAX);
 }
 function noticesRuns(notices: StatusNotices, withSubject = false): Run[] {
     const t = activeTokens();
     const subject = withSubject ? noticeSubject(notices) : undefined;
+    const fg = notices.level === 'critical' ? t.error : notices.level === 'warning' ? t.warning : t.info;
+    const prefix = notices.level === 'critical' || notices.level === 'warning' ? '! ' : '';
     return [
-        { text: `${notices.count} notice${notices.count === 1 ? '' : 's'}`, fg: t.info, bold: true },
-        ...(subject ? [{ text: `: ${subject}`, fg: t.textMuted }] : []),
+        { text: `${prefix}${notices.count} notice${notices.count === 1 ? '' : 's'}`, fg, bold: true },
+        ...(subject ? [{ text: `: ${subject}`, fg: notices.level === 'critical' ? t.error : notices.level === 'warning' ? t.warning : t.textMuted }] : []),
     ];
 }
 function noticesWidth(notices: StatusNotices, withKey: boolean, withSubject = false): number {

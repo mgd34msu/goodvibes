@@ -58,6 +58,8 @@ import { AgentDaemonReceiptFeed, createDaemonReceiptConsumption } from './daemon
 import { WorkspaceCheckpointManager, checkpointEligibilityRefusal, projectIdentityOf, type CheckpointSessionResolver } from '@goodvibes/engine/platform/platform/workspace';
 import { ProcessManager } from '@goodvibes/engine/platform/platform/tools';
 import { ModeManager } from '@goodvibes/engine/platform/platform/state';
+import { configureCompactionSnapshotDir } from '@goodvibes/engine/platform/platform/core';
+import { createDaemonWebSearchDelegate } from '@goodvibes/engine/platform/platform/web-search';
 import { FileUndoManager } from '@goodvibes/engine/platform/platform/state';
 import { MemoryRegistry } from '@goodvibes/engine/platform/platform/state';
 import { MemoryStore } from '@goodvibes/engine/platform/platform/state';
@@ -1060,6 +1062,12 @@ export function createRuntimeServices(options: RuntimeServicesOptions): RuntimeS
         // daemon asks this process about a session it holds, and a question about
         // one it does not hold is answered `unavailable` with the reason. Started at
         // bootstrap; stores close only after a rewind in flight has finished with them.
+        // Persist pre-compaction rollback snapshots beside rewind-undo snapshots.
+        configureCompactionSnapshotDir(join(surface.sessionsDir, 'compaction-snapshots'));
+        // Route web_search calls through the adopted daemon so Agent sessions share the daemon's
+        // warm exact/semantic cache and cluster peer pool, falling back locally when offline.
+        base.webSearchService.setRemoteSearch(createDaemonWebSearchDelegate(daemonVerbs));
+        scope.registry.add('daemon web search delegation', () => base.webSearchService.setRemoteSearch(null));
         const conversationRewindHost = createConversationRewindHost({
           verbs: daemonVerbs,
           // Undo snapshots beside the sessions, so a rewind can still be undone after a restart.

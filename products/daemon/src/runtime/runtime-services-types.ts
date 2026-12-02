@@ -42,7 +42,7 @@ import type { RuntimeHealthAggregator } from '@goodvibes/engine/platform/platfor
 import type { RuntimeEventBus, DistributedRuntimeManager, RemoteBackendHost, RemoteRunnerRegistry, RemoteSupervisor, IntegrationHelperService, PanelManagerLike, KeybindingsManagerLike, IdempotencyStore, WorktreeRegistry, SandboxSessionRegistry, ShellPathService, FeatureFlagManager, PolicyRuntimeState, SessionSurface } from './index.js';
 import type { VoiceProviderRegistry, VoiceService } from '@goodvibes/engine/platform/platform/voice';
 import type { CacheRegistry, PauseController, MemoryGovernor } from '@goodvibes/engine/platform/platform/runtime/memory';
-import type { WebSearchProviderRegistry, WebSearchService } from '@goodvibes/engine/platform/platform/web-search';
+import type { WebSearchCache, WebSearchProviderRegistry, WebSearchService } from '@goodvibes/engine/platform/platform/web-search';
 import type { HookActivityTracker } from '@goodvibes/engine/platform/platform/hooks';
 import type { HookDispatcher, HookWorkbench } from '@goodvibes/engine/platform/platform/hooks';
 import type { PluginManager } from '@goodvibes/engine/platform/platform/plugins';
@@ -196,6 +196,7 @@ export interface RuntimeServices {
   readonly voiceProviders: VoiceProviderRegistry;
   readonly voiceService: VoiceService;
   readonly webSearchProviders: WebSearchProviderRegistry;
+  readonly webSearchCache?: WebSearchCache | undefined;
   readonly webSearchService: WebSearchService;
   readonly mediaProviders: MediaProviderRegistry;
   readonly multimodalService: MultimodalService;

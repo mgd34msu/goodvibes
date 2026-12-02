@@ -153,7 +153,7 @@ export function connectedHostCapabilityMap(toolRegistry: ToolRegistry, registere
     withAvailability({
       id: 'reminders-and-schedules',
       effect: 'admitted-connected-host-state',
-      modelTools: ['schedule', 'agent_autonomy_schedule', 'agent_reminder_schedule'],
+      modelTools: ['schedule'],
       workspaceCategories: ['automation', 'routines'],
       capabilities: registryCapabilities(['schedule', 'reminder']),
       scheduleKinds: ['at', 'every', 'cron'],
@@ -206,7 +206,7 @@ export function connectedHostRouteFamilies(): readonly Record<string, unknown>[]
     {
       id: 'connected-schedules',
       routes: ['public schedule creation, patch, run, toggle, and delete routes'],
-      modelTools: ['schedule', 'agent_autonomy_schedule', 'agent_reminder_schedule', 'agent_schedule_edit', 'agent_operator_action'],
+      modelTools: ['schedule', 'agent_operator_action'],
       modelRoute: 'schedule action:"list|create|remind|edit|run|pause|resume|delete"',
       boundary: 'Connected schedules only, so scheduled work stays listable and cancellable; no unregistered local scheduler.',
     },

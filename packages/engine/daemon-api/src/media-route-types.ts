@@ -107,6 +107,7 @@ export interface WebSearchInput {
   readonly includeEvidence?: boolean | undefined;
   readonly evidenceTopN?: number | undefined;
   readonly evidenceExtract?: FetchExtractMode | undefined;
+  readonly fresh?: boolean | undefined;
 }
 
 export interface WebSearchServiceLike {

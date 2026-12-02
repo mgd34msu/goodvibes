@@ -53,7 +53,7 @@ const MODEL_PRICE_CONSEQUENCE = { text: MODEL_PRICE_CONSEQUENCE_TEXT, withPlace:
 
 export interface AskChoice {
   /** `choose-model`: refuse, and choose another model (a surface sends MODEL_CHOICE_REASON as the reason). */
-  readonly id: 'once' | 'remember' | 'no' | 'apply-selected' | `option:${number}` | 'own-words' | 'object' | 'acknowledge' | 'choose-model';
+  readonly id: 'once' | 'remember' | 'no' | 'apply-selected' | `option:${number}` | 'own-words' | 'object' | 'acknowledge' | 'hold' | 'choose-model';
   /** "Yes, once" | "Yes, and remember (choose what)" | "No" | "Hello" | "Something else…" */
   readonly label: string;
   /** The terminal key: 'y' | 'a' | 'n' | '1'..'8'. */
@@ -939,7 +939,11 @@ export function presentInboxAsk(item: OwnerItem, facts: AskFacts, request?: Perm
       const postedDeadline = item.metadata?.[PURCHASE_DEADLINE_METADATA];
       const deadline = purchase?.deadlineMs ?? (typeof postedDeadline === 'number' ? postedDeadline : item.expiresAt);
       const choices: AskChoice[] = windowKind === 'veto'
-        ? [{ id: 'acknowledge', label: 'Let it go ahead', key: 'y', value: 'go' }, { id: 'object', label: 'Stop it', key: 'n', default: true, value: 'stop' }]
+        ? [
+            { id: 'acknowledge', label: 'Let it go ahead', key: 'y', value: 'go' },
+            { id: 'hold', label: 'Hold for approval', key: 'h', value: 'hold' },
+            { id: 'object', label: 'Stop it', key: 'n', default: true, value: 'stop' },
+          ]
         : windowKind === 'approval'
           ? [{ id: 'once', label: 'Yes, buy it', key: 'y', value: 'approve' }, { id: 'no', label: 'No', key: 'n', default: true, value: 'deny' }]
           : [{ id: 'acknowledge', label: 'OK', key: 'y', default: true, value: 'ok' }];

@@ -146,6 +146,7 @@ export const builtinGatewayMediaMethodDescriptors: readonly GatewayMethodDescrip
       includeEvidence: BOOLEAN_SCHEMA,
       evidenceTopN: NUMBER_SCHEMA,
       evidenceExtract: STRING_SCHEMA,
+      fresh: BOOLEAN_SCHEMA,
     }, ['query']),
     outputSchema: WEB_SEARCH_RESPONSE_SCHEMA,
   }),

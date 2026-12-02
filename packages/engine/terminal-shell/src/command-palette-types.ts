@@ -3,7 +3,7 @@
  * share (kept apart so the renderer never imports the modal it draws).
  */
 
-export type PaletteGroup = 'Suggested' | 'Session' | 'Views' | 'Settings' | 'Commands' | 'Keyboard shortcuts';
+export type PaletteGroup = 'Pinned' | 'Recent' | 'Suggested' | 'Session' | 'Views' | 'Settings' | 'Commands' | 'Keyboard shortcuts';
 
 export interface PaletteEntry {
   /** A command row: the command's primary name. A shortcut row: `key:<n>`, never run. */
@@ -16,7 +16,7 @@ export interface PaletteEntry {
   readonly summary: string;
   readonly description: string;
   readonly category: string;
-  readonly group: Exclude<PaletteGroup, 'Suggested'>;
+  readonly group: Exclude<PaletteGroup, 'Pinned' | 'Recent' | 'Suggested'>;
   readonly aliases: readonly string[];
   /** Extra search words (former view names and the like). */
   readonly keywords: readonly string[];
@@ -49,6 +49,7 @@ export interface PaletteView {
   flat(): PaletteEntry[];
   getSelected(): PaletteEntry | null;
   describe(id: string): string | undefined;
+  isPinned?(id: string): boolean;
 }
 
 /** A titled group of keys, as an app's key table and fixed keys give them (key, what it does). */

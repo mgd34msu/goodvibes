@@ -75,6 +75,8 @@ export interface SessionCommandPolicy<Ctx> {
     bookmarks(ctx: Ctx, block: string, asWords: boolean): void;
     /** What compaction removed so far; undefined when this app keeps no such record. */
     compactions: ((ctx: Ctx) => void) | undefined;
+    /** Restore a pre-compaction snapshot by number, "latest", or snapshot id. */
+    restoreCompaction?: ((ctx: Ctx, snapshot: string) => void | Promise<void>) | undefined;
   };
   /** False when this app keeps one line of conversation (its branch actions are no controls of the Sessions place). */
   readonly keepsBranches?: false | undefined;
@@ -292,6 +294,7 @@ export function liveSessionsOf<Ctx extends SessionCommandContext>(policy: Sessio
  */
 export function conversationRecordOf<Ctx extends SessionCommandContext>(policy: SessionCommandPolicy<Ctx>, ctx: Ctx): ConversationRecord {
   const compactions = policy.look.compactions;
+  const restoreCompaction = policy.look.restoreCompaction;
   return {
     save: (input) => said(ctx, (c) => policy.workflow.save(c, input)),
     fileExists: (path) => policy.fileExists(ctx, path),
@@ -299,6 +302,7 @@ export function conversationRecordOf<Ctx extends SessionCommandContext>(policy: 
     branch: (name) => said(ctx, (c) => policy.branches.create(c, name)),
     blocks: (type, fold) => said(ctx, (c) => policy.look.blocks(c, type, fold)),
     compactions: compactions ? () => said(ctx, (c) => compactions(c)) : undefined,
+    ...(restoreCompaction ? { restoreCompaction: (snapshot: string) => said(ctx, (c) => restoreCompaction(c, snapshot)) } : {}),
   };
 }
 

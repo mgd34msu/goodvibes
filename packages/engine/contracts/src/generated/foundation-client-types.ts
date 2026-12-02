@@ -657,7 +657,7 @@ export interface OperatorMethodInputMap {
   "watchers.triggers.status": {  };
   "watchers.update": ({ watcherId: string; label?: string; kind?: string; sourceId?: string; sourceKind?: string; enabled?: boolean; intervalMs?: number; metadata?: ({  } & { readonly [key: string]: ({  } & { readonly [key: string]: JsonValue }) | boolean | null | number | readonly JsonValue[] | string }); url?: string; method?: string; path?: string; endpoint?: string; address?: string; headers?: ({  } & { readonly [key: string]: string }); } & { readonly [key: string]: unknown });
   "web_search.providers.list": {  };
-  "web_search.query": ({ query: string; providerId?: string; maxResults?: number; verbosity?: string; region?: string; safeSearch?: string; timeRange?: string; includeInstantAnswer?: boolean; includeEvidence?: boolean; evidenceTopN?: number; evidenceExtract?: string; } & { readonly [key: string]: unknown });
+  "web_search.query": ({ query: string; providerId?: string; maxResults?: number; verbosity?: string; region?: string; safeSearch?: string; timeRange?: string; includeInstantAnswer?: boolean; includeEvidence?: boolean; evidenceTopN?: number; evidenceExtract?: string; fresh?: boolean; } & { readonly [key: string]: unknown });
   "work.branch.discard": { work: string; };
   "work.branch.merge": { work: string; };
   "work.list": {  };

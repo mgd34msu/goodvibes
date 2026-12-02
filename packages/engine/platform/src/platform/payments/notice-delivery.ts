@@ -109,7 +109,7 @@ export interface PaymentReplySource {
     readonly requireDeliveryReceipt?: boolean | undefined;
     readonly deliveries?: readonly ChannelDelivery[] | undefined;
   }): Promise<{
-    readonly answer: 'approve' | 'deny' | 'acknowledge' | 'object' | 'not-understood';
+    readonly answer: 'approve' | 'deny' | 'acknowledge' | 'object' | 'hold' | 'not-understood';
     readonly channel: PaymentAnswerChannel;
   } | null>;
 }
@@ -144,7 +144,7 @@ export type { PaymentAnswer } from './window-view.js';
  * window's answer only: the owner replied in time with something that was not
  * a go-ahead, so the purchase is held and asked about again explicitly.
  */
-export type PaymentReplyReading = PaymentAnswer | 'not-understood';
+export type PaymentReplyReading = PaymentAnswer | 'hold' | 'not-understood';
 
 /**
  * Read an inbound reply as an answer to the notice it follows, or as nothing.
@@ -184,19 +184,23 @@ export async function readPaymentReply(
 
 /** The words a refusal is given in; each stops a purchase on either window. */
 const REFUSAL_WORDS: ReadonlySet<string> = new Set(['deny', 'stop', 'no', 'cancel', 'decline', 'reject']);
+/** Words that pause a veto countdown and ask for explicit approval instead. */
+const HOLD_WORDS: ReadonlySet<string> = new Set(['hold', 'pause', 'wait']);
 
 /**
  * A reply read by code alone: the exact go-ahead word the notice offers
- * ("approve" on an approval, "go" on a veto), or a refusal word. Anything else
- * is no answer on an approval window (silence there already means no) and
- * `not-understood` on a veto window (the purchase is held for an explicit yes),
- * so no wording code cannot read ever buys.
+ * ("approve" on an approval, "go" on a veto), a hold/pause word on a veto
+ * ("hold", "pause", "wait"), or a refusal word. Anything else is no answer on
+ * an approval window (silence there already means no) and `not-understood` on
+ * a veto window (the purchase is held for an explicit yes), so no wording code
+ * cannot read ever buys.
  */
 function codeReplyReading(reply: string, kind: 'approval' | 'veto'): PaymentReplyReading | null {
   const word = reply.normalize('NFKC').trim().toLowerCase().replace(/[.!\s]+$/u, '');
   if (word.length === 0) return null;
   if (REFUSAL_WORDS.has(word)) return kind === 'approval' ? 'deny' : 'object';
   if (kind === 'approval') return word === 'approve' ? 'approve' : null;
+  if (HOLD_WORDS.has(word)) return 'hold';
   return word === 'go' ? 'acknowledge' : 'not-understood';
 }
 

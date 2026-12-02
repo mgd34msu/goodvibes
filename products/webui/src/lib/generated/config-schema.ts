@@ -4965,6 +4965,65 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "description": "The provider that answers a web search that names none: a registered provider id (duckduckgo, searxng, brave, exa, firecrawl, tavily, perplexity, or one a plugin adds). auto (the default) uses the first configured of searxng, brave, exa, firecrawl, tavily and perplexity, else duckduckgo, which needs no key. A provider named here that is not registered or has no credential falls back to the auto rule; a search that passes providerId uses that one."
   },
   {
+    "key": "webSearch.fallbackProviders",
+    "label": "Web search fallback providers",
+    "appliesWhen": "now",
+    "type": "string",
+    "default": "",
+    "description": "Comma-separated ordered list of registered web search provider ids tried automatically if the primary provider fails, times out, or rate-limits (for example: brave, tavily, duckduckgo). Leave empty to automatically fall back through remaining configured providers and end with duckduckgo."
+  },
+  {
+    "key": "webSearch.cache.enabled",
+    "label": "Cache web search results",
+    "appliesWhen": "now",
+    "type": "boolean",
+    "default": true,
+    "description": "Reuse recent normalized web search results and public evidence page fetches from the daemon cache before calling external search providers. Pass fresh: true on a web_search call to bypass the cache."
+  },
+  {
+    "key": "webSearch.cache.ttlSeconds",
+    "label": "Web search cache lifetime (seconds)",
+    "appliesWhen": "now",
+    "type": "number",
+    "default": 3600,
+    "description": "How long general web search results stay reusable in the cache (default 3600 = 1 hour). Searches with timeRange \"week\" are capped at 30 minutes and \"day\" at 10 minutes (exact match only). 0 disables search caching.",
+    "validationHint": "integer in [0, 86400]"
+  },
+  {
+    "key": "webSearch.cache.evidenceTtlSeconds",
+    "label": "Web search evidence cache lifetime (seconds)",
+    "appliesWhen": "now",
+    "type": "number",
+    "default": 21600,
+    "description": "How long fetched public page excerpts attached to web search results stay cached (default 21600 = 6 hours). Authenticated, private-host, and non-cacheable responses are never cached.",
+    "validationHint": "integer in [0, 86400]"
+  },
+  {
+    "key": "webSearch.cache.semanticEnabled",
+    "label": "Match similar cached web searches by meaning",
+    "appliesWhen": "now",
+    "type": "boolean",
+    "default": true,
+    "description": "When an exact cached search misses and a neural embedding provider is configured (Ollama, OpenAI, Gemini, Mistral, or LM Studio), check for a semantically equivalent recent query via vector similarity. Ignored for day/week timeRange queries and never runs on the hashed fallback embedder."
+  },
+  {
+    "key": "webSearch.cache.semanticThreshold",
+    "label": "Semantic search cache similarity threshold",
+    "appliesWhen": "now",
+    "type": "number",
+    "default": 0.92,
+    "description": "Minimum cosine similarity (0.5 to 0.999, default 0.92) required to reuse a semantically similar cached web search result.",
+    "validationHint": "number in [0.5, 0.999]"
+  },
+  {
+    "key": "webSearch.cache.shareWithPeers",
+    "label": "Share cached web searches with cluster peers",
+    "appliesWhen": "now",
+    "type": "boolean",
+    "default": true,
+    "description": "When this daemon belongs to a LAN cluster group and misses its local search cache, ask live peer daemons over the signed cluster channel (250 ms budget) before calling an external search provider. Only public, unauthenticated search results are shared."
+  },
+  {
     "key": "security.tokenAudit.enabled",
     "label": "Check access tokens for broad access and age",
     "appliesWhen": "now",

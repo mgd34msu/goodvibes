@@ -82,22 +82,20 @@ mistaken for hidden contracts.
 
 ## Knowledge/Wiki
 
-- The WebUI uses regular Knowledge/Wiki routes only. Home Assistant Home Graph
-  remains a separate daemon extension surface and should not be mixed into this
-  page.
-- Projection and ingest affordances depend on the declared engine exports and
-  methods available on the selected daemon.
-- If regular Knowledge results contain Home Graph records by default, that is an
-  platform/daemon scoping issue. WebUI should report exact endpoints and ids rather
-  than adding client-side filters.
+- The Knowledge view queries regular Knowledge/Wiki routes only. Home Assistant
+  Home Graph lives on a separate daemon extension surface and is not shown on
+  this page.
+- Projection and ingest actions appear only when supported by the connected
+  daemon version.
+- Regular Knowledge results reflect what the daemon returns for the selected
+  scope without additional client-side filtering.
 
 ## Providers and models
 
-- Provider/model selection follows daemon runtime semantics. Runtime provider
-  ids can differ from catalog prefixes, so UI labels should not be treated as
-  route payloads without normalization.
-- The model dropdown is scoped to the selected provider. Missing models usually
-  mean provider discovery or daemon model catalog data needs inspection.
+- Provider and model options come directly from the connected daemon's runtime
+  provider list and model catalog.
+- The model dropdown is scoped to the selected provider; if a provider's models
+  are missing, refresh provider discovery or check provider credentials.
 
 ## Network and deployment
 

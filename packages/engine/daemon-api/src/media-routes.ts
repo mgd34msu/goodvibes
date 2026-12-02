@@ -280,6 +280,7 @@ const mediaBodySchemas = createRouteBodySchemaRegistry({
       ...(typeof body.includeEvidence === 'boolean' ? { includeEvidence: body.includeEvidence } : {}),
       ...(Object.hasOwn(body, 'evidenceTopN') ? { evidenceTopN: readBoundedBodyInteger(body.evidenceTopN, 3, 20) } : {}),
       ...(evidenceExtract ? { evidenceExtract } : {}),
+      ...(typeof body.fresh === 'boolean' ? { fresh: body.fresh } : {}),
     };
   }),
   multimodalPacket: createRouteBodySchema<MultimodalPacketBody>('POST /api/multimodal/packet', (body) => {

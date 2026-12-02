@@ -127,6 +127,8 @@ export function createAgentScheduleEditTool(
         additionalProperties: false,
       },
       sideEffects: ['network', 'state'],
+      // Folded into the unified `schedule` tool (`action:"edit"`), which calls this nested.
+      nestedOnly: true,
     },
     execute: async (rawArgs, options) => {
       let effect: ReturnType<typeof captureScheduleEffect> | undefined;

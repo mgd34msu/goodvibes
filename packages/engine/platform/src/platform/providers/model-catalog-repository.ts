@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { createGunzip } from 'node:zlib';
 import { Parser } from 'tar';
 import { parse } from 'smol-toml';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
@@ -116,43 +117,99 @@ export async function readModelCatalogArchive(options: {
   }
   if (!response.ok) throw new Error(`Model catalog repository returned HTTP ${response.status}`);
   const etag = response.headers.get('etag') ?? undefined;
+  if (!response.body) throw new Error('Model catalog repository returned no archive');
+  const body = response.body;
   const digest = createHash('sha256');
   const files = new Map<string, string>();
   let totalBytes = 0;
   await new Promise<void>((resolve, rejectOnce) => {
-    // Once the parser has failed the download is pointless: the reader loop
-    // stops pulling and cancels the response instead of feeding a dead parser.
+    let settled = false;
     let failed = false;
-    const reject = (error: unknown): void => { failed = true; rejectOnce(error); };
-    const parser = new Parser({ strict: true, onReadEntry(entry) {
-      const path = entry.path.split('/').slice(1).join('/');
-      if (entry.type !== 'File' || !/^(?:models\/.+\.toml|providers\/[^/]+\/(?:provider\.toml|models\/.+\.toml))$/.test(path)) { entry.resume(); return; }
-      const chunks: Buffer[] = [];
-      entry.on('data', (chunk: Buffer) => {
-        totalBytes += chunk.length;
-        if (totalBytes > 64 * 1024 * 1024) { const error = new Error('Model catalog exceeds its data budget'); parser.abort(error); reject(error); return; }
-        chunks.push(chunk);
-      });
-      entry.on('end', () => files.set(path, Buffer.concat(chunks).toString('utf8')));
-      entry.on('error', reject);
-    } });
-    parser.on('error', reject); parser.on('end', resolve);
-    const consume = async () => {
-      if (!response.body) throw new Error('Model catalog repository returned no archive');
-      const reader = response.body.getReader();
+    const reject = (error: unknown): void => {
+      failed = true;
+      if (!settled) { settled = true; rejectOnce(error); }
+    };
+    const finish = (): void => {
+      if (!settled) { settled = true; resolve(); }
+    };
+    const parser = new Parser({ strict: true });
+    let currentPath: string | null = null;
+    let currentChunks: Uint8Array[] = [];
+    const drain = (): void => {
+      for (;;) {
+        const event = parser.next();
+        if (!event) break;
+        if (event.type === 'entry') {
+          const path = event.entry.path.split('/').slice(1).join('/');
+          if (event.entry.type === 'File' && /^(?:models\/.+\.toml|providers\/[^/]+\/(?:provider\.toml|models\/.+\.toml))$/.test(path)) {
+            currentPath = path;
+            currentChunks = [];
+          } else {
+            event.entry.ignore = true;
+            currentPath = null;
+            currentChunks = [];
+          }
+        } else if (event.type === 'body') {
+          if (currentPath !== null) {
+            totalBytes += event.data.byteLength;
+            if (totalBytes > 64 * 1024 * 1024) throw new Error('Model catalog exceeds its data budget');
+            currentChunks.push(event.data.slice());
+          }
+        } else if (event.type === 'entryEnd') {
+          if (currentPath !== null) {
+            files.set(currentPath, Buffer.concat(currentChunks).toString('utf8'));
+            currentPath = null;
+            currentChunks = [];
+          }
+        }
+      }
+    };
+    const gunzip = createGunzip();
+    gunzip.on('data', (chunk: Buffer) => {
+      if (failed) return;
+      try {
+        parser.push(chunk);
+        drain();
+      } catch (error) {
+        const err = error instanceof Error ? error : new Error('Model catalog parse failed');
+        gunzip.destroy(err);
+        reject(err);
+      }
+    });
+    gunzip.on('end', () => {
+      if (failed) return;
+      try {
+        parser.end();
+        drain();
+        finish();
+      } catch (error) {
+        reject(error);
+      }
+    });
+    gunzip.on('error', reject);
+    const consume = async (): Promise<void> => {
+      const reader = body.getReader();
       let compressedBytes = 0;
       try {
         while (!failed) {
-          const { done, value } = await reader.read(); if (done) break;
+          const { done, value } = await reader.read();
+          if (done) break;
           compressedBytes += value.byteLength;
           if (compressedBytes > 32 * 1024 * 1024) throw new Error('Model catalog archive exceeds its download budget');
           digest.update(value);
-          parser.write(value);
+          gunzip.write(value);
         }
-        if (!failed) parser.end();
-      } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+        if (!failed) gunzip.end();
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
     };
-    void consume().catch(error => { parser.abort(error instanceof Error ? error : new Error('Model catalog download failed')); reject(error); });
+    void consume().catch((error: unknown) => {
+      const err = error instanceof Error ? error : new Error('Model catalog download failed');
+      gunzip.destroy(err);
+      reject(err);
+    });
   });
   if (source.sha256) {
     const actual = digest.digest('hex');

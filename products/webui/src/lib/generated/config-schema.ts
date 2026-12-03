@@ -4598,6 +4598,41 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     ]
   },
   {
+    "key": "tools.codemode.enabled",
+    "label": "Enable TypeScript codemode tool",
+    "appliesWhen": "next-session",
+    "type": "boolean",
+    "default": true,
+    "description": "Expose the sandboxed TypeScript codemode tool so the model can batch tool calls, filter outputs, and run branch-scoped scripts inside QuickJS-WASM."
+  },
+  {
+    "key": "tools.codemode.timeoutMs",
+    "label": "Codemode script timeout (ms)",
+    "appliesWhen": "now",
+    "type": "number",
+    "default": 120000,
+    "description": "Maximum wall-clock time a single codemode script may run before the QuickJS interrupt handler stops it.",
+    "validationHint": "integer in [1000, 600000]"
+  },
+  {
+    "key": "tools.codemode.maxMemoryMb",
+    "label": "Codemode heap limit (MB)",
+    "appliesWhen": "now",
+    "type": "number",
+    "default": 256,
+    "description": "Maximum heap memory allocated to a QuickJS-WASM codemode runtime in megabytes.",
+    "validationHint": "integer in [16, 1024]"
+  },
+  {
+    "key": "tools.codemode.maxOutputTokens",
+    "label": "Codemode inline output token limit",
+    "appliesWhen": "now",
+    "type": "number",
+    "default": 8000,
+    "description": "Maximum estimated tokens returned inline from codemode before spilling the full output to a temporary file.",
+    "validationHint": "integer in [500, 64000]"
+  },
+  {
     "key": "cache.enabled",
     "label": "Cache prompts to cut cost",
     "type": "boolean",
@@ -5215,6 +5250,18 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "default": 0,
     "description": "Owner-controlled ceiling on per-spawn turn budgets. Zero (default) disables this ceiling; a positive value cannot be raised by a spawn override.",
     "validationHint": "integer in [0, 9007199254740991]"
+  },
+  {
+    "key": "agents.modelPool",
+    "label": "Subagent model pool",
+    "appliesWhen": "now",
+    "type": "object",
+    "default": {
+      "enabled": false,
+      "entries": []
+    },
+    "description": "Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it.",
+    "validationHint": "{ enabled: boolean, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok? }] }"
   },
   {
     "key": "permissions.engine",

@@ -1,0 +1,50 @@
+# GoodVibes v3.8.0 — Tiny Orientation Sheet
+
+Fast (~1.5k token) map of the GoodVibes platform for agents and scripts.
+Full reference: docs/llms-full.txt (3034 KB) · Compact sheet: docs/llms-compact.txt · Byte-offset index: docs/llms-index.json
+
+## Core Programs & Entry Points
+- `goodvibes` — Interactive coding TUI (`goodvibes run --output json|stream-json` for headless automation)
+- `goodvibes-agent` — Autonomous operator Agent (`goodvibes-agent run` for headless runs)
+- `goodvibes-daemon` — Local background daemon (sessions, approvals, channels, contracts, WebUI)
+- `goodvibes docs [query]` — Fetch targeted task-sized slices from docs/llms-full.txt
+- `goodvibes do <capability-id>` / `goodvibes find <need>` — Discover and run daemon capabilities (`setup.status`, `plugin.*`, `sessions.*`, `bundle.*`)
+
+## Essential Slash Commands (TUI & Agent)
+- `/tree` (`show` | `goto <node>` | `label <node> <text>` | `labels`) — Navigate & branch the v3 DAG session tree without losing history
+- `/resume`, `/fork` — Resume saved sessions or continue in a copy
+- `/reload` — Live-reload plugins, skills, prompt templates, custom themes, and hooks
+- `/bug [note]` — Package a secret-scrubbed diagnostic zip archive
+- `!<cmd>` (with model context) / `!!<cmd>` (no model context) — Shell passthrough
+- `Enter` while busy steers the active turn; `Alt+Enter` queues a follow-up message
+
+## Key Platform Capabilities
+- `codemode` tool: TypeScript in isolated QuickJS-WASM (zero ambient host access, gated `tools.*`, `Promise.all`, branch `store()`/`load()`, `models.classify`, `models.generateImages`)
+- `agents.modelPool`: owner-configured cross-provider subagent model pool with ZeroEval benchmarks, pricing, and allowed reasoning efforts
+- Virtual models (`registerVirtualModel`): programmatic per-turn model routing with branch-scoped `route_state`
+- Hooks (`Pre:llm:chat`, `Pre:tool:*`, `Post:tool:*`, `Pre:compact:*`, `Pre:input:*`, `Pre:shell:*`, `Pre:branch:*`) and scoped `PluginAPI` (`registerHook`, `registerVirtualModel`, `registerPanel`, `ui.*`)
+- Skills: `.goodvibes/skills/`, `.agents/skills/` (workspace + ancestors + `~/.agents/skills/`), `/skill:<name>`
+- Prompt templates: `.goodvibes/templates/*.md` invoked as `/<name>` with `$1`, `$@`, `${1:-default}`, `{{var}}`
+- Exit codes: `docs/exit-codes.md` (0 ok, 1 error, 2 usage/refusal, 124 timeout, 130 cancelled)
+
+## Top-Level Sections in docs/llms-full.txt
+- GoodVibes: overview, terms, architecture and where everything is stored (~9833 tok)
+- Table of contents (~1118 tok)
+- What GoodVibes is (~209 tok)
+- The programs and how they connect (~977 tok)
+- Glossary (~1030 tok)
+- Architecture (~640 tok)
+- Files and directories GoodVibes creates (~2652 tok)
+- Settings: layers, scopes and how to change them (~2903 tok)
+- Installing, running as a service, updating and removing GoodVibes (~64540 tok)
+- Choosing an installation method (~306 tok)
+- Supported systems and requirements (~2317 tok)
+- Installing with the release installer (~10734 tok)
+- The daemon's background service (~9025 tok)
+- Windows through WSL2 (~378 tok)
+- macOS notes (~301 tok)
+- Updating (~13026 tok)
+- Uninstalling (~2923 tok)
+- Building and installing from a source checkout (~7571 tok)
+- Installer errors and their fixes (~5641 tok)
+- Checking an installation with doctor and status (~3802 tok)

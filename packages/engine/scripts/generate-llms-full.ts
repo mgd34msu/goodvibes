@@ -2136,13 +2136,13 @@ function partsIndex(fullBytes: number, compactBytes: number, indexBytes: number)
 }
 
 function buildTinyOrientationSheet(
-  sections: ReadonlyArray<{ readonly heading: string; readonly level: number; readonly lines: number }>,
+  sections: readonly LlmsHeadingEntry[],
   fullBytes: number,
 ): string {
   const topSections = sections
     .filter((s) => s.level <= 2)
     .slice(0, 20)
-    .map((s) => `- ${s.heading} (${s.lines} lines)`);
+    .map((s) => `- ${s.heading} (~${s.estTokens} tok)`);
   return [
     `# GoodVibes v${RELEASE} — Tiny Orientation Sheet`,
     '',

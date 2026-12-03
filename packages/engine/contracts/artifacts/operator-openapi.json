@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "GoodVibes Operator API",
-    "version": "3.7.0",
+    "version": "3.8.0",
     "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 681 cataloged methods: 546 with dedicated REST bindings, 135 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
   },
   "servers": [
@@ -86912,7 +86912,7 @@
       "get": {
         "operationId": "knowledge.candidates.list",
         "summary": "List Consolidation Candidates",
-        "description": "Return scored consolidation candidates for durable memory promotion, review, or source refresh.",
+        "description": "Return scored consolidation candidates for durable memory promotion, review, or source refresh, with exact total and optional offset pagination.",
         "tags": [
           "knowledge"
         ],
@@ -87020,6 +87020,12 @@
                         ],
                         "additionalProperties": true
                       }
+                    },
+                    "total": {
+                      "type": "number"
+                    },
+                    "nextOffset": {
+                      "type": "number"
                     }
                   },
                   "required": [
@@ -87047,6 +87053,14 @@
         "parameters": [
           {
             "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "offset",
             "in": "query",
             "required": false,
             "schema": {
@@ -116488,7 +116502,7 @@
       "get": {
         "operationId": "memory.review-queue",
         "summary": "Memory Review Queue",
-        "description": "Return memory records prioritised for review. Accepts optional limit (?limit=N) and scope filter (?scope=session|project|team). A scope query parameter that is present but not one of the three valid values returns 400.",
+        "description": "Return memory records prioritised for review, with exact total and optional offset pagination. Accepts optional limit (?limit=N), offset (?offset=N), and scope filter (?scope=session|project|team). A scope query parameter that is present but not one of the three valid values returns 400.",
         "tags": [
           "memory"
         ],
@@ -116507,6 +116521,12 @@
                         "properties": {},
                         "additionalProperties": true
                       }
+                    },
+                    "total": {
+                      "type": "number"
+                    },
+                    "nextOffset": {
+                      "type": "number"
                     }
                   },
                   "required": [
@@ -116534,6 +116554,14 @@
         "parameters": [
           {
             "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "offset",
             "in": "query",
             "required": false,
             "schema": {

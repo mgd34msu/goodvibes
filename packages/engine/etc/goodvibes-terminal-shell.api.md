@@ -721,6 +721,7 @@ export type GoodVibesCliFlagField = keyof GoodVibesCliFlags;
 
 // @public (undocumented)
 export interface GoodVibesCliFlags {
+    readonly accessible?: boolean | undefined;
     // (undocumented)
     readonly answerPermissions?: boolean | undefined;
     // (undocumented)
@@ -739,6 +740,7 @@ export interface GoodVibesCliFlags {
     readonly help: boolean;
     // (undocumented)
     readonly hostname: string | undefined;
+    readonly inline?: boolean | undefined;
     readonly intakeMode?: 'status' | 'retry' | 'resume' | 'cancel' | undefined;
     // (undocumented)
     readonly maxTurns?: string | undefined;

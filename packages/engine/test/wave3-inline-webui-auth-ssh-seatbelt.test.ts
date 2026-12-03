@@ -124,7 +124,7 @@ describe('Wave 3: inline TUI, ToS-clean auth, SSH shim, macOS Seatbelt, and supp
 
       const fromCache = await fetchOpenRouterUserModelIds('test-key-value', {
         cachePath,
-        fetchImpl: (async () => { throw new Error('offline'); }) as typeof fetch,
+        fetchImpl: (async () => { throw new Error('offline'); }) as unknown as typeof fetch,
       });
       expect(fromCache.source).toBe('cache');
       expect(fromCache.modelIds).toEqual(['anthropic/claude-sonnet-4', 'openai/gpt-5']);

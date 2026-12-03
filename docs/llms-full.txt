@@ -1,6 +1,6 @@
 # GoodVibes: overview, terms, architecture and where everything is stored
 
-This file describes GoodVibes release 3.7.0 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
+This file describes GoodVibes release 3.8.0 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
 
 How to read this file:
 
@@ -481,7 +481,7 @@ Terms used here:
 - The install directory is the directory that holds the programs. It is `~/.local/bin` unless an option changes it.
 - A release is a tagged GoodVibes version such as `v3.6.0`, published at `https://github.com/mgd34msu/goodvibes/releases`.
 
-This part describes release 3.7.0.
+This part describes release 3.8.0.
 
 ## Choosing an installation method
 
@@ -2586,7 +2586,7 @@ How each option behaves:
 | `--non-interactive` | Disables every interactive prompt and implies `--yes`. |
 | `--strict` | `doctor` only: also fail on advisory findings. Any other command ignores it. |
 | `-h, --help` | Prints help: first `Most used:` (start the app, `run "<prompt>"`, `pair`, `status`, `goodvibes-daemon update --check`; the Agent adds `setup`), then every command, the options and examples. `goodvibes help <command>` prints one command's help. |
-| `-v, --version` | Prints `goodvibes 3.7.0`. |
+| `-v, --version` | Prints `goodvibes 3.8.0`. |
 
 Only one of `--continue`, `--resume` and `--fork` may be given on one launch.
 
@@ -3143,7 +3143,7 @@ goodvibes completion fish > ~/.config/fish/completions/goodvibes.fish
 ### `goodvibes help` and `goodvibes version`
 
 `goodvibes help` prints the overview; `goodvibes help <command>` prints one command's usage and examples.
-`goodvibes version` prints `goodvibes 3.7.0`.
+`goodvibes version` prints `goodvibes 3.8.0`.
 `goodvibes help version` has no detailed help and prints the overview.
 
 ## The interface
@@ -4236,6 +4236,7 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 | `agents.contextWindowGuard` | boolean | `true` |  | each program | Before each sub-agent provider call, estimate total token count (system prompt + messages + tool definitions) and compact the conversation past agents.contextCompactThreshold, with layered system-prompt assembly for small windows and a single compaction retry on context-size errors. Turn off to revert to unchecked provider calls. |
 | `agents.maxTurns` | number | `0` | integer in [0, 9007199254740991] | each program | Per-agent turn budget. Zero (default) continues until completion, cancellation, or a call that keeps returning the same result (8 identical calls with identical results end the run as repeated_call). A positive value stops the run with a max-turns outcome. A positive agents.maxTurnsCap remains an owner-controlled ceiling. |
 | `agents.maxTurnsCap` | number | `0` | integer in [0, 9007199254740991] | each program | Owner-controlled ceiling on per-spawn turn budgets. Zero (default) disables this ceiling; a positive value cannot be raised by a spawn override. |
+| `agents.modelPool` | object | `{"enabled":false,"entries":[]}` | { enabled: boolean, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok? }] } | daemon file | Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it. |
 | `agents.passiveInjection.budgetTokens` | number | `800` | integer in [0, 1000000] | each program | Default hard token budget for per-turn passive knowledge/code injection. The effective budget is min(this value, 3% of the model context window). Set 0 to disable injection. A per-run passiveKnowledgeInjectionBudgetTokens override still wins. |
 | `agents.passiveInjection.code` | boolean | `false` |  | each program | Additionally inject similarity-ranked chunks from the repo source-code index each turn as untrusted reference pointers, sharing the knowledge-injection budget and relevance floor, each with an honest match label on the turn record. Default off: code chunks carry no review provenance, so this is deliberately opt-in. Also respects storage.codeIndexEnabled. |
 | `agents.passiveInjection.codeLimit` | number | `3` | integer in [0, 100] | each program | Maximum number of source-code chunks injected per turn by passive code injection (chunks share the passive-injection token budget and relevance floor). |
@@ -5298,6 +5299,10 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 | Key | Type | Default | Allowed | Stored in | What it does |
 | --- | --- | --- | --- | --- | --- |
 | `tools.autoHeal` | boolean | `false` |  | each program | When a write or edit fails validation, try the project's own formatter, then its linter fix, then a model repair, each from the content as written; a repair is kept only when it fixes the errors and changes nothing else. The formatter and linter run inside a bubblewrap boundary with no network and nothing writable but their own copy of the file; where none can be built they are skipped with a warning. |
+| `tools.codemode.enabled` | boolean | `true` |  | each program | Expose the sandboxed TypeScript codemode tool so the model can batch tool calls, filter outputs, and run branch-scoped scripts inside QuickJS-WASM. |
+| `tools.codemode.maxMemoryMb` | number | `256` | integer in [16, 1024] | each program | Maximum heap memory allocated to a QuickJS-WASM codemode runtime in megabytes. |
+| `tools.codemode.maxOutputTokens` | number | `8000` | integer in [500, 64000] | each program | Maximum estimated tokens returned inline from codemode before spilling the full output to a temporary file. |
+| `tools.codemode.timeoutMs` | number | `120000` | integer in [1000, 600000] | each program | Maximum wall-clock time a single codemode script may run before the QuickJS interrupt handler stops it. |
 | `tools.defaultTokenBudget` | number | `0` | non-negative safe integer; 0 means unlimited | each program | Optional token budget for precision read operations; 0 includes the complete result. |
 | `tools.hooksFile` | string | `"hooks.json"` |  | each program | Hook configuration file name, relative to the project working directory (so the default is <project>/hooks.json, not a file under .goodvibes) |
 | `tools.hostedResearchScreening` | boolean | `false` |  | Agent only | Explicitly allow raw research report text and source URLs to be screened by Abacus route-llm and TypeSafe Jev. Providers manage retention; zero retention is unverified. Requires native ABACUSAI_API_KEY and TYPESAFE_API_KEY credentials. Covers research report preview, save, and the research editor only. |
@@ -9581,7 +9586,7 @@ goodvibes-daemon completion fish > ~/.config/fish/completions/goodvibes-daemon.f
 
 `check-install-reader <installed-executable>` is run by the release installer: it checks whether this release can read an installation's saved data without loading settings or changing files. `--describe` lists the readers compiled in. A person does not need to run it.
 
-`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.7.0`.
+`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.8.0`.
 
 ## Network exposure
 
@@ -12070,7 +12075,7 @@ The client sends the token as `Authorization: Bearer <token>`, which is what the
 
 ## SDK entry points
 
-The package `@goodvibes/engine` (version 3.7.0) contains typed clients for this API. It does not call model providers itself; the daemon does.
+The package `@goodvibes/engine` (version 3.8.0) contains typed clients for this API. It does not call model providers itself; the daemon does.
 
 How it is published: two packages of the repository are publishable, `@goodvibes/engine` (`packages/engine`) and `@goodvibes/judgment` (`packages/judgment`); the products (`goodvibes`, `goodvibes-agent`, the daemon, the web UI) are private and never published. The release workflow publishes the two packages to `https://registry.npmjs.org` with provenance only when a release runs from a version tag and the repository variable `PUBLISH_NPM` is `true`; otherwise a release produces the native GitHub release and its installer assets and publishes nothing to npm. The repository does not record that variable's value, so whether a given version is on npm is answered by the registry, not by the source:
 
@@ -12081,8 +12086,8 @@ npm view @goodvibes/engine versions --json
 When the version you need is there, install it like any package:
 
 ```sh
-bun add @goodvibes/engine@3.7.0
-npm install @goodvibes/engine@3.7.0
+bun add @goodvibes/engine@3.8.0
+npm install @goodvibes/engine@3.8.0
 ```
 
 When it is not, use it from a source checkout of the same version, inside that checkout's workspace:
@@ -12090,7 +12095,7 @@ When it is not, use it from a source checkout of the same version, inside that c
 ```sh
 git clone https://github.com/mgd34msu/goodvibes.git
 cd goodvibes
-git checkout v3.7.0
+git checkout v3.8.0
 bun install
 bun run build                 # produces the dist/ directories the package's exports name
 mkdir -p products/my-client
@@ -12164,7 +12169,7 @@ Every operator method (id, REST route or invoke-only, scopes) is listed in "Oper
 
 # Reference
 
-This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.7.0 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
+This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.8.0 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
 
 ## Settings
 
@@ -12203,6 +12208,11 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - type `number`; default `0`; allowed: integer in [0, 9007199254740991].
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it.
+
+- `agents.modelPool`: Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it.
+  - type `object`; default `{"enabled":false,"entries":[]}`; allowed: { enabled: boolean, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok? }] }.
+  - Stored in the daemon file (one value, which all three programs read).
+  - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
 
 - `agents.passiveInjection.budgetTokens`: Default hard token budget for per-turn passive knowledge/code injection. The effective budget is min(this value, 3% of the model context window). Set 0 to disable injection. A per-run passiveKnowledgeInjectionBudgetTokens override still wins.
   - type `number`; default `800`; allowed: integer in [0, 1000000].
@@ -15241,6 +15251,26 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it.
 
+- `tools.codemode.enabled`: Expose the sandboxed TypeScript codemode tool so the model can batch tool calls, filter outputs, and run branch-scoped scripts inside QuickJS-WASM.
+  - type `boolean`; default `true`.
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it.
+
+- `tools.codemode.maxMemoryMb`: Maximum heap memory allocated to a QuickJS-WASM codemode runtime in megabytes.
+  - type `number`; default `256`; allowed: integer in [16, 1024].
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it.
+
+- `tools.codemode.maxOutputTokens`: Maximum estimated tokens returned inline from codemode before spilling the full output to a temporary file.
+  - type `number`; default `8000`; allowed: integer in [500, 64000].
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it.
+
+- `tools.codemode.timeoutMs`: Maximum wall-clock time a single codemode script may run before the QuickJS interrupt handler stops it.
+  - type `number`; default `120000`; allowed: integer in [1000, 600000].
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it.
+
 - `tools.defaultTokenBudget`: Optional token budget for precision read operations; 0 includes the complete result.
   - type `number`; default `0`; allowed: non-negative safe integer; 0 means unlimited.
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
@@ -15838,6 +15868,8 @@ Options:
       --just-vibes               Work without interrupting you; anything that needs you is held for the end
       --yolo                     Run actions without asking for this launch (sandbox, secrets, payment limits, and channel/hook guards still apply)
       --no-alt-screen            Keep output in normal terminal scrollback
+      --inline                   Render inline on the main screen with native scrollback
+      --accessible               Screen-reader-friendly linear inline mode
       --port <port>              Port for server/web commands
       --hostname <host>          Hostname for server/web commands (--host is an alias)
       --open                     Open browser when supported
@@ -16503,6 +16535,8 @@ Options:
       --output-format <format>   Alias for --output
       --json                     Alias for --output-format json
       --no-alt-screen            Keep output in normal terminal scrollback
+      --inline                   Render inline on the main screen with native scrollback
+      --accessible               Screen-reader-friendly linear inline mode
       --just-vibes               Work without interrupting you; anything that needs you is held for the end
       --yolo                     Run actions without asking for this launch (sandbox, secrets, payment limits, and channel/hook guards still apply)
   -r, --resume [id|latest]       Resume saved session when supported
@@ -18127,6 +18161,9 @@ Every slash command typed in the terminal app's prompt, in alphabetical order. E
   - `/agents stop-branch` `<agent>   Stop an agent and every agent it spawned`
   - `/agents stop-group` `<group>   Stop a group of agents`
   - `/agents team` `See team modes and recipes`
+- `/bug` `/bug bundle [<bug description...>]`: Package a secret-scrubbed diagnostic zip archive for bug reports.
+  - Category Run and check; depends on the subcommand.
+  - `/bug bundle` `[<bug description...>]   Package a diagnostic bug bundle`
 - `/changes`: Opens Code and changes: changed files, git, worktrees and code lookups.
   - Category Change code; reads only; not on the first screen of the command list and /help; found as soon as its name is typed.
 - `/checkpoint` `/checkpoint list | make [<name...>] | restore <checkpoint> | rewind <turn> [<what goes back>]`: Snapshots of the workspace's files: see them, make one, put the files back, or go back to an earlier turn.
@@ -18185,6 +18222,9 @@ Every slash command typed in the terminal app's prompt, in alphabetical order. E
   - Category Sessions and history; depends on the subcommand.
 - `/redo` `/redo [<what>]`: Bring back what was undone last.
   - Category Sessions and history; depends on the subcommand.
+- `/reload` `/reload all`: Live-reload plugins, skills, prompt templates, custom themes, and hooks.
+  - Category Tools and extensions; depends on the subcommand.
+  - `/reload all` `Reload plugins, skills, templates, themes, and hooks`
 - `/resume` `/resume <session> [--force]`: Continue a saved session here.
   - Category Sessions and history; depends on the subcommand.
 - `/retry` `/retry [<changed message...>]`: Send your last message again, as it was or changed.
@@ -18198,6 +18238,12 @@ Every slash command typed in the terminal app's prompt, in alphabetical order. E
   - `/settings set` `<setting> [--program <program>] <value...>   Change a setting to a new value`
 - `/status`: See this session at a glance: model, context window and what is in force.
   - Category Run and check; reads only; not on the first screen of the command list and /help; found as soon as its name is typed.
+- `/tree` `/tree show | goto <tree node> [--summarize <summarize abandoned branch>] | label <tree node> <label text...> | labels`: Inspect, branch, and label nodes in the conversation DAG.
+  - Category Sessions and history; depends on the subcommand (`show`, `labels` only read)
+  - `/tree goto` `<tree node> [--summarize <summarize abandoned branch>]   Navigate to a tree node`
+  - `/tree label` `<tree node> <label text...>   Label a tree node`
+  - `/tree labels` `List durable tree labels`
+  - `/tree show` `Show the conversation tree`
 - `/undo` `/undo [<what>]`: Take back the last turn, file change or /checkpoint rewind.
   - Category Sessions and history; depends on the subcommand.
 - `/update` `/update check | apply | rollback | daemon [--check] | review | save-review <file> [--replace] | read-review <file>`: See whether a newer release is out, install it, or go back to the version before.
@@ -18280,6 +18326,9 @@ Every slash command typed in Agent's prompt, in alphabetical order, read the sam
   - `/agents stop-branch` `<agent>   Stop an agent and every agent it spawned`
   - `/agents stop-group` `<group>   Stop a group of agents`
   - `/agents team` `See team modes and recipes`
+- `/bug` `/bug bundle [<bug description...>]`: Package a secret-scrubbed diagnostic zip archive for bug reports.
+  - Depends on the subcommand.
+  - `/bug bundle` `[<bug description...>]   Package a diagnostic bug bundle`
 - `/changes`: Opens Code and changes: changed files, git, worktrees and code lookups.
   - Reads only; not on the first screen of the command list and /help; found as soon as its name is typed.
 - `/checkpoint` `/checkpoint list | make [<name...>] | restore <checkpoint> | rewind <turn> [<what goes back>]`: Snapshots of the workspace's files: see them, make one, put the files back, or go back to an earlier turn.
@@ -18338,6 +18387,9 @@ Every slash command typed in Agent's prompt, in alphabetical order, read the sam
   - Depends on the subcommand.
 - `/redo` `/redo [<what>]`: Bring back what was undone last.
   - Depends on the subcommand.
+- `/reload` `/reload all`: Live-reload plugins, skills, prompt templates, custom themes, and hooks.
+  - Depends on the subcommand.
+  - `/reload all` `Reload plugins, skills, templates, themes, and hooks`
 - `/resume` `/resume <session> [--force]`: Continue a saved session here.
   - Depends on the subcommand.
 - `/retry` `/retry [<changed message...>]`: Send your last message again, as it was or changed.
@@ -18351,6 +18403,12 @@ Every slash command typed in Agent's prompt, in alphabetical order, read the sam
   - `/settings set` `<setting> [--program <program>] <value...>   Change a setting to a new value`
 - `/status`: See this session at a glance: model, context window and what is in force.
   - Reads only; not on the first screen of the command list and /help; found as soon as its name is typed.
+- `/tree` `/tree show | goto <tree node> [--summarize <summarize abandoned branch>] | label <tree node> <label text...> | labels`: Inspect, branch, and label nodes in the conversation DAG.
+  - Depends on the subcommand (`show`, `labels` only read)
+  - `/tree goto` `<tree node> [--summarize <summarize abandoned branch>]   Navigate to a tree node`
+  - `/tree label` `<tree node> <label text...>   Label a tree node`
+  - `/tree labels` `List durable tree labels`
+  - `/tree show` `Show the conversation tree`
 - `/undo` `/undo [<what>]`: Take back the last turn, file change or /checkpoint rewind.
   - Depends on the subcommand.
 - `/update` `/update check | apply | rollback | daemon [--check] | review | save-review <file> [--replace] | read-review <file>`: See whether a newer release is out, install it, or go back to the version before.
@@ -18420,7 +18478,7 @@ Every tool the model can call. A tool is called by the model, not typed by a per
 
 ### Tools of the terminal app, the daemon's hosted sessions and helper agents
 
-These 28 tools are the platform's own. Each line under a tool names one input: its type, whether it is required, and what it means. Nested inputs are indented under their parent.
+These 29 tools are the platform's own. Each line under a tool names one input: its type, whether it is required, and what it means. Nested inputs are indented under their parent.
 Not in Agent: `contract_self_check`, `work_plan`.
 
 ### `agent`
@@ -18538,6 +18596,18 @@ Inputs:
 - `actionId` (string, optional): run_action, authorize: the operator action, as mode actions lists it.
 - `actorId` (string, optional): authorize: the sender to check; it is a value you pass, not a proven identity.
 - `input` (object, optional): account_action, run_tool, run_action, authorize: the arguments the action or tool takes.
+
+### `codemode`
+
+Execute a TypeScript script inside an isolated QuickJS-WASM sandbox (zero ambient host/fs/network access) to compose registered tools programmatically with top-level await and Promise.all. Globals inside the script: `tools.<name>(args)` (every registered tool runs through the real permission gate and hooks), `ALL_TOOLS`, `searchTools(query, limit?)`, `describeTool(name)`, `describeNamespace(prefix)`, `text(str)`, `image(base64OrDataUrl, mimeType?)`, `console.log(...)`, branch-scoped `store(key, value)` / `load(key)` / `listStoreKeys()`, `models.classify(prompt, labels)`, and `models.generateImages(prompt, options?)`. Return a value or call `text()`/`console.log()` to produce output. Prefer codemode when chaining 3+ tool calls, filtering large results before returning them, or running parallel reads.
+
+Permission category `execute`; side effects: `exec`.
+
+Inputs:
+
+- `code` (string, required): TypeScript (or JavaScript) source code to run inside the isolated QuickJS-WASM sandbox. Top-level `await` and `return` are supported.
+- `timeout_ms` (number, optional): Optional execution timeout in milliseconds (clamped to the configured ceiling).
+- `max_output_tokens` (number, optional): Optional inline output token budget before spilling full output to a temp file.
 
 ### `context_accounting`
 
@@ -20619,7 +20689,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `COPILOT_PROXY_API_KEY` | every program | A sign-in value (key, token, profile or project) the `copilot-proxy` provider reads; read before a secret of the same name in the secret store. |
 | `CO_API_KEY` | every program | A sign-in value (key, token, profile or project) the `cohere` provider reads; read before a secret of the same name in the secret store. |
 | `CUDA_VISIBLE_DEVICES` | goodvibes-agent | When set, Agent's local-model readiness report says a GPU is available. |
-| `DASHSCOPE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qwen`, `alibaba` providers read; read before a secret of the same name in the secret store. |
+| `DASHSCOPE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qwen`, `qwen-token-plan`, `alibaba` providers read; read before a secret of the same name in the secret store. |
 | `DEEPGRAM_API_BASE` | every program | Read like `DEEPGRAM_BASE_URL` when that is not set. |
 | `DEEPGRAM_API_KEY` | every program | A sign-in value (key, token, profile or project) the `deepgram` provider reads; read before a secret of the same name in the secret store. |
 | `DEEPGRAM_BASE_URL` | every program | The Deepgram API address for speech to text. |
@@ -20689,6 +20759,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `GOODVIBES_FREE_TIER_MODE` | Cloudflare Worker | `true` holds queue use to the daily limits below. GoodVibes sets it when it deploys the Worker. |
 | `GOODVIBES_HOME` | goodvibes, goodvibes-agent, goodvibes-daemon | The directory the GoodVibes tree is put under in place of the login home, for the terminal app, the Agent and the daemon: everything under `~/.goodvibes/` moves to `$GOODVIBES_HOME/.goodvibes/` (each app's and the daemon's settings, the shared file, local users and device tokens, stores, the voice tree, the secret stores and `secrets.key`), and the daemon home with it unless `GOODVIBES_DAEMON_HOME` is set. A relative value is taken from the current directory; an empty value counts as unset. The checkout installer sets it to its data directory in each command wrapper. `GOODVIBES_AGENT_HOME`, when set, moves the Agent alone instead. |
 | `GOODVIBES_HTTP_TOKEN` | goodvibes-daemon | The bearer token the daemon's HTTP listener (`danger.httpListener`) requires. When unset the listener uses its own token from `<daemon home>/http-listener-token.json`, created on first use; never the operator token. |
+| `GOODVIBES_INLINE_IMAGES` | terminal apps | Overrides terminal inline image protocol detection (`kitty`, `iterm2`, or `off`/`0`/`false` to disable inline image rendering). |
 | `GOODVIBES_INSTALL_DIR` | installer | Where `install.sh` puts the commands; `~/.local/bin` when unset. `--bin-dir` does the same. |
 | `GOODVIBES_INSTALL_SH_LIB` | installer | `1` loads `install.sh` as a library of functions without running an install. Set by GoodVibes itself; do not set it by hand. |
 | `GOODVIBES_JUDGMENT_MONITOR` | every program | A path to a JSON file of decision call-volume budgets, used when `judgment.volumeMonitor` is not enabled. Setting: `judgment.volumeMonitor` (the setting, when enabled, wins). |
@@ -20756,7 +20827,10 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `IMESSAGE_BRIDGE_URL` | goodvibes-daemon | The iMessage bridge address for sending. |
 | `INCEPTION_API_KEY` | every program | A sign-in value (key, token, profile or project) the `inceptionlabs` provider reads; read before a secret of the same name in the secret store. |
 | `INVOCATION_ID` | goodvibes-daemon | Set by `systemd` when starting a service unit; tells `goodvibes-daemon` it was launched under a service manager so it can hydrate missing environment variables from the user's login shell in memory. Set by GoodVibes itself; do not set it by hand. |
+| `ITERM_SESSION_ID` | terminal apps | Set by iTerm2; enables OSC 1337 inline image rendering. |
 | `JOURNAL_STREAM` | goodvibes-daemon | Set by `systemd` when wiring service output to the journal; used beside `INVOCATION_ID` to detect a systemd-managed daemon launch for startup login-shell environment hydration. Set by GoodVibes itself; do not set it by hand. |
+| `KIMI_CODE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `kimi-code` provider reads; read before a secret of the same name in the secret store. |
+| `KITTY_WINDOW_ID` | terminal apps | Set by the Kitty terminal; enables Kitty Graphics inline image rendering. |
 | `LANG` | terminal apps | The locale, read after `LC_ALL` and `LC_CTYPE`: a non-UTF-8 locale (`C`, `POSIX`) makes the work tree draw with plain ASCII. |
 | `LC_ALL` | terminal apps | The locale, read first; see `LANG`. |
 | `LC_CTYPE` | terminal apps | The locale, read after `LC_ALL`; see `LANG`. |
@@ -20778,7 +20852,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `MISTRAL_BASE_URL` | every program | The Mistral API address used for memory embeddings. |
 | `MISTRAL_EMBEDDING_MODEL` | every program | The Mistral embedding model used for memory search. |
 | `MODELSTUDIO_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qwen`, `alibaba` providers read; read before a secret of the same name in the secret store. |
-| `MOONSHOT_API_KEY` | every program | A sign-in value (key, token, profile or project) the `moonshot` provider reads; read before a secret of the same name in the secret store. |
+| `MOONSHOT_API_KEY` | every program | A sign-in value (key, token, profile or project) the `moonshot`, `kimi-code` providers read; read before a secret of the same name in the secret store. |
 | `MSTEAMS_APP_ID` | goodvibes-daemon | The Microsoft Teams bot app id, when `surfaces.msteams.appId` is empty. |
 | `MSTEAMS_APP_PASSWORD` | every program | A credential, read before a stored secret of the same name. The daemon authenticates to Microsoft Teams with it. |
 | `MSTEAMS_SERVICE_URL` | goodvibes-daemon | The Microsoft Teams service address for sending. |
@@ -20807,7 +20881,8 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `OPENAI_COMPAT_EMBEDDING_MODEL` | every program | Read like `OPENAI_COMPATIBLE_EMBEDDING_MODEL` when that is not set. |
 | `OPENAI_EMBEDDING_MODEL` | every program | The OpenAI embedding model used for memory search. |
 | `OPENAI_KEY` | every program | A sign-in value (key, token, profile or project) the `openai` provider reads; read before a secret of the same name in the secret store. |
-| `OPENCODE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-zen` provider reads; read before a secret of the same name in the secret store. |
+| `OPENCODE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-zen`, `opencode-go` providers read; read before a secret of the same name in the secret store. |
+| `OPENCODE_GO_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-go` provider reads; read before a secret of the same name in the secret store. |
 | `OPENCODE_ZEN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-zen` provider reads; read before a secret of the same name in the secret store. |
 | `OPENROUTER_API_KEY` | every program | A sign-in value (key, token, profile or project) the `openrouter` provider reads; read before a secret of the same name in the secret store. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | every program | The collector base address; traces go to `<value>/v1/traces` when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is not set. |
@@ -20820,6 +20895,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `PLAYWRIGHT_BROWSERS_PATH` | every program | Where browsers for the browser tools are kept and installed; by default `~/.cache/ms-playwright` (Linux), `~/Library/Caches/ms-playwright` (macOS). |
 | `QIANFAN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qianfan` provider reads; read before a secret of the same name in the secret store. |
 | `QWEN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qwen`, `alibaba` providers read; read before a secret of the same name in the secret store. |
+| `QWEN_TOKEN_PLAN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qwen-token-plan` provider reads; read before a secret of the same name in the secret store. |
 | `RUNWAYML_API_SECRET` | every program | A sign-in value (key, token, profile or project) the `runway` provider reads; read before a secret of the same name in the secret store. |
 | `RUNWAY_API_KEY` | every program | A sign-in value (key, token, profile or project) the `runway` provider reads; read before a secret of the same name in the secret store. |
 | `SAMBANOVA_API_KEY` | every program | A sign-in value (key, token, profile or project) the `sambanova` provider reads; read before a secret of the same name in the secret store. |
@@ -20846,7 +20922,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `TELEPHONY_FROM_NUMBER` | goodvibes-daemon | Read like `TWILIO_FROM_NUMBER` when that is not set. |
 | `TELEPHONY_WEBHOOK_SECRET` | every program | A credential, read before a stored secret of the same name. The daemon verifies inbound telephony webhook calls with it. |
 | `TERM` | terminal apps | The terminal type. `dumb` turns colour and line-drawing characters off; known values turn 24-bit colour on. |
-| `TERM_PROGRAM` | terminal apps | The terminal program; known names turn 24-bit colour on. |
+| `TERM_PROGRAM` | terminal apps | The terminal program; known names turn 24-bit colour and inline image protocol detection on. |
 | `TMPDIR` | installer | Where the installers make their temporary working directory; `/tmp` when unset. |
 | `TOGETHER_API_KEY` | every program | A sign-in value (key, token, profile or project) the `together` provider reads; read before a secret of the same name in the secret store. |
 | `TWILIO_ACCOUNT_SID` | every program | A credential, read before a stored secret of the same name. Identifies the Twilio account the daemon places and answers calls through. |
@@ -20875,11 +20951,13 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `WSL_INTEROP` | every program | Present inside WSL; read with `WSL_DISTRO_NAME` to detect WSL. |
 | `XAI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `xai` provider reads; read before a secret of the same name in the secret store. |
 | `XDG_STATE_HOME` | installer | Where the release installer keeps its receipt of the programs it installed (`$XDG_STATE_HOME/goodvibes/installed-programs`, else `~/.local/state/goodvibes/installed-programs`), one absolute path per line. A copy of a program that shadows the installed one on `PATH` is removed only when this receipt lists it. |
-| `XIAOMI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `xiaomi` provider reads; read before a secret of the same name in the secret store. |
+| `XIAOMI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `xiaomi`, `xiaomi-token-plan` providers read; read before a secret of the same name in the secret store. |
+| `XIAOMI_TOKEN_PLAN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `xiaomi-token-plan` provider reads; read before a secret of the same name in the secret store. |
 | `XI_API_BASE` | every program | Read like `ELEVENLABS_BASE_URL` when that is not set. |
 | `XI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `elevenlabs` provider reads; read before a secret of the same name in the secret store. |
 | `XPC_SERVICE_NAME` | goodvibes-daemon | Set by macOS `launchd` for a LaunchAgent; when present and not `0`, tells `goodvibes-daemon` to hydrate missing environment variables from the user's login shell in memory. Set by GoodVibes itself; do not set it by hand. |
-| `ZAI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `zai` provider reads; read before a secret of the same name in the secret store. |
+| `ZAI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `zai`, `zai-coding` providers read; read before a secret of the same name in the secret store. |
+| `ZAI_CODING_API_KEY` | every program | A sign-in value (key, token, profile or project) the `zai-coding` provider reads; read before a secret of the same name in the secret store. |
 | `ZENMUX_API_KEY` | every program | A sign-in value (key, token, profile or project) the `zenmux`, `zenmux-anthropic` providers read; read before a secret of the same name in the secret store. |
 | `Z_AI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `zai` provider reads; read before a secret of the same name in the secret store. |
 
@@ -21698,6 +21776,7 @@ Each row is one settings domain: how its keys are classed, and every key that is
 
 | Domain | Keys | Classed | Reason | Keys classed the other way |
 | --- | --- | --- | --- | --- |
+| `agents.*` | 1 | node-local | no ruling has been made about this domain, so it stays local | none |
 | `atRest.*` | 3 | replicated | the group should agree on this | none |
 | `automation.*` | 7 | replicated | the group should agree on this | none |
 | `behavior.*` | 1 | node-local | no ruling has been made about this domain, so it stays local | none |
@@ -21848,30 +21927,33 @@ These actions can be rebound in `~/.goodvibes/agent/keybindings.json`: a JSON ob
 
 The hook event paths, every hook point with what a hook there can do, and every field of a hook, a chain and a hook's result.
 
-A hook fires on an event path `Phase:Category:Specific`; a pattern may use `*` for any part. Phases: `Pre`, `Post`, `Fail`, `Change`, `Lifecycle`. Categories: `tool`, `file`, `git`, `agent`, `compact`, `llm`, `mcp`, `config`, `budget`, `session`, `contract`, `permission`, `transport`, `communication`, `webhook`. Hook types: `agent`, `command`, `prompt`, `http`, `ts`.
+A hook fires on an event path `Phase:Category:Specific`; a pattern may use `*` for any part. Phases: `Pre`, `Post`, `Fail`, `Change`, `Lifecycle`. Categories: `tool`, `file`, `git`, `agent`, `compact`, `llm`, `mcp`, `config`, `budget`, `session`, `contract`, `permission`, `transport`, `communication`, `webhook`, `input`, `shell`, `branch`. Hook types: `agent`, `command`, `prompt`, `http`, `ts`.
 
 ### Hook points
 
 | Pattern | What a hook there can do | Runs | Can deny | Can change input | Can add context | If the hook fails |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Pre:tool:*` | Intercept a tool call before admission, in every permission mode (yolo included) and for a tool run inside another tool: deny it (`decision: "deny"`), put it to the owner (`decision: "ask"`, with `reason` shown to them; held for them in just-vibes), rewrite its arguments (`updatedInput`), or add a note the model reads with its result (`additionalContext`). `decision: "allow"` has no effect: the gate still decides. A hook that fails (error, timeout, non-zero exit) refuses the call. | blocking | yes | yes | yes | fail_closed |
-| `Post:tool:*` | Observe a successful tool execution. Runs beside the turn; the next call does not wait for it. | non_blocking | no | no | no | log_only |
+| `Post:tool:*` | Observe or transform a successful tool execution result. Hooks may return updatedInput ({ output?, error? }) or additionalContext to annotate/transform the tool result; errors fail open and log only. | non_blocking | no | yes | yes | log_only |
 | `Fail:tool:*` | Observe a failed tool execution. Runs beside the turn; the next call does not wait for it. | non_blocking | no | no | no | log_only |
 | `Post:file:*` | Observe file mutations or file-oriented tool success. Runs beside the turn; the next call does not wait for it. | non_blocking | no | no | no | log_only |
 | `Fail:file:*` | Observe file-related failures. Runs beside the turn; the next call does not wait for it. | non_blocking | no | no | no | log_only |
 | `Pre:git:*` | Intercept a git commit, push, pull, merge, checkout, stash or worktree change that GoodVibes itself makes (its own git service), before it runs. A git command the model runs through the exec tool raises Pre:tool:exec instead. | blocking | yes | no | no | fail_open |
 | `Post:git:*` | Observe a successful git commit, push, pull, merge, checkout, stash or worktree change. | non_blocking | no | no | no | log_only |
 | `Fail:git:*` | Observe a failed git operation. | non_blocking | no | no | no | log_only |
-| `Pre:llm:chat` | Intercept a request of the main conversation before it goes to the model: deny it (`decision: "deny"`, the turn stops with the reason), or add a note the model reads with that request (`additionalContext`). | blocking | yes | no | yes | fail_open |
+| `Pre:llm:chat` | Intercept a request of the main conversation before it goes to the model: deny it (`decision: "deny"`, the turn stops with the reason), mutate messages or systemPrompt (`updatedInput: { messages?, systemPrompt? }`), or add a note the model reads with that request (`additionalContext`). | blocking | yes | yes | yes | fail_open |
 | `Post:llm:chat` | Observe successful LLM responses. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
 | `Fail:llm:chat` | Observe failed LLM requests. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
 | `Pre:mcp:call` | Intercept an MCP tool call before invocation. | blocking | yes | no | no | fail_open |
 | `Post:mcp:call` | Observe a successful MCP tool call. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
 | `Fail:mcp:call` | Observe a failed MCP tool call. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
-| `Pre:compact:*` | Intercept compaction before it mutates runtime context: deny it (`decision: "deny"`). The summary is built by GoodVibes, so a hook adds no note to it. | blocking | yes | no | no | fail_open |
+| `Pre:compact:*` | Intercept compaction before it mutates runtime context: deny it (`decision: "deny"`), or override instructions, section budgets, or supply a custom summary (`updatedInput: { customInstructions?, budgetOverrides?, summary? }`). | blocking | yes | yes | no | fail_open |
 | `Post:compact:*` | Observe successful compaction. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
 | `Fail:compact:*` | Observe compaction failures. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
 | `Lifecycle:session:*` | Observe session lifecycle changes. | background | no | no | no | log_only |
+| `Pre:input:*` | Intercept raw user prompt input before submission: deny it, rewrite text (`updatedInput: { text }`), or inject additional context. | blocking | yes | yes | yes | fail_open |
+| `Pre:shell:*` | Intercept interactive `!` / `!!` user shell passthrough commands before execution: deny or rewrite the command (`updatedInput: { command }`). | blocking | yes | yes | no | fail_closed |
+| `Pre:branch:*` | Intercept DAG session tree navigation or branching before moving the active leaf: deny it or override branch summary options (`updatedInput: { summarizeAbandoned?, customSummary? }`). | blocking | yes | yes | no | fail_open |
 | `Lifecycle:agent:*` | Observe agent lifecycle changes. | background | no | no | no | log_only |
 | `Lifecycle:contract:*` | Observe contract lifecycle changes: created, planned, checked, nudged, escalated, passed, failed, cancelled. | background | no | no | no | log_only |
 | `Lifecycle:communication:*` | Observe structured communication delivery and blocked-route lifecycle changes. | background | no | no | no | log_only |
@@ -22408,7 +22490,7 @@ A method with no HTTP route is called with `POST /api/control-plane/methods/{met
 | `knowledge.ask` | `POST /api/knowledge/ask` | authenticated | `read:knowledge-content` | outward | safe with the header `Idempotency-Key` | Search, semantically synthesize, and return a source-backed answer from the structured knowledge/wiki store. |
 | `knowledge.candidate.decide` | `POST /api/knowledge/candidates/{id}/decide` | admin | `write:knowledge` | write | safe to repeat | Accept, reject, or supersede a knowledge consolidation candidate. |
 | `knowledge.candidate.get` | `GET /api/knowledge/candidates/{id}` | authenticated | `read:knowledge-content` | read | safe to repeat | Return a single consolidation candidate. |
-| `knowledge.candidates.list` | `GET /api/knowledge/candidates` | authenticated | `read:knowledge-content` | read | safe to repeat | Return scored consolidation candidates for durable memory promotion, review, or source refresh. |
+| `knowledge.candidates.list` | `GET /api/knowledge/candidates` | authenticated | `read:knowledge-content` | read | safe to repeat | Return scored consolidation candidates for durable memory promotion, review, or source refresh, with exact total and optional offset pagination. |
 | `knowledge.connector.doctor` | `GET /api/knowledge/connectors/{id}/doctor` | authenticated | `read:knowledge` | read | safe to repeat | Return readiness and setup diagnostics for a knowledge connector. |
 | `knowledge.connector.get` | `GET /api/knowledge/connectors/{id}` | authenticated | `read:knowledge` | read | safe to repeat | Return a single knowledge connector manifest. |
 | `knowledge.connectors.list` | `GET /api/knowledge/connectors` | authenticated | `read:knowledge` | read | safe to repeat | Return discoverable knowledge ingest connectors with input metadata and examples. |
@@ -22526,7 +22608,7 @@ A method with no HTTP route is called with `POST /api/control-plane/methods/{met
 | `memory.records.search-semantic` | `POST /api/memory/records/search-semantic` | authenticated | `read:memory` | read | safe to repeat | Rank records by semantic similarity against the query, returning scored results (distance, similarity, score). When the query has no vector match the store falls back to a lexical ranking rather than a silent empty. distance is null for a fallback (non-vector) result. Read-only against the daemon's canonical index. |
 | `memory.records.update` | `POST /api/memory/records/{id}/update` | authenticated | `write:memory` | write | safe to repeat | Edit a record's content fields (class, scope, summary, detail, tags) and its temporal validity window (validFrom, validUntil) in the canonical store; a changed class refiles the record in place, keeping its id. This is distinct from the review update: it changes the record itself, e.g. moving scope project→team promotes a record to the shared surface. For validFrom/validUntil a number sets the bound, null clears it, and an omitted field leaves it unchanged, so a proposal that changes only the window can be applied. Returns 404 when no record with that id exists. |
 | `memory.records.update-review` | `POST /api/memory/records/{id}/review` | authenticated | `write:memory` | write | safe to repeat | Update a record's review signal (reviewState, confidence, reviewer, staleReason) in the canonical store. Marking a record stale or contradicted flags it so the recall-honesty contract will never inject it into a prompt again regardless of confidence. Returns 404 when no record with that id exists. |
-| `memory.review-queue` | `GET /api/memory/review-queue` | authenticated | `read:memory` | read | safe to repeat | Return memory records prioritised for review. Accepts optional limit (?limit=N) and scope filter (?scope=session\|project\|team). A scope query parameter that is present but not one of the three valid values returns 400. |
+| `memory.review-queue` | `GET /api/memory/review-queue` | authenticated | `read:memory` | read | safe to repeat | Return memory records prioritised for review, with exact total and optional offset pagination. Accepts optional limit (?limit=N), offset (?offset=N), and scope filter (?scope=session\|project\|team). A scope query parameter that is present but not one of the three valid values returns 400. |
 | `memory.snapshots.list` | `GET /api/memory/snapshots` | authenticated | `read:memory` | read | safe to repeat | The memory store's point-in-time copies, newest first: the daily copy, the copy taken before a schema migration, the copy every restore takes of the records it replaced, and the tripwire copy. Each with its name (what memory.snapshots.restore takes), why it was taken, when, its size on disk and how many records it holds (null when the copy could not be read). Only the records store is copied; the semantic index is rebuilt from the records. Empty for a store that lives in memory only. |
 | `memory.snapshots.restore` | `POST /api/memory/snapshots/restore` | admin | `write:memory` | write (dangerous) | safe to repeat | Replace every memory record, link, consolidation proposal and store fact with those of one copy (its exact name from memory.snapshots.list, `latest` for the newest copy not taken by a restore, or the start of one name such as a date). `latest` names the same copy before and after a restore, so repeating the call writes the same records again. The owner's act only: its confirmation is owner-request, confirm: true from a credential that states a person asked (a sign-in, a paired device or an app on the daemon's machine), else CONFIRMATION_REQUIRED; an agent is refused. A copy of the records being replaced is taken first and named in `undoSnapshot`, so restoring it undoes this restore. One SQLite write transaction: processes that share the store (terminal app, Agent, daemon) see the restored records on their next read, and a failure part way leaves the store as it was. The semantic index then re-embeds only records whose text differs from what it holds (`vectorIndex: updating`). Answers which copy, records before and after, and links after. |
 | `memory.vector.rebuild` | `POST /api/memory/vector/rebuild` | admin | `write:memory` | outward | safe with the header `Idempotency-Key` | Rebuild the sqlite-vec vector index. |
@@ -23810,6 +23892,7 @@ Built-in providers do not hardcode default model IDs: each provider's default re
 | `groq` | Groq |  | `GROQ_API_KEY` | API key | `https://api.groq.com/openai/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `huggingface` | Hugging Face |  | `HF_API_KEY`, `HUGGINGFACE_API_KEY`, `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` | API key | `https://router.huggingface.co/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `inceptionlabs` | Inception Labs | `inception` | `INCEPTION_API_KEY` | API key | `https://api.inceptionlabs.ai/v1` | highest benchmark-ranked in models.dev (or live list) |
+| `kimi-code` | Kimi Code (Plan Key) | `moonshot-coding` | `KIMI_CODE_API_KEY`, `MOONSHOT_API_KEY` | API key | `https://api.kimi.com/coding/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `litellm` | LiteLLM |  | `LITELLM_API_KEY` | API key, no key needed | `http://localhost:4000/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `llm7` | LLM7 |  | `LLM7_API_KEY` | API key | `https://api.llm7.io/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `microsoft-foundry` | Microsoft Foundry | `azure-openai`, `azure-openai-responses` | `AZURE_OPENAI_API_KEY` | API key | `https://endpoint-not-configured.invalid/openai/v1` | highest benchmark-ranked in models.dev (or live list) |
@@ -23819,11 +23902,13 @@ Built-in providers do not hardcode default model IDs: each provider's default re
 | `nvidia` | NVIDIA |  | `NVIDIA_API_KEY`, `NIM_API_KEY` | API key | `https://integrate.api.nvidia.com/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `ollama-cloud` | Ollama Cloud |  | `OLLAMA_CLOUD_API_KEY`, `OLLAMA_API_KEY` | API key | `https://ollama.com/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `openai` | OpenAI |  | `OPENAI_API_KEY`, `OPENAI_KEY` | API key, subscription (OpenAI Codex) | the provider's own | highest benchmark-ranked in models.dev (or live list) |
+| `opencode-go` | OpenCode Go | `opencode_go` | `OPENCODE_GO_API_KEY`, `OPENCODE_API_KEY` | API key | `https://opencode.ai/zen/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `opencode-zen` | OpenCode Zen |  | `OPENCODE_ZEN_API_KEY`, `OPENCODE_API_KEY` | API key | `https://opencode.ai/zen/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `openrouter` | Openrouter |  | `OPENROUTER_API_KEY` | API key | `https://openrouter.ai/api/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `perplexity` | Perplexity |  | `PERPLEXITY_API_KEY` | API key | `https://api.perplexity.ai` | highest benchmark-ranked in models.dev (or live list) |
 | `qianfan` | Qianfan |  | `QIANFAN_API_KEY` | API key | `https://qianfan.baidubce.com/v2` | highest benchmark-ranked in models.dev (or live list) |
 | `qwen` | Qwen | `dashscope` | `QWEN_API_KEY`, `DASHSCOPE_API_KEY`, `MODELSTUDIO_API_KEY` | API key | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | highest benchmark-ranked in models.dev (or live list) |
+| `qwen-token-plan` | Qwen Token Plan |  | `QWEN_TOKEN_PLAN_API_KEY`, `DASHSCOPE_API_KEY` | API key | `https://coding-intl.dashscope.aliyuncs.com/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `sambanova` | SambaNova |  | `SAMBANOVA_API_KEY` | API key | `https://api.sambanova.ai/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `sglang` | SGLang |  | `SGLANG_API_KEY` | API key, no key needed | `http://127.0.0.1:30000/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `stepfun` | StepFun |  | `STEPFUN_API_KEY` | API key | `https://api.stepfun.ai/v1` | highest benchmark-ranked in models.dev (or live list) |
@@ -23834,7 +23919,9 @@ Built-in providers do not hardcode default model IDs: each provider's default re
 | `volcengine` | Volcengine | `volcano-engine` | `VOLCANO_ENGINE_API_KEY` | API key | `https://ark.cn-beijing.volces.com/api/v3` | highest benchmark-ranked in models.dev (or live list) |
 | `xai` | xAI | `x-ai` | `XAI_API_KEY` | API key | `https://api.x.ai/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `xiaomi` | Xiaomi MiMo |  | `XIAOMI_API_KEY` | API key | `https://api.xiaomimimo.com/v1` | highest benchmark-ranked in models.dev (or live list) |
+| `xiaomi-token-plan` | Xiaomi MiMo Token Plan |  | `XIAOMI_TOKEN_PLAN_API_KEY`, `XIAOMI_API_KEY` | API key | `https://api.xiaomimimo.com/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `zai` | Z.ai | `z-ai` | `ZAI_API_KEY`, `Z_AI_API_KEY` | API key | `https://api.z.ai/api/paas/v4` | highest benchmark-ranked in models.dev (or live list) |
+| `zai-coding` | Z.AI GLM Coding Plan | `glm-coding` | `ZAI_CODING_API_KEY`, `ZAI_API_KEY` | API key | `https://api.z.ai/api/coding/paas/v4` | highest benchmark-ranked in models.dev (or live list) |
 | `zenmux` | ZenMux |  | `ZENMUX_API_KEY` | API key | `https://zenmux.ai/api/v1` | highest benchmark-ranked in models.dev (or live list) |
 | `zenmux-anthropic` | ZenMux (Anthropic) |  | `ZENMUX_API_KEY` | API key | `https://zenmux.ai/api/anthropic/v1` | highest benchmark-ranked in models.dev (or live list) |
 

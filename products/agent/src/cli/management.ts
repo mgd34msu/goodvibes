@@ -310,7 +310,7 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
               return installPluginFromGitSpec({
                 spec,
                 binary: runtime.cli.binary,
-                confirmed: runtime.cli.flags.yes || rest.includes('--yes'),
+                confirmed: rest.includes('--yes'),
                 json: runtime.cli.flags.outputFormat === 'json',
               });
             })()

@@ -106705,7 +106705,7 @@ Return a single consolidation candidate.
 
 #### `knowledge.candidates.list`
 
-Return scored consolidation candidates for durable memory promotion, review, or source refresh.
+Return scored consolidation candidates for durable memory promotion, review, or source refresh, with exact total and optional offset pagination.
 
 - Title: `List Consolidation Candidates`
 - Source: `builtin`
@@ -106724,6 +106724,9 @@ Return scored consolidation candidates for durable memory promotion, review, or 
   "type": "object",
   "properties": {
     "limit": {
+      "type": "number"
+    },
+    "offset": {
       "type": "number"
     },
     "status": {
@@ -106842,6 +106845,12 @@ Return scored consolidation candidates for durable memory promotion, review, or 
         ],
         "additionalProperties": true
       }
+    },
+    "total": {
+      "type": "number"
+    },
+    "nextOffset": {
+      "type": "number"
     }
   },
   "required": [
@@ -134577,7 +134586,7 @@ Update a record's review signal (reviewState, confidence, reviewer, staleReason)
 
 #### `memory.review-queue`
 
-Return memory records prioritised for review. Accepts optional limit (?limit=N) and scope filter (?scope=session|project|team). A scope query parameter that is present but not one of the three valid values returns 400.
+Return memory records prioritised for review, with exact total and optional offset pagination. Accepts optional limit (?limit=N), offset (?offset=N), and scope filter (?scope=session|project|team). A scope query parameter that is present but not one of the three valid values returns 400.
 
 - Title: `Memory Review Queue`
 - Source: `builtin`
@@ -134596,6 +134605,9 @@ Return memory records prioritised for review. Accepts optional limit (?limit=N) 
   "type": "object",
   "properties": {
     "limit": {
+      "type": "number"
+    },
+    "offset": {
       "type": "number"
     },
     "scope": {
@@ -134624,6 +134636,12 @@ Return memory records prioritised for review. Accepts optional limit (?limit=N) 
         "properties": {},
         "additionalProperties": true
       }
+    },
+    "total": {
+      "type": "number"
+    },
+    "nextOffset": {
+      "type": "number"
     }
   },
   "required": [
@@ -161818,6 +161836,12 @@ Join a hosted session and receive its transcript so far, so a client that was ne
         "originSurface": {
           "type": "string"
         },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "permissionMode": {
           "type": "string",
           "enum": [
@@ -162068,6 +162092,12 @@ Compose a full conversation loop INSIDE the daemon for a workspace: the same orc
         "originSurface": {
           "type": "string"
         },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "permissionMode": {
           "type": "string",
           "enum": [
@@ -162238,6 +162268,12 @@ Leave a hosted session. When other clients are still attached, nothing else happ
         "originSurface": {
           "type": "string"
         },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "permissionMode": {
           "type": "string",
           "enum": [
@@ -162403,6 +162439,12 @@ Return a hosted session's record and its transcript, live or ended, without atta
         },
         "originSurface": {
           "type": "string"
+        },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "permissionMode": {
           "type": "string",
@@ -162629,6 +162671,12 @@ End a hosted session regardless of who is attached or what its detach policy say
         "originSurface": {
           "type": "string"
         },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "permissionMode": {
           "type": "string",
           "enum": [
@@ -162793,6 +162841,12 @@ Every session this daemon hosts, most recently updated first. Terminated session
           },
           "originSurface": {
             "type": "string"
+          },
+          "owners": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "permissionMode": {
             "type": "string",
@@ -162964,6 +163018,12 @@ Add a principal (a user name, or `pairing:<id>` for a paired device) to a hosted
         },
         "originSurface": {
           "type": "string"
+        },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "permissionMode": {
           "type": "string",
@@ -163145,6 +163205,12 @@ Remove a principal from a hosted session's owners: it can no longer attach, read
         },
         "originSurface": {
           "type": "string"
+        },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "permissionMode": {
           "type": "string",
@@ -198896,6 +198962,12 @@ Every lifecycle transition of a session whose loop runs INSIDE the daemon: creat
         },
         "originSurface": {
           "type": "string"
+        },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "permissionMode": {
           "type": "string",

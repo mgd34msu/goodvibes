@@ -2734,6 +2734,12 @@ Schema blocks below are emitted directly from the synced contract JSON and may c
         "originSurface": {
           "type": "string"
         },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "permissionMode": {
           "type": "string",
           "enum": [

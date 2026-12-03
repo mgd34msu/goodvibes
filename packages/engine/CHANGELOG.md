@@ -1,5 +1,54 @@
 # Changelog
 
+## [3.8.0] - 2026-12-03
+
+The full write-up is in
+[docs/releases/3.8.0.md](https://github.com/mgd34msu/goodvibes/blob/v3.8.0/docs/releases/3.8.0.md).
+
+### Added
+
+- **DAG session tree (JSONL v3), `/tree`, branch summaries, and durable labels:**
+  Added parent-linked `SessionTree` (`platform/sessions/session-tree.ts`), lossless v2 migration,
+  `branch-summary.ts`, branch-scoped state, and `/tree` (`show|goto|label|labels`) in both
+  `goodvibes` and `goodvibes-agent`.
+- **Cross-provider reasoning and Gemini thought-signature replay:**
+  Added canonical `ReasoningBlock` capture and replay across Anthropic (`thinking` and
+  `redacted_thinking` with prompt-cache BP2 safety), OpenAI Responses (`reasoning` +
+  `encrypted_content`), and Gemini (`part.thought` + persisted `thoughtSignature`).
+- **TypeScript `codemode` sandbox tool:**
+  Added `platform/tools/codemode/` combining `Bun.Transpiler` with QuickJS-WASM
+  (`quickjs-emscripten-core`), 256 MB memory ceiling, timeout/abort interrupts, zero host ambient
+  globals, permission-gated `tools.<name>()`, parallel `Promise.all`, branch `store()`/`load()`,
+  BM25 `searchTools()`, Jev `models.classify()` (`codemodeClassify`), and `models.generateImages()`.
+- **Programmable virtual models and owner-configured subagent model pools:**
+  Added `VirtualModelProvider`, `ProviderRegistry.registerVirtualModel`, and `agents.modelPool`
+  routing with ZeroEval benchmarks, pricing, and effort selection across `AgentManager`,
+  `RoutePlanner`, and contracts.
+- **Hooks revival, scoped `PluginAPI`, git plugin install, and `/reload`:**
+  Added `Pre:llm:chat` mutation, opt-in `Post:tool:*` transform/context injection, `Pre:compact:*`
+  overrides, `Pre:input:*`/`Pre:shell:*`/`Pre:branch:*`, `PluginAPI` (`registerHook`,
+  `registerVirtualModel`, `registerPanel`, capability-gated `ui.*`), `plugin install git:<url>[@ref]`
+  with SHA-256 confirmation, and `/reload`.
+- **Split-turn compaction and cumulative file tracking:**
+  Added `platform/core/compaction-split.ts` and `noCacheWrite` on compaction summary requests.
+- **TUI/Agent parity, inline/accessible mode, and IME `Focusable`:**
+  Added local `Enter` steer vs `Alt+Enter` follow-up, `!!cmd` no-context shell passthrough,
+  `.agents/skills` discovery, `/skill:<name>` & `/<template-name>` argument expansion, custom user
+  theme JSON hot-reload, Kitty/iTerm2 inline images, standalone HTML transcript export, secret-scrubbed
+  `/bug` diagnostic zip bundles, `--inline` / `--accessible` main-screen rendering (`InlineViewportRenderer`),
+  hardware IME cursor placement, and blocked OSC escape sanitization.
+- **WebUI branch comparison, exact review totals, ownership badges, persisted compaction receipts, and guided LAN HTTPS:**
+  Added `BranchCompareDrawer`, exact `total`/`nextOffset` pagination on `memory.review-queue` and
+  `knowledge.candidates.list`, `owners` on hosted sessions, persisted compaction receipts, and guided
+  HTTPS checklists on `webui enable --lan` and `pair`.
+- **ToS-clean subscriptions, SSH remote tool shim, macOS Seatbelt containment, and Nix flake:**
+  Added GitHub Copilot device-code OAuth (`github.com` and GHE), OpenRouter `/models/user` key-scoped
+  discovery with 24h offline cache, 5 plan-key providers (`opencode-go`, `kimi-code`, `zai-coding`,
+  `qwen-token-plan`, `xiaomi-token-plan`), local-gate-enforced `createSshRemoteToolClient` with
+  `~/.ssh/config` + Tailscale peer auto-discovery, macOS Seatbelt (`sandbox-exec`) containment,
+  `flake.nix`, `docs/llms-tiny.txt`, `setup.status`, `trustedDependencies` lifecycle auditing, and
+  A/B eval variants.
+
 ## [3.7.0] - 2026-12-01
 
 The full write-up is in

@@ -673,6 +673,45 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
       ]
     },
     {
+      "name": "bug",
+      "title": "Create diagnostic bug bundle",
+      "summary": "Package a secret-scrubbed diagnostic zip archive for bug reports.",
+      "group": "System",
+      "report": "bug.bundle",
+      "actions": [
+        {
+          "id": "bug.bundle",
+          "label": "Package a diagnostic bug bundle",
+          "word": "bundle",
+          "line": "/bug bundle [<bug description...>]",
+          "sentence": "Create a secret-scrubbed diagnostic bug bundle {lasts}.",
+          "done": "Created a secret-scrubbed diagnostic bug bundle {lasts}.",
+          "touches": "this-machine",
+          "lasts": "kept",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "Diagnostic bug bundles capture the active terminal session."
+          },
+          "inputs": [
+            {
+              "id": "note",
+              "label": "Bug description",
+              "help": "Optional short description of the problem to include in the diagnostic bundle.",
+              "kind": "text",
+              "freeTextReason": "A bug note is written in the person's own words.",
+              "required": {
+                "default": "",
+                "defaultMeans": "include no extra description note"
+              },
+              "typed": {
+                "tail": true
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "changes",
       "title": "Code and changes",
       "summary": "Opens Code and changes: changed files, git, worktrees and code lookups",
@@ -2642,6 +2681,30 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
       ]
     },
     {
+      "name": "reload",
+      "title": "Reload extensions and themes",
+      "summary": "Live-reload plugins, skills, prompt templates, custom themes, and hooks.",
+      "group": "Tools",
+      "report": "reload.all",
+      "actions": [
+        {
+          "id": "reload.all",
+          "label": "Reload plugins, skills, templates, themes, and hooks",
+          "word": "all",
+          "line": "/reload all",
+          "sentence": "Reload plugins, skills, prompt templates, custom themes, and hooks {lasts}.",
+          "done": "Reloaded runtime extensions {lasts}.",
+          "touches": "this-machine",
+          "lasts": "session",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "Live runtime reload applies to the active terminal program."
+          },
+          "inputs": []
+        }
+      ]
+    },
+    {
       "name": "resume",
       "title": "Resume a session",
       "summary": "Continue a saved session here",
@@ -3346,6 +3409,7 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
                   "integrations.delivery.maxDelayMs",
                   "integrations.delivery.maxDlqSize",
                   "integrations.delivery.sloEnforced",
+                  "agents.modelPool",
                   "pricing.modelPrices",
                   "calendar.google.clientId",
                   "calendar.google.clientSecretRef",
@@ -3864,6 +3928,7 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
                   "integrations.delivery.maxDelayMs",
                   "integrations.delivery.maxDlqSize",
                   "integrations.delivery.sloEnforced",
+                  "agents.modelPool",
                   "pricing.modelPrices",
                   "calendar.google.clientId",
                   "calendar.google.clientSecretRef",
@@ -4370,6 +4435,7 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
                   "integrations.delivery.maxDelayMs",
                   "integrations.delivery.maxDlqSize",
                   "integrations.delivery.sloEnforced",
+                  "agents.modelPool",
                   "pricing.modelPrices",
                   "calendar.google.clientId",
                   "calendar.google.clientSecretRef",
@@ -4416,6 +4482,137 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
           "risk": "none",
           "operator": {
             "terminalOnly": "It reports the terminal program you are using."
+          },
+          "inputs": []
+        }
+      ]
+    },
+    {
+      "name": "tree",
+      "title": "Conversation tree",
+      "summary": "Inspect, branch, and label nodes in the conversation DAG.",
+      "group": "Sessions",
+      "report": "tree.show",
+      "actions": [
+        {
+          "id": "tree.show",
+          "label": "Show the conversation tree",
+          "word": "show",
+          "line": "/tree show",
+          "sentence": "Show every branch and entry in this conversation tree.",
+          "done": "Showed the conversation tree.",
+          "touches": "reads",
+          "lasts": "not-a-change",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "The conversation is the terminal program's own."
+          },
+          "inputs": []
+        },
+        {
+          "id": "tree.goto",
+          "label": "Navigate to a tree node",
+          "word": "goto",
+          "line": "/tree goto <tree node> [--summarize <summarize abandoned branch>]",
+          "sentence": "Move the active conversation leaf to {node} {lasts}.",
+          "done": "Moved the active conversation leaf to {node} {lasts}.",
+          "touches": "this-machine",
+          "lasts": "session",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "The conversation is the terminal program's own."
+          },
+          "inputs": [
+            {
+              "id": "node",
+              "label": "Tree node",
+              "help": "The conversation tree node to move the active branch leaf to.",
+              "kind": "choice",
+              "choices": {
+                "list": "sessions.tree-nodes"
+              },
+              "required": true,
+              "typed": {
+                "position": 1
+              }
+            },
+            {
+              "id": "summarize",
+              "label": "Summarize abandoned branch",
+              "help": "Whether to attach a summary of the left branch onto the new branch.",
+              "kind": "choice",
+              "choices": [
+                {
+                  "value": "yes",
+                  "label": "Yes, attach a summary of the left branch"
+                },
+                {
+                  "value": "no",
+                  "label": "No summary"
+                }
+              ],
+              "required": {
+                "default": "no",
+                "defaultMeans": "switch without summarizing the abandoned branch"
+              },
+              "typed": {
+                "flag": "--summarize"
+              }
+            }
+          ]
+        },
+        {
+          "id": "tree.label",
+          "label": "Label a tree node",
+          "word": "label",
+          "line": "/tree label <tree node> <label text...>",
+          "sentence": "Attach durable label \"{label}\" to {node} {lasts}.",
+          "done": "Labeled {node} as \"{label}\" {lasts}.",
+          "touches": "this-machine",
+          "lasts": "kept",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "The conversation is the terminal program's own."
+          },
+          "inputs": [
+            {
+              "id": "node",
+              "label": "Tree node",
+              "help": "The conversation tree node to attach a durable label to.",
+              "kind": "choice",
+              "choices": {
+                "list": "sessions.tree-nodes"
+              },
+              "required": true,
+              "typed": {
+                "position": 1
+              }
+            },
+            {
+              "id": "label",
+              "label": "Label text",
+              "help": "The durable label to record on the tree node.",
+              "kind": "text",
+              "freeTextReason": "A durable label is named by the person.",
+              "required": true,
+              "typed": {
+                "tail": true
+              }
+            }
+          ]
+        },
+        {
+          "id": "tree.labels",
+          "label": "List durable tree labels",
+          "word": "labels",
+          "line": "/tree labels",
+          "sentence": "List every durable label recorded in this conversation tree.",
+          "done": "Listed the conversation tree labels.",
+          "touches": "reads",
+          "lasts": "not-a-change",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "The conversation is the terminal program's own."
           },
           "inputs": []
         }
@@ -8087,6 +8284,9 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
         "value": "id",
         "label": "title"
       }
+    },
+    "sessions.tree-nodes": {
+      "terminalOnly": "The conversation tree belongs to the conversation open in the terminal program."
     },
     "settings": {
       "terminalOnly": "The web UI lists every setting in its settings dialog."

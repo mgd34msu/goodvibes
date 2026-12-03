@@ -43,6 +43,7 @@ export const DAEMON_OWNED_CONFIG_PREFIXES: readonly string[] = [
 
 export const DAEMON_OWNED_CONFIG_KEYS: readonly string[] = [
   "danger.httpListener",
+  "agents.modelPool",
   "daemon.timezone",
   "network.privateDeliveryHosts",
   "update.auto",

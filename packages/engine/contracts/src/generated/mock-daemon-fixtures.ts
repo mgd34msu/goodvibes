@@ -18129,7 +18129,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "createdAt": 0,
           "updatedAt": 0
         }
-      ]
+      ],
+      "total": 0,
+      "nextOffset": 0
     }
   },
   "knowledge.connector.doctor": {
@@ -23375,7 +23377,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
     "body": {
       "records": [
         {}
-      ]
+      ],
+      "total": 0,
+      "nextOffset": 0
     }
   },
   "memory.snapshots.list": {
@@ -29111,6 +29115,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -29163,6 +29170,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -29198,6 +29208,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -29233,6 +29246,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -29284,6 +29300,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -29320,6 +29339,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "terminatedReason": "sample",
           "restoredFromDisk": false,
           "originSurface": "sample",
+          "owners": [
+            "sample"
+          ],
           "permissionMode": "ask-me",
           "contractIds": [
             "sample"
@@ -29356,6 +29378,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -29395,6 +29420,9 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"

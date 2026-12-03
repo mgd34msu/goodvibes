@@ -3,7 +3,7 @@
   "product": {
     "id": "goodvibes",
     "surface": "operator",
-    "version": "3.7.0"
+    "version": "3.8.0"
   },
   "auth": {
     "modes": [
@@ -108329,7 +108329,7 @@
       {
         "id": "knowledge.candidates.list",
         "title": "List Consolidation Candidates",
-        "description": "Return scored consolidation candidates for durable memory promotion, review, or source refresh.",
+        "description": "Return scored consolidation candidates for durable memory promotion, review, or source refresh, with exact total and optional offset pagination.",
         "category": "knowledge",
         "source": "builtin",
         "access": "authenticated",
@@ -108348,6 +108348,9 @@
           "type": "object",
           "properties": {
             "limit": {
+              "type": "number"
+            },
+            "offset": {
               "type": "number"
             },
             "status": {
@@ -108465,6 +108468,12 @@
                 ],
                 "additionalProperties": true
               }
+            },
+            "total": {
+              "type": "number"
+            },
+            "nextOffset": {
+              "type": "number"
             }
           },
           "required": [
@@ -137040,7 +137049,7 @@
       {
         "id": "memory.review-queue",
         "title": "Memory Review Queue",
-        "description": "Return memory records prioritised for review. Accepts optional limit (?limit=N) and scope filter (?scope=session|project|team). A scope query parameter that is present but not one of the three valid values returns 400.",
+        "description": "Return memory records prioritised for review, with exact total and optional offset pagination. Accepts optional limit (?limit=N), offset (?offset=N), and scope filter (?scope=session|project|team). A scope query parameter that is present but not one of the three valid values returns 400.",
         "category": "memory",
         "source": "builtin",
         "access": "authenticated",
@@ -137059,6 +137068,9 @@
           "type": "object",
           "properties": {
             "limit": {
+              "type": "number"
+            },
+            "offset": {
               "type": "number"
             },
             "scope": {
@@ -137082,6 +137094,12 @@
                 "properties": {},
                 "additionalProperties": true
               }
+            },
+            "total": {
+              "type": "number"
+            },
+            "nextOffset": {
+              "type": "number"
             }
           },
           "required": [
@@ -164433,6 +164451,12 @@
                 "originSurface": {
                   "type": "string"
                 },
+                "owners": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "permissionMode": {
                   "type": "string",
                   "enum": [
@@ -164681,6 +164705,12 @@
                 "originSurface": {
                   "type": "string"
                 },
+                "owners": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "permissionMode": {
                   "type": "string",
                   "enum": [
@@ -164890,6 +164920,12 @@
                 "originSurface": {
                   "type": "string"
                 },
+                "owners": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "permissionMode": {
                   "type": "string",
                   "enum": [
@@ -165049,6 +165085,12 @@
                 },
                 "originSurface": {
                   "type": "string"
+                },
+                "owners": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "permissionMode": {
                   "type": "string",
@@ -165285,6 +165327,12 @@
                 "originSurface": {
                   "type": "string"
                 },
+                "owners": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "permissionMode": {
                   "type": "string",
                   "enum": [
@@ -165444,6 +165492,12 @@
                   },
                   "originSurface": {
                     "type": "string"
+                  },
+                  "owners": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
                   },
                   "permissionMode": {
                     "type": "string",
@@ -165609,6 +165663,12 @@
                 },
                 "originSurface": {
                   "type": "string"
+                },
+                "owners": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "permissionMode": {
                   "type": "string",
@@ -165804,6 +165864,12 @@
                 },
                 "originSurface": {
                   "type": "string"
+                },
+                "owners": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "permissionMode": {
                   "type": "string",
@@ -202577,6 +202643,12 @@
                 },
                 "originSurface": {
                   "type": "string"
+                },
+                "owners": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "permissionMode": {
                   "type": "string",

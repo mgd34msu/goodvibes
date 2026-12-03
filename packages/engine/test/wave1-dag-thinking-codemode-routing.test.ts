@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConversationManager } from '../platform/src/platform/core/conversation.js';
 import { SessionManager } from '../platform/src/platform/sessions/manager.js';
-import { SessionTree } from '../platform/src/platform/sessions/session-tree.js';
+import { SessionTree, type SessionTreeState } from '../platform/src/platform/sessions/session-tree.js';
 import {
   fromAnthropicContent,
   fromGeminiParts,
@@ -28,7 +28,7 @@ import {
 } from '../platform/src/platform/providers/anthropic-sse-assembler.js';
 import type { ProviderMessage } from '../platform/src/platform/providers/interface.js';
 import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
-import { VirtualModelProvider } from '../platform/src/platform/providers/virtual-models.js';
+import { VirtualModelProvider, type VirtualModelRouteContext } from '../platform/src/platform/providers/virtual-models.js';
 import {
   filterModelsByPool,
   formatModelPoolPromptBlock,
@@ -36,7 +36,7 @@ import {
   validateModelPoolSelection,
 } from '../platform/src/platform/providers/model-pool.js';
 import type { ModelDefinition } from '../platform/src/platform/providers/registry-types.js';
-import type { LLMProvider } from '../platform/src/platform/providers/interface.js';
+import type { ChatResponse, LLMProvider } from '../platform/src/platform/providers/interface.js';
 
 describe('Wave 1.1: DAG session tree and v2 migration', () => {
   test('branching preserves abandoned sibling history, attaches summaries, persists labels, and migrates v2 sessions', () => {
@@ -66,8 +66,9 @@ describe('Wave 1.1: DAG session tree and v2 migration', () => {
     expect(nav.navigated).toBe(true);
     expect(nav.branchSummary).toBeDefined();
     expect(nav.branchSummary).toContain('src/recursive.ts');
-    const summaryEntry = conv.toJSON().tree.entries.find((e) => e.type === 'branch_summary');
-    expect(summaryEntry?.type === 'branch_summary' && summaryEntry.modifiedFiles.includes('src/recursive.ts')).toBe(true);
+    const snapBefore = conv.toJSON() as { messages: ReturnType<ConversationManager['getMessagesForLLM']>; tree: SessionTreeState };
+    const summaryEntry = snapBefore.tree.entries.find((e) => e.type === 'branch_summary');
+    expect(summaryEntry?.type === 'branch_summary' && Boolean(summaryEntry.modifiedFiles?.includes('src/recursive.ts'))).toBe(true);
 
     // Fork new sibling path without deleting the previous branch
     conv.addUserMessage('Try Pratt parser instead');
@@ -87,11 +88,11 @@ describe('Wave 1.1: DAG session tree and v2 migration', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-dag-test-'));
     try {
       const sm = new SessionManager(dir, { sessionsDir: dir });
-      const snap = conv.toJSON();
+      const snap = conv.toJSON() as { messages: ReturnType<ConversationManager['getMessagesForLLM']>; tree: SessionTreeState };
       sm.save(
         'dag-session',
         snap.messages,
-        { title: 'DAG test', model: 'anthropic:claude-sonnet-4-6' },
+        { title: 'DAG test', model: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', timestamp: Date.now() },
         undefined,
         undefined,
         undefined,
@@ -296,7 +297,7 @@ describe('Wave 1.4: Virtual models and owner-configured agents.modelPool', () =>
         registryKey: 'openai:gpt-5-mini',
         displayName: 'GPT-5 Mini',
         description: 'Fast model',
-        tier: 'economy',
+        tier: 'standard',
         selectable: true,
         contextWindow: 128_000,
         capabilities: { toolCalling: true, codeEditing: true, multimodal: true, reasoning: true },
@@ -305,13 +306,13 @@ describe('Wave 1.4: Virtual models and owner-configured agents.modelPool', () =>
     const mockProvider: LLMProvider = {
       name: 'anthropic',
       models: ['claude-sonnet-4-6'],
-      async chat() {
-        return { content: 'routed ok', toolCalls: [], usage: { inputTokens: 1, outputTokens: 1 }, stopReason: 'end_turn' };
+      async chat(): Promise<ChatResponse> {
+        return { content: 'routed ok', toolCalls: [], usage: { inputTokens: 1, outputTokens: 1 }, stopReason: 'completed' };
       },
     };
 
-    const virtualProvider = new VirtualModelProvider('virtual', {
-      resolveTarget: ({ provider, model }) => {
+    const virtualProvider: VirtualModelProvider = new VirtualModelProvider('virtual', {
+      resolveTarget: ({ provider, model }): { readonly provider: LLMProvider; readonly model: ModelDefinition } => {
         if (provider === 'virtual') return { provider: virtualProvider, model: concreteModels[0]! };
         return { provider: mockProvider, model: concreteModels.find((m) => m.id === model) ?? concreteModels[0]! };
       },
@@ -322,7 +323,7 @@ describe('Wave 1.4: Virtual models and owner-configured agents.modelPool', () =>
 
     virtualProvider.addDefinition({
       id: 'adaptive',
-      route: (ctx) => ({
+      route: (ctx: VirtualModelRouteContext) => ({
         provider: 'anthropic',
         model: 'claude-sonnet-4-6',
         reasoningEffort: 'high',

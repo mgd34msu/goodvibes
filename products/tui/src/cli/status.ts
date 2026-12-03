@@ -62,7 +62,7 @@ export interface CliSandboxStatus {
   readonly featureEnabled: boolean;
   /** Host can actually provide a boundary (bubblewrap present and working). */
   readonly available: boolean;
-  readonly backend: 'bubblewrap' | 'none';
+  readonly backend: 'bubblewrap' | 'seatbelt' | 'none';
   /** Host-probe diagnosis (why unavailable) or one-line availability summary. */
   readonly reason: string;
   /** Whether `--unshare-net` isolation is confirmed on this host, or unknown. */

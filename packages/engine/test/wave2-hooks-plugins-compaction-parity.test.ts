@@ -187,7 +187,7 @@ describe('Wave 2.3: TUI & Agent daily-driver parity', () => {
           text: (m) => m.content,
           role: (m) => m.role,
         },
-        { sessionId: 's1', title: 'HTML Test', timestamp: Date.now() },
+        { sessionId: 's1', title: 'HTML Test' },
       );
       expect(html.toLowerCase()).toContain('<!doctype html>');
       expect(html).toContain('Hello HTML');

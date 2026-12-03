@@ -2269,7 +2269,7 @@ export { forSession as forSessionRuntime }
 // @public (undocumented)
 export const FOUNDATION_METADATA: {
     readonly productId: "goodvibes";
-    readonly productVersion: "3.7.0";
+    readonly productVersion: "3.8.0";
     readonly operatorMethodCount: 681;
     readonly operatorEventCount: 37;
     readonly peerEndpointCount: 6;
@@ -6362,6 +6362,7 @@ export interface OperatorMethodInputMap {
     // (undocumented)
     "knowledge.candidates.list": {
         limit?: number;
+        offset?: number;
         status?: string;
         subjectKind?: string;
         subjectId?: string;
@@ -7195,6 +7196,7 @@ export interface OperatorMethodInputMap {
     // (undocumented)
     "memory.review-queue": {
         limit?: number;
+        offset?: number;
         scope?: "project" | "session" | "team";
     };
     // (undocumented)
@@ -26634,6 +26636,8 @@ export interface OperatorMethodOutputMap {
         } & {
             readonly [key: string]: unknown;
         }))[];
+        total?: number;
+        nextOffset?: number;
     };
     // (undocumented)
     "knowledge.connector.doctor": {
@@ -29884,6 +29888,8 @@ export interface OperatorMethodOutputMap {
         records: readonly (({} & {
             readonly [key: string]: unknown;
         }))[];
+        total?: number;
+        nextOffset?: number;
     };
     // (undocumented)
     "memory.snapshots.list": {
@@ -35968,6 +35974,7 @@ export interface OperatorMethodOutputMap {
             terminatedReason?: string;
             restoredFromDisk: boolean;
             originSurface?: string;
+            owners?: readonly string[];
             permissionMode?: "ask-me" | "jev-decides" | "just-vibes" | "plan" | "yolo";
             contractIds: readonly string[];
             saveError?: string;
@@ -36010,6 +36017,7 @@ export interface OperatorMethodOutputMap {
             terminatedReason?: string;
             restoredFromDisk: boolean;
             originSurface?: string;
+            owners?: readonly string[];
             permissionMode?: "ask-me" | "jev-decides" | "just-vibes" | "plan" | "yolo";
             contractIds: readonly string[];
             saveError?: string;
@@ -36037,6 +36045,7 @@ export interface OperatorMethodOutputMap {
             terminatedReason?: string;
             restoredFromDisk: boolean;
             originSurface?: string;
+            owners?: readonly string[];
             permissionMode?: "ask-me" | "jev-decides" | "just-vibes" | "plan" | "yolo";
             contractIds: readonly string[];
             saveError?: string;
@@ -36064,6 +36073,7 @@ export interface OperatorMethodOutputMap {
             terminatedReason?: string;
             restoredFromDisk: boolean;
             originSurface?: string;
+            owners?: readonly string[];
             permissionMode?: "ask-me" | "jev-decides" | "just-vibes" | "plan" | "yolo";
             contractIds: readonly string[];
             saveError?: string;
@@ -36105,6 +36115,7 @@ export interface OperatorMethodOutputMap {
             terminatedReason?: string;
             restoredFromDisk: boolean;
             originSurface?: string;
+            owners?: readonly string[];
             permissionMode?: "ask-me" | "jev-decides" | "just-vibes" | "plan" | "yolo";
             contractIds: readonly string[];
             saveError?: string;
@@ -36132,6 +36143,7 @@ export interface OperatorMethodOutputMap {
             terminatedReason?: string;
             restoredFromDisk: boolean;
             originSurface?: string;
+            owners?: readonly string[];
             permissionMode?: "ask-me" | "jev-decides" | "just-vibes" | "plan" | "yolo";
             contractIds: readonly string[];
             saveError?: string;
@@ -36159,6 +36171,7 @@ export interface OperatorMethodOutputMap {
             terminatedReason?: string;
             restoredFromDisk: boolean;
             originSurface?: string;
+            owners?: readonly string[];
             permissionMode?: "ask-me" | "jev-decides" | "just-vibes" | "plan" | "yolo";
             contractIds: readonly string[];
             saveError?: string;
@@ -36188,6 +36201,7 @@ export interface OperatorMethodOutputMap {
             terminatedReason?: string;
             restoredFromDisk: boolean;
             originSurface?: string;
+            owners?: readonly string[];
             permissionMode?: "ask-me" | "jev-decides" | "just-vibes" | "plan" | "yolo";
             contractIds: readonly string[];
             saveError?: string;

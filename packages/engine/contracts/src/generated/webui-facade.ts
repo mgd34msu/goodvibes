@@ -9,7 +9,7 @@ import type { OperatorMethodId } from './operator-method-ids.js';
  * webui keeps its ergonomic wrappers (route interpolation, per-family typed
  * call sites) hand-written on top of these generated primitives.
  *
- * Contract product version: 3.7.0
+ * Contract product version: 3.8.0
  * Methods: 681 total, 546 REST-routed, 135 ws-only invoke.
  */
 
@@ -21413,6 +21413,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
   "knowledge.candidates.list": {
     "input": {
       "limit": 0,
+      "offset": 0,
       "status": "sample",
       "subjectKind": "sample",
       "subjectId": "sample"
@@ -21439,7 +21440,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "createdAt": 0,
           "updatedAt": 0
         }
-      ]
+      ],
+      "total": 0,
+      "nextOffset": 0
     }
   },
   "knowledge.connector.doctor": {
@@ -26890,12 +26893,15 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
   "memory.review-queue": {
     "input": {
       "limit": 0,
+      "offset": 0,
       "scope": "session"
     },
     "output": {
       "records": [
         {}
-      ]
+      ],
+      "total": 0,
+      "nextOffset": 0
     }
   },
   "memory.snapshots.list": {
@@ -32607,6 +32613,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -32665,6 +32674,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -32701,6 +32713,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -32736,6 +32751,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -32787,6 +32805,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -32823,6 +32844,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "terminatedReason": "sample",
           "restoredFromDisk": false,
           "originSurface": "sample",
+          "owners": [
+            "sample"
+          ],
           "permissionMode": "ask-me",
           "contractIds": [
             "sample"
@@ -32860,6 +32884,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"
@@ -32900,6 +32927,9 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "owners": [
+          "sample"
+        ],
         "permissionMode": "ask-me",
         "contractIds": [
           "sample"

@@ -162,7 +162,7 @@ export function HostedSessionWorkDetail({ sessionId, attachment, record, listed,
             <DetailSection title="Compaction receipts">
               {compaction.receipts.map((receipt, index) => (
                 <p key={`${receipt.receivedAt}-${index}`} className="dv-notice" role="status">
-                  {outcomeLabel(receipt)}
+                  {outcomeLabel(receipt.outcome)}
                 </p>
               ))}
             </DetailSection>

@@ -1,7 +1,7 @@
 import { registerAutomationLists } from '@goodvibes/engine/terminal-shell/automation-lists';
 import type { CommandRegistry } from './command-registry.ts';
 import type { CommandContext } from './command-registry.ts';
-import { forkCommand, resumeCommand } from './commands/session.ts';
+import { forkCommand, resumeCommand, treeCommand } from './commands/session.ts';
 import { memoryCommand } from './commands/memory.ts';
 import { registerChangesCommand } from './commands/changes-runtime.ts';
 import { registerShellCoreCommands } from './commands/shell-core.ts';
@@ -101,9 +101,10 @@ export function registerBuiltinCommands(
   // `/changes`: typed, it opens Code and changes, as in the terminal app.
   registerChangesCommand(registry);
 
-  // ── /resume and /fork (every other session action is a control of the Sessions place) ──
+  // ── /resume, /fork and /tree (every other session action is a control of the Sessions place) ──
   registry.register(resumeCommand);
   registry.register(forkCommand);
+  registry.register(treeCommand);
 
   // Shared commands state which of their verbs only read; the model's command runner reads it.
   for (const [name, verbs] of Object.entries(SHARED_COMMAND_VERBS)) {

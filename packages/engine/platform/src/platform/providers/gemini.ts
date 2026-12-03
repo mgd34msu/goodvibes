@@ -469,7 +469,11 @@ export class GeminiProvider implements LLMProvider {
           const parts = candidate.content?.parts ?? [];
           for (const part of parts) {
             allParts.push(part);
-            if (part.text && onDelta) {
+            if (part.thought === true) {
+              if (part.text && onDelta) {
+                onDelta({ reasoning: part.text });
+              }
+            } else if (part.text && onDelta) {
               streamedText += part.text;
               onDelta({ content: part.text });
             }
@@ -539,7 +543,7 @@ export class GeminiProvider implements LLMProvider {
       }
 
       // Use streamed text directly if available (avoids re-parsing duplicated text parts)
-      const { text: parsedText, toolCalls, signatures } = fromGeminiParts(allParts);
+      const { text: parsedText, toolCalls, signatures, reasoningBlocks } = fromGeminiParts(allParts);
       for (const [callId, signature] of signatures) {
         this.thoughtSignatures.set(callId, signature);
         if (this.thoughtSignatures.size > MAX_THOUGHT_SIGNATURES) this.thoughtSignatures.delete(this.thoughtSignatures.keys().next().value!);
@@ -561,6 +565,7 @@ export class GeminiProvider implements LLMProvider {
         content: text,
         responseIdentity: responseIdentity.snapshot(),
         toolCalls,
+        ...(reasoningBlocks.length > 0 ? { reasoningBlocks } : {}),
         usage: {
           inputTokens,
           outputTokens,

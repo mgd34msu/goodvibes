@@ -11,9 +11,11 @@ import type {
   ContentPart,
   ProviderMessage,
 } from './interface.js';
+import { openAIResponsesReasoningBlocks } from './reasoning-blocks.js';
 
 export type ResponsesInputItem =
   | { role: 'user'; content: Array<{ type: 'input_text'; text: string } | { type: 'input_image'; image_url: string; detail: 'auto' }> }
+  | { type: 'reasoning'; id?: string | undefined; summary?: readonly Record<string, unknown>[] | undefined; encrypted_content?: string | undefined }
   | { type: 'message'; role: 'assistant'; content: Array<{ type: 'output_text'; text: string; annotations: [] }>; status: 'completed'; id: string }
   | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string }
   | { type: 'function_call_output'; call_id: string; output: string };
@@ -140,6 +142,14 @@ export function buildResponsesInput(messages: ProviderMessage[]): ResponsesInput
     }
 
     if (message.role === 'assistant') {
+      for (const block of openAIResponsesReasoningBlocks(message.reasoningBlocks)) {
+        input.push({
+          type: 'reasoning',
+          ...(block.id !== undefined ? { id: block.id } : {}),
+          summary: [...block.summary],
+          ...(block.encryptedContent !== undefined ? { encrypted_content: block.encryptedContent } : {}),
+        });
+      }
       if (message.content) {
         input.push({
           type: 'message',

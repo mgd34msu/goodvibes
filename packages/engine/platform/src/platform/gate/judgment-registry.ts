@@ -32,12 +32,14 @@ import { contentRank } from '../tools/batteries/content-rank.js';
 import { registryRank } from '../tools/batteries/registry-rank.js';
 import { registrySelect } from '../tools/batteries/registry-select.js';
 import { registryCatalogGroupFit } from '../tools/batteries/registry-catalog-group.js';
+import { codemodeClassify } from '../tools/codemode/classify-decision.js';
 
 registry.register(editTarget);
 registry.register(contentRank);
 registry.register(registryRank);
 registry.register(registrySelect);
 registry.register(registryCatalogGroupFit);
+registry.register(codemodeClassify);
 
 import { semanticDiff } from '../tools/batteries/semantic-diff.js';
 import { paramFill } from '../tools/batteries/param-fill.js';

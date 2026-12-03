@@ -28,6 +28,8 @@ import {
 } from '../../runtime/emitters/index.js';
 import type { AgentTaskContract } from '../../runtime/events/index.js';
 import { evaluateOrchestrationSpawn } from '../../runtime/orchestration/spawn-policy.js';
+import { captureAgentModelPoolSettings } from '../../config/agent-model-pool-settings.js';
+import { validateModelPoolSelection } from '../../providers/model-pool.js';
 import { logger } from '../../utils/logger.js';
 import { spendingName } from '../../runtime/cost/model-usage.js';
 import type { AgentInput } from './schema.js';
@@ -585,6 +587,20 @@ export class AgentManager {
     if (model && provider && !sameProviderCatalog(splitModelRegistryKey(model).providerId, provider)) {
       throw new AgentSpawnInputError(`Agent model override '${model}' conflicts with provider '${provider}'.`);
     }
+    const modelPool = captureAgentModelPoolSettings(this.configManager?.get('agents.modelPool'));
+    let resolvedPoolEffort = input.reasoningEffort;
+    if (modelPool.enabled && modelPool.entries.length > 0 && (model || input.reasoningEffort)) {
+      const poolProvider = provider ?? (model ? splitModelRegistryKey(model).providerId : undefined);
+      const poolValidation = validateModelPoolSelection(modelPool, {
+        provider: poolProvider,
+        model: model ?? undefined,
+        reasoningEffort: input.reasoningEffort,
+      });
+      if (!poolValidation.allowed) {
+        throw new AgentSpawnInputError(poolValidation.reason ?? 'Requested subagent model or effort is not in agents.modelPool.');
+      }
+      resolvedPoolEffort = poolValidation.reasoningEffort ?? resolvedPoolEffort;
+    }
     const fallbackModels = normalizeProviderQualifiedModelList(input.fallbackModels, 'Agent fallback models', modelCandidates);
     const routingFallbackModels = normalizeProviderQualifiedModelList(input.routing?.fallbackModels, 'Agent routing fallback models', modelCandidates);
     const effectiveFallbackModels = input.routing?.providerFailurePolicy === 'fail'
@@ -641,7 +657,7 @@ export class AgentManager {
           }
         : undefined,
       executionIntent: input.executionIntent,
-      reasoningEffort: input.reasoningEffort,
+      reasoningEffort: resolvedPoolEffort,
       context: input.context,
       tools, ...(input.captureAuthority ? { captureAuthority: input.captureAuthority } : {}),
       orchestrationDepth,

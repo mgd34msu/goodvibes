@@ -1,7 +1,7 @@
 import { COMMAND_TASK_GROUPS } from '@goodvibes/engine/terminal-shell/command-palette';
 import { CommandRegistry, type CommandContext } from './command-registry.ts';
 import type { SlashCommand } from './command-registry.ts';
-import { forkCommand, resumeCommand } from './commands/session.ts';
+import { forkCommand, resumeCommand, treeCommand } from './commands/session.ts';
 import { memoryCommand } from './commands/memory.ts';
 import { registerShellCoreCommands } from './commands/shell-core.ts';
 import { registerOperatorRuntimeCommands } from './commands/operator-runtime.ts';
@@ -109,6 +109,7 @@ export const BUILTIN_COMMAND_GROUPS: readonly BuiltinCommandGroup[] = [
   // and what a press of "start" does here after the daemon started it), loaded above for those.
   { category: TASK.sessions, register: (registry) => registry.register(resumeCommand) },
   { category: TASK.sessions, register: (registry) => registry.register(forkCommand) },
+  { category: TASK.sessions, register: (registry) => registry.register(treeCommand) },
   { category: TASK.knowledge, register: (registry) => registry.register(memoryCommand) },
   // Memory and knowledge is the daemon's (capabilities/builtin/knowledge.ts, profile.ts, templates.ts): no slash command but /memory; its lists reach the daemon with this binding.
   { category: TASK.knowledge, register: () => registerKnowledgeLists<CommandContext>(capabilityBinding) },

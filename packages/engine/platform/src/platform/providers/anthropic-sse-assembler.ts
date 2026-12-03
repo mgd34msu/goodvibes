@@ -15,6 +15,7 @@ export interface AnthropicSSEEvent {
     type?: string | undefined;
     text?: string | undefined;
     thinking?: string | undefined;
+    signature?: string | undefined;
     partial_json?: string | undefined;
     stop_reason?: string | null | undefined;
   };
@@ -22,6 +23,9 @@ export interface AnthropicSSEEvent {
     type: string;
     id?: string | undefined;
     name?: string | undefined;
+    thinking?: string | undefined;
+    signature?: string | undefined;
+    data?: string | undefined;
   };
   message?: {
     usage?: {
@@ -73,6 +77,7 @@ export interface AnthropicSSEState {
   stopReason: ChatStopReason;
   messageStopped: boolean;
   toolBlocks: Map<number, { id: string; name: string; args: string }>;
+  thinkingBlocks: Map<number, { type: 'thinking'; thinking: string; signature: string } | { type: 'redacted_thinking'; data: string }>;
 }
 
 /** Create a fresh zero-valued SSE accumulator. */
@@ -88,6 +93,7 @@ export function createAnthropicSSEState(): AnthropicSSEState {
     stopReason: 'unknown',
     messageStopped: false,
     toolBlocks: new Map(),
+    thinkingBlocks: new Map(),
   };
 }
 
@@ -123,13 +129,39 @@ export function processAnthropicSSEEvent(
     if (onDelta) {
       onDelta({ toolCalls: [{ index: idx, id: event.content_block.id, name: event.content_block.name }] });
     }
+  } else if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
+    const idx = event.index ?? 0;
+    state.thinkingBlocks.set(idx, {
+      type: 'thinking',
+      thinking: event.content_block.thinking ?? '',
+      signature: event.content_block.signature ?? '',
+    });
+  } else if (event.type === 'content_block_start' && event.content_block?.type === 'redacted_thinking') {
+    const idx = event.index ?? 0;
+    if (typeof event.content_block.data === 'string' && event.content_block.data.length > 0) {
+      state.thinkingBlocks.set(idx, {
+        type: 'redacted_thinking',
+        data: event.content_block.data,
+      });
+    }
   } else if (event.type === 'content_block_delta') {
     const idx = event.index ?? 0;
     if (event.delta?.type === 'text_delta' && event.delta.text) {
       state.responseText += event.delta.text;
       if (onDelta) onDelta({ content: event.delta.text });
     } else if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
+      const existing = state.thinkingBlocks.get(idx);
+      if (existing && existing.type === 'thinking') {
+        existing.thinking += event.delta.thinking;
+      } else if (!existing) {
+        state.thinkingBlocks.set(idx, { type: 'thinking', thinking: event.delta.thinking, signature: '' });
+      }
       if (onDelta) onDelta({ reasoning: event.delta.thinking });
+    } else if (event.delta?.type === 'signature_delta' && event.delta.signature) {
+      const existing = state.thinkingBlocks.get(idx);
+      if (existing && existing.type === 'thinking') {
+        existing.signature += event.delta.signature;
+      }
     } else if (event.delta?.type === 'input_json_delta' && event.delta.partial_json) {
       const block = state.toolBlocks.get(idx);
       if (block) block.args += event.delta.partial_json;
@@ -240,9 +272,21 @@ export function assembleAnthropicContentBlocks(
   responseText: string,
   providerName: string,
   fallbackBlocks?: AnthropicContentBlock[],
+  thinkingBlocks?: Map<number, { type: 'thinking'; thinking: string; signature: string } | { type: 'redacted_thinking'; data: string }>,
 ): ReturnType<typeof fromAnthropicContent> {
   const contentBlocks: AnthropicContentBlock[] = [];
   const argumentErrors = new Map<string, string>();
+  if (thinkingBlocks && thinkingBlocks.size > 0) {
+    for (const [, block] of [...thinkingBlocks.entries()].sort(([a], [b]) => a - b)) {
+      if (block.type === 'thinking') {
+        if (block.signature) {
+          contentBlocks.push({ type: 'thinking', thinking: block.thinking, signature: block.signature });
+        }
+      } else if (block.data) {
+        contentBlocks.push({ type: 'redacted_thinking', data: block.data });
+      }
+    }
+  }
   if (responseText) {
     contentBlocks.push({ type: 'text', text: responseText } as AnthropicContentBlock);
   }

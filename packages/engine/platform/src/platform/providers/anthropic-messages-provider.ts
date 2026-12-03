@@ -173,6 +173,7 @@ export class AnthropicMessagesProvider implements LLMProvider {
       );
 
       const toolBlocks = new Map<number, { id: string; name: string; args: string }>();
+      const thinkingBlocks = new Map<number, { type: 'thinking'; thinking: string; signature: string } | { type: 'redacted_thinking'; data: string }>();
       let responseText = '';
       let rawStopReason: string | undefined;
       let stopReason: ChatStopReason = 'unknown';
@@ -203,13 +204,39 @@ export class AnthropicMessagesProvider implements LLMProvider {
             onDelta?.({
               toolCalls: [{ index: idx, id: event.content_block.id, name: event.content_block.name }],
             });
+          } else if (event.type === 'content_block_start' && event.content_block.type === 'thinking') {
+            const idx = event.index ?? 0;
+            const block = event.content_block as { thinking?: string; signature?: string };
+            thinkingBlocks.set(idx, {
+              type: 'thinking',
+              thinking: block.thinking ?? '',
+              signature: block.signature ?? '',
+            });
+          } else if (event.type === 'content_block_start' && event.content_block.type === 'redacted_thinking') {
+            const idx = event.index ?? 0;
+            const block = event.content_block as { data?: string };
+            if (typeof block.data === 'string' && block.data.length > 0) {
+              thinkingBlocks.set(idx, { type: 'redacted_thinking', data: block.data });
+            }
           } else if (event.type === 'content_block_delta') {
             const idx = event.index ?? 0;
             if (event.delta.type === 'text_delta' && event.delta.text) {
               responseText += event.delta.text;
               onDelta?.({ content: event.delta.text });
             } else if (event.delta.type === 'thinking_delta' && event.delta.thinking) {
+              const existing = thinkingBlocks.get(idx);
+              if (existing && existing.type === 'thinking') {
+                existing.thinking += event.delta.thinking;
+              } else if (!existing) {
+                thinkingBlocks.set(idx, { type: 'thinking', thinking: event.delta.thinking, signature: '' });
+              }
               onDelta?.({ reasoning: event.delta.thinking });
+            } else if ((event.delta as { type: string; signature?: string }).type === 'signature_delta') {
+              const sig = (event.delta as { signature?: string }).signature;
+              const existing = thinkingBlocks.get(idx);
+              if (sig && existing && existing.type === 'thinking') {
+                existing.signature += sig;
+              }
             } else if (event.delta.type === 'input_json_delta' && event.delta.partial_json) {
               const block = toolBlocks.get(idx);
               if (block) block.args += event.delta.partial_json;
@@ -231,6 +258,7 @@ export class AnthropicMessagesProvider implements LLMProvider {
           responseText,
           this.name,
           finalMessage.content as AnthropicContentBlock[],
+          thinkingBlocks,
         );
         // By the time finalMessage() resolves, the stream has long since
         // connected, so `.response` is populated whenever the transport gave the
@@ -241,6 +269,7 @@ export class AnthropicMessagesProvider implements LLMProvider {
         return {
           content: parsed.text,
           toolCalls: parsed.toolCalls,
+          ...(parsed.reasoningBlocks.length > 0 ? { reasoningBlocks: parsed.reasoningBlocks } : {}),
           usage: {
             inputTokens: finalMessage.usage.input_tokens,
             outputTokens: finalMessage.usage.output_tokens,

@@ -293,3 +293,40 @@ export { OPENAI_SIGN_IN_ROUTE_LABELS } from './openai.js';
 export type { OpenAISignInRoute } from './openai.js';
 export { admitsCandidate, admittedCandidates } from './route-constraint.js';
 export type { RouteCandidate, RouteConstraint } from './route-constraint.js';
+export {
+  anthropicReasoningBlocks,
+  cloneReasoningBlocks,
+  extractGeminiToolSignatures,
+  geminiThoughtBlocks,
+  openAIResponsesReasoningBlocks,
+  readReasoningBlock,
+  readReasoningBlocks,
+  sameReasoningBlocks,
+} from './reasoning-blocks.js';
+export type {
+  AnthropicRedactedThinkingBlock,
+  AnthropicThinkingBlock,
+  GeminiThoughtBlock,
+  GenericReasoningBlock,
+  OpenAIResponsesReasoningBlock,
+  ReasoningBlock,
+  ReasoningBlockOrigin,
+} from './reasoning-blocks.js';
+export { VirtualModelProvider } from './virtual-models.js';
+export type {
+  VirtualModelDefinition,
+  VirtualModelProviderHost,
+  VirtualModelRouteContext,
+  VirtualModelRouteDecision,
+} from './virtual-models.js';
+export {
+  filterModelsByPool,
+  formatModelPoolPromptBlock,
+  summarizeModelPool,
+  validateModelPoolSelection,
+} from './model-pool.js';
+export type {
+  ModelPoolCandidateSummary,
+  ModelPoolSummaryDeps,
+  PoolSelectionValidation,
+} from './model-pool.js';

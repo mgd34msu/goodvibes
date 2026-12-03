@@ -13,6 +13,11 @@ import { buildDecisionRoutingPreview, rememberRoutingTask, routingMessageText, t
 
 const routingScope = new AsyncLocalStorage<boolean>();
 
+/** True while executing inside a virtual provider's target chat call (prevents nested recursion). */
+export function isInsideRoutingScope(): boolean {
+  return routingScope.getStore() === true;
+}
+
 export interface DecisionRouterRouteInfo {
   readonly category: string;
   readonly resolvedCategory: string;
@@ -36,6 +41,7 @@ export interface PreparedDecisionRoute {
 }
 export interface DecisionRouterPrepareInput {
   readonly messages: ChatRequest['messages'];
+  readonly modelId?: string | undefined;
   readonly context?: DecisionRoutingContext;
   readonly signal?: AbortSignal;
   readonly beforeAttempt?: ChatRequest['beforeAttempt'];
@@ -230,7 +236,9 @@ export class DecisionRouterProvider implements LLMProvider {
 
 /** Resolve before normal context preflight so the answer model's actual limits and pricing apply. */
 export async function prepareDecisionRouterTurn(provider: LLMProvider, input: DecisionRouterPrepareInput): Promise<PreparedDecisionRoute | undefined> {
-  return provider instanceof DecisionRouterProvider ? provider.prepare(input) : undefined;
+  if (provider instanceof DecisionRouterProvider) return provider.prepare(input);
+  if (typeof provider.prepareRoute === 'function') return provider.prepareRoute(input);
+  return undefined;
 }
 
 export function describeDecisionRoute(route: DecisionRouterRouteInfo): string {

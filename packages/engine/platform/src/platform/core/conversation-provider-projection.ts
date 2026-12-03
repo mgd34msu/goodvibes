@@ -17,6 +17,7 @@ export function providerConversation(messages: readonly ConversationMessageSnaps
         role: 'assistant',
         content: message.content,
         ...(message.toolCalls ? { toolCalls: message.toolCalls } : {}),
+        ...(message.reasoningBlocks && message.reasoningBlocks.length > 0 ? { reasoningBlocks: message.reasoningBlocks } : {}),
       });
       continue;
     }

@@ -8,10 +8,10 @@
  * `capability_run` and the two commands that stay typed, `/resume` and
  * `/fork`, run the same ones. What each app does differently is its policy.
  */
-import type { SessionManager, CancellationScope, CrossSessionTaskRef } from '@goodvibes/engine/platform/platform/sessions';
+import type { SessionManager, CancellationScope, CrossSessionTaskRef, SessionTreeLabelInfo, SessionTreeViewNode } from '@goodvibes/engine/platform/platform/sessions';
 import { VALID_SCOPES } from '@goodvibes/engine/platform/platform/sessions';
 import type { ShellSessionOrchestrationService } from '@goodvibes/engine/platform/platform/runtime/shell';
-import { SESSION_FORK, SESSION_RESUME, type LiveSessions, type SessionsCapabilityServices } from '@goodvibes/engine/platform/platform/capabilities';
+import { SESSION_FORK, SESSION_RESUME, type ListName, type LiveSessions, type SessionsCapabilityServices } from '@goodvibes/engine/platform/platform/capabilities';
 import type { ConversationRecord } from '@goodvibes/engine/platform/platform/capabilities';
 import { commandRefusal } from './command-confirmation.js';
 import { sessionCapabilityAction } from './command-actions/capability-actions.js';
@@ -22,6 +22,13 @@ import type { TranscriptFormat } from './session-export-format.js';
 
 interface BranchingConversation {
   listBranches?(): readonly { readonly name: string; readonly messageCount: number; readonly isCurrent: boolean }[];
+  getTreeView?(): readonly SessionTreeViewNode[];
+  navigateToTreeNode?(
+    nodeId: string,
+    options?: { readonly summarizeAbandoned?: boolean | undefined; readonly customSummary?: string | undefined },
+  ): { readonly navigated: boolean; readonly branchSummary?: string | undefined; readonly prefillPrompt?: string | undefined };
+  setNodeLabel?(targetId: string, label: string): boolean;
+  listNodeLabels?(): readonly SessionTreeLabelInfo[];
 }
 
 export interface SessionCommandContext extends CommandActionContext {
@@ -119,6 +126,26 @@ export const BRANCHES = defineList<SessionCommandContext>({
     }));
   },
   operator: { terminalOnly: 'Branches belong to the conversation open in the terminal app.' },
+});
+
+/** This conversation's DAG tree entries (`sessions.tree-nodes`). */
+export const TREE_NODES = defineList<SessionCommandContext>({
+  name: 'sessions.tree-nodes',
+  async read(ctx) {
+    const conversation = ctx.session.conversationManager as BranchingConversation;
+    return (conversation.getTreeView?.() ?? []).map((node): ListRow => {
+      const indent = '  '.repeat(Math.min(node.depth, 6));
+      const tag = node.role ?? node.type;
+      const lbl = node.label ? ` [${node.label}]` : '';
+      return {
+        value: node.id,
+        label: `${indent}${node.isActiveLeaf ? '● ' : node.isOnActivePath ? '│ ' : '○ '}${tag}${lbl}: ${node.preview}`,
+        detail: `${node.id} · ${new Date(node.timestamp).toLocaleTimeString()}`,
+        state: node.isActiveLeaf ? 'active leaf' : node.isOnActivePath ? 'on path' : 'branch',
+      };
+    });
+  },
+  operator: { terminalOnly: 'The conversation tree belongs to the conversation open in the terminal program.' },
 });
 
 /** The hand-offs waiting to be accepted (`sessions.handoffs.waiting` in capabilities/builtin/sessions.ts). */
@@ -314,6 +341,7 @@ export function conversationRecordOf<Ctx extends SessionCommandContext>(policy: 
 export function createSessionCommands<Ctx extends SessionCommandContext>(policy: SessionCommandPolicy<Ctx>): {
   readonly resume: DescribedCommand<Ctx>;
   readonly fork: DescribedCommand<Ctx>;
+  readonly tree: DescribedCommand<Ctx>;
   /** The app's session routines for the session capabilities (the model's capability_run and the Sessions place). */
   readonly live: (ctx: Ctx) => LiveSessions;
   /** The app's routines for the conversation's record, for its controls (the conversation's list and the model's capability_run). */
@@ -322,9 +350,168 @@ export function createSessionCommands<Ctx extends SessionCommandContext>(policy:
   const moved = (definition: typeof SESSION_RESUME, terminalOnly: string) =>
     sessionCapabilityAction<Ctx, SessionsCapabilityServices>(definition, (ctx) => ({ sessions: liveSessionsOf(policy, ctx) }), { terminalOnly });
   const OWN_CONVERSATION = 'The conversation is the terminal program\'s own.';
+  const tree = defineCommand<Ctx>({
+    name: 'tree',
+    title: 'Conversation tree',
+    summary: 'Inspect, branch, and label nodes in the conversation DAG.',
+    group: 'Sessions',
+    report: 'tree.show',
+    actions: [
+      {
+        id: 'tree.show',
+        label: 'Show the conversation tree',
+        word: 'show',
+        inputs: [],
+        sentence: 'Show every branch and entry in this conversation tree.',
+        done: 'Showed the conversation tree.',
+        touches: 'reads',
+        lasts: 'not-a-change',
+        risk: 'none',
+        readsOnlyThisMachine: true,
+        operator: { terminalOnly: OWN_CONVERSATION },
+        example: {},
+        async run(_values, ctx) {
+          const conversation = ctx.session.conversationManager as BranchingConversation;
+          const nodes = conversation.getTreeView?.() ?? [];
+          if (nodes.length === 0) {
+            ctx.print('This conversation tree has no entries yet.');
+            return;
+          }
+          const lines = nodes.map((node) => {
+            const indent = '  '.repeat(Math.min(node.depth, 8));
+            const marker = node.isActiveLeaf ? '●' : node.isOnActivePath ? '│' : '○';
+            const tag = node.role ?? node.type;
+            const lbl = node.label ? ` [${node.label}]` : '';
+            return `${indent}${marker} ${node.id} (${tag})${lbl}: ${node.preview}`;
+          });
+          ctx.print(lines.join('\n'));
+          ctx.renderRequest?.();
+        },
+      },
+      {
+        id: 'tree.goto',
+        label: 'Navigate to a tree node',
+        word: 'goto',
+        inputs: [
+          {
+            id: 'node',
+            label: 'Tree node',
+            help: 'The conversation tree node to move the active branch leaf to.',
+            kind: 'choice',
+            required: true,
+            choices: { list: TREE_NODES },
+            typed: { position: 1 },
+          },
+          {
+            id: 'summarize',
+            label: 'Summarize abandoned branch',
+            help: 'Whether to attach a summary of the left branch onto the new branch.',
+            kind: 'choice',
+            required: { default: 'no', defaultMeans: 'switch without summarizing the abandoned branch' },
+            choices: [
+              { value: 'yes', label: 'Yes, attach a summary of the left branch' },
+              { value: 'no', label: 'No summary' },
+            ],
+            typed: { flag: '--summarize' },
+          },
+        ],
+        sentence: 'Move the active conversation leaf to {node} {lasts}.',
+        done: 'Moved the active conversation leaf to {node} {lasts}.',
+        touches: 'this-machine',
+        lasts: 'session',
+        risk: 'none',
+        operator: { terminalOnly: OWN_CONVERSATION },
+        example: { node: 'e1a2b3c4', summarize: 'yes' },
+        async run(values, ctx) {
+          if (ctx.isGenerating?.()) {
+            throw commandRefusal('Wait for the active turn to finish before switching tree nodes.');
+          }
+          const nodeId = String(values.node ?? '').trim();
+          const summarizeAbandoned = String(values.summarize ?? '').toLowerCase() === 'yes';
+          const conversation = ctx.session.conversationManager as BranchingConversation;
+          const result = conversation.navigateToTreeNode?.(nodeId, { summarizeAbandoned });
+          if (!result?.navigated) {
+            throw commandRefusal(`Tree node "${nodeId}" was not found in this conversation.`, 'Run /tree to list node IDs.');
+          }
+          const parts = [`Moved active conversation branch to ${nodeId}.`];
+          if (result.branchSummary) parts.push('Attached a summary of the previous branch.');
+          if (result.prefillPrompt) parts.push(`Prompt ready to edit and re-send: ${result.prefillPrompt.slice(0, 120)}`);
+          ctx.print(parts.join(' '));
+          ctx.renderRequest?.();
+        },
+      },
+      {
+        id: 'tree.label',
+        label: 'Label a tree node',
+        word: 'label',
+        inputs: [
+          {
+            id: 'node',
+            label: 'Tree node',
+            help: 'The conversation tree node to attach a durable label to.',
+            kind: 'choice',
+            required: true,
+            choices: { list: TREE_NODES },
+            typed: { position: 1 },
+          },
+          {
+            id: 'label',
+            label: 'Label text',
+            help: 'The durable label to record on the tree node.',
+            kind: 'text',
+            required: true,
+            freeTextReason: 'A durable label is named by the person.',
+            typed: { tail: true },
+          },
+        ],
+        sentence: 'Attach durable label "{label}" to {node} {lasts}.',
+        done: 'Labeled {node} as "{label}" {lasts}.',
+        touches: 'this-machine',
+        lasts: 'kept',
+        risk: 'none',
+        operator: { terminalOnly: OWN_CONVERSATION },
+        example: { node: 'e1a2b3c4', label: 'working-baseline' },
+        async run(values, ctx) {
+          const nodeId = String(values.node ?? '').trim();
+          const label = String(values.label ?? '').trim();
+          const conversation = ctx.session.conversationManager as BranchingConversation;
+          if (!conversation.setNodeLabel?.(nodeId, label)) {
+            throw commandRefusal(`Tree node "${nodeId}" was not found in this conversation.`);
+          }
+          ctx.print(`Labeled ${nodeId} as "${label}".`);
+          ctx.renderRequest?.();
+        },
+      },
+      {
+        id: 'tree.labels',
+        label: 'List durable tree labels',
+        word: 'labels',
+        inputs: [],
+        sentence: 'List every durable label recorded in this conversation tree.',
+        done: 'Listed the conversation tree labels.',
+        touches: 'reads',
+        lasts: 'not-a-change',
+        risk: 'none',
+        readsOnlyThisMachine: true,
+        operator: { terminalOnly: OWN_CONVERSATION },
+        example: {},
+        async run(_values, ctx) {
+          const conversation = ctx.session.conversationManager as BranchingConversation;
+          const labels = conversation.listNodeLabels?.() ?? [];
+          if (labels.length === 0) {
+            ctx.print('No durable labels are recorded in this conversation tree.');
+            return;
+          }
+          ctx.print(labels.map((item) => `${item.targetId} — ${item.label}`).join('\n'));
+          ctx.renderRequest?.();
+        },
+      },
+    ],
+  });
   return {
     resume: defineCommand({ name: 'resume', title: 'Resume a session', summary: 'Continue a saved session here', group: 'Sessions', actions: [{ ...moved(SESSION_RESUME, OWN_CONVERSATION), word: '' }] }),
     fork: defineCommand({ name: 'fork', title: 'Continue in a copy', summary: 'Save a copy of this session and go on in the copy', group: 'Sessions', actions: [{ ...moved(SESSION_FORK, OWN_CONVERSATION), word: '' }] }),
+    tree,
     live: (ctx) => liveSessionsOf(policy, ctx),
     record: (ctx) => conversationRecordOf(policy, ctx),
   };

@@ -28,7 +28,7 @@ export const ENGINE_TOOL_CATEGORIES: Readonly<Record<string, PermissionCategory>
   // A question left in the owner's own inbox reaches no one else and changes nothing outside the app, so it is not asked about.
   query: 'read',
   write: 'write', edit: 'write', goodvibes_settings: 'write',
-  exec: 'execute',
+  exec: 'execute', codemode: 'execute',
   agent: 'delegate', delegate: 'delegate', workflow: 'delegate', mcp: 'delegate',
 });
 

@@ -373,7 +373,16 @@ export async function runRegisteredTool(callId: string, name: string, args: Reco
     detail: verdict.detail, decision: verdict.decision, approved: true }, name);
   // The owner's own yes to exactly this call, as their card showed it: a one-call grant (gate/admitted-decision.ts).
   const ownersYes = verdict.sourceLayer === 'user_prompt' && verdict.modifiedArgs === undefined;
-  return withAdmittedToolDecision(admitted, () => registry.execute(callId, name, verdict.modifiedArgs ?? hooked.args, signal ? { signal } : undefined), ownersYes);
+  const result = await withAdmittedToolDecision(admitted, () => registry.execute(callId, name, verdict.modifiedArgs ?? hooked.args, signal ? { signal } : undefined), ownersYes);
+  const postTransform = await owner.postToolHooks(callId, name, verdict.modifiedArgs ?? hooked.args, result);
+  if (postTransform.output !== undefined || postTransform.error !== undefined) {
+    return {
+      ...result,
+      ...(postTransform.output !== undefined ? { output: postTransform.output } : {}),
+      ...(postTransform.error !== undefined ? { error: postTransform.error } : {}),
+    };
+  }
+  return result;
 }
 
 /** The result of a call the owner's Pre:tool hook refused (or that failed): not run, with the hook's reason. */
@@ -1442,6 +1451,14 @@ export class ToolRegistry {
         }
         const ingest = mcpResultIngest(current.name, current.args, result);
         if (ingest) parent.pendingIngests.push(ingest);
+        const postTransform = await manager.postToolHooks(current.callId, current.name, current.args, result);
+        if (postTransform.output !== undefined || postTransform.error !== undefined) {
+          return {
+            ...result,
+            ...(postTransform.output !== undefined ? { output: postTransform.output } : {}),
+            ...(postTransform.error !== undefined ? { error: postTransform.error } : {}),
+          };
+        }
         return result;
       }
     } finally {

@@ -63,6 +63,7 @@ import { TriggerManager } from '../triggers/manager.js';
 import { createRemoteTool } from './remote-trigger/index.js';
 import { createReplTool } from './repl/index.js';
 import { createCapturedReplTool } from './repl/captured.js';
+import { createCodemodeTool } from './codemode/index.js';
 import { createControlTool, type ControlToolOptions } from './control/index.js';
 import { createProfileTool } from './profile/index.js';
 import { createChannelTool } from './channel/index.js';
@@ -109,6 +110,8 @@ export { runRegisteredTool, currentToolExecuteOptions, previewRegisteredTool } f
 export { ToolRegistry, assertCurrentToolExecution, assertCurrentToolInvocation, assertCurrentToolEffect, currentToolAutonomySource, commitCurrentToolSettingsPlan, currentToolSettingsPresentation, claimCurrentToolSettingsDispatch, noteCurrentToolEffectSent, toolActivityOf } from './registry.js';
 export { registrySelect } from './batteries/registry-select.js';
 export { registryCatalogGroupFit } from './batteries/registry-catalog-group.js';
+export { createCodemodeTool, codemodeClassify, CODEMODE_DEFINITION, CODEMODE_TOOL_NAME } from './codemode/index.js';
+export type { CodemodeToolDeps, CodemodeExecutionResult, CodemodeExecutionOptions, CodemodeSandboxHost } from './codemode/index.js';
 export type { ToolExecutionEffect, CurrentToolAutonomySource } from './registry.js';
 export type { ToolExecuteOptions } from '../types/tools.js';
 export { ToolInputProjectionError, assertProjectionExecution, assertProjectionCurrent } from './input-projection.js';
@@ -353,6 +356,10 @@ export function registerAllTools(
     secretsManager?: Pick<SecretsManager, 'get' | 'set' | 'getGlobalHome'> | null | undefined;
     overflowHandler?: OverflowHandler | undefined;
     changeTracker?: SessionChangeTracker | undefined;
+    /** Optional conversation resolver backing branch-scoped codemode store()/load(). */
+    resolveConversation?: (() => import('../core/conversation.js').ConversationManager | undefined) | undefined;
+    /** Optional image generator callback backing codemode models.generateImages(). */
+    generateImage?: ((request: import('../media/index.js').MediaGenerationRequest, lifetime?: { readonly signal?: AbortSignal | undefined }) => Promise<import('../media/index.js').MediaGenerationResult>) | undefined;
     /**
      * The project memory store `state mode=memory` reads and writes: the host's
      * memory spine, which reaches a connected host while that host serves memory.
@@ -855,6 +862,16 @@ export function registerAllTools(
     registerTool(createCapturedReplTool(deps.capturedExec, deps.featureFlags, deps.capturedReplHistory));
   } else if (execSandbox?.availability.available) {
     registerTool(createReplTool(validatorRunner, { workingDirectory }));
+  }
+  if (deps.configManager?.get('tools.codemode.enabled') !== false) {
+    registerTool(
+      createCodemodeTool({
+        registry,
+        configManager: deps.configManager,
+        ...(deps.resolveConversation ? { resolveConversation: deps.resolveConversation } : {}),
+        ...(deps.generateImage ? { generateImage: deps.generateImage } : {}),
+      }),
+    );
   }
   // A composition that supplies no lists (hosted, daemon) has no command surface; the tool says so instead of an empty list.
   registerTool(createControlTool(deps.controlSurfaces ?? {}));

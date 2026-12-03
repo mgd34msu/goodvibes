@@ -19,6 +19,7 @@ import { join } from 'path';
 import { SessionManager, sanitizeSessionName } from '../sessions/manager.js';
 import type { SessionReturnContextSummary } from './session-return-context.js';
 import type { ConversationTitleSource } from '../core/conversation.js';
+import type { SessionTreeState } from '../sessions/session-tree.js';
 import { resolveScopedDirectory } from './surface-root.js';
 import { recoveryFilePath } from './recovery-path.js';
 import type { SessionSurface } from './session-surface.js';
@@ -52,6 +53,8 @@ export type SessionSnapshot = {
   /** Side branches made with /branch, and the one open, saved with the session. */
   branches?: Readonly<Record<string, readonly object[]>> | undefined;
   currentBranch?: string | undefined;
+  /** Append-only v3 DAG session tree (branches, summaries, labels, route/codemode state). */
+  tree?: SessionTreeState | undefined;
   /** A copy of a conversation another owner holds: that owner and its revision (SessionMeta.mirroredFrom). */
   mirroredFrom?: import('../utils/owner-stamp.js').OwnerStamp | undefined;
 };

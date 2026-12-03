@@ -563,6 +563,24 @@ export class TerminalConversationManager extends PlatformConversationManager {
             this.markDirty();
         return result;
     }
+    public override navigateToTreeNode(
+        nodeId: string,
+        options?: {
+            readonly summarizeAbandoned?: boolean | undefined;
+            readonly customSummary?: string | undefined;
+            readonly editUserMessage?: boolean | undefined;
+        },
+    ): { readonly navigated: boolean; readonly branchSummary?: string | undefined; readonly prefillPrompt?: string | undefined } {
+        const result = super.navigateToTreeNode(nodeId, options);
+        if (result.navigated) {
+            this.retireNoticePublications();
+            this.replacementGeneration++;
+            this.messageKindRegistry = new Map();
+            this.dropIndexKeyedView(true);
+            this.markDirty();
+        }
+        return result;
+    }
     /**
      * fromJSON - Restore conversation from persisted data.
      */
@@ -572,6 +590,7 @@ export class TerminalConversationManager extends PlatformConversationManager {
         currentBranch?: string | undefined;
         title?: string | undefined;
         titleSource?: import('@goodvibes/engine/platform/platform/core').ConversationTitleSource | undefined;
+        tree?: import('@goodvibes/engine/platform/platform/sessions').SessionTreeState | undefined;
     }): void {
         this.retireNoticePublications();
         this.replacementGeneration++;

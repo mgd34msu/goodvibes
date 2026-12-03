@@ -29,6 +29,7 @@ function toInternalMessage(message: ProviderMessage): Message {
       role: 'assistant',
       content: extractAssistantText(message.content),
       ...(message.toolCalls?.length ? { toolCalls: structuredClone(message.toolCalls) } : {}),
+      ...(message.reasoningBlocks?.length ? { reasoningBlocks: structuredClone(message.reasoningBlocks) } : {}),
     };
   }
   const toolMsg = message as { role: 'tool'; callId: string; content: string | unknown; name?: string };
@@ -48,7 +49,7 @@ export function messagesToInternal(messages: ProviderMessage[]): Message[] {
 function providerKey(message: ProviderMessage): string {
   switch (message.role) {
     case 'user': return JSON.stringify([message.role, message.content]);
-    case 'assistant': return JSON.stringify([message.role, message.content, message.toolCalls ?? []]);
+    case 'assistant': return JSON.stringify([message.role, message.content, message.toolCalls ?? [], message.reasoningBlocks ?? []]);
     case 'tool': return JSON.stringify([message.role, message.callId, message.content, message.name ?? null]);
   }
 }

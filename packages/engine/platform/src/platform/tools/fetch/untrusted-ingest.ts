@@ -26,7 +26,7 @@
  * untouched, and only a message carrying the page's own words is refused.
  */
 
-import { getProcessUntrustedContentLedger, originOf } from '../../security/untrusted-content.js';
+import { createUntrustedContentPort, originOf } from '../../security/untrusted-content.js';
 import type { FetchUrlResult } from './types.js';
 
 /**
@@ -41,14 +41,13 @@ import type { FetchUrlResult } from './types.js';
  * a person needs in order to check the refusal for themselves.
  */
 export function recordFetchedPagesAsUntrusted(results: readonly FetchUrlResult[]): void {
-  const ledger = getProcessUntrustedContentLedger();
+  const port = createUntrustedContentPort({ surface: 'web-page', toolName: 'fetch' });
   const at = new Date().toISOString();
   for (const result of results) {
     if (result.error !== undefined) continue;
     const content = result.content;
     if (typeof content !== 'string' || content.trim().length === 0) continue;
-    ledger.record({
-      surface: 'web-page',
+    port.recordIngest({
       origin: originOf(result.final_url ?? result.url),
       at,
       content,

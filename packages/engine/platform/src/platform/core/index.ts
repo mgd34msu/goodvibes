@@ -1,4 +1,5 @@
 export * from './adaptive-planner.js';
+export * from './branch-summary.js';
 export * from './circuit-breaker.js';
 export * from './compaction-sections.js';
 export * from './compaction-snapshots.js';

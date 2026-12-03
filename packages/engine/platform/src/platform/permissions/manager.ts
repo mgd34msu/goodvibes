@@ -2466,6 +2466,54 @@ export class PermissionManager {
     return { args: next, ...(result.decision === 'ask' ? { ask: `Your Pre:tool:${toolName} hook asks you about this call${result.reason ? `: ${result.reason}` : '.'}` } : {}) };
   }
 
+  /**
+   * Run Post:tool:<name> or Fail:tool:<name> hooks after a nested tool call settles.
+   * Mirrors top-level tool hook coverage so nested calls (e.g. from codemode) never
+   * bypass Post/Fail hook observability or opt-in output transforms.
+   */
+  async postToolHooks(
+    callId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    result: { readonly success: boolean; readonly output?: string | undefined; readonly error?: string | undefined },
+  ): Promise<{ readonly output?: string | undefined; readonly error?: string | undefined }> {
+    const dispatcher = this.hookDispatcher;
+    if (!dispatcher) return {};
+    const phase = result.success ? 'Post' : 'Fail';
+    const effects = [this.getCategory(toolName, args)];
+    try {
+      const hookResult = await dispatcher.fire({
+        path: `${phase}:tool:${toolName}`,
+        phase,
+        category: 'tool',
+        specific: toolName,
+        sessionId: sessionOfCheck.getStore() ?? 'nested',
+        timestamp: Date.now(),
+        effects,
+        payload: {
+          callId,
+          tool: toolName,
+          args,
+          nested: true,
+          effects,
+          success: result.success,
+          ...(result.output !== undefined ? { output: result.output } : {}),
+          ...(result.error !== undefined ? { error: result.error } : {}),
+        },
+      });
+      const out = hookResult.updatedInput as Record<string, unknown> | undefined;
+      if (out && typeof out === 'object') {
+        return {
+          ...(typeof out['output'] === 'string' ? { output: out['output'] } : {}),
+          ...(typeof out['error'] === 'string' ? { error: out['error'] } : {}),
+        };
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  }
+
   /** Surface restrictions are declared by the host; Jev does not grant tool access. */
   async passesBoundary(toolName: string, args: Record<string, unknown>, options?: PermissionExecutionOptions): Promise<boolean> {
     this.assertSelectedModeCurrent();

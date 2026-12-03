@@ -212,6 +212,7 @@ export function holdSessionFinalResponse(
   return holdSessionCompletion(args, session, response.content, privateNudge ? undefined : () => args.conversation.addAssistantMessage(answer.text, {
     reasoningContent: answer.reasoningContent,
     reasoningSummary: response.reasoningSummary || undefined,
+    reasoningBlocks: response.reasoningBlocks,
     usage: response.usage,
     ...answeredBy(args),
   }), privateNudge);
@@ -296,6 +297,7 @@ async function handleOwnedToolResponseOutcome(args: ToolResponseOutcomeArgs): Pr
     toolCalls,
     reasoningContent: args.response.reasoning || undefined,
     reasoningSummary: args.response.reasoningSummary || undefined,
+    reasoningBlocks: args.response.reasoningBlocks,
     usage: args.response.usage,
     ...answeredBy(args),
   });
@@ -365,6 +367,7 @@ export async function handleFinalResponseOutcome(args: FinalResponseOutcomeArgs)
   args.conversation.addAssistantMessage(answer.text, {
     reasoningContent: answer.reasoningContent,
     reasoningSummary: args.response.reasoningSummary || undefined,
+    reasoningBlocks: args.response.reasoningBlocks,
     usage: args.response.usage,
     ...answeredBy(args),
   });

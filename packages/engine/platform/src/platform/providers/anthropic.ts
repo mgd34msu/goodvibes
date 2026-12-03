@@ -207,15 +207,23 @@ export class AnthropicProvider implements LLMProvider {
         }
 
         // BP2: Conversation history prefix, last assistant message before the final user message.
+        // Anthropic forbids cache_control on thinking / redacted_thinking blocks; walk back to a cacheable block.
         const bp2 = strategy.breakpoints.find(b => b.position === 'conversation_prefix');
         let bp2MessageIdx = -1;
         if (bp2 && anthropicMessages.length >= 3) {
           for (let i = anthropicMessages.length - 2; i >= 0; i--) {
             const msg = anthropicMessages[i]!;
             if (msg.role === 'assistant') {
-              const last = msg.content[msg.content.length - 1];
-              if (last) {
-                last.cache_control = { type: 'ephemeral' };
+              let cacheable: typeof msg.content[number] | undefined;
+              for (let j = msg.content.length - 1; j >= 0; j--) {
+                const candidate = msg.content[j]!;
+                if (candidate.type !== 'thinking' && candidate.type !== 'redacted_thinking') {
+                  cacheable = candidate;
+                  break;
+                }
+              }
+              if (cacheable) {
+                cacheable.cache_control = { type: 'ephemeral' };
                 bp2MessageIdx = i;
                 breakpointsPlaced++;
               }
@@ -332,7 +340,13 @@ export class AnthropicProvider implements LLMProvider {
 
       await readAnthropicSSEStream(reader, state, onDelta, 'Anthropic');
 
-      const { text, toolCalls } = assembleAnthropicContentBlocks(state.toolBlocks, state.responseText, this.name);
+      const { text, toolCalls, reasoningBlocks } = assembleAnthropicContentBlocks(
+        state.toolBlocks,
+        state.responseText,
+        this.name,
+        undefined,
+        state.thinkingBlocks,
+      );
 
       // Record cache metrics for strategy adaptation.
       this.cacheHitTracker.recordTurn({ inputTokens: state.inputTokens, cacheReadTokens: state.cacheReadTokens, cacheWriteTokens: state.cacheWriteTokens });
@@ -346,6 +360,7 @@ export class AnthropicProvider implements LLMProvider {
       return {
         content: text,
         toolCalls,
+        ...(reasoningBlocks.length > 0 ? { reasoningBlocks } : {}),
         usage: { inputTokens: state.inputTokens, outputTokens: state.outputTokens, cacheReadTokens: state.cacheReadTokens, cacheWriteTokens: state.cacheWriteTokens, ...(state.cacheWriteLongTokens > 0 ? { cacheWriteLongTokens: state.cacheWriteLongTokens } : {}) },
         stopReason: state.stopReason,
         ...withProviderStopReason(state.rawStopReason),

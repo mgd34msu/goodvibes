@@ -4518,13 +4518,15 @@
   },
   "dependencies": {
     "@goodvibes/judgment": "workspace:*",
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "onnxruntime-web": "^1.27.0",
+    "quickjs-emscripten-core": "0.32.0",
     "saxes": "6.0.0",
     "smol-toml": "1.9.1",
     "tar": "8.0.5",
     "undici": "7.30.1",
     "zod": "4.6.6",
-    "zustand": "5.0.12",
-    "onnxruntime-web": "^1.27.0"
+    "zustand": "5.0.12"
   },
   "optionalDependencies": {
     "@agentclientprotocol/sdk": "0.21.0",

@@ -1,5 +1,11 @@
 import type { ToolDefinition, ToolCall } from '../types/tools.js';
 import type { ProviderMessage, ContentPart } from './interface.js';
+import {
+  anthropicReasoningBlocks,
+  extractGeminiToolSignatures,
+  geminiThoughtBlocks,
+  type ReasoningBlock,
+} from './reasoning-blocks.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 
@@ -127,6 +133,8 @@ export interface AnthropicCacheControl {
 
 export type AnthropicContentBlock = (
   | { type: 'text'; text: string }
+  | { type: 'thinking'; thinking: string; signature: string }
+  | { type: 'redacted_thinking'; data: string }
   | { type: 'image'; source: { type: 'base64'; media_type: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; data: string } }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; tool_use_id: string; content: string }
@@ -151,23 +159,42 @@ export function toAnthropicTools(tools: ToolDefinition[]): AnthropicTool[] {
   }));
 }
 
-/** Parse Anthropic response content blocks into text + ToolCall[]. */
+/** Parse Anthropic response content blocks into text + ToolCall[] + preserved thinking blocks. */
 export function fromAnthropicContent(content: AnthropicContentBlock[]): {
   text: string;
   toolCalls: ToolCall[];
+  reasoningBlocks: ReasoningBlock[];
 } {
   let text = '';
   const toolCalls: ToolCall[] = [];
+  const reasoningBlocks: ReasoningBlock[] = [];
 
   for (const block of content) {
     if (block.type === 'text') {
       text += block.text;
+    } else if (block.type === 'thinking') {
+      if (block.signature) {
+        reasoningBlocks.push({
+          origin: 'anthropic',
+          kind: 'thinking',
+          thinking: block.thinking,
+          signature: block.signature,
+        });
+      }
+    } else if (block.type === 'redacted_thinking') {
+      if (block.data) {
+        reasoningBlocks.push({
+          origin: 'anthropic',
+          kind: 'redacted_thinking',
+          data: block.data,
+        });
+      }
     } else if (block.type === 'tool_use') {
       toolCalls.push({ id: block.id, name: block.name, arguments: block.input });
     }
   }
 
-  return { text, toolCalls };
+  return { text, toolCalls, reasoningBlocks };
 }
 
 /** Convert internal ProviderMessages to Anthropic message array. */
@@ -202,15 +229,22 @@ export function toAnthropicMessages(messages: ProviderMessage[]): AnthropicMessa
       }
     } else if (msg.role === 'assistant') {
       flushToolResults();
+      const blocks: AnthropicContentBlock[] = [];
+      for (const block of anthropicReasoningBlocks(msg.reasoningBlocks)) {
+        if (block.kind === 'thinking') {
+          blocks.push({ type: 'thinking', thinking: block.thinking, signature: block.signature });
+        } else {
+          blocks.push({ type: 'redacted_thinking', data: block.data });
+        }
+      }
+      if (msg.content) blocks.push({ type: 'text', text: msg.content });
       if (msg.toolCalls && msg.toolCalls.length > 0) {
-        const blocks: AnthropicContentBlock[] = [];
-        if (msg.content) blocks.push({ type: 'text', text: msg.content });
         for (const tc of msg.toolCalls) {
           blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments });
         }
+      }
+      if (blocks.length > 0) {
         result.push({ role: 'assistant', content: blocks });
-      } else if (msg.content) {
-        result.push({ role: 'assistant', content: [{ type: 'text', text: msg.content }] });
       }
     } else if (msg.role === 'tool') {
       pendingToolResults.push({
@@ -238,6 +272,7 @@ export interface GeminiFunctionDeclaration {
 
 export interface GeminiPart {
   text?: string | undefined;
+  thought?: boolean | undefined;
   inlineData?: { mimeType: string; data: string };
   functionCall?: { name: string; args: Record<string, unknown> };
   functionResponse?: { name: string; response: { content: string } };
@@ -279,19 +314,32 @@ export function toGeminiFunctionDeclarations(
   });
 }
 
-/** Parse Gemini response parts into text + ToolCall[]. */
+/** Parse Gemini response parts into text + ToolCall[] + persisted thought/signature blocks. */
 export function fromGeminiParts(parts: GeminiPart[]): {
   text: string;
   toolCalls: ToolCall[];
   /** Each call's thought signature, by the id this function gave the call. */
   signatures: Map<string, string>;
+  reasoningBlocks: ReasoningBlock[];
 } {
   let text = '';
   const toolCalls: ToolCall[] = [];
   const signatures = new Map<string, string>();
+  const reasoningBlocks: ReasoningBlock[] = [];
 
   for (const part of parts) {
-    if (part.text) {
+    if (part.thought === true) {
+      if (part.text || part.thoughtSignature) {
+        reasoningBlocks.push({
+          origin: 'gemini',
+          kind: 'thought',
+          ...(part.text !== undefined ? { text: part.text } : {}),
+          ...(typeof part.thoughtSignature === 'string' && part.thoughtSignature.length > 0
+            ? { thoughtSignature: part.thoughtSignature }
+            : {}),
+        });
+      }
+    } else if (part.text) {
       text += part.text;
     } else if (part.functionCall) {
       const id = crypto.randomUUID();
@@ -300,11 +348,19 @@ export function fromGeminiParts(parts: GeminiPart[]): {
         name: part.functionCall.name,
         arguments: part.functionCall.args,
       });
-      if (typeof part.thoughtSignature === 'string' && part.thoughtSignature.length > 0) signatures.set(id, part.thoughtSignature);
+      if (typeof part.thoughtSignature === 'string' && part.thoughtSignature.length > 0) {
+        signatures.set(id, part.thoughtSignature);
+        reasoningBlocks.push({
+          origin: 'gemini',
+          kind: 'thought',
+          toolCallId: id,
+          thoughtSignature: part.thoughtSignature,
+        });
+      }
     }
   }
 
-  return { text, toolCalls, signatures };
+  return { text, toolCalls, signatures, reasoningBlocks };
 }
 
 /** Convert internal ProviderMessages to Gemini contents array. */
@@ -318,6 +374,19 @@ export function toGeminiContents(
   const systemInstruction = systemPrompt
     ? { parts: [{ text: systemPrompt }] }
     : undefined;
+
+  // Collect persisted Gemini tool call thought signatures from assistant messages so
+  // they survive process restarts, session resumes, and cross-provider round-trips.
+  const persistedSignatures = new Map<string, string>();
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && msg.reasoningBlocks?.length) {
+      for (const [callId, sig] of extractGeminiToolSignatures(msg.reasoningBlocks)) {
+        persistedSignatures.set(callId, sig);
+      }
+    }
+  }
+  const resolveSignature = (callId: string): string | undefined =>
+    persistedSignatures.get(callId) ?? signatureFor?.(callId);
 
   let pendingFunctionResponses: GeminiPart[] = [];
 
@@ -344,17 +413,27 @@ export function toGeminiContents(
     } else if (msg.role === 'assistant') {
       flushFunctionResponses();
       const parts: GeminiPart[] = [];
+      for (const block of geminiThoughtBlocks(msg.reasoningBlocks)) {
+        if (block.toolCallId !== undefined) continue;
+        if (block.text !== undefined || block.thoughtSignature !== undefined) {
+          parts.push({
+            thought: true,
+            ...(block.text !== undefined ? { text: block.text } : {}),
+            ...(block.thoughtSignature !== undefined ? { thoughtSignature: block.thoughtSignature } : {}),
+          });
+        }
+      }
       if (msg.content) parts.push({ text: msg.content });
       if (msg.toolCalls) {
         for (const tc of msg.toolCalls) {
-          const signature = signatureFor?.(tc.id);
+          const signature = resolveSignature(tc.id);
           parts.push({ functionCall: { name: tc.name, args: tc.arguments }, ...(signature === undefined ? {} : { thoughtSignature: signature }) });
         }
       }
       // Gemini refuses a content with no parts, so an answer that came back empty is left out.
       if (parts.length > 0) contents.push({ role: 'model', parts });
     } else if (msg.role === 'tool') {
-      const signature = signatureFor?.(msg.callId);
+      const signature = resolveSignature(msg.callId);
       pendingFunctionResponses.push({
         functionResponse: {
           name: msg.name ?? msg.callId,

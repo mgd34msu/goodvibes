@@ -2,6 +2,7 @@ import type { DecisionRoutingContext } from './decision-router-context.js';
 import type { DecisionModelPolicyState } from '@goodvibes/engine/errors';
 import type { DecisionRouterRouteInfo } from './decision-router.js';
 import type { ToolDefinition, ToolCall } from '../types/tools.js';
+import type { ReasoningBlock } from './reasoning-blocks.js';
 import type { ProviderCapability } from './capabilities.js';
 import type { ProviderAdapterKind } from './adapter-kind.js';
 import type { SecretsManager } from '../config/secrets.js';
@@ -258,6 +259,12 @@ export interface LLMProvider {
    */
   readonly credentialAuthority?: 'resolver' | 'anonymous' | 'subscription' | 'oauth' | undefined;
   chat(params: ChatRequest): Promise<ChatResponse>;
+  /**
+   * Optional pre-flight route resolution for virtual providers (e.g. DecisionRouterProvider
+   * or programmable virtual models registered via `registerVirtualModel`). Runs before normal
+   * context preflight so the concrete target model's context limits and pricing apply.
+   */
+  prepareRoute?(input: import('./decision-router.js').DecisionRouterPrepareInput): Promise<import('./decision-router.js').PreparedDecisionRoute | undefined>;
   embed?(request: ProviderEmbeddingRequest): Promise<ProviderEmbeddingResult>;
   describeRuntime?(deps: ProviderRuntimeMetadataDeps): ProviderRuntimeMetadata | Promise<ProviderRuntimeMetadata>;
   /**
@@ -468,6 +475,8 @@ export interface ChatResponse {
   providerStopReason?: string | undefined;
   /** Mercury-2 specific: condensed chain-of-thought, if requested. */
   reasoningSummary?: string | undefined;
+  /** Structured provider reasoning blocks & opaque signatures (Anthropic thinking/redacted_thinking, OpenAI Responses reasoning, Gemini thought signatures). */
+  reasoningBlocks?: readonly ReasoningBlock[] | undefined;
   /**
    * Cache metrics for this response.
    * @remarks Currently only populated by the Anthropic provider. Other providers return `undefined`.
@@ -495,5 +504,5 @@ export interface ChatResponse {
 
 export type ProviderMessage =
   | { role: 'user'; content: string | ContentPart[] }
-  | { role: 'assistant'; content: string; toolCalls?: ToolCall[] }
+  | { role: 'assistant'; content: string; toolCalls?: ToolCall[]; reasoningBlocks?: readonly ReasoningBlock[] | undefined }
   | { role: 'tool'; callId: string; content: string; name?: string | undefined };

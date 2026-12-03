@@ -36,6 +36,8 @@ import { isClassicOperation } from '../runtime/decision-policy.js';
 import { tierSearchOrder, type RouteTier } from './tiers.js';
 import { withinSelectedFamily } from './route-scope.js';
 import { sameProviderCatalog } from '../providers/provider-aliases.js';
+import type { AgentModelPoolSettings } from '../config/agent-model-pool-settings.js';
+import { filterModelsByPool } from '../providers/model-pool.js';
 
 /** What the planner reads from the provider registry. */
 export interface RoutePlannerCatalog {
@@ -67,8 +69,10 @@ export interface RouteRequirements {
 }
 
 export interface RoutePlanRequest extends RoutingRequest {
-  /** Captured user selection: all agent routes and fallbacks stay on this provider and model family. */
+  /** Captured user selection: all agent routes and fallbacks stay on this provider and model family unless overridden by an owner-configured modelPool. */
   readonly selectedModel?: Pick<ModelDefinition, 'id' | 'provider' | 'registryKey' | 'displayName'> | undefined;
+  /** Owner-configured cross-provider model pool (`agents.modelPool`); when enabled, subagent routes draw from this pool instead of locking to selectedModel's family. */
+  readonly modelPool?: AgentModelPoolSettings | undefined;
   readonly beforeAttempt?: (() => void) | undefined;
   readonly onRetry?: ((progress: import('@goodvibes/judgment').JudgmentRetryProgress) => void) | undefined;
   readonly requires?: RouteRequirements | undefined;
@@ -82,6 +86,8 @@ export interface PlannedRoute {
   readonly modelId: string;
   /** Other fitting models of the same tier, best first, as registry keys: the failover chain. */
   readonly fallbackModels: readonly string[];
+  /** Optional reasoning effort selected from the owner's model pool entry. */
+  readonly reasoningEffort?: string | undefined;
   /** The tier the work needs. */
   readonly tier: RouteTier;
   /** The tier the chosen model belongs to; differs from `tier` only when no fitting model of that tier was available. */
@@ -264,10 +270,13 @@ export function createRoutePlanner(deps: RoutePlannerDeps): RoutePlanner {
       if (isClassicOperation()) return routeWithoutDecisionModel(deps, request);
       const signalOption = { ...(request.signal ? { signal: request.signal } : {}), ...(request.beforeAttempt ? { beforeAttempt: request.beforeAttempt } : {}), ...(request.onRetry ? { onRetry: request.onRetry } : {}) };
       const reading = await readRequest(request, { site: 'routing.route-planner.request', ...signalOption });
-      const available = eligibleModels(deps, request.requires, request.selectedModel?.provider);
-      const eligible = request.selectedModel
-        ? await withinSelectedFamily(available, request.selectedModel, signalOption)
-        : available;
+      const hasPool = Boolean(request.modelPool?.enabled && request.modelPool.entries.length > 0);
+      const available = eligibleModels(deps, request.requires, hasPool ? undefined : request.selectedModel?.provider);
+      const eligible = hasPool
+        ? filterModelsByPool(available, request.modelPool!)
+        : request.selectedModel
+          ? await withinSelectedFamily(available, request.selectedModel, signalOption)
+          : available;
       if (eligible.length === 0) {
         throw new NoRouteError('No configured, healthy provider serves a model that meets this work\'s requirements (tool calling, context window, image input).');
       }
@@ -314,11 +323,19 @@ export function createRoutePlanner(deps: RoutePlannerDeps): RoutePlanner {
           .slice(0, FALLBACK_ROUTES);
         pick.recordAction(`route:${pick.chosen}`);
         reading.recordAction(`tier:${reading.tier}`);
+        const poolEntry = hasPool
+          ? request.modelPool!.entries.find(
+              (entry) =>
+                entry.provider.toLowerCase() === model.provider.toLowerCase()
+                && (entry.model === model.id || `${entry.provider}:${entry.model}` === model.registryKey),
+            )
+          : undefined;
         return {
           model: model.registryKey,
           provider: model.provider,
           modelId: model.id,
           fallbackModels,
+          ...(poolEntry?.defaultEffort ? { reasoningEffort: poolEntry.defaultEffort } : {}),
           tier: reading.tier,
           chosenTier: tier,
           reason: describe(reading, pool, pick, model.registryKey, eligible.length),

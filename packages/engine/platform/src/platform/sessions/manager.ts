@@ -12,6 +12,13 @@ import type { SessionSurface } from '../runtime/session-surface.js';
 import { digestNameStem, storedNameStem } from '../utils/stored-name.js';
 import { forgetVerificationJournal } from '../core/verification/store.js';
 import { holdProcessLock, type HeldProcessLock } from '../utils/process-lock.js';
+import {
+  SESSION_TREE_SCHEMA_VERSION,
+  SessionTree,
+  readSessionTreeEntry,
+  type SessionTreeEntry,
+  type SessionTreeState,
+} from './session-tree.js';
 
 /**
  * Metadata for a saved session (the first JSONL line).
@@ -63,6 +70,8 @@ export interface SessionMeta {
    * that is not such a copy (the conversation continued here) carries none.
    */
   mirroredFrom?: OwnerStamp | undefined;
+  /** Active leaf entry id for v3 DAG session trees; absent on v0-v2 files. */
+  activeLeafId?: string | undefined;
 }
 
 /** Options of {@link SessionManager.save}. */
@@ -148,6 +157,8 @@ export interface SessionSaveOptions {
    * session as it is; a save of the open session, or with none open, opens it.
    */
   readonly open?: boolean | undefined;
+  /** Optional v3 DAG tree snapshot (all branches, labels, route/codemode state, summaries). */
+  readonly tree?: SessionTreeState | undefined;
 }
 
 /** The conversation's side branches: every branch not currently open, and the name of the one that is. */
@@ -172,6 +183,7 @@ function metaFromRecord(record: Record<string, unknown>): SessionMeta {
     ...(typeof record.messageCount === 'number' && Number.isSafeInteger(record.messageCount) && record.messageCount >= 0
       ? { messageCount: record.messageCount } : {}),
     ...(readOwnerStamp(record.mirroredFrom) ? { mirroredFrom: readOwnerStamp(record.mirroredFrom) } : {}),
+    ...(typeof record.activeLeafId === 'string' && record.activeLeafId.length > 0 ? { activeLeafId: record.activeLeafId } : {}),
   };
 }
 
@@ -221,6 +233,8 @@ export interface SessionInfo {
   returnContext?: SessionReturnContextSummary | undefined;
   /** The owner and revision this file copies, when it is a mirror (SessionMeta.mirroredFrom). */
   mirroredFrom?: OwnerStamp | undefined;
+  /** Active leaf entry id for v3 DAG session trees; absent on v0-v2 files. */
+  activeLeafId?: string | undefined;
 }
 
 /**
@@ -244,7 +258,7 @@ export interface SessionInfo {
  * line per contract started in the session (docs/design/contract-runner.md
  * section 7.1).
  */
-export const CURRENT_SESSION_SCHEMA_VERSION = 2;
+export const CURRENT_SESSION_SCHEMA_VERSION = SESSION_TREE_SCHEMA_VERSION;
 
 /** A temp file this old cannot belong to a write still in progress. */
 const ORPHAN_TEMP_FILE_AGE_MS = 10 * 60 * 1000;
@@ -596,6 +610,7 @@ export class SessionManager {
       ...(meta.conversationId !== undefined ? { conversationId: meta.conversationId } : {}),
       messageCount: messages.filter(message => (message as { removed?: unknown }).removed !== true).length,
       ...(meta.mirroredFrom ? { mirroredFrom: { owner: meta.mirroredFrom.owner, revision: meta.mirroredFrom.revision } } : {}),
+      ...(options.tree?.activeLeafId ? { activeLeafId: options.tree.activeLeafId } : meta.activeLeafId ? { activeLeafId: meta.activeLeafId } : {}),
     };
     lines.push(JSON.stringify(metaRecord));
 
@@ -620,6 +635,12 @@ export class SessionManager {
 
     if (branches && (Object.keys(branches.branches).length > 0 || branches.currentBranch !== 'main')) {
       lines.push(JSON.stringify({ type: 'branches' as const, branches: branches.branches, currentBranch: branches.currentBranch }));
+    }
+
+    if (options.tree && options.tree.entries.length > 0) {
+      for (const entry of options.tree.entries) {
+        lines.push(JSON.stringify({ type: 'tree_entry' as const, entry }));
+      }
     }
 
     this._atomicWrite(filePath, lines.join('\n') + '\n', true);
@@ -665,7 +686,7 @@ export class SessionManager {
    * Load a session from JSONL. Returns meta and messages (excluding removed ones).
    * Throws if the file does not exist or cannot be parsed.
    */
-  load(name: string): { meta: SessionMeta; messages: object[]; agentRecords: AgentRecord[]; contracts: Contract[]; branches?: SessionBranches } {
+  load(name: string): { meta: SessionMeta; messages: object[]; agentRecords: AgentRecord[]; contracts: Contract[]; branches?: SessionBranches; tree: SessionTreeState } {
     if (!name || !name.trim()) throw new Error('Session name cannot be empty');
     const filePath = this._resolveSessionFile(name);
     if (filePath === null) {
@@ -686,6 +707,7 @@ export class SessionManager {
     const agentRecords: AgentRecord[] = [];
     const contracts: Contract[] = [];
     let branches: SessionBranches | undefined;
+    const treeEntries: SessionTreeEntry[] = [];
 
     let skipped = 0;
     for (const line of lines) {
@@ -725,11 +747,21 @@ export class SessionManager {
         const read = readBranchesLine(record);
         if (read === null) skipped++;
         else branches = read;
+      } else if (record.type === 'tree_entry') {
+        const entry = readSessionTreeEntry(record.entry);
+        if (entry === null) skipped++;
+        else treeEntries.push(entry);
       }
     }
 
     if (skipped > 0) logger.warn('Skipped malformed session log lines', { name, skipped });
-    return { meta, messages, agentRecords, contracts, ...(branches ? { branches } : {}) };
+    const tree: SessionTreeState = treeEntries.length > 0
+      ? {
+        entries: treeEntries,
+        activeLeafId: meta.activeLeafId ?? treeEntries[treeEntries.length - 1]!.id,
+      }
+      : SessionTree.migrateFromV2(messages, branches, meta.timestamp || Date.now()).toState();
+    return { meta, messages, agentRecords, contracts, ...(branches ? { branches } : {}), tree };
   }
 
   /**

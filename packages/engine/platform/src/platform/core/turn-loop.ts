@@ -95,6 +95,7 @@ export interface TurnPolicy {
 export interface TurnModelResponse {
   readonly content: string;
   readonly toolCalls: readonly ToolCall[];
+  readonly reasoningBlocks?: readonly import('../providers/reasoning-blocks.js').ReasoningBlock[] | undefined;
   readonly usage?: { readonly inputTokens: number; readonly outputTokens: number } | undefined;
 }
 
@@ -152,7 +153,7 @@ export interface TurnContext {
    */
   request(request: TurnRequest): Promise<TurnModelResponse>;
   readonly conversation: {
-    addAssistantMessage(content: string, options?: { toolCalls?: ToolCall[] }): void;
+    addAssistantMessage(content: string, options?: { toolCalls?: ToolCall[]; reasoningBlocks?: readonly import('../providers/reasoning-blocks.js').ReasoningBlock[] | undefined }): void;
     addToolResults(results: ToolResult[]): void;
   };
   /** What the model is told on its next request only (the host-instruction channel). Absent: the stop rules warn nobody. */
@@ -481,7 +482,10 @@ export async function runTurn(ctx: TurnContext, policy: TurnPolicy): Promise<Tur
           throw error;
         }
       } else {
-        ctx.conversation.addAssistantMessage(response.content, { toolCalls: calls });
+        ctx.conversation.addAssistantMessage(response.content, {
+          toolCalls: calls,
+          ...(response.reasoningBlocks?.length ? { reasoningBlocks: response.reasoningBlocks } : {}),
+        });
         const settled = new Map<string, ToolResult>();
         try {
           results = await ctx.executeTools!(calls, { signal: ctx.signal, onSettled: (result) => { settled.set(result.callId, result); } });

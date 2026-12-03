@@ -4,10 +4,11 @@
  * model selection is never changed. Wait for catalog discovery before routing.
  */
 import type { PlannedRoute, RoutePlanRequest } from '../routing/route-planner.js';
+import type { AgentModelPoolSettings } from '../config/agent-model-pool-settings.js';
 import type { ContractRouteSelector, ContractRouteSubject, UnitRoute } from './types.js';
 
 /** What the selector reads from the route planner's answer. */
-export type ContractPlannedRoute = Pick<PlannedRoute, 'model' | 'provider' | 'fallbackModels' | 'reason'>;
+export type ContractPlannedRoute = Pick<PlannedRoute, 'model' | 'provider' | 'fallbackModels' | 'reason' | 'reasoningEffort'>;
 
 /** The route planner as the selector uses it (`createRoutePlanner` in `routing/route-planner.ts`). */
 export interface ContractRoutePlanner {
@@ -53,6 +54,8 @@ export interface ContractSelectorOptions {
   readonly getSelectedModel?: (() => Pick<import('../providers/registry-types.js').ModelDefinition, 'id' | 'provider' | 'registryKey' | 'displayName'>) | undefined;
   /** Resolves when the catalog the route planner reads has settled (the provider registry's startup model discovery); awaited before every pick. */
   readonly catalogSettled?: (() => Promise<void>) | undefined;
+  /** Optional reader for the owner-configured cross-provider subagent model pool (`agents.modelPool`). */
+  readonly getModelPool?: (() => AgentModelPoolSettings | undefined) | undefined;
 }
 
 export function createRoutePlannerContractSelector(planner: ContractRoutePlanner, options: ContractSelectorOptions = {}): ContractRouteSelector {
@@ -60,14 +63,17 @@ export function createRoutePlannerContractSelector(planner: ContractRoutePlanner
     request.signal?.throwIfAborted();
     await options.catalogSettled?.();
     request.signal?.throwIfAborted();
+    const modelPool = options.getModelPool?.();
     const planned = await planner.planRoute({ purpose: routingPurpose(request), brief: briefFor(request),
       selectedModel: request.contract.selectedModel ?? options.getSelectedModel?.(),
+      ...(modelPool ? { modelPool } : {}),
       originalSource: originalSource(request.contract),
       requires: { toolCalling: true }, signal: request.signal, beforeAttempt: request.beforeAttempt, onRetry: request.onRetry });
     const route: UnitRoute = {
       model: planned.model,
       provider: planned.provider,
       ...(planned.fallbackModels.length === 0 ? {} : { fallbackModels: [...planned.fallbackModels] }),
+      ...(planned.reasoningEffort ? { reasoningEffort: planned.reasoningEffort } : {}),
       reason: planned.reason,
       // With no fallbacks of the route's own, a provider failure follows the owner's
       // provider.fallbackModels, as every turn does (providers/failover.ts).

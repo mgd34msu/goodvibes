@@ -1222,7 +1222,7 @@ async function runAgentTaskWithPolicy(context: AgentOrchestratorRunContext, reco
         try {
           try {
             batch?.assertCurrent();
-            activeConversation.addAssistantMessage(raw.content, { toolCalls: calls, usage: raw.usage });
+            activeConversation.addAssistantMessage(raw.content, { toolCalls: calls, usage: raw.usage, reasoningBlocks: raw.reasoningBlocks });
             assistantPublished = true;
             const executeBatch = () => executeToolCalls(calls, toolRegistry, runSession, round, record, context,
               result => { settledResults.push(result); });

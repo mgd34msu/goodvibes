@@ -388,6 +388,7 @@ function restoreSessionConversation(
     readonly messages: readonly object[];
     readonly meta: SessionMeta;
     readonly branches?: SessionBranches | undefined;
+    readonly tree?: import('@goodvibes/engine/platform/platform/sessions').SessionTreeState | undefined;
   },
   conversation: ConversationManager,
   runtime: Pick<SessionResumeRuntime, 'sessionId'>,
@@ -403,6 +404,7 @@ function restoreSessionConversation(
     title: loaded.meta.title,
     titleSource: loaded.meta.titleSource,
     ...(saved && loaded.branches ? { branches: saved.branches, currentBranch: loaded.branches.currentBranch } : {}),
+    ...(loaded.tree ? { tree: loaded.tree } : {}),
   });
   if (surface) restoreWorkTreeFolds(conversation, surface.sessionsDir, sessionId);
   conversation.rebuildHistory();

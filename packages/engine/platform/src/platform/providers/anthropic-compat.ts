@@ -393,11 +393,18 @@ export class AnthropicCompatProvider implements LLMProvider {
 
       await readAnthropicSSEStream(reader, state, onDelta, `AnthropicCompat(${this.name})`);
 
-      const { text, toolCalls } = assembleAnthropicContentBlocks(state.toolBlocks, state.responseText, this.name);
+      const { text, toolCalls, reasoningBlocks } = assembleAnthropicContentBlocks(
+        state.toolBlocks,
+        state.responseText,
+        this.name,
+        undefined,
+        state.thinkingBlocks,
+      );
 
       return {
         content: text,
         toolCalls,
+        ...(reasoningBlocks.length > 0 ? { reasoningBlocks } : {}),
         usage: { inputTokens: state.inputTokens, outputTokens: state.outputTokens, cacheReadTokens: state.cacheReadTokens, cacheWriteTokens: state.cacheWriteTokens, ...(state.cacheWriteLongTokens > 0 ? { cacheWriteLongTokens: state.cacheWriteLongTokens } : {}) },
         stopReason: state.stopReason,
         ...withProviderStopReason(state.rawStopReason),

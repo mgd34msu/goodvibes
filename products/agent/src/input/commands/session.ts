@@ -87,6 +87,7 @@ const commands = createSessionCommands<CommandContext>({
 
 export const resumeCommand: SlashCommand = commands.resume;
 export const forkCommand: SlashCommand = commands.fork;
+export const treeCommand: SlashCommand = commands.tree;
 /** The Agent's routines for the conversation's record, as its controls take them (session-capabilities.ts). */
 export const conversationRecord = commands.record;
 /** This app's session routines, as the session capabilities take them (session-capabilities.ts). */

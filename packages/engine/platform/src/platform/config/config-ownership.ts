@@ -177,6 +177,7 @@ export const DAEMON_OWNED_CONFIG_PREFIXES: readonly string[] = [
 /** Individual daemon-owned keys that do not sit under a daemon-owned domain. */
 export const DAEMON_OWNED_CONFIG_KEYS: readonly string[] = [
   'danger.httpListener',
+  'agents.modelPool',
   // The one `daemon.*` key that is NOT a per-installation switch.
   //
   // The rest of that prefix answers "does THIS machine run or embed a daemon",

@@ -445,6 +445,13 @@ export { describeSettingsReceiptFailure } from './settings-owner-wire.js';
 
 export { DEFAULT_DECISION_ROUTER_SETTINGS, captureDecisionRouterSettings } from './decision-router-settings.js';
 export type { DecisionRouterSettings, DecisionRouterTarget, DecisionRouterCategory } from './decision-router-settings.js';
+export {
+  DEFAULT_AGENT_MODEL_POOL_SETTINGS,
+  captureAgentModelPoolSettings,
+  validAgentModelPoolEntry,
+  validAgentModelPoolSettings,
+} from './agent-model-pool-settings.js';
+export type { AgentModelPoolEntry, AgentModelPoolSettings } from './agent-model-pool-settings.js';
 
 export { SECRET_CONFIG_KEYS, createSecretBackedConfigWriter, isSecretConfigKey, normalizeSecretKeyPart, buildGoodVibesSecretKey, buildGoodVibesSecretRef, isGoodVibesSecretReferenceValue, isMalformedGoodVibesSecretReferenceValue, getSecretWriteMedium, buildSecretBackedConfigUpdate, defaultSecretBackedScope, persistSecretBackedConfigValue } from './secret-backed-config.js';
 export type { SecretBackedConfigUpdate, SecretBackedConfigManager, SecretBackedSecretStore, DaemonCredentialWriter, SecretBackedConfigRoute } from './secret-backed-config.js';

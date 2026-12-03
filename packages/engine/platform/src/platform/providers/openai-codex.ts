@@ -17,6 +17,7 @@ import { parseRateLimitHeaders } from './rate-limit-headers.js';
 import { mapCodexStopReason } from './stop-reason-maps.js';
 import { fetchWithTimeout, instrumentedFetch } from '../utils/fetch-with-timeout.js';
 import { toolCallArgumentFields } from './tool-formats.js';
+import { openAIResponsesReasoningBlocks, type ReasoningBlock } from './reasoning-blocks.js';
 import { SseLineBuffer } from './sse-line-buffer.js';
 import { listingHttpError } from './live-model-discovery.js';
 import { VERSION as PLATFORM_VERSION } from '../version.js';
@@ -95,6 +96,7 @@ function normalizeOpenAIModel(model: string): string {
 
 type ResponsesInputItem =
   | { role: 'user'; content: Array<{ type: 'input_text'; text: string } | { type: 'input_image'; image_url: string; detail: 'auto' }> }
+  | { type: 'reasoning'; id?: string | undefined; summary?: readonly Record<string, unknown>[] | undefined; encrypted_content?: string | undefined }
   | { type: 'message'; role: 'assistant'; content: Array<{ type: 'output_text'; text: string; annotations: [] }>; status: 'completed'; id: string }
   | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string }
   | { type: 'function_call_output'; call_id: string; output: string };
@@ -167,6 +169,14 @@ function buildResponsesInput(messages: ProviderMessage[]): ResponsesInputItem[] 
     }
 
     if (message.role === 'assistant') {
+      for (const block of openAIResponsesReasoningBlocks(message.reasoningBlocks)) {
+        input.push({
+          type: 'reasoning',
+          ...(block.id !== undefined ? { id: block.id } : {}),
+          summary: [...block.summary],
+          ...(block.encryptedContent !== undefined ? { encrypted_content: block.encryptedContent } : {}),
+        });
+      }
       if (message.content) {
         input.push({
           type: 'message',
@@ -301,6 +311,7 @@ export async function chatWithOpenAICodex(
         const toolItemIds = new Map<string, string>();
         const toolArgs = new Map<string, string>();
         const toolCalls = new Map<string, ToolCall>();
+        const reasoningBlocks: ReasoningBlock[] = [];
         let inputTokens = 0;
         let outputTokens = 0;
         let cacheReadTokens = 0;
@@ -367,10 +378,43 @@ export async function chatWithOpenAICodex(
           return;
         }
 
+        if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') {
+          const delta = typeof event['delta'] === 'string' ? event['delta'] : '';
+          if (delta) onDelta?.({ reasoning: delta });
+          return;
+        }
+
         if (type === 'response.output_item.done') {
           const item = event['item'];
           if (!item || typeof item !== 'object') return;
           const record = item as Record<string, unknown>;
+          if (record['type'] === 'reasoning') {
+            const id = typeof record['id'] === 'string' ? record['id'] : undefined;
+            const encryptedContent = typeof record['encrypted_content'] === 'string'
+              ? record['encrypted_content']
+              : undefined;
+            const summary: Array<{ readonly type: 'summary_text'; readonly text: string }> = [];
+            if (Array.isArray(record['summary'])) {
+              for (const entry of record['summary']) {
+                if (entry && typeof entry === 'object') {
+                  const rec = entry as Record<string, unknown>;
+                  if (rec['type'] === 'summary_text' && typeof rec['text'] === 'string') {
+                    summary.push({ type: 'summary_text', text: rec['text'] });
+                  }
+                }
+              }
+            }
+            if (encryptedContent || summary.length > 0) {
+              reasoningBlocks.push({
+                origin: 'openai-responses',
+                kind: 'reasoning',
+                ...(id ? { id } : {}),
+                summary,
+                ...(encryptedContent ? { encryptedContent } : {}),
+              });
+            }
+            return;
+          }
           if (record['type'] !== 'function_call') return;
           const callId = typeof record['call_id'] === 'string' ? record['call_id'] : '';
           const name = typeof record['name'] === 'string' ? record['name'] : '';
@@ -471,6 +515,7 @@ export async function chatWithOpenAICodex(
         return {
           content: text,
           toolCalls: resolvedToolCalls,
+          ...(reasoningBlocks.length > 0 ? { reasoningBlocks } : {}),
           usage: {
             inputTokens,
             outputTokens,

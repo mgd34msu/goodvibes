@@ -206,6 +206,12 @@ export interface GoodVibesConfig {
       test: string;
       build: string;
     };
+    codemode: {
+      enabled: boolean;          // default: true. Enable sandboxed TypeScript codemode tool
+      timeoutMs: number;         // default: 120000. Per-execution timeout in milliseconds
+      maxMemoryMb: number;       // default: 256. QuickJS-WASM heap ceiling in megabytes
+      maxOutputTokens: number;   // default: 8000. Output cap before temp-file spillover
+    };
   };
   cache: {
     enabled: boolean;                    // default: true
@@ -350,7 +356,7 @@ export type ConfigValueKind = 'command' | 'endpoint' | 'request-target' | 'path'
  * Settings whose value is one object, read and written whole, rather than a
  * section of further keys. Every other object in GoodVibesConfig is a section.
  */
-type ObjectValuedConfigKey = 'provider.decisionRouter' | 'judgment.volumeMonitor' | 'judgment.backend' | 'judgment.setAside';
+type ObjectValuedConfigKey = 'provider.decisionRouter' | 'judgment.volumeMonitor' | 'judgment.backend' | 'judgment.setAside' | 'agents.modelPool';
 
 /**
  * The dot paths of every leaf of `T`: a scalar, a list (or a value that may be

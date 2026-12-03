@@ -12,6 +12,11 @@
  */
 import type { ConfigSettingRow } from './schema-types.js';
 import { intRange, numRange } from './schema-shared.js';
+import {
+  DEFAULT_AGENT_MODEL_POOL_SETTINGS,
+  validAgentModelPoolSettings,
+  type AgentModelPoolSettings,
+} from './agent-model-pool-settings.js';
 
 /** Fetch tool: response-sanitization mode, trust-tier host defaults, localhost approval. */
 export interface FetchConfig {
@@ -110,6 +115,8 @@ export interface AgentsConfig {
   maxTurns: number;
   /** Upper bound a per-spawn maxTurns override cannot exceed, the policy cap always wins. */
   maxTurnsCap: number;
+  /** Owner-configured cross-provider subagent model pool with allowed effort levels. */
+  modelPool?: AgentModelPoolSettings;
 }
 
 
@@ -177,6 +184,7 @@ export const featureConfigDefaults: {
     contextCompactThreshold: 0.85,
     maxTurns: 0,
     maxTurnsCap: 0,
+    modelPool: DEFAULT_AGENT_MODEL_POOL_SETTINGS,
   },
 };
 
@@ -473,5 +481,16 @@ export const featureConfigSettings: ConfigSettingRow[] = [
     description:
       'Owner-controlled ceiling on per-spawn turn budgets. Zero (default) disables this ceiling; a positive value cannot be raised by a spawn override.',
     ...intRange(0, Number.MAX_SAFE_INTEGER),
+  },
+  {
+    key: 'agents.modelPool',
+    valueKind: 'request-target',
+    label: 'Subagent model pool',
+    appliesWhen: 'now',
+    type: 'object',
+    description:
+      'Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it.',
+    validate: validAgentModelPoolSettings,
+    validationHint: '{ enabled: boolean, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok? }] }',
   },
 ];

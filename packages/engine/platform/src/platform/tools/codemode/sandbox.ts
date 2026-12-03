@@ -1,0 +1,566 @@
+import { randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  newQuickJSWASMModuleFromVariant,
+  type QuickJSContext,
+  type QuickJSHandle,
+  type QuickJSSyncVariant,
+  type QuickJSWASMModule,
+} from 'quickjs-emscripten-core';
+import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
+import type { ToolExecuteOptions, ToolResult } from '../../types/tools.js';
+import {
+  describeToolNamespace,
+  describeToolSchema,
+  searchToolCatalog,
+  type CodemodeToolCatalogEntry,
+} from './schema.js';
+
+export interface CodemodeImageOutput {
+  readonly mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+  readonly data: string;
+}
+
+export interface CodemodeSandboxHost {
+  /** Catalog of tools visible inside the script (excludes codemode itself). */
+  readonly catalog: readonly CodemodeToolCatalogEntry[];
+  /** Execute a registered tool through the real permission gate and hooks. */
+  invokeTool(toolName: string, args: Record<string, unknown>, options?: ToolExecuteOptions): Promise<ToolResult>;
+  /** Branch-scoped persistent key/value storage. */
+  storeValue(key: string, value: unknown): void;
+  loadValue(key: string): unknown;
+  listStoreKeys(): readonly string[];
+  /** Classify a prompt against candidate labels via Jev. */
+  classify?(prompt: string, labels: readonly string[], signal?: AbortSignal): Promise<{ readonly label: string | null; readonly confidence?: number | undefined }>;
+  /** Generate images via configured media providers. */
+  generateImages?(prompt: string, options?: Record<string, unknown>, signal?: AbortSignal): Promise<readonly { readonly mediaType: string; readonly data?: string | undefined; readonly path?: string | undefined; readonly url?: string | undefined }[]>;
+}
+
+export interface CodemodeExecutionOptions {
+  readonly timeoutMs: number;
+  readonly maxMemoryMb: number;
+  readonly maxOutputTokens: number;
+  readonly executeOptions?: ToolExecuteOptions | undefined;
+}
+
+export interface CodemodeExecutionResult {
+  readonly success: boolean;
+  readonly output: string;
+  readonly error?: string | undefined;
+  readonly images: readonly CodemodeImageOutput[];
+  readonly toolCallsInvoked: number;
+  readonly spilledToFile?: string | undefined;
+}
+
+let cachedModulePromise: Promise<QuickJSWASMModule> | null = null;
+
+function loadQuickJSModule(): Promise<QuickJSWASMModule> {
+  const variant = ('default' in (RELEASE_SYNC as object)
+    ? (RELEASE_SYNC as unknown as { default: QuickJSSyncVariant }).default
+    : (RELEASE_SYNC as unknown as QuickJSSyncVariant));
+  cachedModulePromise ??= newQuickJSWASMModuleFromVariant(variant);
+  return cachedModulePromise;
+}
+
+/**
+ * Strip TypeScript syntax to plain ES2023 JavaScript using Bun's native transpiler
+ * and wrap in an async IIFE so top-level `await` and `return` work naturally.
+ */
+export function transpileCodemodeTypeScript(source: string): string {
+  const transpiler = new Bun.Transpiler({
+    loader: 'ts',
+    target: 'browser',
+  });
+  // Wrap inside an async function BEFORE transpiling so top-level `return` and `await`
+  // are valid TypeScript syntax while preserving type annotations, interfaces, and enums.
+  const wrappedTs = `async function __codemode_main__() {\n${source}\n}\n__codemode_main__();\n`;
+  return transpiler.transformSync(wrappedTs);
+}
+
+/** Convert an arbitrary JSON-compatible host value into a QuickJS handle. */
+function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle {
+  if (value === undefined) return ctx.undefined;
+  if (value === null) return ctx.null;
+  if (typeof value === 'boolean') return value ? ctx.true : ctx.false;
+  if (typeof value === 'number') return ctx.newNumber(value);
+  if (typeof value === 'string') return ctx.newString(value);
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) return ctx.undefined;
+  const parsed = ctx.evalCode(`(${serialized})`);
+  if (parsed.error) {
+    const errVal = ctx.dump(parsed.error);
+    parsed.error.dispose();
+    throw new Error(`Failed to marshal value into QuickJS: ${String(errVal)}`);
+  }
+  return parsed.value;
+}
+
+function normalizeImageInput(raw: string, explicitMime?: string): CodemodeImageOutput | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const dataUrlMatch = /^data:(image\/(?:png|jpeg|gif|webp));base64,(.+)$/s.exec(trimmed);
+  if (dataUrlMatch) {
+    return {
+      mediaType: dataUrlMatch[1] as CodemodeImageOutput['mediaType'],
+      data: dataUrlMatch[2]!,
+    };
+  }
+  const mime = (explicitMime ?? 'image/png').toLowerCase();
+  const validMime: CodemodeImageOutput['mediaType'] =
+    mime === 'image/jpeg' || mime === 'image/gif' || mime === 'image/webp' ? mime : 'image/png';
+  return { mediaType: validMime, data: trimmed };
+}
+
+function formatQuickJSError(dumped: unknown): string {
+  if (typeof dumped === 'string') return dumped;
+  if (dumped && typeof dumped === 'object') {
+    const rec = dumped as Record<string, unknown>;
+    const name = typeof rec['name'] === 'string' ? rec['name'] : 'Error';
+    const message = typeof rec['message'] === 'string' ? rec['message'] : JSON.stringify(dumped);
+    const stack = typeof rec['stack'] === 'string' ? `\n${rec['stack']}` : '';
+    return `${name}: ${message}${stack}`;
+  }
+  return String(dumped);
+}
+
+function applyOutputBudget(
+  fullOutput: string,
+  maxOutputTokens: number,
+): { readonly text: string; readonly spilledToFile?: string | undefined } {
+  const maxChars = Math.max(2000, maxOutputTokens * 4);
+  if (fullOutput.length <= maxChars) {
+    return { text: fullOutput };
+  }
+  const spillPath = join(tmpdir(), `goodvibes-codemode-${randomUUID().slice(0, 8)}.txt`);
+  writeFileSync(spillPath, fullOutput, { encoding: 'utf-8', mode: 0o600 });
+  const headChars = Math.floor(maxChars * 0.75);
+  const tailChars = Math.floor(maxChars * 0.15);
+  const omitted = fullOutput.length - headChars - tailChars;
+  const preview =
+    `${fullOutput.slice(0, headChars)}\n\n`
+    + `... [codemode output truncated (${omitted} chars omitted; full ${fullOutput.length} chars written to ${spillPath})] ...\n\n`
+    + `${fullOutput.slice(-tailChars)}`;
+  return { text: preview, spilledToFile: spillPath };
+}
+
+/**
+ * Execute TypeScript inside an isolated QuickJS-WASM VM with strict memory,
+ * stack, timeout, and abort enforcement.
+ */
+export async function executeCodemodeScript(
+  source: string,
+  host: CodemodeSandboxHost,
+  options: CodemodeExecutionOptions,
+): Promise<CodemodeExecutionResult> {
+  const signal = options.executeOptions?.signal;
+  if (signal?.aborted) {
+    return {
+      success: false,
+      output: '',
+      error: 'Codemode execution aborted before start.',
+      images: [],
+      toolCallsInvoked: 0,
+    };
+  }
+
+  let jsCode: string;
+  try {
+    jsCode = transpileCodemodeTypeScript(source);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      success: false,
+      output: '',
+      error: `TypeScript transpile error: ${message}`,
+      images: [],
+      toolCallsInvoked: 0,
+    };
+  }
+
+  const module = await loadQuickJSModule();
+  const runtime = module.newRuntime();
+  const memoryBytes = Math.max(16, Math.min(1024, Math.floor(options.maxMemoryMb))) * 1024 * 1024;
+  runtime.setMemoryLimit(memoryBytes);
+  runtime.setMaxStackSize(1024 * 1024);
+
+  const deadline = Date.now() + Math.max(1000, options.timeoutMs);
+  let interruptedReason: string | null = null;
+  let disposed = false;
+
+  runtime.setInterruptHandler(() => {
+    if (signal?.aborted) {
+      interruptedReason = 'Codemode execution aborted.';
+      return true;
+    }
+    if (Date.now() > deadline) {
+      interruptedReason = `Codemode execution exceeded timeout of ${options.timeoutMs}ms.`;
+      return true;
+    }
+    return false;
+  });
+
+  const ctx = runtime.newContext();
+  const textOutputs: string[] = [];
+  const consoleLines: string[] = [];
+  const images: CodemodeImageOutput[] = [];
+  let toolCallsInvoked = 0;
+
+  const drainPendingJobs = (): void => {
+    if (disposed) return;
+    while (!disposed) {
+      const pending = runtime.executePendingJobs();
+      if (pending.error) {
+        pending.error.dispose();
+        break;
+      }
+      if (pending.value === 0) break;
+    }
+  };
+
+  // Timer that rejects if async host promises hang past deadline or signal aborts.
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    const onAbort = () => {
+      interruptedReason = 'Codemode execution aborted.';
+      reject(new Error(interruptedReason));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    timeoutTimer = setTimeout(() => {
+      interruptedReason = `Codemode execution exceeded timeout of ${options.timeoutMs}ms.`;
+      reject(new Error(interruptedReason));
+    }, Math.max(1000, options.timeoutMs));
+  });
+
+  try {
+    // 1. console.{log,info,warn,error}
+    const consoleObj = ctx.newObject();
+    for (const level of ['log', 'info', 'warn', 'error'] as const) {
+      const fn = ctx.newFunction(level, (...argHandles) => {
+        const parts = argHandles.map((h) => {
+          const val = ctx.dump(h);
+          return typeof val === 'string' ? val : JSON.stringify(val);
+        });
+        const prefix = level === 'log' || level === 'info' ? '' : `[${level}] `;
+        consoleLines.push(`${prefix}${parts.join(' ')}`);
+        return ctx.undefined;
+      });
+      ctx.setProp(consoleObj, level, fn);
+      fn.dispose();
+    }
+    ctx.setProp(ctx.global, 'console', consoleObj);
+    consoleObj.dispose();
+
+    // 2. text(value) and image(data, mimeType?)
+    const textFn = ctx.newFunction('text', (valHandle) => {
+      const val = valHandle ? ctx.dump(valHandle) : '';
+      textOutputs.push(typeof val === 'string' ? val : JSON.stringify(val, null, 2));
+      return ctx.undefined;
+    });
+    ctx.setProp(ctx.global, 'text', textFn);
+    textFn.dispose();
+
+    const imageFn = ctx.newFunction('image', (dataHandle, mimeHandle) => {
+      const raw = dataHandle ? String(ctx.dump(dataHandle) ?? '') : '';
+      const mime = mimeHandle ? String(ctx.dump(mimeHandle) ?? '') : undefined;
+      const normalized = normalizeImageInput(raw, mime);
+      if (normalized) images.push(normalized);
+      return ctx.undefined;
+    });
+    ctx.setProp(ctx.global, 'image', imageFn);
+    imageFn.dispose();
+
+    // 3. Branch-scoped store/load/listStoreKeys
+    const storeFn = ctx.newFunction('store', (keyHandle, valHandle) => {
+      const key = keyHandle ? String(ctx.dump(keyHandle) ?? '') : '';
+      if (!key) throw new Error('store(key, value) requires a non-empty key');
+      const val = valHandle ? ctx.dump(valHandle) : undefined;
+      host.storeValue(key, val);
+      return ctx.undefined;
+    });
+    ctx.setProp(ctx.global, 'store', storeFn);
+    storeFn.dispose();
+
+    const loadFn = ctx.newFunction('load', (keyHandle) => {
+      const key = keyHandle ? String(ctx.dump(keyHandle) ?? '') : '';
+      return hostValueToQuickJS(ctx, host.loadValue(key));
+    });
+    ctx.setProp(ctx.global, 'load', loadFn);
+    loadFn.dispose();
+
+    const listKeysFn = ctx.newFunction('listStoreKeys', () => {
+      return hostValueToQuickJS(ctx, [...host.listStoreKeys()]);
+    });
+    ctx.setProp(ctx.global, 'listStoreKeys', listKeysFn);
+    listKeysFn.dispose();
+
+    // 4. Discovery helpers: ALL_TOOLS, searchTools, describeTool, describeNamespace
+    const allToolsSummary = host.catalog.map(({ name, description, category }) => ({
+      name,
+      description,
+      category,
+    }));
+    const allToolsHandle = hostValueToQuickJS(ctx, allToolsSummary);
+    ctx.setProp(ctx.global, 'ALL_TOOLS', allToolsHandle);
+    allToolsHandle.dispose();
+
+    const searchFn = ctx.newFunction('searchTools', (queryHandle, limitHandle) => {
+      const query = queryHandle ? String(ctx.dump(queryHandle) ?? '') : '';
+      const limitRaw = limitHandle ? Number(ctx.dump(limitHandle)) : 10;
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(50, Math.floor(limitRaw)) : 10;
+      return hostValueToQuickJS(ctx, searchToolCatalog(host.catalog, query, limit));
+    });
+    ctx.setProp(ctx.global, 'searchTools', searchFn);
+    searchFn.dispose();
+
+    const describeToolFn = ctx.newFunction('describeTool', (nameHandle) => {
+      const name = nameHandle ? String(ctx.dump(nameHandle) ?? '') : '';
+      return hostValueToQuickJS(ctx, describeToolSchema(host.catalog, name));
+    });
+    ctx.setProp(ctx.global, 'describeTool', describeToolFn);
+    describeToolFn.dispose();
+
+    const describeNsFn = ctx.newFunction('describeNamespace', (prefixHandle) => {
+      const prefix = prefixHandle ? String(ctx.dump(prefixHandle) ?? '') : '';
+      return hostValueToQuickJS(ctx, describeToolNamespace(host.catalog, prefix));
+    });
+    ctx.setProp(ctx.global, 'describeNamespace', describeNsFn);
+    describeNsFn.dispose();
+
+    // 5. Async host dispatcher for tools.<name>(args)
+    const callToolHostFn = ctx.newFunction('__invokeTool', (nameHandle, argsHandle) => {
+      const toolName = nameHandle ? String(ctx.dump(nameHandle) ?? '') : '';
+      const dumpedArgs = argsHandle ? ctx.dump(argsHandle) : {};
+      const args: Record<string, unknown> =
+        dumpedArgs && typeof dumpedArgs === 'object' && !Array.isArray(dumpedArgs)
+          ? (dumpedArgs as Record<string, unknown>)
+          : {};
+      const deferred = ctx.newPromise();
+      toolCallsInvoked++;
+      void host
+        .invokeTool(toolName, args, options.executeOptions)
+        .then((toolResult) => {
+          if (disposed) return;
+          if (!toolResult.success) {
+            const errHandle = ctx.newError(toolResult.error ?? `Tool "${toolName}" failed.`);
+            deferred.reject(errHandle);
+            errHandle.dispose();
+          } else {
+            // Try parsing JSON output so scripts can inspect structured objects ergonomically,
+            // falling back to the raw string output when not JSON.
+            let payload: unknown = toolResult.output ?? '';
+            if (typeof payload === 'string') {
+              const trimmed = payload.trim();
+              if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+                try {
+                  payload = JSON.parse(trimmed);
+                } catch {
+                  // Keep raw string
+                }
+              }
+            }
+            const valHandle = hostValueToQuickJS(ctx, payload);
+            deferred.resolve(valHandle);
+            valHandle.dispose();
+          }
+          drainPendingJobs();
+        })
+        .catch((err) => {
+          if (disposed) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          const errHandle = ctx.newError(msg);
+          deferred.reject(errHandle);
+          errHandle.dispose();
+          drainPendingJobs();
+        });
+      return deferred.handle;
+    });
+    ctx.setProp(ctx.global, '__invokeTool', callToolHostFn);
+    callToolHostFn.dispose();
+
+    // 6. models.classify & models.generateImages
+    const modelsObj = ctx.newObject();
+    const classifyFn = ctx.newFunction('classify', (promptHandle, labelsHandle) => {
+      const prompt = promptHandle ? String(ctx.dump(promptHandle) ?? '') : '';
+      const rawLabels = labelsHandle ? ctx.dump(labelsHandle) : [];
+      const labels = Array.isArray(rawLabels) ? rawLabels.map((item) => String(item)) : [];
+      const deferred = ctx.newPromise();
+      if (!host.classify) {
+        const err = ctx.newError('models.classify is unavailable: no Jev judgment model is configured.');
+        deferred.reject(err);
+        err.dispose();
+        return deferred.handle;
+      }
+      void host
+        .classify(prompt, labels, signal)
+        .then((res) => {
+          if (disposed) return;
+          const h = hostValueToQuickJS(ctx, res);
+          deferred.resolve(h);
+          h.dispose();
+          drainPendingJobs();
+        })
+        .catch((err) => {
+          if (disposed) return;
+          const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
+          deferred.reject(errHandle);
+          errHandle.dispose();
+          drainPendingJobs();
+        });
+      return deferred.handle;
+    });
+    ctx.setProp(modelsObj, 'classify', classifyFn);
+    classifyFn.dispose();
+
+    const generateImagesFn = ctx.newFunction('generateImages', (promptHandle, optsHandle) => {
+      const prompt = promptHandle ? String(ctx.dump(promptHandle) ?? '') : '';
+      const dumpedOpts = optsHandle ? ctx.dump(optsHandle) : undefined;
+      const optsObj =
+        dumpedOpts && typeof dumpedOpts === 'object' && !Array.isArray(dumpedOpts)
+          ? (dumpedOpts as Record<string, unknown>)
+          : undefined;
+      const deferred = ctx.newPromise();
+      if (!host.generateImages) {
+        const err = ctx.newError('models.generateImages is unavailable: no image generation provider is configured.');
+        deferred.reject(err);
+        err.dispose();
+        return deferred.handle;
+      }
+      void host
+        .generateImages(prompt, optsObj, signal)
+        .then((res) => {
+          if (disposed) return;
+          const h = hostValueToQuickJS(ctx, res);
+          deferred.resolve(h);
+          h.dispose();
+          drainPendingJobs();
+        })
+        .catch((err) => {
+          if (disposed) return;
+          const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
+          deferred.reject(errHandle);
+          errHandle.dispose();
+          drainPendingJobs();
+        });
+      return deferred.handle;
+    });
+    ctx.setProp(modelsObj, 'generateImages', generateImagesFn);
+    generateImagesFn.dispose();
+    ctx.setProp(ctx.global, 'models', modelsObj);
+    modelsObj.dispose();
+
+    // 7. Build ergonomic `tools` object with flat calls + nested namespace proxies
+    const toolNamesJson = JSON.stringify(host.catalog.map((c) => c.name));
+    const bootstrapResult = ctx.evalCode(`
+      (() => {
+        const names = ${toolNamesJson};
+        const nameSet = new Set(names);
+        const invoke = (name, args) => __invokeTool(name, args === undefined ? {} : args);
+        const root = Object.create(null);
+        for (const name of names) {
+          root[name] = (args) => invoke(name, args);
+          const sepMatch = /^([a-zA-Z0-9_-]+)[.:](.+)$/.exec(name);
+          if (sepMatch) {
+            const ns = sepMatch[1];
+            const member = sepMatch[2];
+            if (!root[ns] || typeof root[ns] === 'function') {
+              root[ns] = Object.create(null);
+            }
+            root[ns][member] = (args) => invoke(name, args);
+          }
+        }
+        globalThis.tools = new Proxy(root, {
+          get(target, prop) {
+            if (typeof prop !== 'string') return undefined;
+            if (prop in target) return target[prop];
+            if (nameSet.has(prop)) return (args) => invoke(prop, args);
+            throw new Error('Unknown tool "' + prop + '". Use searchTools() or ALL_TOOLS to discover available tools.');
+          }
+        });
+      })();
+    `);
+    if (bootstrapResult.error) {
+      const errText = formatQuickJSError(ctx.dump(bootstrapResult.error));
+      bootstrapResult.error.dispose();
+      throw new Error(`Codemode bootstrap failed: ${errText}`);
+    }
+    bootstrapResult.value.dispose();
+
+    // 8. Evaluate transpiled script and await top-level promise
+    const evalResult = ctx.evalCode(jsCode, 'codemode.ts');
+    if (evalResult.error) {
+      const errText = formatQuickJSError(ctx.dump(evalResult.error));
+      evalResult.error.dispose();
+      return {
+        success: false,
+        output: [...consoleLines, ...textOutputs].join('\n'),
+        error: interruptedReason ?? errText,
+        images,
+        toolCallsInvoked,
+      };
+    }
+
+    const promiseState = ctx.resolvePromise(evalResult.value);
+    evalResult.value.dispose();
+    drainPendingJobs();
+
+    const settled = await Promise.race([promiseState, abortPromise]);
+
+    if (settled.error) {
+      const errText = formatQuickJSError(ctx.dump(settled.error));
+      settled.error.dispose();
+      return {
+        success: false,
+        output: [...consoleLines, ...textOutputs].join('\n'),
+        error: interruptedReason ?? errText,
+        images,
+        toolCallsInvoked,
+      };
+    }
+
+    const returnVal = ctx.dump(settled.value);
+    settled.value.dispose();
+
+    const sections: string[] = [];
+    if (consoleLines.length > 0) sections.push(consoleLines.join('\n'));
+    if (textOutputs.length > 0) sections.push(textOutputs.join('\n'));
+    if (returnVal !== undefined) {
+      sections.push(typeof returnVal === 'string' ? returnVal : JSON.stringify(returnVal, null, 2));
+    }
+
+    const rawOutput = sections.join('\n\n').trim() || '(codemode script completed with no output)';
+    const budgeted = applyOutputBudget(rawOutput, options.maxOutputTokens);
+    return {
+      success: true,
+      output: budgeted.text,
+      images,
+      toolCallsInvoked,
+      ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
+    };
+  } catch (err) {
+    const message = interruptedReason ?? (err instanceof Error ? err.message : String(err));
+    return {
+      success: false,
+      output: [...consoleLines, ...textOutputs].join('\n'),
+      error: message,
+      images,
+      toolCallsInvoked,
+    };
+  } finally {
+    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+    disposed = true;
+    try {
+      ctx.dispose();
+    } catch {
+      // ignore teardown errors after interrupt
+    }
+    try {
+      runtime.dispose();
+    } catch {
+      // ignore teardown errors after interrupt
+    }
+  }
+}

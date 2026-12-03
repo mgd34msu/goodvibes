@@ -29,6 +29,7 @@ import { resolveSurfaceDirectory } from './surface-root.js';
 import { mapLimit } from '@goodvibes/judgment';
 import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
 import type { ConfigManager } from '../config/manager.js';
+import { captureAgentModelPoolSettings } from '../config/agent-model-pool-settings.js';
 import { ContractStore } from '../contract/store.js';
 import { createContractRunner, type ContractRunner } from '../contract/runner.js';
 import type { NativeContractDecisionHost } from '../contract/native-decisions.js';
@@ -319,6 +320,7 @@ export function composeContractRunner(options: ContractRunnerCompositionOptions)
     readAccessFilter: options.readAccessFilter,
     routeSelector: createRoutePlannerContractSelector(planner, {
       getSelectedModel: () => options.providerRegistry.getCurrentModel(),
+      getModelPool: () => captureAgentModelPoolSettings(options.configManager.get('agents.modelPool')),
       catalogSettled: async () => {
         await Promise.all([options.providerRegistry.modelDiscoverySettled(), options.providerRegistry.benchmarks.benchmarksSettled()]);
       },

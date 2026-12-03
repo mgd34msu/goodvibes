@@ -181,7 +181,8 @@ export function saveSession(
     ...(data.mirroredFrom ? { mirroredFrom: data.mirroredFrom } : {}),
   };
   manager.save(sessionId, data.messages as Array<Record<string, unknown>>, meta, undefined, data.contracts,
-    data.branches === undefined ? undefined : { branches: data.branches, currentBranch: data.currentBranch ?? 'main' });
+    data.branches === undefined ? undefined : { branches: data.branches, currentBranch: data.currentBranch ?? 'main' },
+    data.tree ? { tree: data.tree } : {});
 }
 
 export function persistConversation(

@@ -146,6 +146,12 @@ export const coreConfigDefaults = {
       test: '',
       build: '',
     },
+    codemode: {
+      enabled: true,
+      timeoutMs: 120_000,
+      maxMemoryMb: 256,
+      maxOutputTokens: 8_000,
+    },
   },
   cache: {
     enabled: true,
@@ -838,6 +844,37 @@ export const coreTailConfigSettings: ConfigSettingDefinition[] = [
     description:
       'Where large tool-output overflow content spills: file (on-disk .overflow, default), ledger (execution ledger), or diagnostics. An injected custom backend still takes precedence.',
     enumValues: ['file', 'ledger', 'diagnostics'],
+  },
+  {
+    key: 'tools.codemode.enabled',
+    label: 'Enable TypeScript codemode tool',
+    appliesWhen: 'next-session',
+    type: 'boolean',
+    description: 'Expose the sandboxed TypeScript codemode tool so the model can batch tool calls, filter outputs, and run branch-scoped scripts inside QuickJS-WASM.',
+  },
+  {
+    key: 'tools.codemode.timeoutMs',
+    label: 'Codemode script timeout (ms)',
+    appliesWhen: 'now',
+    type: 'number',
+    description: 'Maximum wall-clock time a single codemode script may run before the QuickJS interrupt handler stops it.',
+    ...intRange(1_000, 600_000),
+  },
+  {
+    key: 'tools.codemode.maxMemoryMb',
+    label: 'Codemode heap limit (MB)',
+    appliesWhen: 'now',
+    type: 'number',
+    description: 'Maximum heap memory allocated to a QuickJS-WASM codemode runtime in megabytes.',
+    ...intRange(16, 1024),
+  },
+  {
+    key: 'tools.codemode.maxOutputTokens',
+    label: 'Codemode inline output token limit',
+    appliesWhen: 'now',
+    type: 'number',
+    description: 'Maximum estimated tokens returned inline from codemode before spilling the full output to a temporary file.',
+    ...intRange(500, 64_000),
   },
   {
     key: 'cache.enabled',

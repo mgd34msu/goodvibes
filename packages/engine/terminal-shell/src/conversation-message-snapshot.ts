@@ -1,4 +1,5 @@
 import type { ConversationMessageSnapshot, NoticeMeta, TokenUsage } from '@goodvibes/engine/platform/platform/core';
+import { readReasoningBlocks } from '@goodvibes/engine/platform/platform/providers';
 import type { ContentPart } from '@goodvibes/engine/platform/platform/providers';
 import type { ToolCall } from '@goodvibes/engine/platform/platform/types';
 type ToolHostEvidence = NonNullable<Extract<ConversationMessageSnapshot, { role: 'tool' }>['hostEvidence']>;
@@ -65,10 +66,12 @@ function readConversationMessageSnapshot(value: unknown): ConversationMessageSna
     if (content === null) return null;
     const cancelled = hasOwn(value, 'cancelled') ? readBoolean(value.cancelled) : undefined;
     if (hasOwn(value, 'cancelled') && cancelled === undefined) return null;
+    const branchSummary = value.branchSummary === true ? (true as const) : undefined;
     return {
       role: 'user',
       content,
       ...(cancelled !== undefined ? { cancelled } : {}),
+      ...(branchSummary !== undefined ? { branchSummary } : {}),
     };
   }
   if (value.role === 'assistant') {
@@ -80,6 +83,8 @@ function readConversationMessageSnapshot(value: unknown): ConversationMessageSna
     if (hasOwn(value, 'reasoningContent') && reasoningContent === undefined) return null;
     const reasoningSummary = hasOwn(value, 'reasoningSummary') ? readString(value.reasoningSummary) : undefined;
     if (hasOwn(value, 'reasoningSummary') && reasoningSummary === undefined) return null;
+    const reasoningBlocks = hasOwn(value, 'reasoningBlocks') ? readReasoningBlocks(value.reasoningBlocks) : undefined;
+    if (reasoningBlocks === null) return null;
     const usage = hasOwn(value, 'usage') ? readTokenUsage(value.usage) : undefined;
     const model = hasOwn(value, 'model') ? readString(value.model) : undefined;
     if (hasOwn(value, 'model') && model === undefined) return null;
@@ -91,6 +96,7 @@ function readConversationMessageSnapshot(value: unknown): ConversationMessageSna
       ...(toolCalls !== undefined ? { toolCalls } : {}),
       ...(reasoningContent !== undefined ? { reasoningContent } : {}),
       ...(reasoningSummary !== undefined ? { reasoningSummary } : {}),
+      ...(reasoningBlocks !== undefined ? { reasoningBlocks } : {}),
       ...(hasOwn(value, 'usage') ? { usage } : {}),
       ...(value.followUp === true ? { followUp: true as const } : {}),
       ...(model !== undefined ? { model } : {}),

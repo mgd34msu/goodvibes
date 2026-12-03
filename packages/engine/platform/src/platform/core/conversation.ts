@@ -6,6 +6,9 @@ import type { SystemMessageKind, SystemMessagePriorityLevel } from '../runtime/s
 import type { RuntimeEventProvenance } from '../../events/occurrence.js';
 import { turnFailureText, type TurnFailureReading } from './turn-failure.js';
 import type { ProviderMessage, ContentPart } from '../providers/interface.js';
+import { cloneReasoningBlocks, sameReasoningBlocks, type ReasoningBlock } from '../providers/reasoning-blocks.js';
+import { SessionTree, type SessionTreeLabelInfo, type SessionTreeState, type SessionTreeViewNode } from '../sessions/session-tree.js';
+import { summarizeAbandonedBranch } from './branch-summary.js';
 import type { ToolCall, ToolHostEvidence, ToolResult } from '../types/tools.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { CompactionContext } from './context-compaction.js';
@@ -41,6 +44,8 @@ type AssistantMessage = {
   toolCalls?: ToolCall[] | undefined;
   reasoningContent?: string | undefined;
   reasoningSummary?: string | undefined;
+  /** Structured provider reasoning blocks & opaque signatures for same-provider replay. */
+  reasoningBlocks?: readonly ReasoningBlock[] | undefined;
   usage?: TokenUsage | undefined;
   model?: string | undefined;
   provider?: string | undefined;
@@ -107,6 +112,8 @@ function storedPresentation(value: unknown): SystemMessagePresentation | undefin
 
 export type ConversationMessageSnapshot =
   | { role: 'user'; content: string | ContentPart[]; cancelled?: boolean;
+    /** True when this user-role context entry carries a summary of an abandoned branch after `/tree` navigation. */
+    branchSummary?: true | undefined;
     /** The correlation id the request was submitted with; absent when the turn carried none. */
     correlationId?: string | undefined }
   | AssistantMessage
@@ -207,6 +214,7 @@ function isRedeliveredAssistantMessage(
     previous.followUp === candidate.followUp &&
     previous.reasoningContent === candidate.reasoningContent &&
     previous.reasoningSummary === candidate.reasoningSummary &&
+    sameReasoningBlocks(previous.reasoningBlocks, candidate.reasoningBlocks) &&
     sameTokenUsage(previous.usage, candidate.usage) &&
     sameToolCalls(previous.toolCalls, candidate.toolCalls)
   );
@@ -224,6 +232,7 @@ export class ConversationManager {
   };
   private branches = new Map<string, Message[]>();
   private currentBranch = 'main';
+  private sessionTree = new SessionTree();
   private streamingMessageIndex = -1;
   private undoStack: Message[][] = [];
   private _messagesRevision = 0;
@@ -375,7 +384,9 @@ export class ConversationManager {
       this.setSystemTitle(deriveConversationTitle(content));
     }
     const correlationId = this.#turnCorrelationId;
-    this.messages.push({ role: 'user', content, ...(correlationId === undefined ? {} : { correlationId }) });
+    const msg: Message = { role: 'user', content, ...(correlationId === undefined ? {} : { correlationId }) };
+    this.messages.push(msg);
+    this.sessionTree.appendMessage(msg);
     // Clear undo stack when new user input is added (can't redo past new input)
     this.undoStack = [];
     this._messagesRevision++;
@@ -389,6 +400,7 @@ export class ConversationManager {
       toolCalls?: ToolCall[] | undefined;
       reasoningContent?: string | undefined;
       reasoningSummary?: string | undefined;
+      reasoningBlocks?: readonly ReasoningBlock[] | undefined;
       usage?: TokenUsage | undefined;
       model?: string | undefined;
       provider?: string | undefined;
@@ -397,6 +409,7 @@ export class ConversationManager {
   ): void {
     // An answer held on screen while it was checked is replaced by the message itself.
     this.releaseHeldReply();
+    const reasoningBlocks = cloneReasoningBlocks(opts?.reasoningBlocks);
     const candidate: AssistantMessage = {
       role: 'assistant',
       content,
@@ -404,6 +417,7 @@ export class ConversationManager {
       toolCalls: opts?.toolCalls ? structuredClone(opts.toolCalls) : undefined,
       reasoningContent: opts?.reasoningContent,
       reasoningSummary: opts?.reasoningSummary,
+      ...(reasoningBlocks ? { reasoningBlocks } : {}),
       usage: opts?.usage,
       model: opts?.model,
       provider: opts?.provider,
@@ -420,6 +434,7 @@ export class ConversationManager {
       return;
     }
     this.messages.push(candidate);
+    this.sessionTree.appendMessage(candidate);
     this._messagesRevision++;
   }
 
@@ -474,7 +489,7 @@ export class ConversationManager {
           ? 'Tool completed successfully.'
           : `Error: ${result.error ?? 'Unknown error'}`;
       const toolName = this.findToolName(result.callId);
-      this.messages.push({
+      const toolMsg: Message = {
         role: 'tool',
         callId: result.callId,
         content,
@@ -483,7 +498,9 @@ export class ConversationManager {
         ...(toolName ? { toolName } : {}),
         ...(result.hostEvidence ? { hostEvidence: structuredClone(result.hostEvidence) } : {}),
         ...(result.ownerLine ? { ownerLine: result.ownerLine } : {}),
-      });
+      };
+      this.messages.push(toolMsg);
+      this.sessionTree.appendMessage(toolMsg);
     }
     this._messagesRevision++;
   }
@@ -862,6 +879,7 @@ export class ConversationManager {
     this._titleSource = 'system';
     this.branches.clear();
     this.currentBranch = 'main';
+    this.sessionTree = new SessionTree();
     this.streamingMessageIndex = -1;
     this.undoStack = [];
     this._messagesRevision++;
@@ -982,6 +1000,108 @@ export class ConversationManager {
     return { branches: cloneBranchMap(this.branches), currentBranch: this.currentBranch };
   }
 
+  /** Access the append-only session DAG tree (all branches, summaries, labels, route/codemode state). */
+  public getSessionTree(): SessionTree {
+    return this.sessionTree;
+  }
+
+  /** Depth-first tree view of every branch node for `/tree` and WebUI branch maps. */
+  public getTreeView(): SessionTreeViewNode[] {
+    return this.sessionTree.getTreeView();
+  }
+
+  /**
+   * Navigate the active branch to any historical node in the session DAG without
+   * deleting abandoned paths. When `nodeId` is a user message and `editUserMessage`
+   * is not disabled, moves to its parent and returns `prefillPrompt` so the UI
+   * can place that prompt back in the composer to edit and fork in place.
+   */
+  public navigateToTreeNode(
+    nodeId: string,
+    options: {
+      readonly summarizeAbandoned?: boolean | undefined;
+      readonly customSummary?: string | undefined;
+      readonly editUserMessage?: boolean | undefined;
+    } = {},
+  ): { readonly navigated: boolean; readonly branchSummary?: string | undefined; readonly prefillPrompt?: string | undefined } {
+    const target = this.sessionTree.getEntry(nodeId);
+    if (!target) return { navigated: false };
+    const previousLeaf = this.sessionTree.getActiveLeafId();
+    const isEditableUser = options.editUserMessage !== false
+      && target.type === 'message'
+      && target.message.role === 'user'
+      && target.message.branchSummary !== true;
+    const prefillPrompt = isEditableUser && target.type === 'message' && target.message.role === 'user'
+      ? (typeof target.message.content === 'string'
+        ? target.message.content
+        : target.message.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n').trim())
+      : undefined;
+    const destinationLeaf = isEditableUser ? target.parentId : target.id;
+    const abandoned = this.sessionTree.getAbandonedEntries(previousLeaf, destinationLeaf);
+
+    if (!this.sessionTree.navigateTo(destinationLeaf)) return { navigated: false };
+
+    let branchSummaryText: string | undefined;
+    if (options.summarizeAbandoned && abandoned.length > 0 && previousLeaf !== null) {
+      const summarized = summarizeAbandonedBranch(abandoned, { customSummary: options.customSummary });
+      branchSummaryText = summarized.summary;
+      this.sessionTree.append({
+        type: 'branch_summary',
+        fromId: previousLeaf,
+        summary: summarized.summary,
+        readFiles: summarized.files.readFiles,
+        modifiedFiles: summarized.files.modifiedFiles,
+      });
+      const summaryMsg: Message = {
+        role: 'user',
+        content: `[Branch summary from earlier path]\n${summarized.summary}`,
+        branchSummary: true,
+      };
+      this.sessionTree.appendMessage(summaryMsg);
+    }
+
+    this.messages = this.sessionTree.getMessages();
+    for (const message of this.messages) if (message.role === 'system') this.presentStoredSystemMessage(message);
+    this.streamingMessageIndex = -1;
+    this.undoStack = [];
+    this._messagesRevision++;
+    return {
+      navigated: true,
+      ...(branchSummaryText !== undefined ? { branchSummary: branchSummaryText } : {}),
+      ...(prefillPrompt !== undefined ? { prefillPrompt } : {}),
+    };
+  }
+
+  /** Attach or clear (empty string) a durable label on a session tree entry. */
+  public setNodeLabel(targetId: string, label: string): boolean {
+    return this.sessionTree.setLabel(targetId, label) !== null;
+  }
+
+  /** List all durable labels recorded on the session tree. */
+  public listNodeLabels(): SessionTreeLabelInfo[] {
+    return this.sessionTree.listLabels();
+  }
+
+  /** Persist branch-scoped `codemode` key/value updates on the active branch. */
+  public recordCodemodeStore(entries: Readonly<Record<string, unknown>>): void {
+    this.sessionTree.append({ type: 'codemode_store', entries: structuredClone(entries) });
+  }
+
+  /** Read branch-scoped `codemode` key/value store for the active branch. */
+  public getCodemodeStore(): Record<string, unknown> {
+    return this.sessionTree.getActiveCodemodeStore();
+  }
+
+  /** Persist branch-scoped virtual-model routing state on the active branch. */
+  public recordRouteState(routerId: string, state: unknown): void {
+    this.sessionTree.append({ type: 'route_state', routerId, state: structuredClone(state) });
+  }
+
+  /** Read the latest branch-scoped routing state for `routerId` on the active branch. */
+  public getRouteState(routerId: string): unknown {
+    return this.sessionTree.getActiveRouteState(routerId);
+  }
+
   public toJSON(): object {
     return {
       messages: cloneMessages(this.messages),
@@ -990,6 +1110,7 @@ export class ConversationManager {
       titleSource: this._titleSource,
       branches: cloneBranchMap(this.branches),
       currentBranch: this.currentBranch,
+      tree: this.sessionTree.toState(),
     };
   }
 
@@ -999,6 +1120,7 @@ export class ConversationManager {
     currentBranch?: string | undefined;
     title?: string | undefined;
     titleSource?: ConversationTitleSource | undefined;
+    tree?: SessionTreeState | undefined;
   }): void {
     this.messages = cloneMessages(data.messages ?? []);
     for (const message of this.messages) if (message.role === 'system') this.presentStoredSystemMessage(message);
@@ -1009,6 +1131,12 @@ export class ConversationManager {
       : (this._title ? 'user' : 'system');
     this.branches = restoreBranchMap(data.branches);
     this.currentBranch = data.currentBranch ?? 'main';
+    this.sessionTree = data.tree && data.tree.entries.length > 0
+      ? new SessionTree(data.tree)
+      : SessionTree.migrateFromV2(
+        this.messages,
+        data.branches ? { branches: data.branches, currentBranch: this.currentBranch } : undefined,
+      );
     restoreVerificationBranch(this, this.currentBranch);
     this.undoStack = [];
     this.streamingMessageIndex = -1;

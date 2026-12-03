@@ -1,5 +1,7 @@
 import { providerDisplayLabel } from './provider-labels.js';
 import { DecisionRouterProvider } from './decision-router.js';
+import { VirtualModelProvider, type VirtualModelDefinition } from './virtual-models.js';
+import { buildFallbackModelDefinition } from './fallback-model.js';
 import { installCatalogModelFacts, modelsNoLongerFree, noLongerFreeNotice } from './model-catalog-facts.js';
 import { ModelPriceChanges } from './model-price-changes.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -725,6 +727,79 @@ export class ProviderRegistry {
     this.runtimeModels = [...this.runtimeModels, withRegistryKey({ ...model, provider: provider.name, registryKey })];
     this.capabilityRegistry.invalidate();
     this._invalidateModelRegistry();
+  }
+
+  /**
+   * Register a programmable virtual model (`virtual:<id>` or `<providerName>:<id>`)
+   * that resolves each turn to a configured concrete provider, model, and effort,
+   * optionally reading/persisting branch-scoped route state. Returns an unregister callback.
+   */
+  registerVirtualModel(
+    def: VirtualModelDefinition,
+    options?: {
+      readonly readRouteState?: ((sessionId?: string) => Record<string, unknown>) | undefined;
+      readonly writeRouteState?: ((virtualModelId: string, state: Record<string, unknown>, sessionId?: string) => void) | undefined;
+    },
+  ): () => void {
+    const providerName = def.providerName?.trim() || 'virtual';
+    const existing = this.providers.get(providerName);
+    let virtualProvider: VirtualModelProvider;
+    let ownedNewProvider = false;
+    if (!existing) {
+      virtualProvider = new VirtualModelProvider(providerName, {
+        resolveTarget: ({ provider: targetProviderName, model: targetModelId }) => {
+          const targetProvider = this.get(targetProviderName);
+          if (!targetProvider) {
+            throw new Error(`Virtual model target provider "${targetProviderName}" is not registered.`);
+          }
+          const targetModel =
+            this.listModels().find((m) => m.provider === targetProviderName && m.id === targetModelId)
+            ?? this.listModels().find((m) => m.registryKey === `${targetProviderName}:${targetModelId}`)
+            ?? buildFallbackModelDefinition(targetProviderName, targetModelId);
+          return { provider: targetProvider, model: targetModel };
+        },
+        listModels: () => this.listModels(),
+        ...(options?.readRouteState ? { readRouteState: options.readRouteState } : {}),
+        ...(options?.writeRouteState ? { writeRouteState: options.writeRouteState } : {}),
+      });
+      ownedNewProvider = true;
+    } else if (existing instanceof VirtualModelProvider) {
+      virtualProvider = existing;
+    } else {
+      throw new Error(`Provider '${providerName}' is already registered as a non-virtual provider.`);
+    }
+
+    const removeDef = virtualProvider.addDefinition(def);
+    const modelDef: ModelDefinition = withRegistryKey({
+      id: def.id.trim(),
+      provider: providerName,
+      registryKey: `${providerName}:${def.id.trim()}`,
+      displayName: def.displayName?.trim() || def.id.trim(),
+      description: def.description?.trim() || `Programmatic virtual model (${def.id.trim()})`,
+      tier: 'standard',
+      selectable: true,
+      contextWindow: 128_000,
+      capabilities: {
+        toolCalling: true,
+        codeEditing: true,
+        multimodal: true,
+        reasoning: true,
+      },
+    });
+    const unregisterProvider = ownedNewProvider
+      ? this.registerRuntimeProvider({ provider: virtualProvider, models: [modelDef], replace: true })
+      : this.registerRuntimeProvider({ provider: virtualProvider, models: [modelDef], replace: true, appendModels: true });
+
+    return () => {
+      removeDef();
+      if (virtualProvider.models.length === 0) {
+        unregisterProvider();
+      } else {
+        this.runtimeModels = this.runtimeModels.filter((m) => m.registryKey !== modelDef.registryKey);
+        this.capabilityRegistry.invalidate();
+        this._invalidateModelRegistry();
+      }
+    };
   }
 
   /** Register a runtime/plugin-owned provider + optional models; returns an unregister callback. */

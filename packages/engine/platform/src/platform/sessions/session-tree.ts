@@ -1,0 +1,557 @@
+import { randomUUID } from 'node:crypto';
+import type { ConversationMessageSnapshot } from '../core/conversation.js';
+
+/** Schema version for JSONL session files containing DAG tree entries, labels, and branch summaries. */
+export const SESSION_TREE_SCHEMA_VERSION = 3;
+
+export interface SessionTreeBaseEntry {
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly timestamp: number;
+}
+
+export interface SessionTreeMessageEntry extends SessionTreeBaseEntry {
+  readonly type: 'message';
+  readonly message: ConversationMessageSnapshot;
+}
+
+export interface SessionTreeCompactionEntry extends SessionTreeBaseEntry {
+  readonly type: 'compaction';
+  readonly summary: string;
+  readonly firstKeptEntryId: string | null;
+  readonly tokensBefore: number;
+  readonly readFiles?: readonly string[] | undefined;
+  readonly modifiedFiles?: readonly string[] | undefined;
+}
+
+export interface SessionTreeBranchSummaryEntry extends SessionTreeBaseEntry {
+  readonly type: 'branch_summary';
+  readonly fromId: string;
+  readonly summary: string;
+  readonly readFiles?: readonly string[] | undefined;
+  readonly modifiedFiles?: readonly string[] | undefined;
+}
+
+export interface SessionTreeModelChangeEntry extends SessionTreeBaseEntry {
+  readonly type: 'model_change';
+  readonly provider: string;
+  readonly model: string;
+  readonly thinkingLevel?: string | undefined;
+}
+
+export interface SessionTreeRouteStateEntry extends SessionTreeBaseEntry {
+  readonly type: 'route_state';
+  readonly routerId: string;
+  readonly state: unknown;
+}
+
+export interface SessionTreeCodemodeStoreEntry extends SessionTreeBaseEntry {
+  readonly type: 'codemode_store';
+  readonly entries: Readonly<Record<string, unknown>>;
+}
+
+export interface SessionTreeLabelEntry extends SessionTreeBaseEntry {
+  readonly type: 'label';
+  readonly targetId: string;
+  readonly label: string;
+}
+
+export interface SessionTreeCustomEntry extends SessionTreeBaseEntry {
+  readonly type: 'custom';
+  readonly customType: string;
+  readonly data: unknown;
+}
+
+export type SessionTreeEntry =
+  | SessionTreeMessageEntry
+  | SessionTreeCompactionEntry
+  | SessionTreeBranchSummaryEntry
+  | SessionTreeModelChangeEntry
+  | SessionTreeRouteStateEntry
+  | SessionTreeCodemodeStoreEntry
+  | SessionTreeLabelEntry
+  | SessionTreeCustomEntry;
+
+export interface SessionTreeState {
+  readonly entries: readonly SessionTreeEntry[];
+  readonly activeLeafId: string | null;
+}
+
+export interface SessionTreeLabelInfo {
+  readonly targetId: string;
+  readonly label: string;
+  readonly timestamp: number;
+}
+
+export interface SessionTreeViewNode {
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly depth: number;
+  readonly type: SessionTreeEntry['type'];
+  readonly role?: ConversationMessageSnapshot['role'] | undefined;
+  readonly preview: string;
+  readonly label?: string | undefined;
+  readonly isOnActivePath: boolean;
+  readonly isActiveLeaf: boolean;
+  readonly childCount: number;
+  readonly timestamp: number;
+}
+
+export interface SessionTreeFileSummary {
+  readonly readFiles: readonly string[];
+  readonly modifiedFiles: readonly string[];
+}
+
+function makeEntryId(): string {
+  return `ent_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+  return items.length > 0 ? items : undefined;
+}
+
+function messageTextPreview(message: ConversationMessageSnapshot): string {
+  if (message.role === 'user') {
+    const raw = typeof message.content === 'string'
+      ? message.content
+      : message.content.map((part) => (part.type === 'text' ? part.text : '[image]')).join(' ');
+    return raw.replace(/\s+/g, ' ').trim().slice(0, 96) || '(empty user turn)';
+  }
+  if (message.role === 'assistant') {
+    const text = message.content.replace(/\s+/g, ' ').trim();
+    if (text) return text.slice(0, 96);
+    const count = message.toolCalls?.length ?? 0;
+    return count > 0 ? `[${count} tool call${count === 1 ? '' : 's'}]` : '(empty reply)';
+  }
+  if (message.role === 'tool') {
+    const name = message.toolName ?? 'tool';
+    return `${name}: ${message.content.replace(/\s+/g, ' ').trim().slice(0, 80)}`;
+  }
+  return message.content.replace(/\s+/g, ' ').trim().slice(0, 96) || '(system)';
+}
+
+function entryPreview(entry: SessionTreeEntry): string {
+  switch (entry.type) {
+    case 'message': return messageTextPreview(entry.message);
+    case 'compaction': return `Compacted (${entry.tokensBefore} tokens): ${entry.summary.replace(/\s+/g, ' ').slice(0, 72)}`;
+    case 'branch_summary': return `Branch summary from ${entry.fromId}: ${entry.summary.replace(/\s+/g, ' ').slice(0, 64)}`;
+    case 'model_change': return `Model -> ${entry.provider}:${entry.model}${entry.thinkingLevel ? ` (${entry.thinkingLevel})` : ''}`;
+    case 'route_state': return `Route state (${entry.routerId})`;
+    case 'codemode_store': return `Codemode store (${Object.keys(entry.entries).length} keys)`;
+    case 'label': return entry.label ? `Label ${entry.targetId}: ${entry.label}` : `Clear label on ${entry.targetId}`;
+    case 'custom': return `Custom (${entry.customType})`;
+  }
+}
+
+function extractFilePathsFromArgs(args: Record<string, unknown>): string[] {
+  const paths: string[] = [];
+  for (const key of ['path', 'file_path', 'filePath', 'target', 'targetPath']) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim().length > 0) paths.push(val.trim());
+  }
+  const list = args.paths ?? args.files;
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim().length > 0) paths.push(item.trim());
+    }
+  }
+  return paths;
+}
+
+/** Extract cumulative read and modified file paths from a sequence of session tree entries. */
+export function collectBranchFiles(entries: readonly SessionTreeEntry[]): SessionTreeFileSummary {
+  const readSet = new Set<string>();
+  const modifiedSet = new Set<string>();
+  for (const entry of entries) {
+    if (entry.type === 'compaction' || entry.type === 'branch_summary') {
+      for (const p of entry.readFiles ?? []) readSet.add(p);
+      for (const p of entry.modifiedFiles ?? []) modifiedSet.add(p);
+      continue;
+    }
+    if (entry.type !== 'message' || entry.message.role !== 'assistant' || !entry.message.toolCalls) continue;
+    for (const tc of entry.message.toolCalls) {
+      const paths = extractFilePathsFromArgs(tc.arguments);
+      if (tc.name === 'read' || tc.name === 'find' || tc.name === 'inspect' || tc.name === 'analyze') {
+        for (const p of paths) readSet.add(p);
+      } else if (tc.name === 'edit' || tc.name === 'write') {
+        for (const p of paths) modifiedSet.add(p);
+      }
+    }
+  }
+  return {
+    readFiles: [...readSet].sort(),
+    modifiedFiles: [...modifiedSet].sort(),
+  };
+}
+
+/** Validate a persisted JSONL `tree_entry` payload. Returns null if malformed. */
+export function readSessionTreeEntry(raw: unknown): SessionTreeEntry | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.id !== 'string' || raw.id.length === 0) return null;
+  if (raw.parentId !== null && typeof raw.parentId !== 'string') return null;
+  const timestamp = typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp) ? raw.timestamp : 0;
+  const base: SessionTreeBaseEntry = { id: raw.id, parentId: raw.parentId, timestamp };
+  switch (raw.type) {
+    case 'message':
+      if (!isPlainRecord(raw.message) || typeof raw.message.role !== 'string') return null;
+      return { ...base, type: 'message', message: structuredClone(raw.message) as unknown as ConversationMessageSnapshot };
+    case 'compaction': {
+      if (typeof raw.summary !== 'string' || typeof raw.tokensBefore !== 'number') return null;
+      const firstKeptEntryId = typeof raw.firstKeptEntryId === 'string' ? raw.firstKeptEntryId : null;
+      const readFiles = readStringArray(raw.readFiles);
+      const modifiedFiles = readStringArray(raw.modifiedFiles);
+      return {
+        ...base,
+        type: 'compaction',
+        summary: raw.summary,
+        firstKeptEntryId,
+        tokensBefore: raw.tokensBefore,
+        ...(readFiles ? { readFiles } : {}),
+        ...(modifiedFiles ? { modifiedFiles } : {}),
+      };
+    }
+    case 'branch_summary': {
+      if (typeof raw.fromId !== 'string' || typeof raw.summary !== 'string') return null;
+      const readFiles = readStringArray(raw.readFiles);
+      const modifiedFiles = readStringArray(raw.modifiedFiles);
+      return {
+        ...base,
+        type: 'branch_summary',
+        fromId: raw.fromId,
+        summary: raw.summary,
+        ...(readFiles ? { readFiles } : {}),
+        ...(modifiedFiles ? { modifiedFiles } : {}),
+      };
+    }
+    case 'model_change':
+      if (typeof raw.provider !== 'string' || typeof raw.model !== 'string') return null;
+      return {
+        ...base,
+        type: 'model_change',
+        provider: raw.provider,
+        model: raw.model,
+        ...(typeof raw.thinkingLevel === 'string' ? { thinkingLevel: raw.thinkingLevel } : {}),
+      };
+    case 'route_state':
+      if (typeof raw.routerId !== 'string') return null;
+      return { ...base, type: 'route_state', routerId: raw.routerId, state: structuredClone(raw.state) };
+    case 'codemode_store':
+      if (!isPlainRecord(raw.entries)) return null;
+      return { ...base, type: 'codemode_store', entries: structuredClone(raw.entries) };
+    case 'label':
+      if (typeof raw.targetId !== 'string' || typeof raw.label !== 'string') return null;
+      return { ...base, type: 'label', targetId: raw.targetId, label: raw.label };
+    case 'custom':
+      if (typeof raw.customType !== 'string') return null;
+      return { ...base, type: 'custom', customType: raw.customType, data: structuredClone(raw.data) };
+    default:
+      return null;
+  }
+}
+
+function stableMessageKey(message: object): string {
+  return JSON.stringify(message, (key, value: unknown) => (key === 'presentation' ? undefined : value));
+}
+
+/** Discriminated input union for appending any entry to a SessionTree. */
+export type SessionTreeAppendInput =
+  | (Omit<SessionTreeMessageEntry, 'id' | 'parentId' | 'timestamp'> & { readonly timestamp?: number | undefined })
+  | (Omit<SessionTreeCompactionEntry, 'id' | 'parentId' | 'timestamp'> & { readonly timestamp?: number | undefined })
+  | (Omit<SessionTreeBranchSummaryEntry, 'id' | 'parentId' | 'timestamp'> & { readonly timestamp?: number | undefined })
+  | (Omit<SessionTreeModelChangeEntry, 'id' | 'parentId' | 'timestamp'> & { readonly timestamp?: number | undefined })
+  | (Omit<SessionTreeRouteStateEntry, 'id' | 'parentId' | 'timestamp'> & { readonly timestamp?: number | undefined })
+  | (Omit<SessionTreeCodemodeStoreEntry, 'id' | 'parentId' | 'timestamp'> & { readonly timestamp?: number | undefined })
+  | (Omit<SessionTreeLabelEntry, 'id' | 'parentId' | 'timestamp'> & { readonly timestamp?: number | undefined })
+  | (Omit<SessionTreeCustomEntry, 'id' | 'parentId' | 'timestamp'> & { readonly timestamp?: number | undefined });
+
+/**
+ * Append-only parent-linked DAG storing every turn, branch, compaction,
+ * branch summary, route state, codemode store snapshot, and durable label.
+ *
+ * Navigating to an earlier node moves `activeLeafId` without deleting any
+ * existing entries; appending new entries forks a sibling path naturally.
+ */
+export class SessionTree {
+  private readonly entries: SessionTreeEntry[] = [];
+  private readonly byId = new Map<string, SessionTreeEntry>();
+  private readonly childrenByParent = new Map<string | null, string[]>();
+  private activeLeafId: string | null = null;
+
+  constructor(initial?: SessionTreeState) {
+    if (initial) {
+      for (const entry of initial.entries) {
+        this.insertExisting(structuredClone(entry));
+      }
+      if (initial.activeLeafId !== null && this.byId.has(initial.activeLeafId)) {
+        this.activeLeafId = initial.activeLeafId;
+      } else {
+        this.activeLeafId = this.entries.length > 0 ? this.entries[this.entries.length - 1]!.id : null;
+      }
+    }
+  }
+
+  private insertExisting(entry: SessionTreeEntry): void {
+    if (this.byId.has(entry.id)) return;
+    this.entries.push(entry);
+    this.byId.set(entry.id, entry);
+    const siblings = this.childrenByParent.get(entry.parentId) ?? [];
+    siblings.push(entry.id);
+    this.childrenByParent.set(entry.parentId, siblings);
+  }
+
+  /** Build a lossless DAG from a v0/v1/v2 linear message list and optional legacy named branch snapshots. */
+  static migrateFromV2(
+    activeMessages: readonly object[],
+    legacyBranches?: { readonly branches: Readonly<Record<string, readonly object[]>>; readonly currentBranch: string },
+    baseTimestamp = Date.now(),
+  ): SessionTree {
+    const tree = new SessionTree();
+    const activeIds: string[] = [];
+    const activeKeys: string[] = [];
+    let parentId: string | null = null;
+    for (let i = 0; i < activeMessages.length; i++) {
+      const msg = structuredClone(activeMessages[i]!) as ConversationMessageSnapshot;
+      const entry = tree.appendAt(parentId, {
+        type: 'message',
+        message: msg,
+        timestamp: baseTimestamp + i,
+      });
+      activeIds.push(entry.id);
+      activeKeys.push(stableMessageKey(msg));
+      parentId = entry.id;
+    }
+    const activeLeaf = parentId;
+
+    if (legacyBranches) {
+      let branchOffset = activeMessages.length + 1;
+      for (const [branchName, branchMessages] of Object.entries(legacyBranches.branches)) {
+        if (branchName === legacyBranches.currentBranch) continue;
+        let common = 0;
+        while (
+          common < activeKeys.length
+          && common < branchMessages.length
+          && activeKeys[common] === stableMessageKey(branchMessages[common]!)
+        ) {
+          common++;
+        }
+        let branchParent: string | null = common > 0 ? activeIds[common - 1]! : null;
+        for (let i = common; i < branchMessages.length; i++) {
+          const msg = structuredClone(branchMessages[i]!) as ConversationMessageSnapshot;
+          const entry = tree.appendAt(branchParent, {
+            type: 'message',
+            message: msg,
+            timestamp: baseTimestamp + branchOffset++,
+          });
+          branchParent = entry.id;
+        }
+        if (branchParent !== null) {
+          tree.appendAt(branchParent, {
+            type: 'label',
+            targetId: branchParent,
+            label: branchName,
+            timestamp: baseTimestamp + branchOffset++,
+          });
+        }
+      }
+    }
+
+    tree.activeLeafId = activeLeaf;
+    return tree;
+  }
+
+  private appendAt(
+    parentId: string | null,
+    input: SessionTreeAppendInput,
+  ): SessionTreeEntry {
+    const entry = {
+      ...input,
+      id: makeEntryId(),
+      parentId,
+      timestamp: input.timestamp ?? Date.now(),
+    } as SessionTreeEntry;
+    this.insertExisting(entry);
+    return entry;
+  }
+
+  /** Append a new entry under the current `activeLeafId` and advance `activeLeafId` (except labels, which stay attached without moving the message leaf). */
+  append(input: SessionTreeAppendInput): SessionTreeEntry {
+    const entry = this.appendAt(this.activeLeafId, input);
+    this.activeLeafId = entry.id;
+    return entry;
+  }
+
+  /** Append a message node under the current leaf. */
+  appendMessage(message: ConversationMessageSnapshot, timestamp?: number): SessionTreeMessageEntry {
+    return this.append({ type: 'message', message: structuredClone(message), ...(timestamp !== undefined ? { timestamp } : {}) }) as SessionTreeMessageEntry;
+  }
+
+  /** Record a durable label on `targetId`. Empty string clears the label. Does not shift the active message branch away from `activeLeafId`. */
+  setLabel(targetId: string, label: string, timestamp?: number): SessionTreeLabelEntry | null {
+    if (!this.byId.has(targetId)) return null;
+    const entry = this.appendAt(targetId, {
+      type: 'label',
+      targetId,
+      label: label.trim(),
+      ...(timestamp !== undefined ? { timestamp } : {}),
+    }) as SessionTreeLabelEntry;
+    return entry;
+  }
+
+  /** Move the active leaf to `nodeId` (or `null` for an empty root) without deleting any branch. */
+  navigateTo(nodeId: string | null): boolean {
+    if (nodeId === null) {
+      this.activeLeafId = null;
+      return true;
+    }
+    if (!this.byId.has(nodeId)) return false;
+    this.activeLeafId = nodeId;
+    return true;
+  }
+
+  getActiveLeafId(): string | null {
+    return this.activeLeafId;
+  }
+
+  getEntry(id: string): SessionTreeEntry | undefined {
+    return this.byId.get(id);
+  }
+
+  size(): number {
+    return this.entries.length;
+  }
+
+  /** Walk from `leafId` (default: active leaf) back to root, returning root→leaf order. */
+  getBranch(leafId: string | null = this.activeLeafId): SessionTreeEntry[] {
+    const path: SessionTreeEntry[] = [];
+    const seen = new Set<string>();
+    let cursor = leafId;
+    while (cursor !== null) {
+      if (seen.has(cursor)) break;
+      seen.add(cursor);
+      const entry = this.byId.get(cursor);
+      if (!entry) break;
+      path.push(entry);
+      cursor = entry.parentId;
+    }
+    path.reverse();
+    return path;
+  }
+
+  /** Return entries on `fromLeafId` after the lowest common ancestor with `toLeafId`. */
+  getAbandonedEntries(fromLeafId: string | null, toLeafId: string | null): SessionTreeEntry[] {
+    if (fromLeafId === null || fromLeafId === toLeafId) return [];
+    const targetPath = new Set(this.getBranch(toLeafId).map((entry) => entry.id));
+    const fromPath = this.getBranch(fromLeafId);
+    const abandoned: SessionTreeEntry[] = [];
+    for (const entry of fromPath) {
+      if (!targetPath.has(entry.id)) abandoned.push(entry);
+    }
+    return abandoned;
+  }
+
+  /** Messages along `leafId` (default: active leaf), projecting `branch_summary` entries as contextual system/user-carried notes when present. */
+  getMessages(leafId: string | null = this.activeLeafId): ConversationMessageSnapshot[] {
+    const out: ConversationMessageSnapshot[] = [];
+    for (const entry of this.getBranch(leafId)) {
+      if (entry.type === 'message') {
+        out.push(structuredClone(entry.message));
+      }
+    }
+    return out;
+  }
+
+  /** Replay all `codemode_store` entries on the active branch (isolated per branch). */
+  getActiveCodemodeStore(leafId: string | null = this.activeLeafId): Record<string, unknown> {
+    const store: Record<string, unknown> = {};
+    for (const entry of this.getBranch(leafId)) {
+      if (entry.type !== 'codemode_store') continue;
+      for (const [key, value] of Object.entries(entry.entries)) {
+        if (value === undefined || value === null) delete store[key];
+        else store[key] = structuredClone(value);
+      }
+    }
+    return store;
+  }
+
+  /** Latest `route_state` for `routerId` on the active branch (isolated per branch). */
+  getActiveRouteState(routerId: string, leafId: string | null = this.activeLeafId): unknown {
+    let state: unknown = undefined;
+    for (const entry of this.getBranch(leafId)) {
+      if (entry.type === 'route_state' && entry.routerId === routerId) {
+        state = structuredClone(entry.state);
+      }
+    }
+    return state;
+  }
+
+  /** Latest non-empty durable label for each labeled entry ID. */
+  listLabels(): SessionTreeLabelInfo[] {
+    const latest = new Map<string, SessionTreeLabelInfo>();
+    for (const entry of this.entries) {
+      if (entry.type !== 'label') continue;
+      if (entry.label.length === 0) latest.delete(entry.targetId);
+      else latest.set(entry.targetId, { targetId: entry.targetId, label: entry.label, timestamp: entry.timestamp });
+    }
+    return [...latest.values()];
+  }
+
+  getLabel(targetId: string): string | undefined {
+    let found: string | undefined;
+    for (const entry of this.entries) {
+      if (entry.type === 'label' && entry.targetId === targetId) {
+        found = entry.label.length > 0 ? entry.label : undefined;
+      }
+    }
+    return found;
+  }
+
+  /** Depth-first tree view suitable for TUI `/tree` and WebUI branch maps (omits standalone label metadata nodes). */
+  getTreeView(): SessionTreeViewNode[] {
+    const activePathIds = new Set(this.getBranch(this.activeLeafId).map((e) => e.id));
+    const labels = new Map(this.listLabels().map((item) => [item.targetId, item.label]));
+    const nodes: SessionTreeViewNode[] = [];
+    const visited = new Set<string>();
+
+    const walk = (parentId: string | null, depth: number): void => {
+      const childIds = this.childrenByParent.get(parentId) ?? [];
+      for (const id of childIds) {
+        if (visited.has(id)) continue;
+        visited.add(id);
+        const entry = this.byId.get(id);
+        if (!entry || entry.type === 'label') continue;
+        const visibleChildren = (this.childrenByParent.get(id) ?? []).filter((cid) => this.byId.get(cid)?.type !== 'label');
+        const label = labels.get(id);
+        nodes.push({
+          id: entry.id,
+          parentId: entry.parentId,
+          depth,
+          type: entry.type,
+          ...(entry.type === 'message' ? { role: entry.message.role } : {}),
+          preview: entryPreview(entry),
+          ...(label !== undefined ? { label } : {}),
+          isOnActivePath: activePathIds.has(entry.id),
+          isActiveLeaf: entry.id === this.activeLeafId,
+          childCount: visibleChildren.length,
+          timestamp: entry.timestamp,
+        });
+        walk(id, depth + 1);
+      }
+    };
+
+    walk(null, 0);
+    return nodes;
+  }
+
+  toState(): SessionTreeState {
+    return {
+      entries: structuredClone(this.entries),
+      activeLeafId: this.activeLeafId,
+    };
+  }
+}

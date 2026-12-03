@@ -16,7 +16,8 @@
  * holding `SKILL.md` (the folder may carry the skill's supporting files).
  */
 
-import { join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { projectFilesHeld } from '../utils/prompt-loader.js';
 
 /** Where a skill was found: the project, the user's home, or a caller-supplied directory. */
@@ -38,6 +39,23 @@ export interface SkillRootPaths {
  * The skill directories for one product surface, in search order. When the working
  * directory is the home directory, each directory is listed once, as the project's.
  */
+/** Walk ancestors from `startDir` up to the git root (or home) looking for `.agents/skills` folders. */
+function ancestorAgentSkillDirs(startDir: string, homeDir?: string): string[] {
+  const found: string[] = [];
+  const stopAt = homeDir ? resolve(homeDir) : undefined;
+  let current = resolve(startDir);
+  for (let depth = 0; depth < 12; depth++) {
+    const candidate = join(current, '.agents', 'skills');
+    if (existsSync(candidate)) found.push(candidate);
+    if (existsSync(join(current, '.git'))) break;
+    if (stopAt && current === stopAt) break;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return found;
+}
+
 export function resolveSkillRoots(paths: SkillRootPaths, surfaceRoot: string): SkillRoot[] {
   // A project's own skills are read only for a project the owner (or the decision in their place) trusted, as its
   // instruction files are (utils/prompt-loader.ts projectFilesHeld): a cloned folder's skills stay out until then.
@@ -49,7 +67,13 @@ export function resolveSkillRoots(paths: SkillRootPaths, surfaceRoot: string): S
   for (const [owner, origin] of owners) {
     if (owner === undefined) continue;
     // An empty surface root names no surface folder; the shared folder is listed once.
-    const directories = [join(owner, '.goodvibes', 'skills'), ...(surfaceRoot.trim() ? [join(owner, '.goodvibes', surfaceRoot, 'skills')] : [])];
+    const directories = [
+      join(owner, '.goodvibes', 'skills'),
+      ...(surfaceRoot.trim() ? [join(owner, '.goodvibes', surfaceRoot, 'skills')] : []),
+      ...(origin === 'project-local'
+        ? [join(owner, '.agents', 'skills'), ...ancestorAgentSkillDirs(owner, paths.homeDirectory)]
+        : [join(owner, '.agents', 'skills')]),
+    ];
     for (const directory of directories.map((entry) => resolve(entry))) {
       if (seen.has(directory)) continue;
       seen.add(directory);

@@ -17,6 +17,8 @@ export interface NativeConversationInput {
 export interface ProductInputContext {
   readonly source?: NativeConversationInput;
   readonly spokenOutput?: boolean;
+  /** While a turn is running: 'steer' injects mid-turn (Enter); 'follow-up' queues after turn (Alt+Enter). */
+  readonly delivery?: 'steer' | 'follow-up' | undefined;
 }
 
 const CONTEXT_TRAILING_PUNCTUATION = /[),.;:!?]+$/;

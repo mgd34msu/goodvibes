@@ -5,7 +5,8 @@ export type HookPhase = 'Pre' | 'Post' | 'Fail' | 'Change' | 'Lifecycle';
 export type HookCategory =
   | 'tool' | 'file' | 'git' | 'agent' | 'compact'
   | 'llm' | 'mcp' | 'config' | 'budget' | 'session' | 'contract'
-  | 'permission' | 'transport' | 'communication' | 'webhook';
+  | 'permission' | 'transport' | 'communication' | 'webhook'
+  | 'input' | 'shell' | 'branch';
 
 /** A fully qualified hook event path: Phase:Category:Specific */
 export type HookEventPath = `${HookPhase}:${HookCategory}:${string}`;

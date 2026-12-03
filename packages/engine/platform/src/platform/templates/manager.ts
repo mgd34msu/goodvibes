@@ -206,7 +206,8 @@ export class TemplateManager {
   ): string {
     if (depth >= 3) return template;
 
-    let result = template;
+    // Strip optional YAML frontmatter (`description`, `argument-hint`) before expanding body.
+    let result = template.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
     result = result.replace(/\{\{template:([^}]+)\}\}/g, (_match, refName: string) => {
       const refContent = this.load(refName.trim());
       if (refContent === null) return `{{template:${refName}}}`;
@@ -222,13 +223,57 @@ export class TemplateManager {
       return `{{${trimmedKey}}}`;
     });
 
+    // Positional shell-style substitutions ($1, $2, $@, $*, ${1:-default}, ${@:2})
+    const positional: string[] = [];
+    for (let idx = 1; Object.hasOwn(args, String(idx)); idx++) {
+      positional.push(args[String(idx)]!);
+    }
+    const allArgs = Object.hasOwn(args, '@') ? args['@']! : positional.join(' ');
+    result = result.replace(/\$\{@:(\d+)\}/g, (_m, startRaw: string) => {
+      const start = Math.max(1, Number(startRaw)) - 1;
+      return positional.slice(start).join(' ');
+    });
+    result = result.replace(/\$\{(\d+):-([^}]*)\}/g, (_m, indexRaw: string, fallback: string) => {
+      const val = Object.hasOwn(args, indexRaw) ? args[indexRaw] : undefined;
+      return val !== undefined && val.length > 0 ? val : fallback;
+    });
+    result = result.replace(/\$\{([A-Za-z_][A-Za-z0-9_-]*):-([^}]*)\}/g, (_m, key: string, fallback: string) => {
+      const val = Object.hasOwn(args, key) ? args[key] : undefined;
+      return val !== undefined && val.length > 0 ? val : fallback;
+    });
+    result = result.replace(/\$[@*]/g, () => allArgs);
+    result = result.replace(/\$(\d+)/g, (_m, indexRaw: string) => (Object.hasOwn(args, indexRaw) ? args[indexRaw]! : ''));
+
     return result;
   }
+}
+
+export function parseTemplateFrontmatter(raw: string): {
+  readonly description?: string | undefined;
+  readonly argumentHint?: string | undefined;
+  readonly body: string;
+} {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
+  if (!match) return { body: raw };
+  let description: string | undefined;
+  let argumentHint: string | undefined;
+  for (const line of match[1]!.split(/\r?\n/)) {
+    const descMatch = /^description\s*:\s*(.+)$/.exec(line.trim());
+    if (descMatch) description = descMatch[1]!.trim().replace(/^["']|["']$/g, '');
+    const hintMatch = /^argument-hint\s*:\s*(.+)$/.exec(line.trim());
+    if (hintMatch) argumentHint = hintMatch[1]!.trim().replace(/^["']|["']$/g, '');
+  }
+  return {
+    ...(description ? { description } : {}),
+    ...(argumentHint ? { argumentHint } : {}),
+    body: match[2] ?? '',
+  };
 }
 
 export function parseTemplateArgs(args: string[]): Record<string, string> {
   const result: Record<string, string> = {};
   let positionalIndex = 1;
+  const positionalTokens: string[] = [];
 
   for (const arg of args) {
     const eqIdx = arg.indexOf('=');
@@ -238,8 +283,12 @@ export function parseTemplateArgs(args: string[]): Record<string, string> {
       result[key] = value;
     } else {
       result[String(positionalIndex)] = arg;
+      positionalTokens.push(arg);
       positionalIndex += 1;
     }
+  }
+  if (positionalTokens.length > 0) {
+    result['@'] = positionalTokens.join(' ');
   }
 
   return result;

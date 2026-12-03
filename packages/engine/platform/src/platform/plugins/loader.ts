@@ -208,6 +208,10 @@ export interface PluginLoaderDeps {
   voiceProviderRegistry: VoiceProviderRegistry;
   mediaProviderRegistry: MediaProviderRegistry;
   webSearchProviderRegistry: WebSearchProviderRegistry;
+  /** Optional hook dispatcher for plugins declaring `register.hook`. */
+  hookDispatcher?: import('../hooks/dispatcher.js').HookDispatcher | undefined;
+  /** Optional declarative UI host for plugins declaring `register.panel`. */
+  uiHost?: import('./api.js').PluginUIHost | undefined;
   /** Returns plugin-specific config given a plugin name. */
   getPluginConfig(name: string): Record<string, unknown>;
   /** Returns whether a plugin is enabled in persistent state. */
@@ -395,6 +399,8 @@ export async function loadPlugin(
       voiceProviderRegistry: deps.voiceProviderRegistry,
       mediaProviderRegistry: deps.mediaProviderRegistry,
       webSearchProviderRegistry: deps.webSearchProviderRegistry,
+      ...(deps.hookDispatcher ? { hookDispatcher: deps.hookDispatcher } : {}),
+      ...(deps.uiHost ? { uiHost: deps.uiHost } : {}),
       pluginConfig: deps.getPluginConfig(manifest.name),
       cleanup: loaded.cleanup,
       inFlight: deps.inFlight,

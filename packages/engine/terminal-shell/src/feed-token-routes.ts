@@ -33,6 +33,7 @@ export interface FeedCommandContext {
         context?:
           | {
               source: NativeConversationInput;
+              delivery?: 'steer' | 'follow-up' | undefined;
             }
           | undefined,
       ) => unknown)
@@ -425,8 +426,10 @@ export function createFeedTokenRoutes<
         state.inputHistory?.add(text, blocks);
         prompt = '';
         cursorPos = 0;
+        // When a turn is already generating, plain Enter steers mid-turn and Alt+Enter (meta) queues as follow-up.
+        const delivery: 'steer' | 'follow-up' = token.meta ? 'follow-up' : 'steer';
         if (typeof expanded === 'string') {
-          state.commandContext?.submitInput?.(expanded, undefined, { source: originalInput });
+          state.commandContext?.submitInput?.(expanded, undefined, { source: originalInput, delivery });
         } else {
           const textOnly = expanded
             .filter(
@@ -439,7 +442,7 @@ export function createFeedTokenRoutes<
             )
             .map((p) => p.text)
             .join('');
-          state.commandContext?.submitInput?.(textOnly, expanded, { source: originalInput });
+          state.commandContext?.submitInput?.(textOnly, expanded, { source: originalInput, delivery });
         }
       }
       return { handled: true, prompt, cursorPos, inputScrollTop, commandMode, indicatorFocused };

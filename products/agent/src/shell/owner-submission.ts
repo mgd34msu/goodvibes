@@ -38,6 +38,8 @@ export interface OwnerSubmissionPorts {
   readonly refuseUnsendable: (draft: string, source: NativeConversationInput | undefined, content: readonly ContentPart[] | undefined) => boolean;
   /** Starts the turn (or routes it to the connected host). */
   readonly sendTurn: (text: string, options: ProductInputContext, turnOptions: OrchestratorUserInputOptions | undefined, how: OwnerTurnHow) => Promise<boolean>;
+  /** Optional mid-turn steer handler when a turn is already running locally; returns true if steered live. */
+  readonly steerTurn?: ((text: string, turnOptions: OrchestratorUserInputOptions | undefined) => boolean) | undefined;
   /**
    * Runs a turn that carries an image in this process, with the image (the conversation's image control): the
    * connected host and the native intake take text only.
@@ -80,23 +82,27 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     },
   });
 
-  const runShellCommand = (command: string): void => {
+  const runShellCommand = (command: string, includeContext: boolean): void => {
     if (!command) {
       ports.notify(SHELL_USAGE_HINT);
       ports.render();
       return;
     }
-    ports.notify(`[Shell] $ ${command}`);
+    ports.notify(includeContext ? `[Shell] $ ${command}` : `[Shell (no-context)] $ ${command}`);
     ports.render();
     const run = ports.shellPassthrough
-      .run(command, ports.workingDir)
+      .run(command, ports.workingDir, { includeContext })
       .then((result) => ports.showShellOutput(result))
       .catch((error: unknown) => ports.notify(`[Shell] Failed to run: ${summarizeError(error)}`, 'error'));
-    void shellCommands.track(command, run).then(() => {
+    if (includeContext) {
+      void shellCommands.track(command, run).then(() => {
+        ports.onShellCommandsRunning(shellCommands.running());
+        ports.render();
+      });
       ports.onShellCommandsRunning(shellCommands.running());
-      ports.render();
-    });
-    ports.onShellCommandsRunning(shellCommands.running());
+    } else {
+      void run.then(() => ports.render());
+    }
   };
 
   const submitComposerText = (text: string, content?: ContentPart[], options: ProductInputContext = {}): void => {
@@ -105,9 +111,9 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     let processedText = ports.applyModelSwitches(text);
     // The one reading of the composer's markers, the same one that labels the composer.
     const marker = readComposerMarker(processedText);
-    // `!` runs a shell command for typed input only, never for speech.
+    // `!` / `!!` runs a shell command for typed input only, never for speech.
     if (marker.kind === 'shell' && !options.spokenOutput) {
-      runShellCommand(marker.body);
+      runShellCommand(marker.body, marker.includeContext);
       return;
     }
     if (ports.refuseUnsendable(draft, options.source, content)) return;
@@ -129,6 +135,11 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     const expandedReferences = options.source?.unsupportedSources.some((part) => part.kind === 'file' || part.kind === 'context') === true;
     const resendable = (unsent: string): string => !expandedReferences ? unsent
       : marker.kind === 'memory-pin' ? draft.replace(/^\s*!#\s*/, '') : draft;
+    if (options.delivery === 'steer' && !content && ports.steerTurn?.(processedText, undefined)) {
+      ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
+      ports.render();
+      return;
+    }
     // The held `!` output goes with this message, once every running command has finished.
     shellCommands.afterShellCommands(() => ports.sendTurn(processedText, options, undefined, {
       notSent: (unsent) => ports.restoreDraft(resendable(unsent)),

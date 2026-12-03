@@ -4502,6 +4502,26 @@
       "bun": "./terminal-shell/src/host-service-status.ts",
       "types": "./terminal-shell/dist/host-service-status.d.ts",
       "import": "./terminal-shell/dist/host-service-status.js"
+    },
+    "./terminal-shell/plugin-git-install": {
+      "bun": "./terminal-shell/src/plugin-git-install.ts",
+      "types": "./terminal-shell/dist/plugin-git-install.d.ts",
+      "import": "./terminal-shell/dist/plugin-git-install.js"
+    },
+    "./terminal-shell/reload-command": {
+      "bun": "./terminal-shell/src/reload-command.ts",
+      "types": "./terminal-shell/dist/reload-command.d.ts",
+      "import": "./terminal-shell/dist/reload-command.js"
+    },
+    "./terminal-shell/bug-command": {
+      "bun": "./terminal-shell/src/bug-command.ts",
+      "types": "./terminal-shell/dist/bug-command.d.ts",
+      "import": "./terminal-shell/dist/bug-command.js"
+    },
+    "./terminal-shell/inline-images": {
+      "bun": "./terminal-shell/src/renderer/inline-images.ts",
+      "types": "./terminal-shell/dist/renderer/inline-images.d.ts",
+      "import": "./terminal-shell/dist/renderer/inline-images.js"
     }
   },
   "publishConfig": {

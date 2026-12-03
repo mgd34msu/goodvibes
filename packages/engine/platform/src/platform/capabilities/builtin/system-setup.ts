@@ -141,6 +141,38 @@ function checklistOf(services: Services, caller: CapabilityCaller): ChecklistIte
   }));
 }
 
+export const SETUP_STATUS: Def = {
+  capability: { id: 'setup.status', group: 'system', home: 'daemon', repeat: 'safe' },
+  actionId: 'status', label: 'Check overall setup readiness', word: 'status', inputs: [],
+  sentence: 'Runs a unified readiness preflight summarizing completed setup topics, missing prerequisites, and next recommended actions.', done: '',
+  touches: 'reads', lasts: 'not-a-change', risk: 'none', example: {},
+  async run(_values, services, caller) {
+    const items = checklistOf(services, caller);
+    const state = readSetupState(homeOf(services));
+    const completed = items.filter((item) => item.done);
+    const remaining = items.filter((item) => !item.done && !item.skipped);
+    const skipped = items.filter((item) => item.skipped);
+    const ready = remaining.length === 0;
+    const summaryLines = [
+      `Readiness: ${ready ? 'ready' : 'action-needed'} (${completed.length}/${items.length} done, ${remaining.length} remaining, ${skipped.length} skipped).`,
+      ...items.map((item) => `  ${item.done ? '[OK]' : item.skipped ? '[SKIP]' : '[TODO]'} ${item.label}: ${item.note}`),
+      `  Who decides: ${state.whoDecides ? state.whoDecides.how : 'not-asked'}`,
+    ];
+    return {
+      text: summaryLines.join('\n'),
+      data: {
+        ready,
+        completedCount: completed.length,
+        totalCount: items.length,
+        remainingCount: remaining.length,
+        skippedCount: skipped.length,
+        whoDecides: state.whoDecides,
+        items,
+      },
+    };
+  },
+};
+
 export const SETUP_CHECKLIST: Def = {
   capability: { id: 'setup.checklist', group: 'system', home: 'daemon', repeat: 'safe' },
   actionId: 'checklist', label: 'See what is set up and what is left to set up', word: 'checklist', inputs: [],
@@ -241,4 +273,4 @@ export const SETUP_MARK_DONE: Def = {
 
 /** Every capability of this file, with the command it came from. */
 export const SYSTEM_SETUP_CAPABILITIES: readonly { readonly definition: Def; readonly command: { readonly name: string; readonly title: string } }[] =
-  [SETUP_CHECKLIST, SETUP_SKIP, SETUP_WHO_DECIDES_ASKED, SETUP_MARK_DONE].map((definition) => ({ definition, command: { name: 'setup', title: 'Set up GoodVibes' } }));
+  [SETUP_STATUS, SETUP_CHECKLIST, SETUP_SKIP, SETUP_WHO_DECIDES_ASKED, SETUP_MARK_DONE].map((definition) => ({ definition, command: { name: 'setup', title: 'Set up GoodVibes' } }));

@@ -42,6 +42,7 @@ import { handleChannelProfilesCommand } from './channel-profiles-command.ts';
 import { handleWorkspacesCommand } from './workspaces-command.ts';
 import { handleBrowserCommand } from './browser-command.ts';
 import { handlePluginBundlesCommand } from '@goodvibes/engine/terminal-shell/plugin-bundles-command';
+import { installPluginFromGitSpec } from '@goodvibes/engine/terminal-shell/plugin-git-install';
 import { handleRelayCommand } from './relay-command.ts';
 import { handleFleetCommand } from './fleet-command.ts';
 import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/daemon/lifecycle-marker';
@@ -302,9 +303,20 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
       }
       case 'plugin': {
         const [sub, ...rest] = runtime.cli.commandArgs;
-        const result = sub === 'bundles'
+        const result = sub === 'install'
+          ? (() => {
+              const spec = rest.find((a) => !a.startsWith('-'));
+              if (!spec) return { output: `Usage: ${runtime.cli.binary} plugin install git:<url>[@ref] [--yes]`, exitCode: 2 };
+              return installPluginFromGitSpec({
+                spec,
+                binary: runtime.cli.binary,
+                confirmed: runtime.cli.flags.yes || rest.includes('--yes'),
+                json: runtime.cli.flags.outputFormat === 'json',
+              });
+            })()
+          : sub === 'bundles'
           ? await handlePluginBundlesCommand(runtime, rest, { binary: runtime.cli.binary, confirmed: rest.includes('--yes') })
-          : { output: `Usage: ${runtime.cli.binary} plugin bundles browse <index-url-or-file>|install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]|uninstall <id>|list`, exitCode: 2 };
+          : { output: `Usage: ${runtime.cli.binary} plugin install git:<url>[@ref] [--yes] | bundles browse <index-url-or-file>|install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]|uninstall <id>|list`, exitCode: 2 };
         console.log(result.output);
         return { handled: true, exitCode: result.exitCode };
       }

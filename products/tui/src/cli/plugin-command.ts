@@ -7,6 +7,7 @@ import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { formatRefusal, RefusalError } from '@goodvibes/engine/errors';
 import type { CliCommandOutput, CliCommandRuntime } from '@goodvibes/engine/terminal-shell';
 import { handlePluginBundlesCommand } from '@goodvibes/engine/terminal-shell/plugin-bundles-command';
+import { installPluginFromGitSpec } from '@goodvibes/engine/terminal-shell/plugin-git-install';
 import { pluginTrustConfirmation, runPluginTrustSubcommand, type PluginTrustControls } from '@goodvibes/engine/terminal-shell/plugin-trust-command';
 import { GOODVIBES_TUI_SURFACE_ROOT } from '../config/surface.ts';
 
@@ -262,6 +263,18 @@ export async function handlePluginCommand(runtime: CliCommandRuntime): Promise<C
       return { output: 'Usage: goodvibes plugin validate <path>', exitCode: 2 };
     }
     return renderValidation(validatePluginDirectory(target), json, pluginPlacement(target, runtime));
+  }
+  if (sub === 'install') {
+    const spec = runtime.cli.commandArgs.slice(1).find((a) => !a.startsWith('-'));
+    if (!spec) {
+      return { output: 'Usage: goodvibes plugin install git:<url>[@ref] [--yes]', exitCode: 2 };
+    }
+    return installPluginFromGitSpec({
+      spec,
+      binary: 'goodvibes',
+      confirmed: runtime.cli.flags.yes,
+      json,
+    });
   }
   if (sub === 'bundles') {
     return handlePluginBundlesCommand(runtime, runtime.cli.commandArgs.slice(1), {

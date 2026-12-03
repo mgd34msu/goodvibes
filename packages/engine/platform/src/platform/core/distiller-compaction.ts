@@ -36,6 +36,10 @@ import type { CompactionContext, CompactionResult, CompactionEvent } from './com
 import { estimateTokens } from './compaction-types.js';
 import { estimateConversationTokens } from './context-compaction.js';
 import {
+  extractCumulativeTrackedFiles,
+  formatTrackedFilesSection,
+} from './compaction-split.js';
+import {
   buildHandoffHeader,
   buildReinjectedInstructions,
   stripReinjectedInstructions,
@@ -198,7 +202,10 @@ export async function distillConversation(
       CHARS_PER_TOKEN * 1_000,
       (resolved.contextWindow - Math.min(DISTILLER_RESERVED_TOKENS, Math.floor(resolved.contextWindow / 2))) * CHARS_PER_TOKEN,
     ));
-  const prompt = buildDistillerPrompt(transcript, ctx.activePlan?.title ?? null);
+  const basePrompt = buildDistillerPrompt(transcript, ctx.activePlan?.title ?? null);
+  const prompt = ctx.customInstructions
+    ? `${basePrompt}\n\nAdditional compaction instructions:\n${ctx.customInstructions}`
+    : basePrompt;
 
   let brief: string;
   try {
@@ -215,6 +222,7 @@ export async function distillConversation(
         (target) => work.wait(() => target.provider.chat({
           messages: [{ role: 'user', content: prompt }],
           model: target.modelId,
+          noCacheWrite: true,
           signal: ctx.signal,
         })));
       work.assertCurrent();
@@ -241,6 +249,10 @@ export async function distillConversation(
     parts.push(reinjected.header, reinjected.content, '');
   }
   parts.push('## Continuation Brief (distilled)', '', brief);
+  const trackedText = formatTrackedFilesSection(extractCumulativeTrackedFiles(ctx.messages, ctx.trackedFiles));
+  if (trackedText) {
+    parts.push('', '## Tracked Files', '', trackedText);
+  }
   const compactedText = parts.join('\n').trimEnd();
 
   const newMessages: ProviderMessage[] = [{ role: 'user', content: compactedText }];

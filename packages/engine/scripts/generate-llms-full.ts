@@ -39,6 +39,8 @@ const INDEX_OUTPUT = join(REPO_ROOT, 'docs/llms.txt');
 const HEADING_INDEX_OUTPUT = join(REPO_ROOT, 'docs/llms-index.json');
 /** Compact (<15k token) quick-reference cheat sheet for agents. */
 const COMPACT_OUTPUT = join(REPO_ROOT, 'docs/llms-compact.txt');
+/** Ultra-compact (~1.5k token) quick-orientation sheet for fast agent bootstrapping. */
+const TINY_OUTPUT = join(REPO_ROOT, 'docs/llms-tiny.txt');
 const CHECK_ONLY = process.argv.includes('--check');
 const PLATFORM = join(ENGINE_ROOT, 'platform/src/platform');
 const PART_NAME = /^\d\d-[a-z0-9-]+\.md$/;
@@ -2133,6 +2135,50 @@ function partsIndex(fullBytes: number, compactBytes: number, indexBytes: number)
   ].join('\n');
 }
 
+function buildTinyOrientationSheet(
+  sections: ReadonlyArray<{ readonly heading: string; readonly level: number; readonly lines: number }>,
+  fullBytes: number,
+): string {
+  const topSections = sections
+    .filter((s) => s.level <= 2)
+    .slice(0, 20)
+    .map((s) => `- ${s.heading} (${s.lines} lines)`);
+  return [
+    `# GoodVibes v${RELEASE} — Tiny Orientation Sheet`,
+    '',
+    'Fast (~1.5k token) map of the GoodVibes platform for agents and scripts.',
+    `Full reference: docs/llms-full.txt (${Math.round(fullBytes / 1024)} KB) · Compact sheet: docs/llms-compact.txt · Byte-offset index: docs/llms-index.json`,
+    '',
+    '## Core Programs & Entry Points',
+    '- `goodvibes` — Interactive coding TUI (`goodvibes run --output json|stream-json` for headless automation)',
+    '- `goodvibes-agent` — Autonomous operator Agent (`goodvibes-agent run` for headless runs)',
+    '- `goodvibes-daemon` — Local background daemon (sessions, approvals, channels, contracts, WebUI)',
+    '- `goodvibes docs [query]` — Fetch targeted task-sized slices from docs/llms-full.txt',
+    '- `goodvibes do <capability-id>` / `goodvibes find <need>` — Discover and run daemon capabilities (`setup.status`, `plugin.*`, `sessions.*`, `bundle.*`)',
+    '',
+    '## Essential Slash Commands (TUI & Agent)',
+    '- `/tree` (`show` | `goto <node>` | `label <node> <text>` | `labels`) — Navigate & branch the v3 DAG session tree without losing history',
+    '- `/resume`, `/fork` — Resume saved sessions or continue in a copy',
+    '- `/reload` — Live-reload plugins, skills, prompt templates, custom themes, and hooks',
+    '- `/bug [note]` — Package a secret-scrubbed diagnostic zip archive',
+    '- `!<cmd>` (with model context) / `!!<cmd>` (no model context) — Shell passthrough',
+    '- `Enter` while busy steers the active turn; `Alt+Enter` queues a follow-up message',
+    '',
+    '## Key Platform Capabilities',
+    '- `codemode` tool: TypeScript in isolated QuickJS-WASM (zero ambient host access, gated `tools.*`, `Promise.all`, branch `store()`/`load()`, `models.classify`, `models.generateImages`)',
+    '- `agents.modelPool`: owner-configured cross-provider subagent model pool with ZeroEval benchmarks, pricing, and allowed reasoning efforts',
+    '- Virtual models (`registerVirtualModel`): programmatic per-turn model routing with branch-scoped `route_state`',
+    '- Hooks (`Pre:llm:chat`, `Pre:tool:*`, `Post:tool:*`, `Pre:compact:*`, `Pre:input:*`, `Pre:shell:*`, `Pre:branch:*`) and scoped `PluginAPI` (`registerHook`, `registerVirtualModel`, `registerPanel`, `ui.*`)',
+    '- Skills: `.goodvibes/skills/`, `.agents/skills/` (workspace + ancestors + `~/.agents/skills/`), `/skill:<name>`',
+    '- Prompt templates: `.goodvibes/templates/*.md` invoked as `/<name>` with `$1`, `$@`, `${1:-default}`, `{{var}}`',
+    '- Exit codes: `docs/exit-codes.md` (0 ok, 1 error, 2 usage/refusal, 124 timeout, 130 cancelled)',
+    '',
+    '## Top-Level Sections in docs/llms-full.txt',
+    ...topSections,
+    '',
+  ].join('\n');
+}
+
 let exitCode = 0;
 try {
   const output = await assemble();
@@ -2140,12 +2186,14 @@ try {
   const fullBytes = Buffer.byteLength(output, 'utf8');
   const headingIndex = buildHeadingIndex(output);
   const compact = buildCompactCheatSheet(headingIndex.sections, fullBytes);
+  const tiny = buildTinyOrientationSheet(headingIndex.sections, fullBytes);
   const index = partsIndex(fullBytes, Buffer.byteLength(compact, 'utf8'), Buffer.byteLength(headingIndex.json, 'utf8'));
 
   const current = existsSync(OUTPUT) ? readFileSync(OUTPUT, 'utf8') : null;
   const currentIndex = existsSync(INDEX_OUTPUT) ? readFileSync(INDEX_OUTPUT, 'utf8') : null;
   const currentHeadingIndex = existsSync(HEADING_INDEX_OUTPUT) ? readFileSync(HEADING_INDEX_OUTPUT, 'utf8') : null;
   const currentCompact = existsSync(COMPACT_OUTPUT) ? readFileSync(COMPACT_OUTPUT, 'utf8') : null;
+  const currentTiny = existsSync(TINY_OUTPUT) ? readFileSync(TINY_OUTPUT, 'utf8') : null;
   for (const problem of problems) console.error(`[llms-full] ${problem}`);
   if (problems.length > 0) exitCode = 1;
   if (CHECK_ONLY) {
@@ -2162,15 +2210,18 @@ try {
     checkArtifact('docs/llms.txt', currentIndex, index);
     checkArtifact('docs/llms-index.json', currentHeadingIndex, headingIndex.json);
     checkArtifact('docs/llms-compact.txt', currentCompact, compact);
-    if (exitCode === 0) console.log('[llms-full] docs/llms-full.txt, docs/llms.txt, docs/llms-compact.txt, and docs/llms-index.json are up to date');
+    checkArtifact('docs/llms-tiny.txt', currentTiny, tiny);
+    if (exitCode === 0) console.log('[llms-full] docs/llms-full.txt, docs/llms.txt, docs/llms-compact.txt, docs/llms-tiny.txt, and docs/llms-index.json are up to date');
   } else {
     if (current !== output) writeFileSync(OUTPUT, output, 'utf8');
     if (currentIndex !== index) writeFileSync(INDEX_OUTPUT, index, 'utf8');
     if (currentHeadingIndex !== headingIndex.json) writeFileSync(HEADING_INDEX_OUTPUT, headingIndex.json, 'utf8');
     if (currentCompact !== compact) writeFileSync(COMPACT_OUTPUT, compact, 'utf8');
+    if (currentTiny !== tiny) writeFileSync(TINY_OUTPUT, tiny, 'utf8');
     console.log(`[llms-full] ${current === output ? 'unchanged' : 'wrote'} docs/llms-full.txt (${fullBytes} bytes, ${output.split('\n').length} lines)`);
     console.log(`[llms-full] ${currentIndex === index ? 'unchanged' : 'wrote'} docs/llms.txt (${index.split('\n').length} lines)`);
     console.log(`[llms-full] ${currentCompact === compact ? 'unchanged' : 'wrote'} docs/llms-compact.txt (${Buffer.byteLength(compact, 'utf8')} bytes, ~${Math.ceil(Buffer.byteLength(compact, 'utf8') / 4)} tokens)`);
+    console.log(`[llms-full] ${currentTiny === tiny ? 'unchanged' : 'wrote'} docs/llms-tiny.txt (${Buffer.byteLength(tiny, 'utf8')} bytes, ~${Math.ceil(Buffer.byteLength(tiny, 'utf8') / 4)} tokens)`);
     console.log(`[llms-full] ${currentHeadingIndex === headingIndex.json ? 'unchanged' : 'wrote'} docs/llms-index.json (${headingIndex.sections.length} headings, ${Buffer.byteLength(headingIndex.json, 'utf8')} bytes)`);
     for (const [name, count] of [...counts].sort(([a], [b]) => byText(a, b))) console.log(`[llms-full]   ${name}: ${count}`);
     if (missingDescriptions.size > 0) {

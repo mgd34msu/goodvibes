@@ -1,4 +1,5 @@
 import { loadSkillByTrigger } from '@goodvibes/engine/platform/platform/tools';
+import { TemplateManager, parseTemplateArgs } from '@goodvibes/engine/platform/platform/templates';
 import type { InputToken } from '@goodvibes/engine/platform/platform/core';
 import { formatRefusal, readRefusal } from '@goodvibes/engine/errors';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils/native-error-summary';
@@ -163,8 +164,10 @@ export function createCommandModeTokenHandler<Context extends CommandRouteContex
               state.requestRender();
             } else {
               const shellPaths = state.commandContext?.workspace.shellPaths;
+              const explicitSkillName = name.startsWith('skill:') ? name.slice('skill:'.length).trim() : null;
+              const skillTrigger = explicitSkillName ? `/${explicitSkillName}` : `/${name}`;
               const skillContent = shellPaths
-                ? await loadSkillByTrigger('/' + name, {
+                ? await loadSkillByTrigger(skillTrigger, {
                     workingDirectory: shellPaths.workingDirectory,
                     homeDirectory: shellPaths.homeDirectory,
                     surfaceRoot: presentation.surfaceRoot,
@@ -172,11 +175,27 @@ export function createCommandModeTokenHandler<Context extends CommandRouteContex
                 : null;
               const submitTurn = state.commandContext?.submitTurn;
               if (skillContent && submitTurn) {
+                const suffix = args.length > 0 ? `\n\n${args.join(' ')}` : '';
                 // A skill file's body is sent as written: a leading `!` or `# ` in it is not the owner typing a shell command or a note.
-                submitTurn(skillContent);
+                submitTurn(`${skillContent}${suffix}`);
               } else if (skillContent) {
                 state.conversationManager?.log(`The skill /${name} was found, but this surface cannot send it as a message.`, { fg: activeTokens().error });
                 state.requestRender();
+              } else if (shellPaths && !explicitSkillName) {
+                const templates = new TemplateManager({
+                  projectRoot: shellPaths.workingDirectory,
+                  homeDirectory: shellPaths.homeDirectory,
+                });
+                const templateBody = templates.load(name);
+                if (templateBody !== null && submitTurn) {
+                  submitTurn(templates.expand(templateBody, parseTemplateArgs(args)));
+                } else if (templateBody !== null) {
+                  state.conversationManager?.log(`The template /${name} was found, but this surface cannot send it as a message.`, { fg: activeTokens().error });
+                  state.requestRender();
+                } else {
+                  state.conversationManager?.log(unknownCommandMessage(name), { fg: activeTokens().error });
+                  state.requestRender();
+                }
               } else {
                 state.conversationManager?.log(unknownCommandMessage(name), { fg: activeTokens().error });
                 state.requestRender();

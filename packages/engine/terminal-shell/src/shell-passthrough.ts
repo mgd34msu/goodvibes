@@ -15,7 +15,7 @@
 import { SHELL_CONTEXT_CLOSE, SHELL_CONTEXT_OPEN } from '@goodvibes/engine/platform/platform/core';
 
 export const SHELL_USAGE_HINT =
-  '[Shell] Usage: !<command>, runs a shell command; its output is shown and added as context for your next message. Esc stops a command that is still running.';
+  '[Shell] Usage: !<command> runs a shell command and attaches output to your next message; !!<command> runs without attaching output to model context. Esc stops a running command.';
 
 export interface ShellRunResult {
   /** The command, its output and its exit status, as the transcript shows them. */
@@ -32,6 +32,11 @@ export interface ShellRunOptions {
    * composer, and Esc (turn cancel) or closing the app stops it.
    */
   readonly timeoutMs?: number;
+  /**
+   * Whether to buffer this command's output as context for the next LLM message.
+   * Defaults to true (`!cmd`); false for `!!cmd` (no-context shell execution).
+   */
+  readonly includeContext?: boolean;
 }
 
 /** Output kept per command, for the feed and for the model's context. */
@@ -131,8 +136,10 @@ export class ShellPassthrough {
         failed: exitCode !== 0 || outcome.stoppedBy !== null,
         context: `${SHELL_CONTEXT_OPEN}\n$ ${command}\n--- output (${status}) ---\n${body}\n${SHELL_CONTEXT_CLOSE}`,
       };
-      this.pending.push(result.context);
-      while (this.pending.length > MAX_PENDING_BLOCKS) this.pending.shift();
+      if (options.includeContext !== false) {
+        this.pending.push(result.context);
+        while (this.pending.length > MAX_PENDING_BLOCKS) this.pending.shift();
+      }
       return result;
     } finally {
       clearTimeout(timer);

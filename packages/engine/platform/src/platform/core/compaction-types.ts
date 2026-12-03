@@ -186,6 +186,18 @@ export interface CompactionContext {
    */
   activeSkillFrontmatter?: string | undefined;
 
+  /** Optional custom instructions injected into compaction summary prompts (e.g. from Pre:compact hooks or /compact <note>). */
+  customInstructions?: string | undefined;
+
+  /** Optional per-call compaction budget overrides (e.g. from Pre:compact hooks). */
+  budgetOverrides?: Partial<CompactionConfig> | undefined;
+
+  /** Optional complete custom summary returned by a Pre:compact hook to replace built-in summarization. */
+  summaryOverride?: string | undefined;
+
+  /** Cumulative files read and modified across the session (merged with tool calls in messages). */
+  trackedFiles?: { readonly readFiles: readonly string[]; readonly modifiedFiles: readonly string[] } | undefined;
+
   /**
    * Which compaction strategy to run. Absent → `structured` (the default). The
    * caller resolves this from the `behavior.compactionStrategy` config key

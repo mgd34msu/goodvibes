@@ -32,6 +32,8 @@ export interface OwnerSubmissionPorts {
   readonly switchModels: (models: readonly string[], rest: string, content: ContentPart[] | undefined, options: ProductInputContext) => void;
   /** Starts the turn. */
   readonly sendTurn: (text: string, content: ContentPart[] | undefined, inputOptions: OrchestratorUserInputOptions | undefined) => void;
+  /** Optional mid-turn steer handler when a turn is already running; returns true if steered live. */
+  readonly steerTurn?: ((text: string, inputOptions: OrchestratorUserInputOptions | undefined) => boolean) | undefined;
   readonly notify: (message: string, level?: NoticeLevel) => void;
   /** A `!` command's output, drawn in the transcript where it ran. */
   readonly showShellOutput: (result: ShellRunResult) => void;
@@ -62,26 +64,30 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     },
   });
 
-  const runShellCommand = (command: string): void => {
+  const runShellCommand = (command: string, includeContext: boolean): void => {
     if (!command) {
       ports.notify(SHELL_USAGE_HINT);
       ports.render();
       return;
     }
-    ports.notify(`[Shell] $ ${command}`);
+    ports.notify(includeContext ? `[Shell] $ ${command}` : `[Shell (no-context)] $ ${command}`);
     ports.render();
     const run = ports.shellPassthrough
-      .run(command, ports.workingDir)
+      .run(command, ports.workingDir, { includeContext })
       .then((result) => ports.showShellOutput(result))
       .catch((error: unknown) => ports.notify(`[Shell] Failed to run: ${summarizeError(error)}`, 'error'));
-    void shellCommands.track(command, run).then(() => ports.render());
+    if (includeContext) {
+      void shellCommands.track(command, run).then(() => ports.render());
+    } else {
+      void run.then(() => ports.render());
+    }
   };
 
-  // `!` runs a shell command (typed input only, never speech), `!#` pins and sends, `# ` saves a note without sending.
+  // `!` / `!!` runs a shell command (typed input only, never speech), `!#` pins and sends, `# ` saves a note without sending.
   const submitCaptured = (text: string, content: ContentPart[] | undefined, options: ProductInputContext): void => {
     const marker = readComposerMarker(text);
     if (marker.kind === 'shell' && !options.spokenOutput) {
-      runShellCommand(marker.body);
+      runShellCommand(marker.body, marker.includeContext);
       return;
     }
     const capture = applyComposerCapture(text, {
@@ -90,6 +96,11 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     });
     if (shouldSendAfterCapture(capture, Boolean(content))) {
       const inputOptions = options.spokenOutput ? createSpokenTurnInputOptions() : undefined;
+      if (options.delivery === 'steer' && !content && ports.steerTurn?.(capture.text, inputOptions)) {
+        ports.notify(`[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).`, 'info');
+        ports.render();
+        return;
+      }
       // The output of `!` commands run since the last message goes with this one.
       shellCommands.afterShellCommands(() => ports.sendTurn(ports.shellPassthrough.consumeContext(capture.text), content, inputOptions));
     } else {

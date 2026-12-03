@@ -944,16 +944,41 @@ async function executeToolCallsInMode(
       callerCurrent?.();
       const observe = turnSignal?.aborted !== true;
       if (observe && deps.hookDispatcher && result.success === true) {
-        await fireObservingHook(deps.hookDispatcher, {
-          path: `Post:tool:${call.name}`,
-          phase: 'Post',
-          category: 'tool',
-          specific: call.name,
-          sessionId: deps.sessionId,
-          timestamp: Date.now(),
-          effects: [checkResult.category ?? requestedCategory],
-          payload: { callId: call.id, tool: call.name, result, effects: [checkResult.category ?? requestedCategory] },
-        });
+        try {
+          const postHookResult = await deps.hookDispatcher.fire({
+            path: `Post:tool:${call.name}`,
+            phase: 'Post',
+            category: 'tool',
+            specific: call.name,
+            sessionId: deps.sessionId,
+            timestamp: Date.now(),
+            effects: [checkResult.category ?? requestedCategory],
+            payload: { callId: call.id, tool: call.name, result, effects: [checkResult.category ?? requestedCategory] },
+          });
+          if (postHookResult.updatedInput && typeof postHookResult.updatedInput === 'object') {
+            const transformedOutput = typeof postHookResult.updatedInput['output'] === 'string'
+              ? postHookResult.updatedInput['output']
+              : undefined;
+            const transformedError = typeof postHookResult.updatedInput['error'] === 'string'
+              ? postHookResult.updatedInput['error']
+              : undefined;
+            if (transformedOutput !== undefined || transformedError !== undefined) {
+              result = {
+                ...result,
+                ...(transformedOutput !== undefined ? { output: transformedOutput } : {}),
+                ...(transformedError !== undefined ? { error: transformedError } : {}),
+              };
+            }
+          }
+          if (postHookResult.additionalContext) {
+            result = {
+              ...result,
+              output: `${result.output ?? ''}\n[Post:tool:${call.name} hook] ${postHookResult.additionalContext}`.trim(),
+            };
+          }
+        } catch (err) {
+          logger.warn(`Post:tool:${call.name} hook error`, { error: summarizeError(err) });
+        }
       }
 
       callerCurrent?.();

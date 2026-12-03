@@ -12,6 +12,8 @@
  * settings UI should list and persist for it.
  */
 
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { CATPPUCCIN_THEME } from './bundled/catppuccin.js';
 import { DRACULA_THEME } from './bundled/dracula.js';
 import { GITHUB_THEME } from './bundled/github.js';
@@ -23,7 +25,65 @@ import { ONE_DARK_THEME } from './bundled/one-dark.js';
 import { ROSEPINE_THEME } from './bundled/rosepine.js';
 import { SOLARIZED_THEME } from './bundled/solarized.js';
 import { TOKYONIGHT_THEME } from './bundled/tokyonight.js';
-import type { BundledTheme } from './types.js';
+import type { BundledTheme, ThemeJson } from './types.js';
+
+const customThemes = new Map<string, BundledTheme>();
+
+function parseCustomThemeFile(filePath: string): BundledTheme | null {
+  try {
+    const raw = JSON.parse(readFileSync(filePath, 'utf-8')) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object' || !raw['theme'] || typeof raw['theme'] !== 'object') return null;
+    const stem = basename(filePath, '.json').trim().toLowerCase();
+    const name = typeof raw['name'] === 'string' && raw['name'].trim().length > 0
+      ? raw['name'].trim().toLowerCase()
+      : stem;
+    if (!name || name === 'system') return null;
+    const label = typeof raw['label'] === 'string' && raw['label'].trim().length > 0
+      ? raw['label'].trim()
+      : name;
+    const rawVariants = Array.isArray(raw['variants'])
+      ? raw['variants'].filter((v): v is 'dark' | 'light' => v === 'dark' || v === 'light')
+      : [];
+    const variants: readonly ('dark' | 'light')[] = rawVariants.length > 0 ? rawVariants : ['dark', 'light'];
+    return {
+      name,
+      label,
+      variants,
+      json: raw as unknown as ThemeJson,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Scan user and project theme directories (`~/.goodvibes/themes/*.json`, `<project>/.goodvibes/themes/*.json`)
+ * and register valid custom JSON themes. Earlier directories take precedence; safe to call again on `/reload`.
+ */
+export function reloadCustomThemes(directories: readonly string[]): readonly BundledTheme[] {
+  customThemes.clear();
+  for (const dir of directories) {
+    if (!dir || !existsSync(dir)) continue;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
+    } catch {
+      continue;
+    }
+    for (const file of entries) {
+      const parsed = parseCustomThemeFile(join(dir, file));
+      if (parsed && !customThemes.has(parsed.name)) {
+        customThemes.set(parsed.name, parsed);
+      }
+    }
+  }
+  return [...customThemes.values()];
+}
+
+/** Currently loaded custom user/project themes. */
+export function listCustomThemes(): BundledTheme[] {
+  return [...customThemes.values()];
+}
 
 /** The theme a fresh install uses. */
 export const DEFAULT_THEME_NAME = 'goodvibes';
@@ -33,7 +93,7 @@ export const SYSTEM_THEME_NAME = 'system';
 
 /** Every bundled theme, default first. `variants` lists the modes it was authored for. */
 export function listBundledThemes(): BundledTheme[] {
-  return [
+  const builtins: BundledTheme[] = [
     { name: 'goodvibes', label: 'GoodVibes', variants: ['dark', 'light'], json: GOODVIBES_THEME },
     { name: 'goodvibes-neon', label: 'GoodVibes Neon', variants: ['dark', 'light'], json: NEON_THEME },
     { name: 'catppuccin', label: 'Catppuccin', variants: ['dark', 'light'], json: CATPPUCCIN_THEME },
@@ -46,6 +106,11 @@ export function listBundledThemes(): BundledTheme[] {
     { name: 'solarized', label: 'Solarized', variants: ['dark', 'light'], json: SOLARIZED_THEME },
     { name: 'github', label: 'GitHub', variants: ['dark', 'light'], json: GITHUB_THEME },
   ];
+  const byName = new Map<string, BundledTheme>(builtins.map((t) => [t.name, t]));
+  for (const [name, custom] of customThemes) {
+    byName.set(name, custom);
+  }
+  return [...byName.values()];
 }
 
 /** Look up a bundled theme by name; undefined for unknown names and for 'system'. */

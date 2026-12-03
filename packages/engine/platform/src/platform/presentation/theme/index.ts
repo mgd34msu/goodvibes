@@ -35,6 +35,8 @@ export {
   SYSTEM_THEME_NAME,
   getBundledTheme,
   listBundledThemes,
+  listCustomThemes,
+  reloadCustomThemes,
 } from './registry.js';
 
 export {

@@ -181,7 +181,9 @@ export class AnthropicProvider implements LLMProvider {
         recentCacheHitRate: this.cacheHitTracker.getHitRate() || undefined,
       };
 
-      const strategy = resolveCacheStrategy(cacheContext, this.cachePolicy);
+      const strategy = params.noCacheWrite
+        ? { breakpoints: [] }
+        : resolveCacheStrategy(cacheContext, this.cachePolicy);
       let breakpointsPlaced = 0;
 
       if (strategy.breakpoints.length > 0) {

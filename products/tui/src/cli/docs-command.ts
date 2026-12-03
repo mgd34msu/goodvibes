@@ -92,6 +92,7 @@ function scoreSection(sec: LlmsIndexSection, query: string): number {
 
 export function runDocsCommand(io: DocsCommandIO): number {
   let listOnly = false;
+  let tinyOnly = false;
   let jsonMode = false;
   let limitTokens = 4000;
   let offsetBytes = 0;
@@ -101,9 +102,10 @@ export function runDocsCommand(io: DocsCommandIO): number {
     const arg = io.args[i]!;
     if (arg === '--help' || arg === '-h') {
       io.stdout([
-        'Usage: goodvibes docs [topic] [--list] [--limit-tokens N] [--offset BYTES] [--json]',
+        'Usage: goodvibes docs [topic] [--tiny] [--list] [--limit-tokens N] [--offset BYTES] [--json]',
         '',
-        'Read a token-bounded slice from GoodVibes documentation (`docs/llms-index.json` + `docs/llms-full.txt`).',
+        'Read a token-bounded slice from GoodVibes documentation (`docs/llms-tiny.txt`, `docs/llms-index.json`, `docs/llms-full.txt`).',
+        '  --tiny              Print the ultra-compact ~1.5k token orientation sheet (default with no topic)',
         '  --list              List all indexed sections with token estimates and normative tags',
         '  --limit-tokens N    Maximum estimated tokens to print (default: 4000)',
         '  --offset BYTES      Continue reading a matched section from this byte offset',
@@ -112,6 +114,7 @@ export function runDocsCommand(io: DocsCommandIO): number {
       return 0;
     }
     if (arg === '--list') { listOnly = true; continue; }
+    if (arg === '--tiny') { tinyOnly = true; continue; }
     if (arg === '--json') { jsonMode = true; continue; }
     if (arg === '--limit-tokens' && io.args[i + 1]) {
       const parsed = Number(io.args[++i]);
@@ -135,6 +138,17 @@ export function runDocsCommand(io: DocsCommandIO): number {
   const index = JSON.parse(readFileSync(join(docsDir, 'llms-index.json'), 'utf8')) as LlmsHeadingIndex;
   const fullPath = join(docsDir, 'llms-full.txt');
   const topic = topicParts.join(' ').trim();
+  const tinyPath = join(docsDir, 'llms-tiny.txt');
+
+  if ((tinyOnly || (!listOnly && !topic)) && existsSync(tinyPath)) {
+    const tinyText = readFileSync(tinyPath, 'utf8');
+    if (jsonMode) {
+      io.stdout(JSON.stringify({ file: 'docs/llms-tiny.txt', estTokens: Math.ceil(Buffer.byteLength(tinyText, 'utf8') / 4), content: tinyText }, null, 2));
+      return 0;
+    }
+    io.stdout(tinyText);
+    return 0;
+  }
 
   if (listOnly || !topic) {
     if (jsonMode) {

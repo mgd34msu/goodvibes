@@ -603,6 +603,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     begin: beginSubmission,
     switchModels: (models, rest, content, options) => { void switchThenSubmit(models, rest, content, options); },
     sendTurn: (text, content, inputOptions) => sendOwnerTurn(text, content, inputOptions),
+    steerTurn: (text, inputOptions) => orchestrator.steerRunningTurn(text, inputOptions),
     notify: (message, level) => systemMessageRouter.high(message, level),
     showShellOutput: (result) => conversation.addShellOutput(result.display, result.failed),
     render: () => render(),

@@ -253,6 +253,7 @@ export async function checkContextWindowPreflight(
     && (forcedByModelWarning || (autoCompactEnabled && !deps.isCompacting && preflightDecision.shouldCompact))) {
     deps.setIsCompacting(true);
 
+    let preflightHookOverrides: Partial<Pick<import('./compaction-types.js').CompactionContext, 'customInstructions' | 'budgetOverrides' | 'summaryOverride'>> = {};
     if (deps.hookDispatcher) {
       const preResult = await deps.hookDispatcher.fire({
         path: 'Pre:compact:preflight',
@@ -286,6 +287,15 @@ export async function checkContextWindowPreflight(
         );
         deps.requestRender();
         return 'ok';
+      }
+      if (preResult.updatedInput && typeof preResult.updatedInput === 'object') {
+        preflightHookOverrides = {
+          ...(typeof preResult.updatedInput['customInstructions'] === 'string' ? { customInstructions: preResult.updatedInput['customInstructions'] } : {}),
+          ...(typeof preResult.updatedInput['summary'] === 'string' ? { summaryOverride: preResult.updatedInput['summary'] } : {}),
+          ...(preResult.updatedInput['budgetOverrides'] && typeof preResult.updatedInput['budgetOverrides'] === 'object'
+            ? { budgetOverrides: preResult.updatedInput['budgetOverrides'] as Partial<import('./compaction-types.js').CompactionConfig> }
+            : {}),
+        };
       }
     }
 
@@ -331,7 +341,7 @@ export async function checkContextWindowPreflight(
         deps.conversation,
         (lifetime) => {
           lifetime.assertCurrent();
-          return deps.conversation.compact(deps.providerRegistry, model.registryKey, 'auto', model.provider, { ...preflightCtx, ...lifetime });
+          return deps.conversation.compact(deps.providerRegistry, model.registryKey, 'auto', model.provider, { ...preflightCtx, ...preflightHookOverrides, ...lifetime });
         },
       );
       // An applied compaction is always announced, even when the turn was cancelled meanwhile.
@@ -550,6 +560,7 @@ export async function handlePostTurnContextMaintenance(
     }
 
     let skipAutoCompact = false;
+    let autoHookOverrides: Partial<Pick<import('./compaction-types.js').CompactionContext, 'customInstructions' | 'budgetOverrides' | 'summaryOverride'>> = {};
     if (deps.hookDispatcher) {
       const preAutoResult = await deps.hookDispatcher.fire({
         path: 'Pre:compact:auto',
@@ -583,6 +594,14 @@ export async function handlePostTurnContextMaintenance(
           { level: 'warning' }
         );
         deps.requestRender();
+      } else if (preAutoResult.updatedInput && typeof preAutoResult.updatedInput === 'object') {
+        autoHookOverrides = {
+          ...(typeof preAutoResult.updatedInput['customInstructions'] === 'string' ? { customInstructions: preAutoResult.updatedInput['customInstructions'] } : {}),
+          ...(typeof preAutoResult.updatedInput['summary'] === 'string' ? { summaryOverride: preAutoResult.updatedInput['summary'] } : {}),
+          ...(preAutoResult.updatedInput['budgetOverrides'] && typeof preAutoResult.updatedInput['budgetOverrides'] === 'object'
+            ? { budgetOverrides: preAutoResult.updatedInput['budgetOverrides'] as Partial<import('./compaction-types.js').CompactionConfig> }
+            : {}),
+        };
       }
     }
     if (!skipAutoCompact) {
@@ -689,7 +708,7 @@ export async function handlePostTurnContextMaintenance(
               currentModel.registryKey,
               'auto',
               currentModel.provider,
-              { ...compactionCtx, ...lifetime },
+              { ...compactionCtx, ...autoHookOverrides, ...lifetime },
             );
           },
         ).then((receipt) => {

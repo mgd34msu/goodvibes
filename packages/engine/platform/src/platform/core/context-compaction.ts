@@ -39,6 +39,12 @@ import type {
 } from './compaction-types.js';
 import { compactionConfigForWindow, IMAGE_TOKEN_ESTIMATE, estimateTokens } from './compaction-types.js';
 import {
+  extractCumulativeTrackedFiles,
+  formatTrackedFilesSection,
+  splitOversizedTurn,
+  summarizeSplitTurnPrefix,
+} from './compaction-split.js';
+import {
   buildHandoffHeader,
   buildSessionMemories,
   buildCurrentTask,
@@ -372,8 +378,9 @@ async function llmExtract(
     // The extraction model fails over like a turn: its other sign-ins, then provider.fallbackModels.
     const response = await callWithFailover({ registry, first, purpose: `Compaction (${label})`, signal: ctx.signal },
       (target) => work.wait(() => target.provider.chat({
-        messages: [{ role: 'user', content: prompt }],
+        messages: [{ role: 'user', content: ctx.customInstructions ? `${prompt}\n\nAdditional compaction instructions:\n${ctx.customInstructions}` : prompt }],
         model: target.modelId,
+        noCacheWrite: true,
         signal: ctx.signal,
       })));
     work.assertCurrent();
@@ -501,8 +508,46 @@ async function runCompaction(
   work: OwnedJudgmentWork,
 ): Promise<CompactionResult> {
   work.assertCurrent();
-  const config = compactionConfigForWindow(ctx.contextWindow);
+  const baseConfig = compactionConfigForWindow(ctx.contextWindow);
+  const config = ctx.budgetOverrides ? { ...baseConfig, ...ctx.budgetOverrides } : baseConfig;
   const tokensBeforeEstimate = estimateConversationTokens(ctx.messages);
+
+  if (ctx.summaryOverride && ctx.summaryOverride.trim().length > 0) {
+    const header = buildHandoffHeader();
+    const reinjected = buildReinjectedInstructions(ctx.instructionChain, ctx.activeSkillFrontmatter);
+    const trackedText = formatTrackedFilesSection(extractCumulativeTrackedFiles(ctx.messages, ctx.trackedFiles));
+    const overrideParts = [header.content];
+    if (reinjected) overrideParts.push(reinjected.header, reinjected.content);
+    overrideParts.push(ctx.summaryOverride.trim());
+    if (trackedText) overrideParts.push('## Tracked Files', trackedText);
+    const compactedText = overrideParts.join('\n\n');
+    const newMessages: ProviderMessage[] = [{ role: 'user', content: compactedText }];
+    const tokensAfterEstimate = estimateConversationTokens(newMessages);
+    const overrideEvent: CompactionEvent = {
+      timestamp: Date.now(),
+      messagesBeforeCompaction: ctx.messages.length,
+      messagesAfterCompaction: newMessages.length,
+      tokensBeforeEstimate,
+      tokensAfterEstimate,
+      modelId: ctx.extractionModelId,
+      trigger: ctx.trigger,
+      ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
+      sectionsIncluded: ['handoff-header', ...(reinjected ? ['reinjected-instructions'] : []), 'hook-summary-override', ...(trackedText ? ['tracked-files'] : [])],
+      validationPassed: true,
+      instructionsReinjected: reinjected !== null,
+    };
+    compactionEvents.push(overrideEvent);
+    if (compactionEvents.length > 50) compactionEvents.shift();
+    return {
+      messages: newMessages,
+      summary: compactedText,
+      tokensBeforeEstimate,
+      tokensAfterEstimate,
+      event: overrideEvent,
+      sections: [header, ...(reinjected ? [reinjected] : [])],
+      validationWarnings: [],
+    };
+  }
 
   logger.info('Context compaction: starting', {
     trigger: ctx.trigger,
@@ -660,6 +705,31 @@ async function runCompaction(
   // Plan progress (rule-based)
   const planSection = buildPlanProgress(ctx.activePlan);
   if (planSection) sections.push(planSection);
+
+  // Split-turn awareness: when a single active turn dominates the context window,
+  // record a concise summary of the turn's earlier prefix before the kept tail.
+  const turnSplit = splitOversizedTurn(messages, Math.max(2_000, config.recentConversationBudget));
+  if (turnSplit.wasSplit && turnSplit.turnPrefixMessages.length > 0) {
+    const prefixSummary = summarizeSplitTurnPrefix(turnSplit.turnPrefixMessages);
+    sections.push({
+      id: 'split-turn-prefix',
+      header: '## Active Turn Prefix',
+      content: prefixSummary,
+      tokens: estimateTokens(prefixSummary),
+    });
+  }
+
+  // Cumulative file tracking across compactions (read vs modified)
+  const trackedFiles = extractCumulativeTrackedFiles(ctx.messages, ctx.trackedFiles);
+  const trackedText = formatTrackedFilesSection(trackedFiles);
+  if (trackedText) {
+    sections.push({
+      id: 'tracked-files',
+      header: '## Tracked Files',
+      content: trackedText,
+      tokens: estimateTokens(trackedText),
+    });
+  }
 
   // Session lineage (rule-based, append-only)
   const lineageSection = buildSessionLineage(

@@ -2,6 +2,9 @@ import { registerAutomationLists } from '@goodvibes/engine/terminal-shell/automa
 import type { CommandRegistry } from './command-registry.ts';
 import type { CommandContext } from './command-registry.ts';
 import { forkCommand, resumeCommand, treeCommand } from './commands/session.ts';
+import { createReloadCommand } from '@goodvibes/engine/terminal-shell/reload-command';
+import { createBugCommand } from '@goodvibes/engine/terminal-shell/bug-command';
+import { VERSION as AGENT_VERSION } from '@goodvibes/engine/platform/platform/version';
 import { memoryCommand } from './commands/memory.ts';
 import { registerChangesCommand } from './commands/changes-runtime.ts';
 import { registerShellCoreCommands } from './commands/shell-core.ts';
@@ -101,10 +104,12 @@ export function registerBuiltinCommands(
   // `/changes`: typed, it opens Code and changes, as in the terminal app.
   registerChangesCommand(registry);
 
-  // ── /resume, /fork and /tree (every other session action is a control of the Sessions place) ──
+  // ── /resume, /fork, /tree, /reload and /bug (shared across both terminal programs) ──
   registry.register(resumeCommand);
   registry.register(forkCommand);
   registry.register(treeCommand);
+  registry.register(createReloadCommand<CommandContext>());
+  registry.register(createBugCommand<CommandContext>('goodvibes-agent', AGENT_VERSION));
 
   // Shared commands state which of their verbs only read; the model's command runner reads it.
   for (const [name, verbs] of Object.entries(SHARED_COMMAND_VERBS)) {

@@ -614,8 +614,11 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
 
     const tokenLimits = context.providerRegistry.getTokenLimitsForModel(model);
 
+    let hookMutatedSystemPrompt: string | undefined;
+    let hookMutatedMessages: ChatRequest['messages'] | undefined;
     if (context.hookDispatcher) {
       markNativeConversationTurnEffectsPossible();
+      const currentLlmMessages = context.conversation.getMessagesForLLM();
       const preEvent: HookEvent = {
         path: 'Pre:llm:chat',
         phase: 'Pre',
@@ -623,7 +626,12 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
         specific: 'chat',
         sessionId: context.sessionId,
         timestamp: Date.now(),
-        payload: { model: model.id, provider: model.provider, messageCount: context.conversation.getMessagesForLLM().length },
+        payload: {
+          model: model.id,
+          provider: model.provider,
+          messageCount: currentLlmMessages.length,
+          messages: currentLlmMessages,
+        },
       };
       const preResult = await context.hookDispatcher.fire(preEvent);
       assertActiveTurn();
@@ -638,6 +646,19 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
           error: reason,
           stopReason: 'hook_denied',
         }));
+      }
+      if (preResult.updatedInput && typeof preResult.updatedInput === 'object') {
+        if (typeof preResult.updatedInput['systemPrompt'] === 'string') {
+          hookMutatedSystemPrompt = preResult.updatedInput['systemPrompt'];
+        }
+        if (Array.isArray(preResult.updatedInput['messages'])) {
+          const valid = (preResult.updatedInput['messages'] as unknown[]).every(
+            (m) => m !== null && typeof m === 'object' && typeof (m as Record<string, unknown>)['role'] === 'string',
+          );
+          if (valid) {
+            hookMutatedMessages = preResult.updatedInput['messages'] as ChatRequest['messages'];
+          }
+        }
       }
       // The hook's note reaches the model with this request, in the host channel after the history.
       if (preResult.additionalContext) hostInstructions.set('correction', `[Pre:llm:chat hook] ${preResult.additionalContext}`, { once: true, append: true });
@@ -811,12 +832,12 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
       toolDefinitions = context.toolRegistry.getModelToolDefinitions();
       response = await chat({
         model: model.id,
-        messages: context.conversation.getMessagesForRequest(),
+        messages: hookMutatedMessages ?? context.conversation.getMessagesForRequest(),
         // The closing request after a stop rule keeps the definitions (providers reject a tool history without them)
         // and forbids new calls, so the model answers in text; a call it makes anyway is not run.
         tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
         ...(request.tools ? {} : { toolChoice: 'none' as const }),
-        systemPrompt: systemPromptForCall,
+        systemPrompt: hookMutatedSystemPrompt ?? systemPromptForCall,
         ...((tokenLimits.maxOutputTokens ?? 0) > 0 ? { maxTokens: tokenLimits.maxOutputTokens } : {}),
         ...turnReasoning(),
         signal,

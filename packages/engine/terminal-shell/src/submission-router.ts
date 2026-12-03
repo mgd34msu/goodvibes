@@ -16,7 +16,7 @@ export interface SubmissionCommandRule {
  * apps label the composer and dispatch Enter from this one reading.
  */
 export type ComposerMarker =
-    | { readonly kind: 'shell'; readonly body: string }
+    | { readonly kind: 'shell'; readonly body: string; readonly includeContext: boolean }
     | { readonly kind: 'memory-pin'; readonly body: string }
     | { readonly kind: 'note'; readonly body: string }
     | { readonly kind: 'none' };
@@ -24,8 +24,10 @@ export function readComposerMarker(text: string): ComposerMarker {
     const leading = text.replace(/^\s+/, '');
     if (leading.startsWith('!#'))
         return { kind: 'memory-pin', body: leading.slice(2).trim() };
+    if (leading.startsWith('!!'))
+        return { kind: 'shell', body: leading.slice(2).trim(), includeContext: false };
     if (leading.startsWith('!'))
-        return { kind: 'shell', body: leading.slice(1).trim() };
+        return { kind: 'shell', body: leading.slice(1).trim(), includeContext: true };
     // The space keeps `#482 is failing` (an issue number) and `##` headings as
     // prompts; a note is one line.
     if ((leading === '#' || leading.startsWith('# ')) && !leading.trimEnd().includes('\n'))

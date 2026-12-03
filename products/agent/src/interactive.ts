@@ -730,6 +730,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     }),
     refuseUnsendable,
     sendTurn: (text, options, turnOptions, how) => ownerTurns.sendTurn(text, options, turnOptions, how),
+    steerTurn: (text, turnOptions) => orchestrator.steerRunningTurn(text, turnOptions),
     // The image control's message runs here with its image (the connected host and the native intake carry text only),
     // as the terminal app sends it; a turn that could not start says so in the conversation.
     sendImageTurn: (text, content) => {

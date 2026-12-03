@@ -4,6 +4,9 @@ import type { LLMProvider } from '../providers/interface.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { Tool, ToolDefinition } from '../types/tools.js';
 import type { RuntimeEventBus, AnyRuntimeEvent, RuntimeEventPayload } from '../runtime/events/index.js';
+import type { HookDefinition } from '../hooks/types.js';
+import type { HookDispatcher } from '../hooks/dispatcher.js';
+import type { VirtualModelDefinition } from '../providers/virtual-models.js';
 import type { GatewayMethodCatalog, GatewayMethodDescriptor, GatewayMethodHandler } from '../control-plane/index.js';
 import {
   type ChannelDeliveryStrategy,
@@ -110,6 +113,37 @@ export type PluginCommandHandler = (args: string[], context: PluginCommandContex
  * Plugins receive an instance of this interface during init; they cannot
  * access the wider application implementation details directly.
  */
+export interface PluginPanelDefinition {
+  readonly id: string;
+  readonly title: string;
+  readonly render: (width: number, height: number) => readonly string[] | string;
+}
+
+export interface PluginWidgetDefinition {
+  readonly title?: string | undefined;
+  readonly lines: readonly string[];
+  readonly placement?: 'above-editor' | 'below-editor' | 'footer' | undefined;
+}
+
+export interface PluginUIHost {
+  notify?(message: string, level?: 'info' | 'warning' | 'error'): void;
+  setStatus?(key: string, text: string | null): void;
+  setWidget?(id: string, widget: PluginWidgetDefinition | null): void;
+  registerPanel?(panel: PluginPanelDefinition): () => void;
+  select?(prompt: string, choices: readonly { readonly value: string; readonly label: string }[]): Promise<string | null>;
+  confirm?(prompt: string): Promise<boolean>;
+  input?(prompt: string, options?: { readonly placeholder?: string | undefined; readonly secret?: boolean | undefined }): Promise<string | null>;
+}
+
+export interface PluginUIAPI {
+  notify(message: string, level?: 'info' | 'warning' | 'error'): void;
+  setStatus(key: string, text: string | null): void;
+  setWidget(id: string, widget: PluginWidgetDefinition | null): void;
+  select(prompt: string, choices: readonly { readonly value: string; readonly label: string }[]): Promise<string | null>;
+  confirm(prompt: string): Promise<boolean>;
+  input(prompt: string, options?: { readonly placeholder?: string | undefined; readonly secret?: boolean | undefined }): Promise<string | null>;
+}
+
 export interface PluginAPI {
   /** Register a custom slash command. */
   registerCommand(
@@ -123,6 +157,18 @@ export interface PluginAPI {
 
   /** Register a fully custom runtime provider instance with optional model entries. */
   registerProviderInstance(registration: PluginProviderRegistration): void;
+
+  /** Register a programmable virtual model routed per turn with branch-scoped state. */
+  registerVirtualModel(definition: VirtualModelDefinition): () => void;
+
+  /** Register a lifecycle hook definition (Pre/Post/Fail/Change/Lifecycle). Requires `register.hook`. */
+  registerHook(eventPattern: string, definition: HookDefinition): () => void;
+
+  /** Register a declarative TUI/Agent panel. Requires `register.panel`. */
+  registerPanel(panel: PluginPanelDefinition): () => void;
+
+  /** Scoped declarative UI surface (status bar, widgets, prompts, notifications). Requires `register.panel`. */
+  readonly ui: PluginUIAPI;
 
   /**
    * Register a custom tool available to the LLM. Throws when the plugin already
@@ -185,6 +231,10 @@ export interface PluginAPIContext {
   voiceProviderRegistry: VoiceProviderRegistry;
   mediaProviderRegistry: MediaProviderRegistry;
   webSearchProviderRegistry: WebSearchProviderRegistry;
+  /** Optional hook dispatcher for plugins declaring `register.hook`. */
+  hookDispatcher?: HookDispatcher | undefined;
+  /** Optional declarative UI host for plugins declaring `register.panel`. */
+  uiHost?: PluginUIHost | undefined;
   /** Plugin-specific config key-value pairs from plugins.json state. */
   pluginConfig: Record<string, unknown>;
   /** Collect cleanup callbacks so the manager can teardown on disable/reload. */
@@ -220,10 +270,11 @@ export interface PluginAPIContext {
   unappliedTier?: (() => PluginUnappliedTier | undefined) | undefined;
 }
 
-const REGISTRATION_NOUN: Readonly<Record<'register.tool' | 'register.provider' | 'register.hook', string>> = {
+const REGISTRATION_NOUN: Readonly<Record<'register.tool' | 'register.provider' | 'register.hook' | 'register.panel', string>> = {
   'register.tool': 'a tool',
   'register.provider': 'a provider',
   'register.hook': 'an event hook',
+  'register.panel': 'a UI panel or widget',
 };
 
 /**
@@ -238,7 +289,7 @@ export class PluginTierRefusalError extends Error {
 }
 
 /** Why a registration outside the plugin's grant is refused, and what changes it. */
-function grantRefusal(pluginName: string, grant: PluginGrant, capability: 'register.tool' | 'register.provider' | 'register.hook', unapplied: PluginUnappliedTier | undefined): Error {
+function grantRefusal(pluginName: string, grant: PluginGrant, capability: 'register.tool' | 'register.provider' | 'register.hook' | 'register.panel', unapplied: PluginUnappliedTier | undefined): Error {
   const what = REGISTRATION_NOUN[capability];
   if (!grant.declared.has(capability)) {
     return new Error(`plugin '${pluginName}' registered ${what} without declaring '${capability}' in its manifest; `
@@ -321,7 +372,7 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
    * bundle has no guard. `names` lists every spelling the declaration may use,
    * the first being the one reported.
    */
-  const permit = (runtime: 'register.tool' | 'register.provider' | 'register.hook', surface?: { kind: 'tool' | 'hook'; names: readonly [string, ...string[]] }): void => {
+  const permit = (runtime: 'register.tool' | 'register.provider' | 'register.hook' | 'register.panel', surface?: { kind: 'tool' | 'hook'; names: readonly [string, ...string[]] }): void => {
     if (grant && !grant.granted.has(runtime)) throw grantRefusal(ctx.pluginName, grant, runtime, ctx.unappliedTier?.());
     if (!guard) return;
     enforceBundleCapability(guard, 'runtime', runtime);
@@ -604,6 +655,96 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
         ctx.cleanup.push(unsub);
         return unsub;
       });
+    },
+
+    registerVirtualModel(definition) {
+      return register(() => {
+        permit('register.provider');
+        const wrapped: VirtualModelDefinition = {
+          ...definition,
+          route: (routeCtx) => track(() => definition.route(routeCtx)),
+        };
+        const unregister = ctx.providerRegistry.registerVirtualModel(wrapped);
+        ctx.cleanup.push(unregister);
+        logger.info(`[plugin:${ctx.pluginName}] Registered virtual model '${definition.id}'`);
+        return unregister;
+      });
+    },
+
+    registerHook(eventPattern, definition) {
+      return register(() => {
+        const pattern = eventPattern.trim();
+        permit('register.hook', { kind: 'hook', names: [pattern] });
+        if (!ctx.hookDispatcher) {
+          throw new Error(`Plugin '${ctx.pluginName}' cannot register hook '${definition.name}': no hook dispatcher is wired.`);
+        }
+        const namespacedName = `plugin:${ctx.pluginName}:${definition.name}`;
+        const ownedDef: HookDefinition = { ...definition, name: namespacedName };
+        ctx.hookDispatcher.register(pattern, ownedDef);
+        const unregister = () => {
+          ctx.hookDispatcher?.unregister(namespacedName);
+        };
+        ctx.cleanup.push(unregister);
+        logger.info(`[plugin:${ctx.pluginName}] Registered hook '${namespacedName}' (${pattern})`);
+        return unregister;
+      });
+    },
+
+    registerPanel(panel) {
+      return register(() => {
+        permit('register.panel');
+        const namespaced: PluginPanelDefinition = {
+          ...panel,
+          id: `plugin:${ctx.pluginName}:${panel.id}`,
+          render: (width, height) => track(() => panel.render(width, height)),
+        };
+        const unregister = ctx.uiHost?.registerPanel?.(namespaced) ?? (() => {});
+        ctx.cleanup.push(unregister);
+        logger.info(`[plugin:${ctx.pluginName}] Registered panel '${namespaced.id}'`);
+        return unregister;
+      });
+    },
+
+    ui: {
+      notify(message, level = 'info') {
+        permit('register.panel');
+        if (ctx.uiHost?.notify) {
+          ctx.uiHost.notify(`[${ctx.pluginName}] ${message}`, level);
+        } else {
+          logger[level === 'warning' ? 'warn' : level](`[plugin:${ctx.pluginName}] ${message}`);
+        }
+      },
+      setStatus(key, text) {
+        permit('register.panel');
+        const scopedKey = `plugin:${ctx.pluginName}:${key}`;
+        ctx.uiHost?.setStatus?.(scopedKey, text);
+        if (text !== null) {
+          ctx.cleanup.push(() => ctx.uiHost?.setStatus?.(scopedKey, null));
+        }
+      },
+      setWidget(id, widget) {
+        permit('register.panel');
+        const scopedId = `plugin:${ctx.pluginName}:${id}`;
+        ctx.uiHost?.setWidget?.(scopedId, widget);
+        if (widget !== null) {
+          ctx.cleanup.push(() => ctx.uiHost?.setWidget?.(scopedId, null));
+        }
+      },
+      async select(prompt, choices) {
+        permit('register.panel');
+        if (!ctx.uiHost?.select) return null;
+        return ctx.uiHost.select(prompt, choices);
+      },
+      async confirm(prompt) {
+        permit('register.panel');
+        if (!ctx.uiHost?.confirm) return false;
+        return ctx.uiHost.confirm(prompt);
+      },
+      async input(prompt, options) {
+        permit('register.panel');
+        if (!ctx.uiHost?.input) return null;
+        return ctx.uiHost.input(prompt, options);
+      },
     },
 
     getConfig(key) {

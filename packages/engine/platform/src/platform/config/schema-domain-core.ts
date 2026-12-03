@@ -30,6 +30,11 @@ export const coreConfigDefaults = {
     fallbackModels: [] as string[],
     localContextIngestion: true,
     refreshListsAtStart: true,
+    promptCacheWarming: {
+      enabled: false,
+      maxIdleWindowMinutes: 15,
+      intervalMinutes: 4,
+    },
   },
   behavior: {
     autoApprove: false,
@@ -152,6 +157,7 @@ export const coreConfigDefaults = {
       maxMemoryMb: 256,
       maxOutputTokens: 8_000,
     },
+    profile: 'full',
   },
   cache: {
     enabled: true,
@@ -340,6 +346,29 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
     appliesWhen: 'restart',
     type: 'boolean',
     description: 'Read every connected provider\'s model list and the model catalog again each time GoodVibes starts. Turn off on a machine with no network.',
+  },
+  {
+    key: 'provider.promptCacheWarming.enabled',
+    label: 'Warm prompt cache while idle (opt-in)',
+    appliesWhen: 'now',
+    type: 'boolean',
+    description: 'Send minimal 1-token keepalive pings while a session is briefly idle so expensive prompt caches stay warm. Off by default; strictly bounded by maxIdleWindowMinutes (up to 30m) and behavior.budgetAlertUsd.',
+  },
+  {
+    key: 'provider.promptCacheWarming.maxIdleWindowMinutes',
+    label: 'Idle prompt-cache warming window (minutes, max 30)',
+    appliesWhen: 'now',
+    type: 'number',
+    description: 'Stop sending idle prompt-cache warming pings once a session has been idle for this many minutes (hard ceiling 30 minutes).',
+    ...intRange(1, 30),
+  },
+  {
+    key: 'provider.promptCacheWarming.intervalMinutes',
+    label: 'Idle prompt-cache warming interval (minutes)',
+    appliesWhen: 'now',
+    type: 'number',
+    description: 'Minutes between idle prompt-cache warming pings while inside the idle window (1 to 15 minutes).',
+    ...intRange(1, 15),
   },
   {
     key: 'behavior.autoApprove',
@@ -875,6 +904,14 @@ export const coreTailConfigSettings: ConfigSettingDefinition[] = [
     type: 'number',
     description: 'Maximum estimated tokens returned inline from codemode before spilling the full output to a temporary file.',
     ...intRange(500, 64_000),
+  },
+  {
+    key: 'tools.profile',
+    label: 'Tool definition profile sent to models',
+    appliesWhen: 'next-answer',
+    type: 'enum',
+    description: 'Controls how many tool schemas are sent per model request: full (default, core tools in full plus compact one-line entries for secondary tools) or codemode-first (sends only core tools plus codemode and tool_schema for ~3x lower prompt overhead; secondary tools remain callable via codemode or loaded on demand).',
+    enumValues: ['full', 'codemode-first'],
   },
   {
     key: 'cache.enabled',

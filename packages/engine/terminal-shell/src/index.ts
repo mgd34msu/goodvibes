@@ -53,6 +53,8 @@ export {
 
 export {
   TERMINAL_ESCAPES,
+  buildOsc7577ResumeSequence,
+  buildOsc7577ClearSequence,
   createTerminalLifecycle,
   ignoreGoneTerminalWrites,
   type TerminalEscapes,
@@ -60,6 +62,11 @@ export {
   type TerminalLifecycleDeps,
   type TerminalLifecycle,
 } from './terminal-lifecycle.js';
+export {
+  renderMermaidAscii,
+  renderMermaidBlock,
+  type MermaidRenderResult,
+} from './renderer/mermaid.js';
 
 export {
   resolveEditorCommand,

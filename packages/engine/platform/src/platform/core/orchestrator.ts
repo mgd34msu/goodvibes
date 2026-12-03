@@ -23,6 +23,7 @@ import type { HookEvent, HookResult } from '../hooks/types.js';
 import { formatError, readFormattedError, summarizeError } from '../utils/error-display.js';
 import type { ModelDefinition } from '../providers/registry.js';
 import type { ContentPart } from '../providers/interface.js';
+import { PromptCacheWarmer, normalizePromptCacheWarmingSettings } from '../providers/prompt-cache-warming.js';
 import { notifyCompletion } from '../utils/notify.js';
 import { logger } from '../utils/logger.js';
 import type { PermissionManager } from '../permissions/manager.js';
@@ -449,6 +450,7 @@ export class Orchestrator {
   private readonly requestRender: () => void;
   private systemMessageRouter: LowPrioritySystemMessageSink | null = null;
   private readonly followUpRuntime: OrchestratorFollowUpRuntime;
+  private readonly promptCacheWarmer: PromptCacheWarmer;
 
   private conversation: ConversationManager;
   private getViewportHeight: () => number;
@@ -523,6 +525,61 @@ export class Orchestrator {
         else this.conversation.addNotice(message, { level: 'info', priority: 'low' });
       },
       resumeWork: (items, signal) => this.resumeBackgroundWork(items, signal),
+    });
+    this.promptCacheWarmer = new PromptCacheWarmer({
+      getSettings: () => {
+        const cfg = this.coreServices.configManager;
+        const maxIdle = cfg?.get('provider.promptCacheWarming.maxIdleWindowMinutes');
+        const interval = cfg?.get('provider.promptCacheWarming.intervalMinutes');
+        return normalizePromptCacheWarmingSettings({
+          enabled: cfg?.get('provider.promptCacheWarming.enabled') === true,
+          ...(typeof maxIdle === 'number' ? { maxIdleWindowMinutes: maxIdle } : {}),
+          ...(typeof interval === 'number' ? { intervalMinutes: interval } : {}),
+        });
+      },
+      getSessionSpendUsd: () => {
+        const registry = this.coreServices.providerRegistry;
+        if (!registry) return 0;
+        try {
+          const current = registry.getCurrentModel();
+          const pricing = registry.resolveModelPricing(current.id, current.provider);
+          if (pricing.status !== 'priced') return 0;
+          const { inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok } = pricing.rates;
+          return (
+            (this.usage.input * inputPerMTok)
+            + (this.usage.output * outputPerMTok)
+            + (this.usage.cacheRead * (cacheReadPerMTok ?? inputPerMTok * 0.1))
+            + (this.usage.cacheWrite * (cacheWritePerMTok ?? inputPerMTok * 1.25))
+          ) / 1_000_000;
+        } catch {
+          return 0;
+        }
+      },
+      getBudgetAlertUsd: () => {
+        const val = this.coreServices.configManager?.get('behavior.budgetAlertUsd');
+        return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+      },
+      sendWarmPing: async (signal) => {
+        const registry = this.coreServices.providerRegistry;
+        if (!registry) return;
+        const current = registry.getCurrentModel();
+        const provider = registry.getForModel(current.registryKey, current.provider);
+        const sysPrompt = await this.getSystemPrompt(signal);
+        const configuredProfile = this.coreServices.configManager?.get('tools.profile') === 'codemode-first'
+          ? 'codemode-first'
+          : 'full';
+        const tools = this.toolRegistry.getModelToolDefinitions(configuredProfile);
+        const messages = this.conversation.getMessagesForLLM();
+        if (messages.length === 0) return;
+        await provider.chat({
+          model: current.id,
+          messages,
+          ...(sysPrompt ? { systemPrompt: sysPrompt } : {}),
+          ...(tools.length > 0 ? { tools } : {}),
+          maxTokens: 1,
+          signal,
+        });
+      },
     });
   }
 
@@ -824,6 +881,7 @@ export class Orchestrator {
     this.streamingInputTokens = 0;
     this.streamingOutputTokens = 0;
     this.followUpRuntime.dispose();
+    this.promptCacheWarmer.dispose();
     this.compactionManager?.dispose();
   }
 
@@ -1138,12 +1196,14 @@ export class Orchestrator {
       }
     };
     try {
+      this.promptCacheWarmer.pause();
       await withDecisionModelPolicy(() => requireConfigManager(this.coreServices).get('judgment.policy'), async () => {
         if (nativeTurn) await withNativeConversationTurn(nativeTurn.permit, execute);
         else await withoutNativeConversationTurn(execute);
       });
     } finally {
       this.tellDecisionModelUse();
+      this.promptCacheWarmer.touch();
     }
   }
 

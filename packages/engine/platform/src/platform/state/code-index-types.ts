@@ -46,7 +46,7 @@ export interface CodeIndexBuildProgress {
 }
 
 export interface CodeIndexStats {
-  readonly backend: 'sqlite-vec';
+  readonly backend: 'sqlite-vec' | 'pure-ts-cosine';
   readonly enabled: boolean;
   readonly available: boolean;
   readonly path: string;
@@ -99,4 +99,6 @@ export interface CodeIndexOptions {
   readonly windowLines?: number | undefined;
   /** Overlap (lines) between consecutive fallback windows. Default 10. */
   readonly windowOverlapLines?: number | undefined;
+  /** Optional sqlite-vec extension loader override (defaults to loadSqliteVecExtension). */
+  readonly loadVectorExtension?: ((db: import('bun:sqlite').Database) => void) | undefined;
 }

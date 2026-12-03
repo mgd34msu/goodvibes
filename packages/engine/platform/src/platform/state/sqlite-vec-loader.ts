@@ -137,3 +137,64 @@ export function loadSqliteVecExtension(db: Database, context: SqliteVecLoadConte
 export function forgetSqliteVecPlatformRefusal(): void {
   platformRefusal = undefined;
 }
+
+/** Encode a Float32 vector into a tightly packed little-endian BLOB for pure-TS SQLite fallback storage. */
+export function encodeEmbeddingBlob(vector: Float32Array | readonly number[]): Uint8Array {
+  const f32 = vector instanceof Float32Array ? vector : Float32Array.from(vector);
+  return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength).slice();
+}
+
+/** Decode a packed little-endian Float32 BLOB back into a Float32Array. */
+export function decodeEmbeddingBlob(blob: Uint8Array | ArrayBuffer): Float32Array {
+  const bytes = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
+  const aligned = new Uint8Array(bytes.byteLength);
+  aligned.set(bytes);
+  return new Float32Array(aligned.buffer);
+}
+
+/** Pure-TypeScript cosine similarity in [-1, 1] between two equal-length embedding vectors. */
+export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  const len = Math.min(a.length, b.length);
+  if (len === 0) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < len; i++) {
+    const va = a[i]!;
+    const vb = b[i]!;
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 0 ? dot / denom : 0;
+}
+
+/** L2-equivalent cosine distance in [0, 2] compatible with sqlite-vec's distance ordering (`1 - cos`). */
+export function cosineDistance(a: Float32Array, b: Float32Array): number {
+  return Math.max(0, 1 - cosineSimilarity(a, b));
+}
+
+/**
+ * Pure-TypeScript exact top-K cosine similarity search used automatically when
+ * native `sqlite-vec` extension loading is unavailable (e.g. Apple SQLite on macOS).
+ */
+export function topKCosineSearch<T>(
+  query: Float32Array,
+  candidates: readonly { readonly item: T; readonly embedding: Float32Array }[],
+  limit: number,
+): Array<{ readonly item: T; readonly distance: number; readonly similarity: number }> {
+  const k = Math.max(1, Math.floor(limit));
+  const scored: Array<{ readonly item: T; readonly distance: number; readonly similarity: number }> = [];
+  for (const candidate of candidates) {
+    const sim = cosineSimilarity(query, candidate.embedding);
+    const clampedSim = Math.max(0, Math.min(1, sim));
+    scored.push({
+      item: candidate.item,
+      distance: Math.max(0, 1 - sim),
+      similarity: clampedSim,
+    });
+  }
+  scored.sort((a, b) => a.distance - b.distance);
+  return scored.slice(0, k);
+}

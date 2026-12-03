@@ -540,6 +540,8 @@ export class ToolRegistry {
   private fullDefinitionOf: ((name: string) => ToolDefinition | undefined) | undefined;
   /** Tools this registry does not hold because they run somewhere else, with why and where. */
   private readonly elsewhere = new Map<string, { readonly reason: string; readonly next: string }>();
+  /** Tool projection profile: 'full' (default) or 'codemode-first' (minimal core set + codemode + tool_schema). */
+  private toolProfile: 'full' | 'codemode-first' = 'full';
 
   /** Strict compositions bind their exact authority owner once; raw platform registries remain unbound. */
   constructor(expectedPermissionManager?: PermissionManager) {
@@ -561,24 +563,49 @@ export class ToolRegistry {
     this.fullDefinitionOf = fullDefinition;
   }
 
+  /** Set the tool definition profile sent to models ('full' or 'codemode-first'). */
+  setToolProfile(profile: 'full' | 'codemode-first'): void {
+    this.toolProfile = profile === 'codemode-first' ? 'codemode-first' : 'full';
+  }
+
+  /** Read the current tool definition profile. */
+  getToolProfile(): 'full' | 'codemode-first' {
+    return this.toolProfile;
+  }
+
   /** Whether a model request carries this tool's full definition: it is core, or it was loaded. */
   private sentInFull(definition: ToolDefinition): boolean {
     return definition.core === true || this.loadedTools.has(definition.name);
   }
 
   /**
-   * The tool definitions a model request carries: core tools (`core: true` on
-   * the definition) and tools loaded this session in full, every other tool as
-   * a one-line entry, plus `tool_schema` to load one. When every tool goes in
-   * full, `tool_schema` is left out. Read once per request, so a tool loaded in
-   * one round is sent in full in the next round of the same turn. Calls are
-   * always validated against the full registered schema.
+   * The tool definitions a model request carries:
+   * - In `full` profile (default): core tools (`core: true`) and tools loaded this
+   *   session in full, every other tool as a one-line entry, plus `tool_schema`.
+   * - In `codemode-first` profile (when `codemode` is registered): only the lean
+   *   core set (`codemode`, `read`, `write`, `edit`, `exec`, `agent`, `query`) plus
+   *   any tool explicitly loaded this session and `tool_schema`, collapsing secondary
+   *   tools behind `codemode` (`tools.*` / `searchTools()`) for ~3x lower prompt overhead.
+   * Calls are always validated against the full registered schema.
    */
-  getModelToolDefinitions(): ToolDefinition[] {
+  getModelToolDefinitions(profileOverride?: 'full' | 'codemode-first' | undefined): ToolDefinition[] {
     // A tool other tools call nested (nestedOnly) is never offered to the model.
     const definitions = this.getToolDefinitions().filter((definition) => definition.nestedOnly !== true);
-    if (definitions.every((definition) => this.sentInFull(definition))) return definitions;
+    const activeProfile = profileOverride ?? this.toolProfile;
     const schemaTool = this.tools.get(TOOL_SCHEMA_TOOL_NAME);
+
+    if (activeProfile === 'codemode-first' && this.tools.has('codemode')) {
+      const leanCoreNames = new Set(['codemode', 'read', 'write', 'edit', 'exec', 'agent', 'query']);
+      const kept = definitions.filter(
+        (definition) => leanCoreNames.has(definition.name) || this.loadedTools.has(definition.name),
+      );
+      return [
+        ...kept,
+        ...(schemaTool && !kept.some((d) => d.name === TOOL_SCHEMA_TOOL_NAME) ? [schemaTool.definition] : []),
+      ];
+    }
+
+    if (definitions.every((definition) => this.sentInFull(definition))) return definitions;
     return [
       ...definitions.map((definition) => this.sentInFull(definition) ? definition : oneLineDefinition(definition)),
       ...(schemaTool ? [schemaTool.definition] : []),

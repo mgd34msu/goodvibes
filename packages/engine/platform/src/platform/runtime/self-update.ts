@@ -996,3 +996,75 @@ export function rollbackKeptPrevious(
   } : {}) });
   return { restored, skipped };
 }
+
+/**
+ * Environment variable allowing Nix, Homebrew, or package-manager wrappers to
+ * supply a custom self-update command instead of replacing release binaries in place.
+ */
+export const SELF_UPDATE_COMMAND_ENV = 'GOODVIBES_SELF_UPDATE_COMMAND';
+
+const SHELL_METACHAR_RE = /[;&|`$<>()\\\n\r]/;
+
+/**
+ * Parse `GOODVIBES_SELF_UPDATE_COMMAND` from `env` into an argv array.
+ *
+ * Accepts either:
+ * - a JSON array of non-empty strings (e.g. `["nix", "profile", "upgrade", "goodvibes"]`), or
+ * - a plain space-separated / quoted command line without shell metacharacters.
+ *
+ * Returns `null` when unset or blank; throws an Error when set to a malformed or
+ * shell-metacharacter value so misconfiguration never silently falls back to binary swap.
+ */
+export function resolveCustomSelfUpdateCommand(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] | null {
+  const raw = env[SELF_UPDATE_COMMAND_ENV]?.trim();
+  if (!raw) return null;
+
+  if (raw.startsWith('[')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error: unknown) {
+      throw new Error(`${SELF_UPDATE_COMMAND_ENV} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every((item) => typeof item === 'string' && item.trim().length > 0)) {
+      throw new Error(`${SELF_UPDATE_COMMAND_ENV} JSON must be a non-empty array of strings.`);
+    }
+    return parsed as readonly string[];
+  }
+
+  if (SHELL_METACHAR_RE.test(raw)) {
+    throw new Error(`${SELF_UPDATE_COMMAND_ENV} cannot contain shell metacharacters; pass a plain command or a JSON argv array.`);
+  }
+
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== null) {
+    throw new Error(`${SELF_UPDATE_COMMAND_ENV} contains an unterminated quote.`);
+  }
+  if (current.length > 0) tokens.push(current);
+  if (tokens.length === 0) return null;
+  return tokens;
+}

@@ -271,6 +271,14 @@ export function installProcessLifecycle(deps: ProcessLifecycleDeps): ProcessLife
     guardedWrite: allowTerminalWrite,
     disposeOutputGuard: () => bestEffort('terminal output guard disposal', () => getTerminalOutputGuard().dispose()),
     setRawMode: (enabled) => bestEffort('terminal raw mode reset', () => stdin.setRawMode(enabled)),
+    getResumeArgv: () => {
+      const sid = ctx.sessionId;
+      if (!sid) return undefined;
+      const wd = ctx.services.configManager.getWorkingDirectory();
+      return wd
+        ? ['goodvibes', '--working-dir', wd, '--resume', sid]
+        : ['goodvibes', '--resume', sid];
+    },
     escapes: {
       ...TERMINAL_ESCAPES,
       ALT_SCREEN_EXIT: ansi.ALT_SCREEN_EXIT,

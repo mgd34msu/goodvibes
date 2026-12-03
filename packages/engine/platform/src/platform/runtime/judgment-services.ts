@@ -8,6 +8,7 @@ import { claimJudgmentRuntimeScope } from './judgment-runtime-scope.js';
 import {
   createSystemOnePort,
   assertSynchronousJudgmentGuard,
+  computeStatisticalDrift,
   endpointKind,
   JudgmentError,
   captureJudgmentBackendSettings,
@@ -19,6 +20,8 @@ import {
   type JudgmentResult,
   type Questions,
   type SqliteDecisionLog,
+  type StatisticalDriftOptions,
+  type StatisticalDriftReport,
 } from '@goodvibes/judgment';
 import type { JudgmentKeySource } from '../config/schema-types-judgment.js';
 import type { SecretsManager } from '../config/secrets.js';
@@ -391,6 +394,8 @@ export interface JudgmentServices {
   readonly unrecordedNotes?: () => number;
   /** The call-volume monitor's last alert (budget breach, unreadable log), for status reads; the log line stays too. */
   readonly volumeMonitor: JudgmentVolumeMonitorHandle;
+  /** Online statistical calibration drift summary over recent decision log entries (ECE, Brier, rolling accuracy, model-alias shifts). */
+  readonly statisticalDrift?: (options?: StatisticalDriftOptions & { readonly limit?: number }) => StatisticalDriftReport;
 }
 
 export interface JudgmentServicesInput extends JudgmentSettingsSource {
@@ -534,7 +539,12 @@ export function composeJudgment(input: JudgmentServicesInput): JudgmentServices 
     return Promise.allSettled([...active]).then(() => { decisionLog[Symbol.dispose](); });
   });
   const volumeMonitor = composeJudgmentVolumeMonitor(decisionLog, input.env, input.disposal, input.config);
-  return { port, browserPort, decisionLog, volumeMonitor, unrecordedNotes: () => unrecordedNotes,
+  const statisticalDrift = (options?: StatisticalDriftOptions & { readonly limit?: number }): StatisticalDriftReport => {
+    const limit = options?.limit ?? 500;
+    const entries = decisionLog.query({ limit });
+    return computeStatisticalDrift(entries, options);
+  };
+  return { port, browserPort, decisionLog, volumeMonitor, statisticalDrift, unrecordedNotes: () => unrecordedNotes,
     decisionLogCarriedForward: carriedForward.promise,
     primaryEndpoint: () => requestedDecisionEndpoint(input.config.get('judgment.endpoint'), input.env),
     ...(decisionLogNotice === undefined ? {} : { decisionLogNotice }) };

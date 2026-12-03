@@ -73,6 +73,8 @@ export interface AnthropicCompatOptions {
   streamProtocol?: string | undefined;
   /** Optional auth header mode. Default: x-api-key. */
   authHeaderMode?: 'x-api-key' | 'bearer' | undefined;
+  /** Inject explicit Anthropic ephemeral cache_control breakpoints on system, tools, and conversation prefix. */
+  enablePromptCaching?: boolean | undefined;
   /** Optional anonymous/local access posture. */
   allowAnonymous?: boolean | undefined;
   anonymousConfigured?: boolean | undefined;
@@ -156,6 +158,7 @@ export class AnthropicCompatProvider implements LLMProvider {
   private readonly subscriptionProviderId?: string | undefined;
   private readonly streamProtocol?: string | undefined;
   private readonly authHeaderMode: 'x-api-key' | 'bearer';
+  private readonly enablePromptCaching: boolean;
   private readonly allowAnonymous: boolean;
   private readonly anonymousConfigured: boolean;
   private readonly anonymousDetail?: string | undefined;
@@ -188,6 +191,7 @@ export class AnthropicCompatProvider implements LLMProvider {
     this.subscriptionProviderId = opts.subscriptionProviderId;
     this.streamProtocol = opts.streamProtocol;
     this.authHeaderMode = opts.authHeaderMode ?? 'x-api-key';
+    this.enablePromptCaching = opts.enablePromptCaching ?? false;
     this.allowAnonymous = opts.allowAnonymous ?? false;
     this.anonymousConfigured = opts.anonymousConfigured ?? false;
     this.anonymousDetail = opts.anonymousDetail;
@@ -304,20 +308,43 @@ export class AnthropicCompatProvider implements LLMProvider {
 
     return (await instrumentedLlmCall(
       () => withRetry(async () => {
+      const anthropicMessages = toAnthropicMessages(messages);
+      const anthropicTools = tools && tools.length > 0 ? toAnthropicTools(tools) : undefined;
       const body: Record<string, unknown> = {
         model: resolvedModel,
         max_tokens: maxTokens ?? documentedMaxOutput(resolvedModel),
-        messages: toAnthropicMessages(messages),
+        messages: anthropicMessages,
         stream: true,
       };
 
       if (systemPrompt) {
-        body['system'] = systemPrompt;
+        body['system'] = this.enablePromptCaching
+          ? [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }]
+          : systemPrompt;
       }
 
-      if (tools && tools.length > 0) {
-        body['tools'] = toAnthropicTools(tools);
+      if (anthropicTools && anthropicTools.length > 0) {
+        if (this.enablePromptCaching) {
+          const lastTool = anthropicTools[anthropicTools.length - 1] as unknown as Record<string, unknown>;
+          lastTool['cache_control'] = { type: 'ephemeral' };
+        }
+        body['tools'] = anthropicTools;
         if (params.toolChoice === 'none') body['tool_choice'] = { type: 'none' };
+      }
+
+      if (this.enablePromptCaching && anthropicMessages.length >= 2) {
+        // Place conversation-prefix breakpoint on the last non-thinking block before the newest message,
+        // preserving thinking-level cache stability (Anthropic forbids cache_control on thinking blocks).
+        outer: for (let mIdx = anthropicMessages.length - 2; mIdx >= 0; mIdx--) {
+          const msg = anthropicMessages[mIdx];
+          if (!msg || !Array.isArray(msg.content)) continue;
+          for (let bIdx = msg.content.length - 1; bIdx >= 0; bIdx--) {
+            const block = msg.content[bIdx];
+            if (!block || block.type === 'thinking' || block.type === 'redacted_thinking') continue;
+            block.cache_control = { type: 'ephemeral' };
+            break outer;
+          }
+        }
       }
 
       const resolvedEffort = applyAnthropicReasoning(

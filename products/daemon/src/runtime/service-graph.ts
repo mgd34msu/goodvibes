@@ -237,6 +237,22 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
     disposalScope.registry.add('gate events into the runtime store', registerGateRuntimeEvents(options.runtimeBus, graph.runtimeDispatch));
     // A decision log that had to start empty after damage reaches the next terminal or web UI that attaches.
     if (judgment.decisionLogNotice) daemonReceiptStoreAt(daemonReceiptsPath(configManager)).record(judgment.decisionLogNotice);
+    // Surface online Jev statistical drift alerts (ECE, Brier, accuracy drop, or silent model-alias shifts) to the owner.
+    try {
+      const drift = judgment.statisticalDrift?.();
+      if (drift?.drifted) {
+        const summary = drift.findings
+          .slice(0, 3)
+          .map((finding) => `${finding.battery}: ${finding.message}`)
+          .join('; ');
+        daemonReceiptStoreAt(daemonReceiptsPath(configManager)).record(
+          `[Judgment drift] ${drift.findings.length} calibration finding(s) detected: ${summary}. Run "bun run observe:report" for details.`,
+          { audience: 'owner' },
+        );
+      }
+    } catch (error: unknown) {
+      logger.warn('[daemon] failed to compute Jev statistical drift diagnostic', { error: summarizeError(error) });
+    }
     // Each terminal program's own secrets, copied once into this daemon's store, which every program reads first
     // (secrets-carry-forward.ts); the programs' files are left as they are. Off the start path: two small reads.
     void carryProgramSecretsToDaemon({ globalHome: homeDirectory, daemonHome: daemonHomeDirectory }).then((carried) => {

@@ -20,6 +20,8 @@ import {
 import {
   OperatorMcpServer,
   type OperatorMcpInvoker,
+  type OperatorMcpPromptProvider,
+  type OperatorMcpResourceProvider,
   type OperatorMcpServerInfo,
 } from './stdio-server.js';
 
@@ -48,13 +50,27 @@ export {
   readLines,
   createStreamTransport,
   DEFAULT_MCP_PROTOCOL_VERSION,
+  SERVED_MCP_PROTOCOL_VERSIONS,
   type ChunkSink,
   type ChunkSource,
   type McpLineTransport,
+  type McpPromptArgument,
+  type McpPromptDefinition,
+  type McpPromptGetResult,
+  type McpPromptMessage,
+  type McpResourceContent,
+  type McpResourceDefinition,
   type OperatorMcpInvoker,
+  type OperatorMcpPromptProvider,
+  type OperatorMcpResourceProvider,
   type OperatorMcpServerInfo,
   type OperatorMcpServerOptions,
 } from './stdio-server.js';
+export {
+  createWorkspaceMcpPromptProvider,
+  createWorkspaceMcpResourceProvider,
+  type WorkspaceMcpProviderOptions,
+} from './workspace-providers.js';
 
 /** Options for the one-call server factory. */
 export interface CreateOperatorMcpServerOptions {
@@ -68,6 +84,10 @@ export interface CreateOperatorMcpServerOptions {
   readonly serverInfo?: OperatorMcpServerInfo | undefined;
   /** Optional human-readable usage instructions returned from initialize. */
   readonly instructions?: string | undefined;
+  /** Optional MCP prompts provider (templates & skills). */
+  readonly prompts?: OperatorMcpPromptProvider | undefined;
+  /** Optional read-only MCP resources provider. */
+  readonly resources?: OperatorMcpResourceProvider | undefined;
 }
 
 /**
@@ -82,5 +102,7 @@ export function createOperatorMcpServer(options: CreateOperatorMcpServerOptions)
     invoke: options.invoke,
     serverInfo: options.serverInfo,
     instructions: options.instructions,
+    prompts: options.prompts,
+    resources: options.resources,
   });
 }

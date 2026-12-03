@@ -145,8 +145,8 @@ export {
 } from './spans/index.js';
 
 // Re-export exporters
-export type { LocalLedgerConfig, ConsoleVerbosity, ConsoleExporterConfig, OtlpConfig } from './exporters/index.js';
-export { LocalLedgerExporter, ConsoleExporter, OtlpExporter } from './exporters/index.js';
+export type { LocalLedgerConfig, ConsoleVerbosity, ConsoleExporterConfig, OtlpConfig, OtlpMetricDataPoint, OtlpMetricEntry, OtlpMetricsDocument } from './exporters/index.js';
+export { LocalLedgerExporter, ConsoleExporter, OtlpExporter, OtlpMetricsExporter, buildOtlpMetricsDocumentFromSpans, deriveOtlpMetricsEndpoint } from './exporters/index.js';
 
 // Re-export instrumentation
 export type { InstrumentationHandle } from './instrumentation/index.js';

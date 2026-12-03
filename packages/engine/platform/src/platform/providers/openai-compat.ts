@@ -53,6 +53,7 @@ import {
 
 import { mapOpenAIStopReason } from './stop-reason-maps.js';
 import { resolveEffortForRequest, resolveReasoningEffortSpec } from './reasoning-effort-families.js';
+import { computeStablePromptCacheKey } from './prompt-cache-warming.js';
 import { reasoningEffortLevels } from './reasoning-effort.js';
 import { reasoningRejectionHint } from './reasoning-rejection-hint.js';
 
@@ -173,6 +174,8 @@ export interface OpenAICompatOptions {
    * row in the cache capability table.
    */
   cacheCapability?: ProviderCacheCapability | undefined;
+  /** Emit a deterministic `prompt_cache_key` (independent of reasoning effort) when systemPrompt is present. */
+  enablePromptCacheKey?: boolean | undefined;
 }
 
 /**
@@ -185,6 +188,7 @@ export interface CompatChatRequestShape {
   readonly name: string;
   readonly reasoningFormat: NonNullable<OpenAICompatOptions['reasoningFormat']>;
   readonly cacheCapability: ProviderCacheCapability;
+  readonly enablePromptCacheKey?: boolean | undefined;
 }
 
 /**
@@ -224,6 +228,9 @@ export function buildCompatChatRequest(
     body['reasoning_summary'] = true;
     // Wait for the full reasoning summary before streaming text
     body['reasoning_summary_wait'] = true;
+  }
+  if (shape.enablePromptCacheKey && params.systemPrompt) {
+    body['prompt_cache_key'] = computeStablePromptCacheKey(shape.name, model, params.systemPrompt);
   }
   const headers: Record<string, string> = {};
   if (shape.cacheCapability.type === 'automatic' && shape.cacheCapability.sessionAffinityHeader) {
@@ -292,6 +299,7 @@ export class OpenAICompatProvider implements LLMProvider {
   private readonly customFetchLiveModels: (() => Promise<string[]>) | undefined;
   private readonly declaredModels: readonly string[];
   private readonly modelsCachePath: string | undefined;
+  private readonly enablePromptCacheKey: boolean;
 
   constructor(opts: OpenAICompatOptions) {
     this.name = opts.name;
@@ -315,6 +323,7 @@ export class OpenAICompatProvider implements LLMProvider {
     this.configured = opts.authConfigured ?? Boolean(opts.apiKey);
     this.reasoningFormat = opts.reasoningFormat ?? 'none';
     this.cacheCapability = opts.cacheCapability ?? getCacheCapability(opts.name);
+    this.enablePromptCacheKey = opts.enablePromptCacheKey ?? false;
     this.authEnvVars = opts.authEnvVars ?? [];
     this.serviceNames = opts.serviceNames ?? [];
     this.subscriptionProviderId = opts.subscriptionProviderId;
@@ -470,7 +479,7 @@ export class OpenAICompatProvider implements LLMProvider {
       const requestFingerprint = buildChatRequestFingerprint(params, selectedModel);
 
       const { body: requestBody, headers: requestHeaders, effortValue } = buildCompatChatRequest(
-        { name: this.name, reasoningFormat: this.reasoningFormat, cacheCapability: this.cacheCapability },
+        { name: this.name, reasoningFormat: this.reasoningFormat, cacheCapability: this.cacheCapability, enablePromptCacheKey: this.enablePromptCacheKey },
         params,
         selectedModel,
       );

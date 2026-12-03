@@ -375,9 +375,12 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
     : resolveTurnReasoning(model, context.configManager.get('provider.reasoningEffort'));
   // The route a turn took is shown where the turn is (its row names the model that answers), not as a notice per turn.
   if (decisionRoute) logger.info(describeDecisionRoute(decisionRoute.info));
-  // Core tools in full, the rest as one-line entries loadable through tool_schema;
-  // read again before each request so a tool loaded in one round is sent in full in the next.
-  let toolDefinitions = context.toolRegistry.getModelToolDefinitions();
+  // Core tools in full, the rest as one-line entries loadable through tool_schema
+  // (or lean codemode-first subset when tools.profile === 'codemode-first').
+  const configuredToolProfile = context.configManager.get('tools.profile') === 'codemode-first'
+    ? 'codemode-first'
+    : 'full';
+  let toolDefinitions = context.toolRegistry.getModelToolDefinitions(configuredToolProfile);
   const streamEnabled = context.configManager.get('display.stream') as boolean;
 
   // Track injected MEMORY record ids across all calls for TURN_COMPLETED provenance.
@@ -853,7 +856,7 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
         .filter(Boolean).join('\n\n');
       if (evidence) hostInstructions.set('evidence', evidence, { once: true });
       else hostInstructions.clear('evidence');
-      toolDefinitions = context.toolRegistry.getModelToolDefinitions();
+      toolDefinitions = context.toolRegistry.getModelToolDefinitions(configuredToolProfile);
       response = await chat({
         model: model.id,
         messages: hookMutatedMessages ?? context.conversation.getMessagesForRequest(),

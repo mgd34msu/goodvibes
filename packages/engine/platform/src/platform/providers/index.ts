@@ -83,6 +83,19 @@ export { readProviderHealth } from './provider-health.js';
 export type { ProviderStatus, ProviderHealthEntry, CompositeHealthStatus } from './provider-health.js';
 export { AnthropicCompatProvider } from './anthropic-compat.js';
 export {
+  computeStablePromptCacheKey,
+  normalizePromptCacheWarmingSettings,
+  PromptCacheWarmer,
+  MAX_PROMPT_CACHE_WARM_IDLE_MINUTES,
+  DEFAULT_PROMPT_CACHE_WARM_IDLE_MINUTES,
+  DEFAULT_PROMPT_CACHE_WARM_INTERVAL_MINUTES,
+  DEFAULT_PROMPT_CACHE_WARMING_SETTINGS,
+  type PromptCacheWarmingSettings,
+  type PromptCacheWarmerOptions,
+  type PromptCacheWarmAttempt,
+  type PromptCacheWarmSkipReason,
+} from './prompt-cache-warming.js';
+export {
   createDiscoveredProvider,
 } from './discovered-factory.js';
 export { getDiscoveredTraits } from './discovered-traits.js';

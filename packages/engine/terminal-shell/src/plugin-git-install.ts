@@ -40,6 +40,69 @@ export function parseGitPluginSpec(spec: string): { readonly url: string; readon
   return { url, ...(ref ? { ref } : {}) };
 }
 
+export interface PluginUpdateChangelog {
+  readonly previousVersion?: string | undefined;
+  readonly nextVersion: string;
+  readonly commits: readonly string[];
+  readonly changelogExcerpt?: string | undefined;
+}
+
+export function formatPluginUpdateChangelog(name: string, changelog: PluginUpdateChangelog): string[] {
+  const lines: string[] = [];
+  if (changelog.previousVersion && changelog.previousVersion !== changelog.nextVersion) {
+    lines.push(`  Upgrade:      v${changelog.previousVersion} -> v${changelog.nextVersion}`);
+  } else if (changelog.previousVersion) {
+    lines.push(`  Reinstall:    v${changelog.nextVersion}`);
+  }
+  if (changelog.commits.length > 0) {
+    lines.push('  Recent changes:');
+    for (const commit of changelog.commits.slice(0, 8)) {
+      lines.push(`    - ${commit}`);
+    }
+  } else if (changelog.changelogExcerpt) {
+    lines.push(`  Changelog:    ${changelog.changelogExcerpt}`);
+  }
+  if (lines.length > 0) {
+    lines.unshift(`Plugin changelog (${name}):`);
+  }
+  return lines;
+}
+
+function readGitCommits(repoDir: string): string[] {
+  try {
+    const logProc = Bun.spawnSync(['git', '-C', repoDir, 'log', '-n', '10', '--pretty=format:%h %s'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    if (logProc.exitCode !== 0) return [];
+    return new TextDecoder()
+      .decode(logProc.stdout)
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function readChangelogExcerpt(repoDir: string): string | undefined {
+  for (const candidate of ['CHANGELOG.md', 'CHANGES.md', 'changelog.md']) {
+    const full = join(repoDir, candidate);
+    if (!existsSync(full)) continue;
+    try {
+      const lines = readFileSync(full, 'utf-8')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !line.startsWith('#'))
+        .slice(0, 5);
+      if (lines.length > 0) return lines.join(' | ').slice(0, 320);
+    } catch {
+      // Ignore unreadable changelog file
+    }
+  }
+  return undefined;
+}
+
 /**
  * Install a GoodVibes plugin directly from `git:<url>[@ref]`.
  *
@@ -59,7 +122,7 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
   const stagingRoot = mkdtempSync(join(tmpdir(), 'goodvibes-plugin-git-'));
   const cloneDir = join(stagingRoot, 'repo');
   try {
-    const argv = ['git', 'clone', '--depth', '1'];
+    const argv = ['git', 'clone', '--depth', '10'];
     if (parsed.ref) argv.push('--branch', parsed.ref);
     argv.push('--', parsed.url, cloneDir);
     const proc = Bun.spawnSync(argv, {
@@ -74,6 +137,10 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
         exitCode: 1,
       };
     }
+
+    // Capture commit history & CHANGELOG excerpt before stripping .git metadata.
+    const recentCommits = readGitCommits(cloneDir);
+    const changelogExcerpt = readChangelogExcerpt(cloneDir);
 
     // Remove .git metadata before hashing and installing so the digest reflects shipped plugin files only.
     rmSync(join(cloneDir, '.git'), { recursive: true, force: true });
@@ -134,27 +201,49 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
       homeDir: options.homeDirectory ?? homedir(),
     });
     const targetDir = resolve(targetBase, manifest.name);
+    let previousVersion: string | undefined;
+    const existingManifestPath = join(targetDir, 'manifest.json');
+    if (existsSync(existingManifestPath)) {
+      try {
+        const existing = JSON.parse(readFileSync(existingManifestPath, 'utf-8')) as { readonly version?: unknown };
+        if (typeof existing.version === 'string' && existing.version.trim().length > 0) {
+          previousVersion = existing.version.trim();
+        }
+      } catch {
+        // Ignore unreadable prior manifest
+      }
+    }
+    const changelog: PluginUpdateChangelog = {
+      ...(previousVersion ? { previousVersion } : {}),
+      nextVersion: manifest.version,
+      commits: recentCommits,
+      ...(changelogExcerpt ? { changelogExcerpt } : {}),
+    };
+    const changelogLines = formatPluginUpdateChangelog(manifest.name, changelog);
 
     const previewPayload = {
       ok: options.confirmed,
-      status: options.confirmed ? 'installed' : 'confirmation_required',
+      status: options.confirmed ? (previousVersion ? 'updated' : 'installed') : 'confirmation_required',
       name: manifest.name,
       version: manifest.version,
+      ...(previousVersion ? { previousVersion } : {}),
       description: manifest.description,
       source: parsed.url,
       ...(parsed.ref ? { ref: parsed.ref } : {}),
       sha256: digest,
       capabilities,
       targetDir,
+      changelog,
     };
 
     if (!options.confirmed) {
       const text = [
-        `Plugin preview: ${manifest.name} v${manifest.version}`,
+        `Plugin preview: ${manifest.name} v${manifest.version}${previousVersion ? ` (updating from v${previousVersion})` : ''}`,
         `  Source:       ${parsed.url}${parsed.ref ? `@${parsed.ref}` : ''}`,
         `  SHA-256:      ${digest}`,
         `  Capabilities: ${capabilities.length > 0 ? capabilities.join(', ') : 'none (untrusted safe subset only)'}`,
         `  Install path: ${targetDir}`,
+        ...changelogLines,
         '',
         `Not installed yet. Review the SHA-256 digest and capabilities above, then confirm with:`,
         `  ${options.binary} plugin install ${options.spec} --yes`,
@@ -172,8 +261,11 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
     cpSync(cloneDir, targetDir, { recursive: true });
 
     const doneText = [
-      `Installed plugin ${manifest.name} v${manifest.version} to ${targetDir}.`,
+      previousVersion
+        ? `Updated plugin ${manifest.name} v${previousVersion} -> v${manifest.version} in ${targetDir}.`
+        : `Installed plugin ${manifest.name} v${manifest.version} to ${targetDir}.`,
       `  SHA-256: ${digest}`,
+      ...changelogLines,
       `  Trust tier: untrusted (raise tier via '${options.binary} plugin trust ${manifest.name} limited' if needed).`,
     ].join('\n');
     return {

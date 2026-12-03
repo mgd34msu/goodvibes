@@ -4,6 +4,7 @@ import { createSelfUpdateCommand, restartDaemonAfterSuiteUpdate, retainSuiteUpda
 import {
   checkReleaseUpdate,
   prepareReleaseUpdate,
+  tryRunCustomSelfUpdateCommand,
   type ReleaseUpdateCheck,
 } from '@goodvibes/engine/terminal-shell/release-update-preflight';
 import { recordSwapFailure, type UpdateSwapProgress } from '@goodvibes/engine/terminal-shell/launch-auto-update';
@@ -94,6 +95,18 @@ export interface ApplyUpdateOptions {
 /** Prepare the selected release and apply the platform's complete installed
  * suite. Progress distinguishes clean refusal from committed/recovery state. */
 export async function applyUpdate(options: ApplyUpdateOptions): Promise<SuiteUpdateResult | undefined> {
+  const custom = tryRunCustomSelfUpdateCommand({
+    print: options.print,
+    ...(options.runCommand
+      ? {
+          runCommand: (cmd, args) => options.runCommand!(cmd, [...args]),
+        }
+      : {}),
+  });
+  if (custom.handled) {
+    if (!custom.ok) throw new Error('Custom self-update command failed.');
+    return undefined;
+  }
   const realDiskSwap = options.io === undefined;
   options = {
     ...options,

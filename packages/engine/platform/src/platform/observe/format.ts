@@ -1,3 +1,4 @@
+import { formatStatisticalDriftReport, type StatisticalDriftReport } from '@goodvibes/judgment';
 import type { ObserveReport } from './analyze.js';
 import type { BatteryAccuracy, BatterySweep } from './accuracy.js';
 import type { BatteryDrift } from './drift.js';
@@ -57,6 +58,11 @@ function driftSection(rows: readonly BatteryDrift[]): string[] {
   return lines;
 }
 
+function statisticalDriftSection(report: StatisticalDriftReport): string[] {
+  const lines = heading('Statistical calibration drift (rolling accuracy, ECE, Brier score, model-alias shifts)');
+  return [...lines, ...formatStatisticalDriftReport(report).split('\n').map((line) => `${INDENT}${line}`)];
+}
+
 function stuckSection(rows: readonly StuckQuestion[]): string[] {
   const lines = heading('Question discovery (readings stuck in confirm or escalate, by decision, site and question)');
   if (rows.length === 0) return [...lines, `${INDENT}no reading landed in confirm or escalate`];
@@ -102,6 +108,7 @@ export function formatObserveReport(report: ObserveReport, source?: string): str
     ...accuracySection(report.accuracy),
     ...sweepSection(report.sweeps),
     ...driftSection(report.drift),
+    ...statisticalDriftSection(report.statisticalDrift),
     ...stuckSection(report.stuck),
     ...unregisteredSection(report.unregistered),
     ...heading('Decision call volume (logical readings / configured target attempts / transport dispatches)'),

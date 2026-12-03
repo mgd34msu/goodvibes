@@ -13,13 +13,50 @@ import type { InstallKind } from '@goodvibes/engine/platform/platform/runtime/op
 import {
   compareVersions,
   normalizeVersion,
+  resolveCustomSelfUpdateCommand,
   resolveLatestReleaseTag,
+  SELF_UPDATE_COMMAND_ENV,
   type UpdateFetchLike,
 } from '@goodvibes/engine/platform/platform/runtime/self-update';
 export interface ReleaseUpdateCheck {
   readonly latestTag: string;
   readonly isCurrent: boolean;
 }
+export interface CustomSelfUpdateOutcome {
+  readonly handled: boolean;
+  readonly ok: boolean;
+  readonly command?: readonly string[] | undefined;
+}
+
+/**
+ * If `GOODVIBES_SELF_UPDATE_COMMAND` is configured, execute the owner/package-manager
+ * updater command instead of mutating managed binaries in place.
+ */
+export function tryRunCustomSelfUpdateCommand(options: {
+  readonly print: (line: string) => void;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly runCommand?: ((command: string, args: readonly string[]) => { readonly status: number | null; readonly stdout?: string | null; readonly stderr?: string | null; readonly error?: Error | undefined }) | undefined;
+}): CustomSelfUpdateOutcome {
+  const argv = resolveCustomSelfUpdateCommand(options.env);
+  if (!argv) return { handled: false, ok: false };
+  const [command, ...args] = argv;
+  if (!command) return { handled: false, ok: false };
+  options.print(`Running custom self-update command (${SELF_UPDATE_COMMAND_ENV}): ${argv.join(' ')}`);
+  const exec = options.runCommand
+    ? options.runCommand(command, args)
+    : spawnSync(command, args, { encoding: 'utf-8' });
+  const stdout = typeof exec.stdout === 'string' ? exec.stdout.trim() : '';
+  const stderr = typeof exec.stderr === 'string' ? exec.stderr.trim() : '';
+  if (stdout) options.print(stdout);
+  if (exec.error || exec.status !== 0) {
+    const detail = exec.error?.message || stderr || `exited with code ${exec.status ?? 'unknown'}`;
+    options.print(`Custom self-update command failed: ${detail}`);
+    return { handled: true, ok: false, command: argv };
+  }
+  options.print('Custom self-update command completed.');
+  return { handled: true, ok: true, command: argv };
+}
+
 export async function checkReleaseUpdate(
   fetchImpl: UpdateFetchLike,
   currentVersion: string,

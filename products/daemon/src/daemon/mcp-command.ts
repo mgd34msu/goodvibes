@@ -56,6 +56,8 @@ import {
   buildOperatorMcpTools,
   createOperatorMcpServer,
   createStreamTransport,
+  createWorkspaceMcpPromptProvider,
+  createWorkspaceMcpResourceProvider,
   serveOperatorMcp,
   type ChunkSink,
   type ChunkSource,
@@ -244,6 +246,8 @@ export async function runMcpCommand(input: RunMcpCommandInput): Promise<number> 
 
   // By default two tools, capability_find and capability_run, through the daemon's capabilities.find and
   // capabilities.run; the one-tool-per-method listing is behind --categories, --allow-write and --allow-destructive.
+  const workspacePrompts = createWorkspaceMcpPromptProvider({ workingDirectory: started.project, homeDirectory: homedir() });
+  const workspaceResources = createWorkspaceMcpResourceProvider({ workingDirectory: started.project });
   const perMethod = (input.flags.categories ?? []).length > 0 || input.flags.allowWrite === true || input.flags.allowDestructive === true;
   if (!perMethod) {
     const workingDirectory = started.project;
@@ -259,6 +263,8 @@ export async function runMcpCommand(input: RunMcpCommandInput): Promise<number> 
       },
       serverInfo: { name: 'goodvibes-operator', version: VERSION },
       instructions: CAPABILITY_MCP_INSTRUCTIONS,
+      prompts: workspacePrompts,
+      resources: workspaceResources,
     });
     input.stderr('goodvibes-daemon mcp serve: serving 2 tools (capability_find, capability_run: every GoodVibes capability, decided under your permission mode); --categories, --allow-write or --allow-destructive serve one tool per method instead');
     await serveOperatorMcp(server, createStreamTransport(input.input, input.output));
@@ -310,6 +316,8 @@ export async function runMcpCommand(input: RunMcpCommandInput): Promise<number> 
       }),
     tools: { ...toolOptions, includeMethods: servedIds },
     serverInfo: { name: 'goodvibes-operator', version: VERSION },
+    prompts: workspacePrompts,
+    resources: workspaceResources,
   });
   const served = server.listTools().length;
   const scope = everyFamily ? 'every family' : (requested.length > 0 ? requested : AGENT_MCP_TOOL_CATEGORIES).join(', ');

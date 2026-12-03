@@ -65,6 +65,18 @@ const PROVIDER_CACHE_CAPABILITIES = {
     type: 'automatic',
     readDiscount: 0.5,
   },
+  // GitHub Copilot injects explicit Anthropic cache_control breakpoints for Claude models
+  // and stable prompt_cache_key routing for OpenAI models.
+  'github-copilot': {
+    type: 'explicit',
+    maxBreakpoints: 4,
+    ttlOptions: [
+      { label: '5m', seconds: 300, writeCostMultiplier: 1.25 },
+      { label: '1h', seconds: 3600, writeCostMultiplier: 2.0 },
+    ],
+    readDiscount: 0.1,
+    minCacheableTokens: 1024,
+  },
   deepseek: {
     type: 'automatic',
     readDiscount: 0.1,

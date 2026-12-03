@@ -4,6 +4,7 @@ import type { Line, Cell } from '@goodvibes/engine/platform/platform/types';
 import { safeTerminalLink } from '../ansi-sanitize.js';
 import { stringToLine } from './string-to-line.js';
 import { renderCodeBlock } from './code-block.js';
+import { renderMermaidBlock } from './mermaid.js';
 import { expandTabs, getDisplayWidth } from '@goodvibes/engine/platform/platform/utils/terminal-width';
 import { activeTheme, activeTokens } from './theme.js';
 import { renderInlineMarkdown, type InlineToken } from './markdown-inline.js';
@@ -122,7 +123,10 @@ export function renderMarkdownTracked(
       if (closeFenceRe.test(raw)) {
         openBlock();
         const blockStart = lines.length;
-        const rendered = renderCodeBlock(codeBlockLines, codeBlockLang, width, {
+        const mermaidRendered = !options.isStreaming && codeBlockLang.toLowerCase() === 'mermaid'
+          ? renderMermaidBlock(codeBlockLines, width)
+          : null;
+        const rendered = mermaidRendered ?? renderCodeBlock(codeBlockLines, codeBlockLang, width, {
           showLineNumbers: options.codeBlockLineNumbers ?? true,
           isStreaming: options.isStreaming ?? false,
         });

@@ -22,4 +22,12 @@ export {
   DEFAULT_OTLP_CONFIG,
 } from './types.js';
 export { ExportQueue } from './queue.js';
-export { OtlpExporter } from './otlp.js';
+export {
+  OtlpExporter,
+  OtlpMetricsExporter,
+  buildOtlpMetricsDocumentFromSpans,
+  deriveOtlpMetricsEndpoint,
+  type OtlpMetricDataPoint,
+  type OtlpMetricEntry,
+  type OtlpMetricsDocument,
+} from './otlp.js';

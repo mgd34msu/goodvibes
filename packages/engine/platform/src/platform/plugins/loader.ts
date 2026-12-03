@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'f
 import { join, resolve, isAbsolute } from 'path';
 import { logger } from '../utils/logger.js';
 import { createPluginAPI, PluginTierRefusalError, type PluginAPIContext } from './api.js';
+import { loadLimitedPluginInSandbox } from './sandbox-worker.js';
 import type { CommandRegistryLike } from '../runtime/host-ui.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { ToolRegistry } from '../tools/registry.js';
@@ -72,7 +73,11 @@ export interface PluginManifest {
  * PluginEntryPoint, The exports expected from a plugin's entry file.
  */
 export interface PluginEntryPoint {
-  /** Called once after the plugin is loaded. Receives the sandboxed PluginAPI. */
+  /**
+   * Called once after the plugin is loaded.
+   * - `trusted` plugins run in-process with the capability-checked PluginAPI.
+   * - `limited` plugins run inside an isolated QuickJS-WASM VM with zero host fs/process/network globals.
+   */
   init(api: ReturnType<typeof createPluginAPI>): void | Promise<void>;
   /** Optional: called when the plugin is activated (after init). */
   activate?(): void | Promise<void>;
@@ -348,8 +353,12 @@ export async function loadPlugin(
         : `its trust tier is '${tier}'. Set what ${manifest.name} may do to trusted (s on it in the Plugins tab of Tools and extensions) to allow it, or remove ${named} from its manifest`), 'warn', true);
   }
 
-  // The tier limits what the host hands the plugin; its own code still runs with this process's access.
-  logger.warn(`[plugins] Loading '${manifest.name}' at trust tier '${tier}' (granted: ${[...grant.granted].join(', ') || 'none'}); it runs inside this process`);
+  const useIsolatedSandbox = tier !== 'trusted';
+  logger.info(
+    useIsolatedSandbox
+      ? `[plugins] Loading '${manifest.name}' at trust tier '${tier}' inside QuickJS-WASM isolated sandbox (granted: ${[...grant.granted].join(', ') || 'none'})`
+      : `[plugins] Loading '${manifest.name}' at trust tier 'trusted' in-process (granted: ${[...grant.granted].join(', ') || 'none'})`,
+  );
 
   const loaded: LoadedPlugin = {
     manifest,
@@ -363,26 +372,33 @@ export async function loadPlugin(
   // Once init has completed, a failure after it calls the plugin's deactivate, so what init started is stopped.
   let initialized = false;
   try {
-    // Dynamic import, Bun supports TS imports directly.
-    // Append cache-bust query param on reload so Bun re-executes the module.
-    const importPath = cacheBust !== undefined ? `${entryPath}?t=${cacheBust}` : entryPath;
-    const mod = await import(importPath) as unknown;
+    let entry: PluginEntryPoint;
+    if (useIsolatedSandbox) {
+      const sandboxed = await loadLimitedPluginInSandbox(entryPath);
+      loaded.cleanup.push(sandboxed.dispose);
+      entry = sandboxed.entry;
+    } else {
+      // Trusted plugins run in-process; Bun supports TS imports directly.
+      // Append cache-bust query param on reload so Bun re-executes the module.
+      const importPath = cacheBust !== undefined ? `${entryPath}?t=${cacheBust}` : entryPath;
+      const mod = await import(importPath) as unknown;
 
-    // Validate module shape before casting
-    if (!mod || typeof mod !== 'object') {
-      return fail('entry file did not export a module object');
+      // Validate module shape before casting
+      if (!mod || typeof mod !== 'object') {
+        return fail('entry file did not export a module object');
+      }
+      const modObj = mod as Record<string, unknown>;
+      if (typeof modObj['init'] !== 'function') {
+        return fail('entry file must export an init() function');
+      }
+      if (modObj['activate'] !== undefined && typeof modObj['activate'] !== 'function') {
+        return fail("entry file 'activate' export must be a function");
+      }
+      if (modObj['deactivate'] !== undefined && typeof modObj['deactivate'] !== 'function') {
+        return fail("entry file 'deactivate' export must be a function");
+      }
+      entry = mod as PluginEntryPoint;
     }
-    const modObj = mod as Record<string, unknown>;
-    if (typeof modObj['init'] !== 'function') {
-      return fail('entry file must export an init() function');
-    }
-    if (modObj['activate'] !== undefined && typeof modObj['activate'] !== 'function') {
-      return fail("entry file 'activate' export must be a function");
-    }
-    if (modObj['deactivate'] !== undefined && typeof modObj['deactivate'] !== 'function') {
-      return fail("entry file 'deactivate' export must be a function");
-    }
-    const entry = mod as PluginEntryPoint;
 
     loaded.entry = entry;
 

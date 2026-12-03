@@ -21,6 +21,7 @@ import { guardExecCommand, formatDenialResponse } from './ast-guard.js';
 import { executeFileOperations } from './file-ops.js';
 import { MODEL_COMMAND_MARK, withModelCommandMark } from './model-command-mark.js';
 import { DEFAULT_VALIDATOR_TIMEOUT_MS, validatorCommand, type ValidatorRunner } from '../shared/validators.js';
+import { rmSync } from 'node:fs';
 import { formatResult } from './result-format.js';
 import type { FeatureFlagManager } from '../../runtime/feature-flags/index.js';
 import { mapWithConcurrency, sleep } from '../../utils/concurrency.js';
@@ -395,7 +396,12 @@ async function runCommand(
     const remaining = Math.max(1, (cmdInput.timeout_ms ?? globalTimeout) - (Date.now() - started));
     const rerun = await runAdmittedCommand(processManager, overflowHandler, featureFlags, cmdStr, { ...cmdInput, interactive: true, timeout_ms: remaining }, workingDirectory, globalTimeout, scrub, policy, plan, assertCurrent, executionSignal, assertCurrent);
     return { ...rerun, warnings: [...(rerun.warnings ?? []), 'The piped run failed because the command needed a terminal, so it was run again under one.'] };
-  } finally { admission?.close(); }
+  } finally {
+    admission?.close();
+    if (plan?.privateTmpDir) {
+      try { rmSync(plan.privateTmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+    }
+  }
 }
 
 async function runAdmittedCommand(
@@ -446,7 +452,11 @@ async function runAdmittedCommand(
   // command did NOT re-provide, by name only, never values.
   const scrubbed = await scrubCredentialEnv(buildCleanEnv(), scrub);
   // Marked last, so the call's own environment cannot clear it: a GoodVibes program it starts knows a model ran it.
-  const mergedEnv = withModelCommandMark({ ...scrubbed.env, ...cmdInput.env });
+  const mergedEnv = withModelCommandMark({
+    ...scrubbed.env,
+    ...(sandboxPlan?.privateTmpDir ? { TMPDIR: sandboxPlan.privateTmpDir, TEMP: sandboxPlan.privateTmpDir, TMP: sandboxPlan.privateTmpDir } : {}),
+    ...cmdInput.env,
+  });
   if (sandboxPlan?.sandboxed && cmdInput.env?.PATH === undefined)
     mergedEnv.PATH = `${SANDBOX_RUNTIME_BIN}:${mergedEnv.PATH ?? '/usr/bin:/bin'}`;
   const withheldEnv = scrubbed.withheld.filter((name) => !(cmdInput.env && name in cmdInput.env));

@@ -6,6 +6,7 @@ import { OpenAICompatProvider } from './openai-compat.js';
 import { AnthropicCompatProvider } from './anthropic-compat.js';
 import { buildStandardProviderAuthRoutes, summarizeProviderAuth } from './runtime-metadata.js';
 import { listingHttpError, runLiveModelRefresh, type LiveModelDiscoveryResult, type ProviderModelRefreshOptions } from './live-model-discovery.js';
+import { computeStablePromptCacheKey } from './prompt-cache-warming.js';
 import { toProviderError } from '../utils/error-display.js';
 import { instrumentedLlmCall } from '../runtime/llm-observability.js';
 import { resolveProviderDefaultModel } from './provider-default-model.js';
@@ -279,6 +280,7 @@ export class GitHubCopilotProvider implements LLMProvider {
           serviceNames: ['github-copilot'],
           authHeaderMode: 'bearer',
           streamProtocol: 'anthropic-sse',
+          enablePromptCaching: true,
         });
         const result = await provider.chat(request); current(); return result;
       }
@@ -289,7 +291,14 @@ export class GitHubCopilotProvider implements LLMProvider {
         apiKey: session.token,
         defaultModel: model,
         models: this.models,
-        defaultHeaders,
+        defaultHeaders: {
+          ...defaultHeaders,
+          ...(params.systemPrompt
+            ? { 'x-prompt-cache-key': computeStablePromptCacheKey(this.name, model, params.systemPrompt) }
+            : {}),
+        },
+        reasoningFormat: 'reasoning-effort',
+        enablePromptCacheKey: true,
         authEnvVars: COPILOT_TOKEN_ENV_VARS,
         serviceNames: ['github-copilot'],
         aliases: ['copilot'],

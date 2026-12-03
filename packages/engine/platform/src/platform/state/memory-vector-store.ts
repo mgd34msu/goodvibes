@@ -12,7 +12,13 @@ import {
   normalizeMemoryEmbeddingVector,
 } from './memory-embeddings.js';
 import { MEMORY_VECTOR_DIMS } from './embedding-dims.js';
-import { loadSqliteVecExtension, SqliteVecPlatformUnsupportedError } from './sqlite-vec-loader.js';
+import {
+  decodeEmbeddingBlob,
+  encodeEmbeddingBlob,
+  loadSqliteVecExtension,
+  SqliteVecPlatformUnsupportedError,
+  topKCosineSearch,
+} from './sqlite-vec-loader.js';
 import { openVersionedBunSqliteStore } from './store-versioning.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
@@ -61,7 +67,7 @@ export interface MemoryVectorCandidate {
 }
 
 export interface MemoryVectorStats {
-  backend: 'sqlite-vec';
+  backend: 'sqlite-vec' | 'pure-ts-cosine';
   enabled: boolean;
   available: boolean;
   path: string;
@@ -145,6 +151,7 @@ export class SqliteVecMemoryIndex {
   private db: Database | null = null;
   private enabled = false;
   private available = false;
+  private usePureTsFallback = false;
   private error: string | undefined;
   /** Whether `error` is an embedding failure, which a later successful embed clears. */
   private errorIsEmbedding = false;
@@ -159,6 +166,8 @@ export class SqliteVecMemoryIndex {
     private readonly embeddingRegistry: MemoryEmbeddingProviderRegistry,
     /** The row's current revision in the owning store, undefined when the row is gone. */
     private readonly currentRevision?: (recordId: string) => string | undefined,
+    /** Optional sqlite-vec extension loader override (defaults to loadSqliteVecExtension). */
+    private readonly loadExtension: (db: Database) => void = loadSqliteVecExtension,
   ) {}
 
   /**
@@ -190,25 +199,32 @@ export class SqliteVecMemoryIndex {
       // Another process may hold a write on this file (a rebuild batch): wait
       // briefly rather than failing the write as soon as it is refused.
       opened.run('PRAGMA busy_timeout = 5000');
-      loadSqliteVecExtension(opened);
+      try {
+        this.loadExtension(opened);
+        this.usePureTsFallback = false;
+      } catch (vecErr) {
+        if (vecErr instanceof SqliteVecPlatformUnsupportedError) {
+          this.usePureTsFallback = true;
+          this.platformLimitReason = 'Native sqlite-vec extensions are unavailable on this platform; using pure-TS cosine vector fallback.';
+          logger.info('Memory vector index using pure-TS cosine fallback', {
+            backend: 'pure-ts-cosine',
+            reason: vecErr.message,
+          });
+        } else {
+          throw vecErr;
+        }
+      }
       this.available = true;
       this.enabled = true;
-      // Schema versioning: one consistent pre-migration copy, auto-restore on
-      // failure, and a downgrade guard (an older binary refuses a newer schema).
       openVersionedBunSqliteStore({
         storeName: 'memory vector index',
         dbPath: this.dbPath,
         db: this.db,
         targetVersion: MEMORY_VECTOR_SCHEMA_VERSION,
         migrations: [{ toVersion: MEMORY_VECTOR_SCHEMA_VERSION, migrate: () => {
-          // v1 only stored content digests, which cannot establish a native row
-          // revision; v2 did not record which provider made each vector; v3
-          // recorded the provider but not its model, and kept it out of the
-          // vector table, so a search could not filter on it in its statement.
-          // Snapshot first (above), then rebuild this derived cache.
-          // Primary memories live in the separate memory store and stay intact.
           this.db?.transaction(() => {
-            this.db?.run('DROP TABLE IF EXISTS memory_vectors');
+            if (!this.usePureTsFallback) this.db?.run('DROP TABLE IF EXISTS memory_vectors');
+            this.db?.run('DROP TABLE IF EXISTS memory_vectors_fallback');
             this.db?.run('DROP TABLE IF EXISTS memory_vector_ids');
             this.createSchema();
           })();
@@ -246,7 +262,7 @@ export class SqliteVecMemoryIndex {
     const error = this.error
       ?? (!provider && !this.platformLimitReason ? `Active memory embedding provider '${this.embeddingRegistry.getDefaultProviderId()}' is not registered.` : undefined);
     return {
-      backend: 'sqlite-vec',
+      backend: this.usePureTsFallback ? 'pure-ts-cosine' : 'sqlite-vec',
       enabled: this.enabled,
       available: this.available,
       path: this.dbPath,
@@ -449,6 +465,48 @@ export class SqliteVecMemoryIndex {
     }
     if (this.db !== db || this.space() !== space) return [];
     this.clearEmbeddingError();
+    if (this.usePureTsFallback) {
+      const fbWhere: string[] = ['space = ?'];
+      const fbParams: SQLQueryBindings[] = [space];
+      if (filter.scope) {
+        fbWhere.push('scope = ?');
+        fbParams.push(filter.scope);
+      }
+      if (filter.cls) {
+        fbWhere.push('cls = ?');
+        fbParams.push(filter.cls);
+      }
+      const requestedStates = filter.reviewState ? (Array.isArray(filter.reviewState) ? filter.reviewState : [filter.reviewState]) : [];
+      if (requestedStates.length === 1) {
+        fbWhere.push('review_state = ?');
+        fbParams.push(requestedStates[0]!);
+      }
+      if (filter.minConfidence !== undefined) {
+        fbWhere.push('confidence >= ?');
+        fbParams.push(filter.minConfidence);
+      }
+      if (filter.staleOnly) {
+        fbWhere.push("(review_state = 'stale' OR review_state = 'contradicted')");
+      } else if (!requestedStates.includes('contradicted')) {
+        fbWhere.push("review_state != 'contradicted'");
+      }
+      const fallbackRows = db.query<{ readonly record_id: string; readonly embedding: Uint8Array }, SQLQueryBindings[]>(
+        `SELECT record_id, embedding
+           FROM memory_vectors_fallback
+          WHERE ${fbWhere.join(' AND ')}`,
+      ).all(...fbParams);
+      const ranked = topKCosineSearch(
+        embedding,
+        fallbackRows.map((row) => ({ item: row.record_id, embedding: decodeEmbeddingBlob(row.embedding) })),
+        vectorLimit,
+      );
+      return ranked.map((entry) => ({
+        id: entry.item,
+        distance: entry.distance,
+        similarity: entry.similarity,
+      }));
+    }
+
     const where: string[] = ['embedding MATCH ?', 'k = ?', 'space = ?'];
     const params: SQLQueryBindings[] = [embedding, vectorLimit, space];
 
@@ -512,6 +570,25 @@ export class SqliteVecMemoryIndex {
         indexed_at  INTEGER NOT NULL DEFAULT 0
       )
     `);
+
+    if (this.usePureTsFallback) {
+      this.db.run(`
+        CREATE TABLE IF NOT EXISTS memory_vectors_fallback (
+          rowid        INTEGER PRIMARY KEY,
+          embedding    BLOB NOT NULL,
+          space        TEXT NOT NULL,
+          scope        TEXT NOT NULL,
+          cls          TEXT NOT NULL,
+          review_state TEXT NOT NULL,
+          confidence   INTEGER NOT NULL,
+          record_id    TEXT NOT NULL,
+          updated_at   INTEGER NOT NULL,
+          created_at   INTEGER NOT NULL
+        )
+      `);
+      this.db.run('CREATE INDEX IF NOT EXISTS memory_vectors_fallback_space_idx ON memory_vectors_fallback(space)');
+      return;
+    }
 
     this.db.run(`
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_vectors USING vec0(
@@ -596,9 +673,10 @@ export class SqliteVecMemoryIndex {
     if (!db || (entries.length === 0 && removed.length === 0)) return;
     const ensureId = db.query('INSERT OR IGNORE INTO memory_vector_ids (record_id) VALUES (?)');
     const selectId = db.query<RecordIdRow, [string]>('SELECT rowid FROM memory_vector_ids WHERE record_id = ? LIMIT 1');
-    const dropVector = db.query('DELETE FROM memory_vectors WHERE rowid = ?');
+    const tableName = this.usePureTsFallback ? 'memory_vectors_fallback' : 'memory_vectors';
+    const dropVector = db.query(`DELETE FROM ${tableName} WHERE rowid = ?`);
     const insertVector = db.query(
-      `INSERT INTO memory_vectors
+      `INSERT INTO ${tableName}
          (rowid, embedding, space, scope, cls, review_state, confidence, record_id, updated_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
@@ -614,8 +692,18 @@ export class SqliteVecMemoryIndex {
         if (!row) throw new Error(`Memory vector row id not found for ${record.id}`);
         const rowid = Number(row.rowid);
         dropVector.run(rowid);
-        insertVector.run(rowid, embedding, space, record.scope, record.cls, record.reviewState,
-          record.confidence, record.id, record.updatedAt, record.createdAt);
+        insertVector.run(
+          rowid,
+          this.usePureTsFallback ? encodeEmbeddingBlob(embedding) : embedding,
+          space,
+          record.scope,
+          record.cls,
+          record.reviewState,
+          record.confidence,
+          record.id,
+          record.updatedAt,
+          record.createdAt,
+        );
         stamp.run(revision, space, record.updatedAt, Date.now(), rowid);
       }
       this.deleteIdsIn(db, removed);
@@ -631,8 +719,9 @@ export class SqliteVecMemoryIndex {
 
   private deleteIdsIn(db: Database, recordIds: readonly string[]): void {
     if (recordIds.length === 0) return;
+    const tableName = this.usePureTsFallback ? 'memory_vectors_fallback' : 'memory_vectors';
     const selectId = db.query<RecordIdRow, [string]>('SELECT rowid FROM memory_vector_ids WHERE record_id = ? LIMIT 1');
-    const dropVector = db.query('DELETE FROM memory_vectors WHERE rowid = ?');
+    const dropVector = db.query(`DELETE FROM ${tableName} WHERE rowid = ?`);
     const dropId = db.query('DELETE FROM memory_vector_ids WHERE rowid = ?');
     for (const recordId of recordIds) {
       const row = selectId.get(recordId);

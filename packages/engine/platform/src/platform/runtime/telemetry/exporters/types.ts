@@ -86,6 +86,16 @@ export interface OtlpConfig {
    */
   readonly endpoint: string;
   /**
+   * Optional OTLP HTTP metrics endpoint URL (e.g. 'http://localhost:4318/v1/metrics').
+   * When omitted and `emitMetrics` is true, derived automatically from `endpoint`.
+   */
+  readonly metricsEndpoint?: string | undefined;
+  /**
+   * When true (or when `metricsEndpoint` is set), also emit OTLP/HTTP JSON v1/metrics
+   * payloads (token usage, cost USD, turn latency, tool call counters) derived from spans.
+   */
+  readonly emitMetrics?: boolean | undefined;
+  /**
    * Maximum number of spans per export batch.
    * Default: 512.
    */

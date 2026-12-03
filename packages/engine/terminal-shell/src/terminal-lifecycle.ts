@@ -103,6 +103,25 @@ export function buildExitSequence(noAltScreen: boolean, escapes: TerminalSequenc
     + exitScreen + escapes.CURSOR_SHOW;
 }
 
+/**
+ * Build an OSC 7577 terminal session-resume sequence for compatible multiplexers
+ * (such as Rex). Encodes the resume command line cleanly (stripping control bytes
+ * and shell-quoting tokens containing whitespace) terminated by BEL (`\x07`).
+ */
+export function buildOsc7577ResumeSequence(argv: readonly string[]): string {
+  const safeArgs = argv
+    .map((arg) => arg.replace(/[\x00-\x1f\x7f]/g, '').trim())
+    .filter((arg) => arg.length > 0)
+    .map((arg) => (/[\s"'\\$`]/.test(arg) ? `'${arg.replace(/'/g, "'\\''")}'` : arg));
+  if (safeArgs.length === 0) return '';
+  return `\x1b]7577;${safeArgs.join(' ')}\x07`;
+}
+
+/** Clear any previously advertised OSC 7577 resume token on clean exit. */
+export function buildOsc7577ClearSequence(): string {
+  return '\x1b]7577;\x07';
+}
+
 export interface TerminalLifecycleDeps {
   /** Raw write to the terminal output stream (typically stdout.write bound). */
   readonly write: (data: string) => void;
@@ -133,6 +152,8 @@ export interface TerminalLifecycleDeps {
   readonly setRawMode?: (enabled: boolean) => void;
   /** Escape sequences; defaults to the shared TERMINAL_ESCAPES. */
   readonly escapes?: TerminalSequenceSet;
+  /** Optional supplier for the OSC 7577 terminal session-resume command (e.g. `['goodvibes', '--resume', sessionId]`). */
+  readonly getResumeArgv?: (() => readonly string[] | undefined) | undefined;
 }
 
 export interface TerminalLifecycle {
@@ -152,6 +173,8 @@ export interface TerminalLifecycle {
    * still reaches the real stderr.
    */
   readonly restoreTerminal: () => void;
+  /** Emit or refresh the OSC 7577 session-resume token for compatible terminal multiplexers. */
+  readonly emitResumeToken: (argv?: readonly string[] | undefined) => void;
   /**
    * True once restoreTerminal has run. The compositor must never write another
    * frame after this: the terminal is back on the user's primary screen, and a
@@ -177,9 +200,22 @@ export function createTerminalLifecycle(deps: TerminalLifecycleDeps): TerminalLi
 
   let terminalActive = false;
   let terminalRestored = false;
+  let resumeTokenEmitted = false;
+  const emitResumeToken = (argv?: readonly string[] | undefined): void => {
+    if (terminalRestored) return;
+    const resolved = argv ?? deps.getResumeArgv?.();
+    if (!resolved || resolved.length === 0) return;
+    const seq = buildOsc7577ResumeSequence(resolved);
+    if (!seq) return;
+    resumeTokenEmitted = true;
+    guardedWrite(() => deps.write(seq));
+  };
   const enterTerminal = (): void => {
     if (terminalActive || terminalRestored) return;
-    guardedWrite(() => deps.write(buildEnterSequence(deps.noAltScreen, escapes, deps.mouseCapture !== false)));
+    const resumeArgv = deps.getResumeArgv?.();
+    const resumeSeq = resumeArgv && resumeArgv.length > 0 ? buildOsc7577ResumeSequence(resumeArgv) : '';
+    if (resumeSeq) resumeTokenEmitted = true;
+    guardedWrite(() => deps.write(buildEnterSequence(deps.noAltScreen, escapes, deps.mouseCapture !== false) + resumeSeq));
     terminalActive = true;
   };
 
@@ -188,7 +224,9 @@ export function createTerminalLifecycle(deps: TerminalLifecycleDeps): TerminalLi
     // mode, or pop it a second time if shutdown happens in an external editor.
     if (!terminalActive) return;
     terminalActive = false;
-    guardedWrite(() => deps.write(buildExitSequence(deps.noAltScreen, escapes)));
+    const clearResume = resumeTokenEmitted ? buildOsc7577ClearSequence() : '';
+    resumeTokenEmitted = false;
+    guardedWrite(() => deps.write(clearResume + buildExitSequence(deps.noAltScreen, escapes)));
   };
 
   const restoreTerminal = (): void => {
@@ -209,6 +247,7 @@ export function createTerminalLifecycle(deps: TerminalLifecycleDeps): TerminalLi
     enterTerminal,
     suspendTerminal,
     restoreTerminal,
+    emitResumeToken,
     isTerminalRestored: () => terminalRestored,
   };
 }

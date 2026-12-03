@@ -3,7 +3,7 @@ import { installedSuiteNeedsRepair, applySuiteUpdate, captureUpdateFileIo, realU
   type SuiteUpdateResult, type UpdateFileIo } from '@goodvibes/engine/platform/platform/runtime/self-update';
 import { DAEMON_REPO_RELEASES_LATEST_URL, daemonReleaseDownloadBaseUrl } from '@goodvibes/engine/platform/platform/runtime/client';
 import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
-import { checkReleaseUpdate, prepareReleaseUpdate, createSelfUpdateCommand,
+import { checkReleaseUpdate, prepareReleaseUpdate, tryRunCustomSelfUpdateCommand, createSelfUpdateCommand,
   retainSuiteUpdateConfiguration, formatSuiteUpdateReport, restartDaemonAfterSuiteUpdate,
   type DaemonServiceNameSource, type ReleaseUpdateCheck, type RunCommand, type SuiteDaemonRestarter, type SuiteUpdateConfigurationSource,
 } from '@goodvibes/engine/terminal-shell/release-update-preflight';
@@ -48,6 +48,18 @@ function assertOwner(check: (() => void) | undefined): void {
 /** All installed products/native companions/directories are prepared before
  * replacement. The platform owns compensation and version-bound rollback. */
 export async function applyUpdate(options: ApplyUpdateOptions): Promise<SuiteUpdateResult | undefined> {
+  const custom = tryRunCustomSelfUpdateCommand({
+    print: options.print,
+    ...(options.runCommand
+      ? {
+          runCommand: (cmd, args) => options.runCommand!(cmd, [...args]),
+        }
+      : {}),
+  });
+  if (custom.handled) {
+    if (!custom.ok) throw new Error('Custom self-update command failed.');
+    return undefined;
+  }
   const realDiskSwap = options.io === undefined;
   options = { ...options, io: captureUpdateFileIo(options.io ?? realUpdateFileIo) };
   const selected = retainSuiteUpdateConfiguration(options.configManager);

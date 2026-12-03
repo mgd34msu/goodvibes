@@ -88,6 +88,7 @@ import {
   getFileRevision,
   listIndexedPaths,
   rowToChunk,
+  searchCodeVectorsFallback,
   setCodeIndexMeta,
   replaceFileChunks,
   type ChunkRow,
@@ -173,6 +174,7 @@ function emptySkipReport(): MutableSkipReport {
 export class CodeIndexStore {
   private db: Database | null = null;
   private available = false;
+  private usePureTsFallback = false;
   private error: string | undefined;
   private platformLimitReason: string | undefined;
   /** The open in flight, so concurrent init calls share it. */
@@ -239,19 +241,30 @@ export class CodeIndexStore {
       }
       this.db = new (bunSqliteDatabase())(this.dbPath);
       const opened = this.db;
-      loadSqliteVecExtension(opened);
+      try {
+        (this.options.loadVectorExtension ?? loadSqliteVecExtension)(opened);
+        this.usePureTsFallback = false;
+      } catch (vecErr) {
+        if (vecErr instanceof SqliteVecPlatformUnsupportedError) {
+          this.usePureTsFallback = true;
+          this.platformLimitReason = 'Native sqlite-vec extensions are unavailable on this platform; using pure-TS cosine vector fallback.';
+          logger.info('Code index using pure-TS cosine fallback', {
+            backend: 'pure-ts-cosine',
+            reason: vecErr.message,
+          });
+        } else {
+          throw vecErr;
+        }
+      }
       this.available = true;
-      // WAL so two windows on one workspace read while the other writes, a
-      // busy wait for the other writer instead of failing mid-file, and the
-      // schema brought forward in one transaction after one consistent copy.
-      // A newer file than this build is refused untouched.
+      const fallback = this.usePureTsFallback;
       adoptSqliteDatabase(opened, this.dbPath, {
         name: 'code index store',
         busyTimeoutMs: SQLITE_BUSY_TIMEOUT_MS,
         foreignKeys: false,
-        migrations: [{ toVersion: CODE_INDEX_SCHEMA_VERSION, up: migrateCodeIndexSchema }],
+        migrations: [{ toVersion: CODE_INDEX_SCHEMA_VERSION, up: (targetDb) => migrateCodeIndexSchema(targetDb, fallback) }],
       });
-      createCodeIndexSchema(opened);
+      createCodeIndexSchema(opened, fallback);
     } catch (err) {
       this.close();
       this.available = false;
@@ -332,7 +345,7 @@ export class CodeIndexStore {
     const provider = this.embeddingRegistry.getDefaultProviderOrNull();
     const mismatch = this.getProviderMismatch();
     return {
-      backend: 'sqlite-vec',
+      backend: this.usePureTsFallback ? 'pure-ts-cosine' : 'sqlite-vec',
       enabled: this.available,
       available: this.available,
       path: this.dbPath,
@@ -389,9 +402,11 @@ export class CodeIndexStore {
     }
     if (this.db !== db || !this.available) return [];
 
-    const rows = db.query<VectorRow, SQLQueryBindings[]>(
-      'SELECT rowid, distance FROM code_vectors WHERE embedding MATCH ? AND k = ? ORDER BY distance',
-    ).all(embedding, limit) as VectorRow[];
+    const rows = this.usePureTsFallback
+      ? searchCodeVectorsFallback(db, embedding, limit)
+      : db.query<VectorRow, SQLQueryBindings[]>(
+          'SELECT rowid, distance FROM code_vectors WHERE embedding MATCH ? AND k = ? ORDER BY distance',
+        ).all(embedding, limit) as VectorRow[];
 
     const label: CodeContextResult['label'] = this.hasSemanticProvider() ? 'semantic' : 'lexical';
     const results: CodeContextResult[] = [];
@@ -548,7 +563,7 @@ export class CodeIndexStore {
     try {
       if (options.automatic && await new DirectoryWalk(this.rootDir).excludesFile(absPath, { beforeAttempt: assertCurrent, site: 'state.code-index.reindex.skip-directory' })) {
         assertCurrent();
-        deleteChunksForPath(this.db, rel);
+        deleteChunksForPath(this.db, rel, this.usePureTsFallback);
         return { indexed: false, mode: 'empty' };
       }
     } catch (error) {
@@ -558,7 +573,7 @@ export class CodeIndexStore {
     if (this.epoch !== callEpoch || !this.db) return { indexed: false, mode: 'empty' };
     // One read attempt per ancestor directory's .gitignore; no walk of the tree.
     if (createNestedIgnoreMatcher(this.rootDir, diagnostics)(absPath)) {
-      deleteChunksForPath(this.db, rel);
+      deleteChunksForPath(this.db, rel, this.usePureTsFallback);
       return { indexed: false, mode: 'empty' };
     }
 
@@ -566,7 +581,7 @@ export class CodeIndexStore {
     try {
       stat = statSync(absPath);
     } catch {
-      deleteChunksForPath(this.db, rel);
+      deleteChunksForPath(this.db, rel, this.usePureTsFallback);
       return { indexed: false, mode: 'empty' };
     }
 
@@ -574,7 +589,7 @@ export class CodeIndexStore {
     // A file that is now too large or binary no longer has code to index; its old chunks
     // describe content it no longer has, which is what a full build would also drop.
     if (stat.size > maxFileBytes) {
-      deleteChunksForPath(this.db, rel);
+      deleteChunksForPath(this.db, rel, this.usePureTsFallback);
       return { indexed: false, mode: 'empty' };
     }
 
@@ -582,7 +597,7 @@ export class CodeIndexStore {
     const source = await readCodeIndexFile(this.rootDir, absPath, diagnostics, maxFileBytes);
     if (this.epoch !== callEpoch || !this.db) return { indexed: false, mode: 'empty' };
     if (source === 'binary') {
-      deleteChunksForPath(this.db, rel);
+      deleteChunksForPath(this.db, rel, this.usePureTsFallback);
       return { indexed: false, mode: 'empty' };
     }
     if (source === null) return { indexed: false, mode: 'empty' };
@@ -753,7 +768,7 @@ export class CodeIndexStore {
     const indexedPaths = listIndexedPaths(this.db);
     for (const path of indexedPaths) {
       if (!keepPaths.has(path) && !this.touchedDuringBuild.has(path)) {
-        deleteChunksForPath(this.db, path);
+        deleteChunksForPath(this.db, path, this.usePureTsFallback);
         filesRemoved++;
       }
     }
@@ -817,7 +832,7 @@ export class CodeIndexStore {
     // previous chunks directly, without initializing the parser.
     if (!content.trim()) {
       if (this.epoch !== callEpoch || this.db !== db) return null;
-      deleteChunksForPath(db, relPath);
+      deleteChunksForPath(db, relPath, this.usePureTsFallback);
       return { indexed: true, mode: 'empty', chunkCount: 0 };
     }
     // Same bytes as the indexed copy: nothing to chunk or embed.
@@ -862,7 +877,10 @@ export class CodeIndexStore {
     const stampProvider = getCodeIndexMeta(this.db, EMBEDDING_PROVIDER_META_KEY) === null && countIndexedChunks(this.db) === 0
       ? this.currentSpace()
       : undefined;
-    replaceFileChunks(this.db, relPath, drafts.map((draft, i) => ({ chunk: draft.chunk, embedding: embeddings[i]! })), { stampProvider });
+    replaceFileChunks(this.db, relPath, drafts.map((draft, i) => ({ chunk: draft.chunk, embedding: embeddings[i]! })), {
+      stampProvider,
+      usePureTsFallback: this.usePureTsFallback,
+    });
     return { indexed: drafts.length > 0 || mode === 'empty', mode, chunkCount: drafts.length };
   }
 

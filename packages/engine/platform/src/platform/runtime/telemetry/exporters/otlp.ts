@@ -27,6 +27,197 @@ function serialiseSpans(spans: ReadableSpan[]): string {
   return JSON.stringify(buildOtlpTraceDocumentFromSpans(spans.map((span) => sanitizeSpan(span, 'safe'))));
 }
 
+/**
+ * Derive an OTLP/HTTP JSON `v1/metrics` endpoint from a traces endpoint or bare collector URL.
+ */
+export function deriveOtlpMetricsEndpoint(endpoint: string): string {
+  const trimmed = endpoint.trim().replace(/\/+$/, '');
+  if (/\/v1\/metrics$/i.test(trimmed)) return trimmed;
+  if (/\/v1\/traces$/i.test(trimmed)) return trimmed.replace(/\/v1\/traces$/i, '/v1/metrics');
+  return `${trimmed}/v1/metrics`;
+}
+
+export interface OtlpMetricDataPoint {
+  readonly attributes: readonly { readonly key: string; readonly value: { readonly stringValue?: string; readonly intValue?: string; readonly doubleValue?: number } }[];
+  readonly startTimeUnixNano: string;
+  readonly timeUnixNano: string;
+  readonly asInt?: string | undefined;
+  readonly asDouble?: number | undefined;
+}
+
+export interface OtlpMetricEntry {
+  readonly name: string;
+  readonly description: string;
+  readonly unit: string;
+  readonly sum?: {
+    readonly aggregationTemporality: number;
+    readonly isMonotonic: boolean;
+    readonly dataPoints: readonly OtlpMetricDataPoint[];
+  } | undefined;
+  readonly gauge?: {
+    readonly dataPoints: readonly OtlpMetricDataPoint[];
+  } | undefined;
+}
+
+export interface OtlpMetricsDocument {
+  readonly resourceMetrics: readonly {
+    readonly resource: {
+      readonly attributes: readonly { readonly key: string; readonly value: { readonly stringValue: string } }[];
+    };
+    readonly scopeMetrics: readonly {
+      readonly scope: { readonly name: string };
+      readonly metrics: readonly OtlpMetricEntry[];
+    }[];
+  }[];
+}
+
+function numericAttr(attrs: Readonly<Record<string, unknown>>, ...keys: string[]): number | undefined {
+  for (const key of keys) {
+    const val = attrs[key];
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+  }
+  return undefined;
+}
+
+function stringAttr(attrs: Readonly<Record<string, unknown>>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const val = attrs[key];
+    if (typeof val === 'string' && val.length > 0) return val;
+  }
+  return undefined;
+}
+
+/**
+ * Convert completed spans into a standard OTLP/HTTP JSON `v1/metrics` document
+ * covering token usage, USD cost, turn/LLM duration, and tool call counts.
+ */
+export function buildOtlpMetricsDocumentFromSpans(
+  spans: readonly ReadableSpan[],
+  serviceName = 'goodvibes',
+): OtlpMetricsDocument {
+  const tokenPoints: OtlpMetricDataPoint[] = [];
+  const costPoints: OtlpMetricDataPoint[] = [];
+  const durationPoints: OtlpMetricDataPoint[] = [];
+  const toolCallPoints: OtlpMetricDataPoint[] = [];
+
+  for (const raw of spans) {
+    const span = sanitizeSpan(raw, 'safe');
+    const attrs = span.attributes as Readonly<Record<string, unknown>>;
+    const startNs = String(Math.max(0, Math.round(span.startTimeMs * 1_000_000)));
+    const endNs = String(Math.max(0, Math.round(span.endTimeMs * 1_000_000)));
+    const durationMs = Math.max(0, span.endTimeMs - span.startTimeMs);
+
+    const inputTokens = numericAttr(attrs, 'gen_ai.usage.input_tokens', 'llm.input_tokens', 'tokens.input');
+    const outputTokens = numericAttr(attrs, 'gen_ai.usage.output_tokens', 'llm.output_tokens', 'tokens.output');
+    const model = stringAttr(attrs, 'gen_ai.request.model', 'llm.model', 'model');
+    const provider = stringAttr(attrs, 'gen_ai.system', 'llm.provider', 'provider');
+
+    const baseLlmAttrs = [
+      ...(provider ? [{ key: 'gen_ai.system', value: { stringValue: provider } }] : []),
+      ...(model ? [{ key: 'gen_ai.request.model', value: { stringValue: model } }] : []),
+    ];
+
+    if (inputTokens !== undefined && inputTokens > 0) {
+      tokenPoints.push({
+        attributes: [...baseLlmAttrs, { key: 'gen_ai.token.type', value: { stringValue: 'input' } }],
+        startTimeUnixNano: startNs,
+        timeUnixNano: endNs,
+        asInt: String(Math.round(inputTokens)),
+      });
+    }
+    if (outputTokens !== undefined && outputTokens > 0) {
+      tokenPoints.push({
+        attributes: [...baseLlmAttrs, { key: 'gen_ai.token.type', value: { stringValue: 'output' } }],
+        startTimeUnixNano: startNs,
+        timeUnixNano: endNs,
+        asInt: String(Math.round(outputTokens)),
+      });
+    }
+
+    const costUsd = numericAttr(attrs, 'goodvibes.cost_usd', 'llm.cost_usd', 'cost_usd');
+    if (costUsd !== undefined && costUsd > 0) {
+      costPoints.push({
+        attributes: baseLlmAttrs,
+        startTimeUnixNano: startNs,
+        timeUnixNano: endNs,
+        asDouble: costUsd,
+      });
+    }
+
+    if (span.name.startsWith('turn') || span.name.startsWith('llm')) {
+      durationPoints.push({
+        attributes: [{ key: 'span.name', value: { stringValue: span.name } }, ...baseLlmAttrs],
+        startTimeUnixNano: startNs,
+        timeUnixNano: endNs,
+        asDouble: durationMs,
+      });
+    }
+
+    const toolName = stringAttr(attrs, 'tool.name', 'goodvibes.tool.name');
+    if (toolName || span.name.startsWith('tool')) {
+      toolCallPoints.push({
+        attributes: [
+          { key: 'tool.name', value: { stringValue: toolName ?? span.name } },
+          { key: 'status', value: { stringValue: span.status.code === 2 ? 'error' : 'ok' } },
+        ],
+        startTimeUnixNano: startNs,
+        timeUnixNano: endNs,
+        asInt: '1',
+      });
+    }
+  }
+
+  const metrics: OtlpMetricEntry[] = [];
+  if (tokenPoints.length > 0) {
+    metrics.push({
+      name: 'gen_ai.client.token.usage',
+      description: 'Number of input and output tokens processed by GoodVibes LLM calls',
+      unit: '{token}',
+      sum: { aggregationTemporality: 1, isMonotonic: true, dataPoints: tokenPoints },
+    });
+  }
+  if (costPoints.length > 0) {
+    metrics.push({
+      name: 'goodvibes.cost.usd',
+      description: 'Estimated USD spend across GoodVibes LLM calls',
+      unit: 'USD',
+      sum: { aggregationTemporality: 1, isMonotonic: true, dataPoints: costPoints },
+    });
+  }
+  if (durationPoints.length > 0) {
+    metrics.push({
+      name: 'goodvibes.turn.duration_ms',
+      description: 'Turn and LLM request latency in milliseconds',
+      unit: 'ms',
+      gauge: { dataPoints: durationPoints },
+    });
+  }
+  if (toolCallPoints.length > 0) {
+    metrics.push({
+      name: 'goodvibes.tool.calls',
+      description: 'Number of tool executions by tool name and outcome',
+      unit: '{call}',
+      sum: { aggregationTemporality: 1, isMonotonic: true, dataPoints: toolCallPoints },
+    });
+  }
+
+  return {
+    resourceMetrics: [
+      {
+        resource: {
+          attributes: [{ key: 'service.name', value: { stringValue: serviceName } }],
+        },
+        scopeMetrics: [
+          {
+            scope: { name: 'goodvibes-platform' },
+            metrics,
+          },
+        ],
+      },
+    ],
+  };
+}
+
 const DEFAULT_FLUSH_INTERVAL_MS = 5000;
 
 /**
@@ -49,16 +240,21 @@ const DEFAULT_FLUSH_INTERVAL_MS = 5000;
 export class OtlpExporter implements SpanExporter {
   readonly name = 'otlp';
 
-  private readonly _config: Required<Omit<OtlpConfig, 'queue' | 'retry' | 'headers' | 'onResult'>> & {
+  private readonly _config: Required<Omit<OtlpConfig, 'queue' | 'retry' | 'headers' | 'onResult' | 'metricsEndpoint' | 'emitMetrics'>> & {
     readonly headers: Record<string, string>;
+    readonly metricsEndpoint: string | undefined;
+    readonly emitMetrics: boolean;
   };
   private readonly _queue: ExportQueue;
   private readonly _pending: ReadableSpan[] = [];
   private _flushTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(config: OtlpConfig) {
+    const emitMetrics = config.emitMetrics === true || (typeof config.metricsEndpoint === 'string' && config.metricsEndpoint.trim().length > 0);
     this._config = {
       endpoint: config.endpoint,
+      metricsEndpoint: emitMetrics ? (config.metricsEndpoint?.trim() || deriveOtlpMetricsEndpoint(config.endpoint)) : undefined,
+      emitMetrics,
       batchSize: config.batchSize ?? DEFAULT_OTLP_CONFIG.batchSize,
       timeoutMs: config.timeoutMs ?? DEFAULT_OTLP_CONFIG.timeoutMs,
       flushIntervalMs: config.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS,
@@ -201,6 +397,80 @@ export class OtlpExporter implements SpanExporter {
           `OTLP endpoint returned HTTP ${response.status}: ${response.statusText}`,
         );
       }
+
+      if (this._config.emitMetrics && this._config.metricsEndpoint) {
+        const metricsDoc = buildOtlpMetricsDocumentFromSpans(batch);
+        const metricEntries = metricsDoc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
+        if (metricEntries.length > 0) {
+          try {
+            const metricsRes = await instrumentedFetch(this._config.metricsEndpoint, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...this._config.headers,
+              },
+              body: JSON.stringify(metricsDoc),
+              signal: controller.signal,
+            });
+            if (!metricsRes.ok) {
+              logger.warn('[OtlpExporter] OTLP v1/metrics export returned non-OK status', {
+                status: metricsRes.status,
+                endpoint: this._config.metricsEndpoint,
+              });
+            }
+          } catch (metricsErr: unknown) {
+            logger.warn('[OtlpExporter] OTLP v1/metrics export failed', {
+              error: summarizeError(metricsErr),
+              endpoint: this._config.metricsEndpoint,
+            });
+          }
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Standalone non-blocking OTLP/HTTP JSON `v1/metrics` exporter.
+ */
+export class OtlpMetricsExporter {
+  readonly endpoint: string;
+  private readonly headers: Record<string, string>;
+  private readonly timeoutMs: number;
+  private readonly serviceName: string;
+
+  constructor(options: {
+    readonly endpoint: string;
+    readonly headers?: Record<string, string> | undefined;
+    readonly timeoutMs?: number | undefined;
+    readonly serviceName?: string | undefined;
+  }) {
+    this.endpoint = deriveOtlpMetricsEndpoint(options.endpoint);
+    this.headers = options.headers ?? {};
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_OTLP_CONFIG.timeoutMs;
+    this.serviceName = options.serviceName ?? 'goodvibes';
+  }
+
+  async exportFromSpans(spans: readonly ReadableSpan[]): Promise<boolean> {
+    const doc = buildOtlpMetricsDocumentFromSpans(spans, this.serviceName);
+    const metrics = doc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
+    if (metrics.length === 0) return true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    timer.unref?.();
+    try {
+      const response = await instrumentedFetch(this.endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...this.headers },
+        body: JSON.stringify(doc),
+        signal: controller.signal,
+      });
+      return response.ok;
+    } catch (error: unknown) {
+      logger.warn('[OtlpMetricsExporter] exportFromSpans failed', { error: summarizeError(error) });
+      return false;
     } finally {
       clearTimeout(timer);
     }

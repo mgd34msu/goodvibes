@@ -296,15 +296,31 @@ export interface SeatbeltProfileInput {
   readonly writableExtras: readonly string[];
   readonly networkEnabled: boolean;
   readonly maskHomeDir?: string | undefined;
+  /** Per-command private temp directory (`mkdtempSync`), isolated from shared host `/tmp`. */
+  readonly privateTmpDir?: string | undefined;
 }
 
-const SEATBELT_DENIED_HOME_SUBPATHS = [
+const SEATBELT_MACOS_SENSITIVE_HOME_SUBPATHS = [
+  '.goodvibes',
   '.ssh',
   '.gnupg',
   '.aws',
+  '.azure',
   '.kube',
-  '.config/gh',
-  '.goodvibes',
+  '.docker',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.git-credentials',
+  'Library/Keychains',
+  'Library/Cookies',
+  'Library/Safari',
+  'Library/Application Support/Google/Chrome',
+  'Library/Application Support/BraveSoftware',
+  'Library/Application Support/Firefox',
+  'Documents',
+  'Desktop',
+  'Downloads',
 ] as const;
 
 function escapeSbplString(value: string): string {
@@ -312,11 +328,16 @@ function escapeSbplString(value: string): string {
 }
 
 /**
- * Build a minimal, strict macOS Seatbelt (SBPL) profile:
- * - Allows process execution and general read-only filesystem access for system toolchains.
- * - Denies reading sensitive credential directories under `$HOME` (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.goodvibes`).
- * - Denies all filesystem writes by default, allowing writes strictly inside the workspace (unless read-only),
- *   explicit `writableExtras`, `/tmp`, `/private/tmp`, `/private/var/tmp`, and `/dev/null`.
+ * Build a strict macOS Seatbelt (SBPL) profile matching Linux bubblewrap's
+ * home-masking and private-temp containment posture:
+ * - Denies everything by default; allows process execution and read-only access
+ *   to system toolchains outside `$HOME`.
+ * - When `maskHomeDir` is set, default-denies ALL reads under `$HOME`, then
+ *   explicitly re-allows ONLY `workspaceDir`, `writableExtras`, and the exact
+ *   toolchain/cache subpaths from {@link sandboxHomeView}, while re-denying
+ *   every hidden secret subpath and macOS Keychains/browser profiles.
+ * - When `privateTmpDir` is set, restricts temporary writes to that private
+ *   per-command directory (bound as `TMPDIR`) instead of shared host `/tmp`.
  * - Denies all network access unless `networkEnabled` is explicitly true.
  */
 export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
@@ -326,21 +347,56 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     '(allow process-exec process-fork signal sysctl-read mach-lookup)',
     '(allow file-read*)',
   ];
-  if (input.maskHomeDir) {
-    const cleanHome = input.maskHomeDir.replace(/\/+$/, '');
-    for (const sub of SEATBELT_DENIED_HOME_SUBPATHS) {
-      lines.push(`(deny file-read* (subpath "${escapeSbplString(`${cleanHome}/${sub}`)}"))`);
-    }
+
+  const writableSubpaths: string[] = [];
+  if (input.privateTmpDir) {
+    writableSubpaths.push(input.privateTmpDir);
+    lines.push(`(allow file-read* (subpath "${escapeSbplString(input.privateTmpDir)}"))`);
+  } else {
+    writableSubpaths.push('/tmp', '/private/tmp', '/private/var/tmp');
   }
-  const writableSubpaths: string[] = ['/tmp', '/private/tmp', '/private/var/tmp'];
+
   if (input.readOnlyWorkspace !== true) {
     writableSubpaths.push(input.workspaceDir);
   }
   for (const extra of input.writableExtras) {
     writableSubpaths.push(extra);
   }
+
+  if (input.maskHomeDir) {
+    const cleanHome = input.maskHomeDir.replace(/\/+$/, '');
+    // Default-deny ALL reads under $HOME so ~/.netrc, ~/.npmrc, ~/.pypirc,
+    // ~/.docker/config.json, ~/Library/Keychains, browser profiles, and ~/Documents
+    // are blocked unless explicitly allowlisted below.
+    lines.push(`(deny file-read* (subpath "${escapeSbplString(cleanHome)}"))`);
+    // Allow reading the workspace and explicit writableExtras even when inside $HOME.
+    lines.push(`(allow file-read* (subpath "${escapeSbplString(input.workspaceDir)}"))`);
+    for (const extra of input.writableExtras) {
+      lines.push(`(allow file-read* (subpath "${escapeSbplString(extra)}"))`);
+    }
+    // Re-allow only the exact toolchain/cache binds Linux sandbox-home.ts exposes.
+    const view = sandboxHomeView(cleanHome);
+    for (const bind of view.binds) {
+      lines.push(`(allow file-read* (subpath "${escapeSbplString(bind.path)}"))`);
+      if (bind.access === 'write' && input.readOnlyWorkspace !== true) {
+        writableSubpaths.push(bind.path);
+      }
+    }
+    // Re-deny any secret files/dirs that sit inside a shown folder plus macOS sensitive paths.
+    for (const hidden of view.hidden) {
+      const rule = hidden.kind === 'file' ? 'literal' : 'subpath';
+      lines.push(`(deny file-read* (${rule} "${escapeSbplString(hidden.path)}"))`);
+      lines.push(`(deny file-write* (${rule} "${escapeSbplString(hidden.path)}"))`);
+    }
+    for (const sub of SEATBELT_MACOS_SENSITIVE_HOME_SUBPATHS) {
+      const target = `${cleanHome}/${sub}`;
+      lines.push(`(deny file-read* (subpath "${escapeSbplString(target)}"))`);
+      lines.push(`(deny file-write* (subpath "${escapeSbplString(target)}"))`);
+    }
+  }
+
   lines.push('(allow file-write* (literal "/dev/null") (literal "/dev/tty"))');
-  for (const subpath of writableSubpaths) {
+  for (const subpath of [...new Set(writableSubpaths)]) {
     lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
   }
   if (input.networkEnabled) {
@@ -403,6 +459,8 @@ export interface ExecSandboxPlan {
   readonly unavailableReason?: string | undefined;
   /** Sandbox list entries ignored for this run, each with the reason (see ExecSandboxConfig.ignoredEntries). */
   readonly ignoredSettings?: readonly string[] | undefined;
+  /** Per-command private temp directory created for Seatbelt runs (passed as TMPDIR and cleaned up after exit). */
+  readonly privateTmpDir?: string | undefined;
 }
 
 /** Inputs to {@link resolveExecSandboxPlan}. */
@@ -415,6 +473,8 @@ export interface ResolveSandboxPlanInput {
   readonly workspaceDir: string;
   readonly cwd: string;
   readonly homeDir?: string | undefined;
+  /** Optional per-command private temp directory for macOS Seatbelt containment. */
+  readonly privateTmpDir?: string | undefined;
   /** What host access the command needs, read by Jev (readCommandNeeds). */
   readonly needs: CommandNeeds;
   /**
@@ -463,11 +523,16 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
 
   // The owner's list names whole commands: network is shared only when every
   // command in the line is listed, so a listed word cannot carry another program.
-  const networkEnabled = input.needs.needsNetwork === true && egressAllowed(input.command, input.config.egressAllowlist);
+  // When Jev is active and explicitly answers needsNetwork=false, network stays
+  // closed even if listed; in Classic mode (no Jev, provenance='classic' &
+  // needsNetwork=null), defer directly to the owner's explicit egressAllowlist.
+  const classicFallback = input.needs.needsNetwork === null && input.needs.provenance === 'classic';
+  const networkEnabled = (input.needs.needsNetwork === true || classicFallback)
+    && egressAllowed(input.command, input.config.egressAllowlist);
 
   const escalationsGranted: string[] = [];
   if (networkEnabled) {
-    escalationsGranted.push('network (command on egress allowlist)');
+    escalationsGranted.push(classicFallback ? 'network (command on egress allowlist, classic mode)' : 'network (command on egress allowlist)');
   }
   // Someone else's turn is given none of the owner's writable extras (their own setting for their own builds).
   const writableExtras = input.readOnly === true ? [] : input.config.workspaceWritable;
@@ -489,6 +554,7 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
       networkEnabled,
       ...(input.readOnly === true ? { readOnlyWorkspace: true } : {}),
       ...(input.homeDir ? { maskHomeDir: input.homeDir } : {}),
+      ...(input.privateTmpDir ? { privateTmpDir: input.privateTmpDir } : {}),
     })
     : buildBwrapArgv({
       bwrapPath: input.availability.bwrapPath!,
@@ -504,14 +570,21 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
   const networkSummary =
     network === 'enabled' ? 'network allowed' : network === 'disabled' ? 'network disabled' : 'network isolation unconfirmed';
   const backendLabel = hasSeatbelt ? 'seatbelt' : 'bubblewrap';
+  const tmpSummary = hasSeatbelt
+    ? (input.privateTmpDir ? 'private TMPDIR isolated' : 'shared host /tmp')
+    : '/tmp isolated';
+  const homeSummary = input.homeDir !== undefined
+    ? (hasSeatbelt ? ', $HOME default-deny with toolchain allowlist' : '')
+    : '';
   const boundary = input.readOnly === true
-    ? `${backendLabel}: workspace ${input.workspaceDir} read-only (this turn acts on someone else's input and writes no file; only /tmp takes writes), system read-only, ${networkSummary}`
-    : `${backendLabel}: workspace ${input.workspaceDir} writable, system read-only, /tmp isolated, ${networkSummary}`;
+    ? `${backendLabel}: workspace ${input.workspaceDir} read-only (this turn acts on someone else's input and writes no file; only ${tmpSummary}), system read-only${homeSummary}, ${networkSummary}`
+    : `${backendLabel}: workspace ${input.workspaceDir} writable, system read-only, ${tmpSummary}${homeSummary}, ${networkSummary}`;
 
   const ignoredSettings = input.config.ignoredEntries ?? [];
   return {
     sandboxed: true, argvPrefix, boundary, network, escalationsGranted, homeMasked: input.homeDir !== undefined,
     ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir, extraShown: writableExtras }),
+    ...(input.privateTmpDir === undefined ? {} : { privateTmpDir: input.privateTmpDir }),
     ...(input.config.daemonPort === undefined ? {} : { daemonPort: input.config.daemonPort }),
     ...(ignoredSettings.length > 0 ? { ignoredSettings } : {}),
   };
@@ -590,6 +663,12 @@ export async function resolveRuntimeSandboxPlan(
   // command that needs no network the host network. A Classic fallback reads
   // no need (null), so the network stays closed.
   const needs = await readCommandNeeds(command, workspaceDir, options);
+  const privateTmpDir = sandbox.featureEnabled
+    && sandbox.config.enabled
+    && sandbox.availability.available
+    && sandbox.availability.backend === 'seatbelt'
+    ? mkdtempSync(join(tmpdir(), 'gv-seatbelt-tmp-'))
+    : undefined;
   return resolveExecSandboxPlan({
     needs,
     ...(readOnly ? { readOnly: true } : {}),
@@ -600,6 +679,7 @@ export async function resolveRuntimeSandboxPlan(
     workspaceDir,
     cwd,
     ...(sandbox.homeDir ? { homeDir: sandbox.homeDir } : {}),
+    ...(privateTmpDir ? { privateTmpDir } : {}),
   });
 }
 

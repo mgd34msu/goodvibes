@@ -492,6 +492,11 @@ async function main(prepared: PreparedShellCliRuntime) {
     guardedWrite: allowTerminalWrite,
     disposeOutputGuard: () => terminalOutputGuard?.dispose(),
     setRawMode: (enabled) => stdin.setRawMode(enabled),
+    getResumeArgv: () => (
+      runtime.sessionId
+        ? ['goodvibes-agent', '--working-dir', workingDir, '--resume', runtime.sessionId]
+        : undefined
+    ),
   });
   const paintWindow = createTerminalPaintWindow({
     enter: () => {

@@ -1,5 +1,13 @@
 import { judgmentVolume, judgmentVolumeBreaches, type JudgmentVolume, type JudgmentVolumeBudget, type JudgmentVolumeBreach } from './judgment-volume.js';
-import { CALIBRATION_SITE, truthOf, type DecisionEntry, type DecisionLog, type NamedDecision } from '@goodvibes/judgment';
+import {
+  CALIBRATION_SITE,
+  computeStatisticalDrift,
+  truthOf,
+  type DecisionEntry,
+  type DecisionLog,
+  type NamedDecision,
+  type StatisticalDriftReport,
+} from '@goodvibes/judgment';
 import type { ResolvePricing } from '../runtime/cost/attribution.js';
 import { batteryAccuracy, thresholdSweeps, type BatteryAccuracy, type BatterySweep } from './accuracy.js';
 import { stuckQuestions, unregisteredCalls, type StuckQuestion, type UnregisteredCalls } from './discovery.js';
@@ -49,6 +57,8 @@ export interface ObserveReport {
   readonly accuracy: readonly BatteryAccuracy[];
   readonly sweeps: readonly BatterySweep[];
   readonly drift: readonly BatteryDrift[];
+  /** Online statistical calibration drift: rolling accuracy, ECE, Brier score, and model-alias shifts. */
+  readonly statisticalDrift: StatisticalDriftReport;
   readonly stuck: readonly StuckQuestion[];
   /** Undefined when no registry was given. */
   readonly unregistered: readonly UnregisteredCalls[] | undefined;
@@ -72,6 +82,7 @@ export function analyzeEntries(entries: readonly DecisionEntry[], options: Omit<
     accuracy: batteryAccuracy(entries, floors),
     sweeps: thresholdSweeps(readings, entries, options.thresholds ?? OBSERVE_THRESHOLDS.sweep),
     drift: readingDrift(readings, options.drift),
+    statisticalDrift: computeStatisticalDrift(entries, { accuracyFloors: floors }),
     stuck: stuckQuestions(readings),
     unregistered: options.registered === undefined ? undefined : unregisteredCalls(entries, new Set(floors.keys())),
     cost: judgmentCost(entries, options.resolvePricing),

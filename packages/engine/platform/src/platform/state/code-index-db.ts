@@ -18,6 +18,7 @@
 import type { Database } from 'bun:sqlite';
 import { MEMORY_VECTOR_DIMS } from './embedding-dims.js';
 import type { CodeChunk } from './code-index-chunking.js';
+import { decodeEmbeddingBlob, encodeEmbeddingBlob, topKCosineSearch } from './sqlite-vec-loader.js';
 
 export type ChunkRow = {
   rowid: number;
@@ -49,7 +50,7 @@ export const CHUNK_ROW_COLUMNS =
 /** v5: file_revision is the SHA-256 of the file's bytes, chunk_id is `path#ordinal`, vectors join on rowid. */
 export const CODE_INDEX_SCHEMA_VERSION = 5;
 
-export function createCodeIndexSchema(db: Database): void {
+export function createCodeIndexSchema(db: Database, usePureTsFallback = false): void {
   db.run(`
     CREATE TABLE IF NOT EXISTS code_chunks (
       rowid        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,11 +66,20 @@ export function createCodeIndexSchema(db: Database): void {
     )
   `);
   db.run('CREATE INDEX IF NOT EXISTS code_chunks_path_idx ON code_chunks(path)');
-  db.run(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS code_vectors USING vec0(
-      embedding float[${MEMORY_VECTOR_DIMS}]
-    )
-  `);
+  if (usePureTsFallback) {
+    db.run(`
+      CREATE TABLE IF NOT EXISTS code_vectors_fallback (
+        rowid     INTEGER PRIMARY KEY,
+        embedding BLOB NOT NULL
+      )
+    `);
+  } else {
+    db.run(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS code_vectors USING vec0(
+        embedding float[${MEMORY_VECTOR_DIMS}]
+      )
+    `);
+  }
   db.run(`
     CREATE TABLE IF NOT EXISTS code_index_meta (
       key   TEXT PRIMARY KEY,
@@ -79,13 +89,14 @@ export function createCodeIndexSchema(db: Database): void {
 }
 
 /** The index is a reconstructible cache: an older layout is dropped whole and the next build re-embeds. */
-export function migrateCodeIndexSchema(db: Database): void {
+export function migrateCodeIndexSchema(db: Database, usePureTsFallback = false): void {
   // The vector table is dropped, not emptied: an index made at another embedding width keeps that
   // width for as long as the table exists.
-  db.run('DROP TABLE IF EXISTS code_vectors');
+  if (!usePureTsFallback) db.run('DROP TABLE IF EXISTS code_vectors');
+  db.run('DROP TABLE IF EXISTS code_vectors_fallback');
   db.run('DROP TABLE IF EXISTS code_chunks');
   db.run('DROP TABLE IF EXISTS code_index_meta');
-  createCodeIndexSchema(db);
+  createCodeIndexSchema(db, usePureTsFallback);
 }
 
 export function getCodeIndexMeta(db: Database, key: string): string | null {
@@ -124,10 +135,14 @@ function ensureChunkRowId(db: Database, chunk: CodeChunk): number {
   return Number(row.rowid);
 }
 
-export function writeChunk(db: Database, chunk: CodeChunk, embedding: Float32Array): void {
+export function writeChunk(db: Database, chunk: CodeChunk, embedding: Float32Array, usePureTsFallback = false): void {
   const rowid = ensureChunkRowId(db, chunk);
-  db.query('DELETE FROM code_vectors WHERE rowid = ?').run(rowid);
-  db.query('INSERT INTO code_vectors (rowid, embedding) VALUES (?, ?)').run(rowid, embedding);
+  const tableName = usePureTsFallback ? 'code_vectors_fallback' : 'code_vectors';
+  db.query(`DELETE FROM ${tableName} WHERE rowid = ?`).run(rowid);
+  db.query(`INSERT INTO ${tableName} (rowid, embedding) VALUES (?, ?)`).run(
+    rowid,
+    usePureTsFallback ? encodeEmbeddingBlob(embedding) : embedding,
+  );
 }
 
 /**
@@ -141,23 +156,37 @@ export function replaceFileChunks(
   db: Database,
   relPath: string,
   entries: readonly { readonly chunk: CodeChunk; readonly embedding: Float32Array }[],
-  options: { readonly stampProvider?: string | undefined } = {},
+  options: { readonly stampProvider?: string | undefined; readonly usePureTsFallback?: boolean | undefined } = {},
 ): void {
+  const fallback = options.usePureTsFallback === true;
   db.transaction(() => {
-    deleteChunksForPath(db, relPath);
-    for (const entry of entries) writeChunk(db, entry.chunk, entry.embedding);
+    deleteChunksForPath(db, relPath, fallback);
+    for (const entry of entries) writeChunk(db, entry.chunk, entry.embedding, fallback);
     if (options.stampProvider !== undefined) setCodeIndexMeta(db, EMBEDDING_PROVIDER_META_KEY, options.stampProvider);
   })();
 }
 
-export function deleteChunksForPath(db: Database, relPath: string): void {
+export function deleteChunksForPath(db: Database, relPath: string, usePureTsFallback = false): void {
+  const tableName = usePureTsFallback ? 'code_vectors_fallback' : 'code_vectors';
   const rows = db.query<{ rowid: number }, [string]>(
     'SELECT rowid FROM code_chunks WHERE path = ?',
   ).all(relPath);
   for (const row of rows) {
-    db.query('DELETE FROM code_vectors WHERE rowid = ?').run(row.rowid);
+    db.query(`DELETE FROM ${tableName} WHERE rowid = ?`).run(row.rowid);
   }
   db.query('DELETE FROM code_chunks WHERE path = ?').run(relPath);
+}
+
+/** Pure-TS cosine nearest-neighbor search over `code_vectors_fallback`. */
+export function searchCodeVectorsFallback(db: Database, queryEmbedding: Float32Array, limit: number): VectorRow[] {
+  const rows = db.query<{ readonly rowid: number; readonly embedding: Uint8Array }, []>(
+    'SELECT rowid, embedding FROM code_vectors_fallback',
+  ).all();
+  return topKCosineSearch(
+    queryEmbedding,
+    rows.map((row) => ({ item: Number(row.rowid), embedding: decodeEmbeddingBlob(row.embedding) })),
+    limit,
+  ).map((hit) => ({ rowid: hit.item, distance: hit.distance }));
 }
 
 export function getFileRevision(db: Database, relPath: string): string | null {

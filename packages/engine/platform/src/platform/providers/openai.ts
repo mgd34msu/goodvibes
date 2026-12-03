@@ -45,6 +45,7 @@ import { normalizeError, summarizeError, toProviderError } from '../utils/error-
 import { resolveOpenAIClientApiKey } from './openai-compat.js';
 import { resolveProviderDefaultModel } from './provider-default-model.js';
 import { resolveEffortForRequest, resolveReasoningEffortSpec } from './reasoning-effort-families.js';
+import { computeStablePromptCacheKey } from './prompt-cache-warming.js';
 import { reasoningEffortLevels } from './reasoning-effort.js';
 import { fetchOpenAISubscriptionModelIds, OpenAISubscriptionRoute, subscriptionAccountKey, type OpenAISubscriptionStore } from './openai-codex.js';
 import { logger } from '../utils/logger.js';
@@ -742,6 +743,9 @@ export class OpenAIProvider implements LLMProvider {
       // Chat completions takes max_completion_tokens from every current model; the GPT-5 and o-series models refuse max_tokens.
       ...(params.maxTokens ? { max_completion_tokens: params.maxTokens } : {}),
       ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+      ...(params.systemPrompt
+        ? { prompt_cache_key: computeStablePromptCacheKey(this.name, params.model, params.systemPrompt) }
+        : {}),
     };
   }
 

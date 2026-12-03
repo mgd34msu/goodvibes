@@ -19,8 +19,15 @@ import type { McpToolDefinition, OperatorMcpToolSet } from './tool-definitions.j
 /** The default MCP protocol version this server advertises when the client sends none. */
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-06-18';
 
-/** Handshake-era revisions whose tools/list and tools/call shapes this server implements. */
-const SERVED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
+/** Handshake-era revisions (including stateless 2026-07-28) whose tools, prompts and resources shapes this server implements. */
+export const SERVED_MCP_PROTOCOL_VERSIONS: readonly string[] = [
+  '2024-11-05',
+  '2025-03-26',
+  '2025-06-18',
+  '2026-07-28',
+];
+
+const SERVED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set(SERVED_MCP_PROTOCOL_VERSIONS);
 
 /**
  * Invokes an operator method by id with a params object, returning its result.
@@ -37,11 +44,58 @@ export interface OperatorMcpServerInfo {
   readonly version: string;
 }
 
+export interface McpPromptArgument {
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly required?: boolean | undefined;
+}
+
+export interface McpPromptDefinition {
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly arguments?: readonly McpPromptArgument[] | undefined;
+}
+
+export interface McpPromptMessage {
+  readonly role: 'user' | 'assistant';
+  readonly content: { readonly type: 'text'; readonly text: string };
+}
+
+export interface McpPromptGetResult {
+  readonly description?: string | undefined;
+  readonly messages: readonly McpPromptMessage[];
+}
+
+export interface OperatorMcpPromptProvider {
+  listPrompts(): readonly McpPromptDefinition[] | Promise<readonly McpPromptDefinition[]>;
+  getPrompt(name: string, args: Record<string, string>): McpPromptGetResult | null | Promise<McpPromptGetResult | null>;
+}
+
+export interface McpResourceDefinition {
+  readonly uri: string;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly mimeType?: string | undefined;
+}
+
+export interface McpResourceContent {
+  readonly uri: string;
+  readonly mimeType?: string | undefined;
+  readonly text: string;
+}
+
+export interface OperatorMcpResourceProvider {
+  listResources(): readonly McpResourceDefinition[] | Promise<readonly McpResourceDefinition[]>;
+  readResource(uri: string): McpResourceContent | null | Promise<McpResourceContent | null>;
+}
+
 export interface OperatorMcpServerOptions {
   readonly toolSet: OperatorMcpToolSet;
   readonly invoke: OperatorMcpInvoker;
   readonly serverInfo?: OperatorMcpServerInfo | undefined;
   readonly instructions?: string | undefined;
+  readonly prompts?: OperatorMcpPromptProvider | undefined;
+  readonly resources?: OperatorMcpResourceProvider | undefined;
 }
 
 interface JsonRpcRequest {
@@ -61,6 +115,7 @@ interface JsonRpcResponse {
 const JSON_RPC_PARSE_ERROR = -32700;
 const JSON_RPC_INVALID_REQUEST = -32600;
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
+const JSON_RPC_INVALID_PARAMS = -32602;
 const JSON_RPC_INTERNAL_ERROR = -32603;
 
 const DEFAULT_SERVER_INFO: OperatorMcpServerInfo = {
@@ -95,6 +150,8 @@ export class OperatorMcpServer {
   private readonly invoke: OperatorMcpInvoker;
   private readonly serverInfo: OperatorMcpServerInfo;
   private readonly instructions: string | undefined;
+  private readonly prompts: OperatorMcpPromptProvider | undefined;
+  private readonly resources: OperatorMcpResourceProvider | undefined;
   /** Calls in flight by request id, so `notifications/cancelled` can stop one. */
   private readonly running = new Map<string | number, AbortController>();
 
@@ -103,6 +160,8 @@ export class OperatorMcpServer {
     this.invoke = options.invoke;
     this.serverInfo = options.serverInfo ?? DEFAULT_SERVER_INFO;
     this.instructions = options.instructions;
+    this.prompts = options.prompts;
+    this.resources = options.resources;
   }
 
   /** The MCP tools this server advertises (wire shape). */
@@ -141,9 +200,14 @@ export class OperatorMcpServer {
     // Echo only a version this server implements; otherwise answer with its own, as the specification asks.
     const protocolVersion = typeof requestedVersion === 'string' && SERVED_PROTOCOL_VERSIONS.has(requestedVersion)
       ? requestedVersion : DEFAULT_MCP_PROTOCOL_VERSION;
+    const capabilities: Record<string, unknown> = {
+      tools: { listChanged: false },
+      ...(this.prompts ? { prompts: { listChanged: false } } : {}),
+      ...(this.resources ? { resources: { subscribe: false, listChanged: false } } : {}),
+    };
     return {
       protocolVersion,
-      capabilities: { tools: { listChanged: false } },
+      capabilities,
       serverInfo: this.serverInfo,
       ...(this.instructions ? { instructions: this.instructions } : {}),
     };
@@ -167,6 +231,62 @@ export class OperatorMcpServer {
         return isNotification ? null : { jsonrpc: '2.0', id, result: {} };
       case 'tools/list':
         return isNotification ? null : { jsonrpc: '2.0', id, result: { tools: this.listTools() } };
+      case 'prompts/list': {
+        if (isNotification) return null;
+        if (!this.prompts) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_METHOD_NOT_FOUND, message: 'prompts not supported' } };
+        }
+        const prompts = await this.prompts.listPrompts();
+        return { jsonrpc: '2.0', id, result: { prompts } };
+      }
+      case 'prompts/get': {
+        if (isNotification) return null;
+        if (!this.prompts) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_METHOD_NOT_FOUND, message: 'prompts not supported' } };
+        }
+        const params = request.params ?? {};
+        const promptName = params.name;
+        if (typeof promptName !== 'string' || promptName.trim().length === 0) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_INVALID_PARAMS, message: 'prompt name must be a non-empty string' } };
+        }
+        const rawArgs = params.arguments;
+        const promptArgs: Record<string, string> = {};
+        if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+          for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
+            if (typeof v === 'string') promptArgs[k] = v;
+            else if (v !== undefined && v !== null) promptArgs[k] = String(v);
+          }
+        }
+        const prompt = await this.prompts.getPrompt(promptName, promptArgs);
+        if (!prompt) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_INVALID_PARAMS, message: `unknown prompt: ${promptName}` } };
+        }
+        return { jsonrpc: '2.0', id, result: prompt };
+      }
+      case 'resources/list': {
+        if (isNotification) return null;
+        if (!this.resources) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_METHOD_NOT_FOUND, message: 'resources not supported' } };
+        }
+        const resources = await this.resources.listResources();
+        return { jsonrpc: '2.0', id, result: { resources } };
+      }
+      case 'resources/read': {
+        if (isNotification) return null;
+        if (!this.resources) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_METHOD_NOT_FOUND, message: 'resources not supported' } };
+        }
+        const params = request.params ?? {};
+        const uri = params.uri;
+        if (typeof uri !== 'string' || uri.trim().length === 0) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_INVALID_PARAMS, message: 'resource uri must be a non-empty string' } };
+        }
+        const content = await this.resources.readResource(uri);
+        if (!content) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_INVALID_PARAMS, message: `unknown or unreadable resource: ${uri}` } };
+        }
+        return { jsonrpc: '2.0', id, result: { contents: [content] } };
+      }
       case 'tools/call': {
         if (id === null) return null;
         const params = request.params ?? {};

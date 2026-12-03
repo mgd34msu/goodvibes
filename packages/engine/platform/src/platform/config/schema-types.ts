@@ -96,6 +96,11 @@ export interface GoodVibesConfig {
     fallbackModels: string[];   // default: []. The person's fallback order: models a failed turn moves to, in order
     localContextIngestion: boolean; // default: true. Ingest max_context_length from local/custom provider /v1/models
     refreshListsAtStart: boolean; // default: true. Re-read every provider's model list and the model catalog at each start
+    promptCacheWarming: {
+      enabled: boolean;               // default: false. Opt-in idle prompt-cache warming
+      maxIdleWindowMinutes: number;   // default: 15 (hard max 30). Stop warming after this idle duration
+      intervalMinutes: number;        // default: 4 (1..15). Warm cadence within the idle window
+    };
   };
   behavior: {
     autoApprove: boolean;       // default: false
@@ -212,6 +217,7 @@ export interface GoodVibesConfig {
       maxMemoryMb: number;       // default: 256. QuickJS-WASM heap ceiling in megabytes
       maxOutputTokens: number;   // default: 8000. Output cap before temp-file spillover
     };
+    profile: 'full' | 'codemode-first'; // default: 'full'. 'codemode-first' collapses secondary tools behind codemode/tool_schema
   };
   cache: {
     enabled: boolean;                    // default: true

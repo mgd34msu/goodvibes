@@ -235,6 +235,7 @@ export async function initializeBootstrapCore(
     // `permissionManager` is created further down; the gate only runs when a model asks to change a hook, long after bootstrap.
     hookChangeGate: (request, { signal }) => permissionManager.checkHookChange(request, { signal }),
     resolveSessionId: () => runtimeSessionIdRef.value,
+    resolveConversation: () => conversation,
     ...(options.toolServersOnFirstUse ? { toolServersOnFirstUse: true } : {}),
     onSandboxedRun: createSandboxContainmentNotice({
       configManager,

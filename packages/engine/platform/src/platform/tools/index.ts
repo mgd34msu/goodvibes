@@ -110,7 +110,7 @@ export { runRegisteredTool, currentToolExecuteOptions, previewRegisteredTool } f
 export { ToolRegistry, assertCurrentToolExecution, assertCurrentToolInvocation, assertCurrentToolEffect, currentToolAutonomySource, commitCurrentToolSettingsPlan, currentToolSettingsPresentation, claimCurrentToolSettingsDispatch, noteCurrentToolEffectSent, toolActivityOf } from './registry.js';
 export { registrySelect } from './batteries/registry-select.js';
 export { registryCatalogGroupFit } from './batteries/registry-catalog-group.js';
-export { createCodemodeTool, codemodeClassify, CODEMODE_DEFINITION, CODEMODE_TOOL_NAME } from './codemode/index.js';
+export { createCodemodeTool, createCodemodeImageGenerator, codemodeClassify, CODEMODE_DEFINITION, CODEMODE_TOOL_NAME } from './codemode/index.js';
 export type { CodemodeToolDeps, CodemodeExecutionResult, CodemodeExecutionOptions, CodemodeSandboxHost } from './codemode/index.js';
 export type { ToolExecutionEffect, CurrentToolAutonomySource } from './registry.js';
 export type { ToolExecuteOptions } from '../types/tools.js';
@@ -155,7 +155,7 @@ export {
   parseInterval,
 } from './workflow/index.js';
 export type { HookActionDefinition, WorkflowServices } from './workflow/index.js';
-export { loadSkillByTrigger } from './registry-tool/skill-loader.js';
+export { loadSkillByTrigger, listAvailableSkills } from './registry-tool/skill-loader.js';
 export type { SkillLoaderRoots } from './registry-tool/skill-loader.js';
 export { ReadTool } from './read/index.js';
 export { createWriteTool } from './write/index.js';

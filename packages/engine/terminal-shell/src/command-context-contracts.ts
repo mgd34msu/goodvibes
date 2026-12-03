@@ -69,6 +69,12 @@ export interface TerminalCommandUiActions<Target extends ModelPickerTarget> {
     quiet?: boolean;
   }) => void;
   clearScreen?: () => void;
+  /** Populate the interactive composer input buffer (used by `/tree goto` to edit a prior user prompt in place). */
+  setComposerText?: (text: string) => void;
+  /** Live hot-reload callback for `/reload` (plugins, hooks, skills, templates, custom themes). */
+  reloadRuntime?: () => Promise<import('./reload-command.js').ReloadSummary>;
+  /** Live diagnostics collector for `/bug` diagnostic bundle export. */
+  collectBugDiagnostics?: (note?: string) => Promise<import('./bug-command.js').BugBundleDiagnosticPayload> | import('./bug-command.js').BugBundleDiagnosticPayload;
   beginConcealedInput?: (request: import('./concealed-input.js').ConcealedInputRequest) => void;
   activatePlan?: (planId: string, task: string) => void;
   requestPermission?: PermissionRequestHandler;

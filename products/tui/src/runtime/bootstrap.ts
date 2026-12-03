@@ -6,8 +6,8 @@ import {
   announceTerminalSessionStarted,
 } from '@goodvibes/engine/terminal-shell/bootstrap-lifecycle';
 import { createTerminalOrchestrator, terminalCompanionInputHandler } from '@goodvibes/engine/terminal-shell/bootstrap-orchestrator';
-import { buildPluginStartupContext } from '@goodvibes/engine/terminal-shell/plugin-startup';
-import { createPluginStartupTask } from '@goodvibes/engine/terminal-shell/plugin-startup';
+import { buildPluginStartupContext, createPluginStartupTask } from '@goodvibes/engine/terminal-shell/plugin-startup';
+import { createTerminalPluginUIHost, type TerminalPluginUIHost } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { ownerInputFor } from '@goodvibes/engine/terminal-shell/companion-input';
 /**
  * Bootstrap composition root for goodvibes-tui.
@@ -115,6 +115,8 @@ export type BootstrapContext = RuntimeContext & {
   selection: SelectionManager;
   /** Context object passed to slash-command handlers. */
   commandContext: CommandContext;
+  /** Terminal UI host backing PluginAPI.ui.* and PluginAPI.registerPanel(...). */
+  pluginUiHost: TerminalPluginUIHost;
   /** Shell-facing read models, events, and narrow runtime services. */
   uiServices: UiRuntimeServices;
   /** The always-on read models and config-modal surfaces behind the built-in modals. */
@@ -668,10 +670,14 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
     // Readers that failed while the daemon was away (a place's lists) read again now.
     if (online) announceDaemonAttached();
   });
+  const pluginUiHost = createTerminalPluginUIHost({
+    notify: (message, level) => systemMessageRouter.high(message, level),
+    requestRender,
+  });
   deferredStartup.schedule(
     createPluginStartupTask(
       pluginManager,
-      () => buildPluginStartupContext({ runtimeBus, commandRegistry: pluginCommandRegistry, providerRegistry, toolRegistry }, services),
+      () => buildPluginStartupContext({ runtimeBus, commandRegistry: pluginCommandRegistry, providerRegistry, toolRegistry, uiHost: pluginUiHost }, services),
       requestRender,
       (message) => systemMessageRouter.high(message),
     ),
@@ -798,6 +804,7 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
     compositor,
     selection,
     commandContext,
+    pluginUiHost,
     uiServices,
     views: shell.views,
     inputHistory,

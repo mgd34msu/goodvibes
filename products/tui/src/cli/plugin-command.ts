@@ -272,8 +272,9 @@ export async function handlePluginCommand(runtime: CliCommandRuntime): Promise<C
     return installPluginFromGitSpec({
       spec,
       binary: 'goodvibes',
-      confirmed: runtime.cli.flags.yes,
+      confirmed: runtime.cli.flags.yes || runtime.cli.commandArgs.includes('-y') || runtime.cli.commandArgs.includes('--yes'),
       json,
+      homeDirectory: runtime.homeDirectory,
     });
   }
   if (sub === 'bundles') {

@@ -1,6 +1,7 @@
 import { buildAgentConfigRouting } from '../config/daemon-config-routing.ts';
 import { randomUUID } from 'node:crypto';
-import { ToolRegistry, type registerAllTools } from '@goodvibes/engine/platform/platform/tools';
+import { createCodemodeImageGenerator, ToolRegistry, type registerAllTools } from '@goodvibes/engine/platform/platform/tools';
+import type { ConversationManager } from '@goodvibes/engine/platform/platform/core';
 import { composeTurnTools, programProjectFacilities } from '@goodvibes/engine/platform/platform/agents';
 import { controlSurfacesFor } from './control-surfaces.ts';
 import { installAgentToolPolicyGuard } from '../tools/agent-tool-policy-guard.ts';
@@ -42,6 +43,8 @@ export interface AgentToolRegistryDeps {
   readonly homeDirectory: string;
   /** The runtime session id, read fresh on every call. */
   readonly resolveSessionId: () => string;
+  /** The active conversation manager for branch-scoped codemode store/load. */
+  readonly resolveConversation?: (() => ConversationManager | undefined) | undefined;
 }
 
 export interface AgentToolRegistry {
@@ -116,6 +119,8 @@ export function composeAgentToolRegistry(deps: AgentToolRegistryDeps): AgentTool
     // just left. Without this the task graph falls back to the shared legacy
     // namespace and nothing is keyed to a session that can be reaped.
     resolveSessionId,
+    ...(deps.resolveConversation ? { resolveConversation: deps.resolveConversation } : {}),
+    generateImage: createCodemodeImageGenerator(services.mediaProviders),
     // A keyed state file is reclaimed only once no saved conversation carries its session id.
     isSessionResumable: (sessionToken) => services.sessionManager.has(sessionToken),
     controlSurfaces: controlSurfacesFor(services),

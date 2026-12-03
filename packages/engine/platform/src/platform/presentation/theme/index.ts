@@ -37,6 +37,7 @@ export {
   listBundledThemes,
   listCustomThemes,
   reloadCustomThemes,
+  watchCustomThemes,
 } from './registry.js';
 
 export {

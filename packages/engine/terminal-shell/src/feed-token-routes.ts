@@ -17,11 +17,11 @@ import { collectComposerBlocks, type ComposerMessage } from './input-content.js'
 import { commandHistoryLine } from './command-registry.js';
 import { formatRefusal, readRefusal } from '@goodvibes/engine/errors';
 import { splitSlashCommand } from './slash-command-parser.js';
-import { commandFailureMessage, unknownCommandMessage } from './command-mode-route.js';
+import { commandFailureMessage, resolveSlashSkillOrTemplate, unknownCommandMessage } from './command-mode-route.js';
 import { takeSplashEnterAction } from './first-run/splash-state.js';
 import type { NativeConversationInput } from './native/native-conversation-input.js';
-/** A pasted line is a command only when its first word is `/` and then letters, digits or `-`, followed by a space or the end. */
-const COMMAND_SHAPE = /^\/[A-Za-z0-9-]+(?:\s|$)/;
+/** A pasted line is a command only when its first word is `/` and then letters, digits, `-`, `_`, or `:` (for `/skill:<name>`), followed by a space or the end. */
+const COMMAND_SHAPE = /^\/[A-Za-z0-9:_-]+(?:\s|$)/;
 export interface FeedCommandContext {
   readonly print: (message: string) => void;
   readonly openSelection?: unknown | undefined;
@@ -398,9 +398,28 @@ export function createFeedTokenRoutes<
               ['workstream', 'project-plan', 'planning'].includes(name) && state.commandRegistry.get(name)
                 ? state.commandRegistry.executeFromOwner(name, args, state.commandContext, originalInput.text)
                 : executeCommand(name, args);
-            void command.then((handled) => {
-              // A line that begins with `/` and names no command is never sent to a model: the person is told (as in command mode).
-              if (!handled) state.commandContext?.print(unknownCommandMessage(name));
+            void command.then(async (handled) => {
+              if (!handled) {
+                const routeCtx = state.commandContext as
+                  | {
+                      readonly workspace?: { readonly shellPaths?: { readonly workingDirectory: string; readonly homeDirectory: string } | undefined } | undefined;
+                      readonly submitTurn?: ((input: string) => unknown) | undefined;
+                    }
+                  | undefined;
+                const fallback = await resolveSlashSkillOrTemplate(
+                  name,
+                  args,
+                  routeCtx?.workspace ? { workspace: routeCtx.workspace, submitTurn: routeCtx.submitTurn } : undefined,
+                );
+                if (fallback.matched && fallback.sent) return;
+                if (fallback.matched && !fallback.sent) {
+                  const label = fallback.kind === 'template' ? 'template' : 'skill';
+                  state.commandContext?.print(`The ${label} /${name} was found, but this surface cannot send it as a message.`);
+                } else {
+                  // A line that begins with `/` and names no command is never sent to a model: the person is told (as in command mode).
+                  state.commandContext?.print(unknownCommandMessage(name));
+                }
+              }
               state.requestRender();
             }).catch((error: unknown) => {
               state.commandContext?.print(commandFailureMessage(name, error));

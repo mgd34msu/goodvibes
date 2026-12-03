@@ -18,7 +18,7 @@
  * recovered (the same turn-moment snapshot the apps write, and the session lock
  * held while the run has its session open).
  */
-import type { SessionBranches, SessionManager } from '@goodvibes/engine/platform/platform/sessions';
+import type { SessionBranches, SessionManager, SessionTreeState } from '@goodvibes/engine/platform/platform/sessions';
 import type { ConversationMessageSnapshot } from '@goodvibes/engine/platform/platform/core';
 import type { RuntimeEventBus } from '@goodvibes/engine/platform/platform/runtime/state';
 import type { ToolEvent, TurnEvent } from '@goodvibes/engine/platform/events';
@@ -200,6 +200,9 @@ export function restoreCrashSnapshot(input: CrashRecoveryInput): CrashRecoveryRe
     }
   };
   const persist = (messages: ConversationMessageSnapshot[]): void => {
+    const tree: SessionTreeState | undefined = typeof conversation.getSessionTree === 'function'
+      ? conversation.getSessionTree().toState()
+      : undefined;
     // The recovered session becomes the live one, so this terminal opens it for writing.
     input.sessionManager.save(sessionId, messages as never[], {
       title: conversation.title || '',
@@ -209,7 +212,7 @@ export function restoreCrashSnapshot(input: CrashRecoveryInput): CrashRecoveryRe
       titleSource: conversation.getTitleSource(),
       // Recovered on purpose; a retention sweep must not expire it.
       saveSource: 'user',
-    }, undefined, undefined, carriedBranches(), { open: true });
+    }, undefined, undefined, carriedBranches(), { open: true, ...(tree ? { tree } : {}) });
   };
   const result = applyRecoverySnapshot({ sessionId, conversation, surface, persistSnapshot: persist, confirmation: input.confirmation });
   if (!result.applied) {

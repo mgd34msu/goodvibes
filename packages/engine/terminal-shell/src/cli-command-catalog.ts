@@ -45,6 +45,7 @@ function createDefaultFlags(): GoodVibesCliFlags {
     noAltScreen: false,
     inline: false,
     accessible: false,
+    ssh: undefined,
     port: undefined,
     hostname: undefined,
     open: false,
@@ -102,6 +103,7 @@ const GLOBAL_FLAGS: readonly CommandFlagSpec<GoodVibesCliFlagField>[] = [
   { tokens: ['--no-alt-screen'], field: 'noAltScreen', kind: 'boolean', summary: 'Do not use the terminal alt screen.' },
   { tokens: ['--inline'], field: 'inline', kind: 'boolean', summary: 'Run in inline main-screen mode with native terminal scrollback (implies --no-alt-screen).' },
   { tokens: ['--accessible'], field: 'accessible', kind: 'boolean', summary: 'Run in screen-reader-friendly linear inline mode (implies --inline and --no-alt-screen).' },
+  { tokens: ['--ssh'], field: 'ssh', kind: 'string', valueName: 'target', summary: 'Run file and exec tools on a remote SSH host ([user@]host[:port][:/dir]) with local credentials and permission gate.' },
   { tokens: ['--open'], field: 'open', kind: 'boolean', summary: 'Open a browser window for the web surface.', commands: ['web', 'subscription'] },
   { tokens: ['--continue'], field: 'continueLast', kind: 'boolean', summary: 'Resume the last conversation.' },
   {
@@ -293,7 +295,7 @@ const COMMANDS: readonly CommandSpec<GoodVibesCliCommand, GoodVibesCliFlagField>
   // command word; the primary, unambiguous name is `support-bundle` (distinct
   // from the `plugin bundles` capability-bundle surface).
   ['support-bundle', ['bundle', 'bundles'], ['export', 'inspect', 'import']],
-  ['remote', [], []],
+  ['remote', [], ['discover']],
   ['bridge', [], []],
   ['hooks', ['hook'], ['validate']],
   ['plugin', ['plugins'], ['init', 'validate', 'bundles', 'trust', 'verify', 'capabilities']],

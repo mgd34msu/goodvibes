@@ -64,8 +64,7 @@ const CONTROLS: readonly Control[] = [
   control(CONVERSATION_COMPACT, 'compact'),
   control(CONVERSATION_CLEAR, 'clear'),
   ...CONVERSATION_CONTROLS.slice(2).map(({ definition, command }) =>
-    // The Agent keeps one line of conversation: branching it is refused there by its own policy, so it is no control there.
-    control(definition, command.name, definition.capability.id === 'session.branch' ? ['tui'] : undefined)),
+    control(definition, command.name)),
   // The context window size of the model this conversation uses: the daemon's, for every program.
   ...CONTEXT_WINDOW_CAPABILITIES.map((definition) => control(definition, 'context')),
 ];

@@ -9,8 +9,21 @@ import {
   type OAuthProviderConfig,
 } from '@goodvibes/engine/platform/platform/config';
 import { inspectProviderAuth } from '@goodvibes/engine/platform/platform/runtime/security';
+import {
+  pollCopilotDeviceToken,
+  startCopilotDeviceFlow,
+} from '@goodvibes/engine/platform/platform/providers';
 import { hasCommandFlag } from './cli-arguments.js';
 import { openBrowser } from './cli-environment.js';
+
+function readCommandFlagValue(args: readonly string[], flag: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === flag) return args[i + 1];
+    if (token.startsWith(`${flag}=`)) return token.slice(flag.length + 1);
+  }
+  return undefined;
+}
 
 interface SubscriptionRuntime {
   readonly cli: {
@@ -97,11 +110,21 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
       const pending = services.subscriptionManager.listPending();
       const available = listAvailableSubscriptionProviders(services.serviceRegistry.getAll());
       if (sub === 'providers') {
+        const listed = [
+          ...available,
+          {
+            provider: 'github-copilot',
+            source: 'builtin' as const,
+            oauth: {
+              redirectUri: 'https://github.com/login/device (RFC 8628 device flow)',
+            },
+          },
+        ];
         return cliCommandDone(formatJsonOrText(runtime.cli)(
-          available,
+          listed,
           [
             'GoodVibes subscription providers',
-            ...available.map((provider) =>
+            ...listed.map((provider) =>
               policy.inline
                 ? `  ${provider.provider} source=${provider.source} redirect=${provider.oauth.redirectUri}`
                 : `  ${provider.provider}  origin ${provider.source}  redirect ${provider.oauth.redirectUri}`,
@@ -148,6 +171,53 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
       }
       if ((sub === 'login' && rest[1]?.toLowerCase() !== 'finish') || sub === 'start') {
         const provider = rest[0];
+        const normalizedProvider = provider?.toLowerCase() ?? '';
+        if (normalizedProvider === 'github-copilot' || normalizedProvider === 'copilot') {
+          const domain = readCommandFlagValue(rest, '--domain');
+          const noWait = hasCommandFlag(rest, '--no-wait');
+          const challenge = await startCopilotDeviceFlow(domain ? { domain } : {});
+          const openResult = runtime.cli.flags.open || hasCommandFlag(rest, '--open') ? openBrowser(challenge.verificationUri) : null;
+          if (noWait) {
+            return cliCommandDone(formatJsonOrText(runtime.cli)(
+              {
+                provider: 'github-copilot',
+                domain: challenge.domain,
+                verificationUri: challenge.verificationUri,
+                userCode: challenge.userCode,
+                expiresIn: challenge.expiresIn,
+                interval: challenge.interval,
+                ...(openResult ? { open: openResult } : {}),
+              },
+              [
+                `GitHub Copilot device login started${separator}${challenge.domain}`,
+                `  verification URL${separator}${challenge.verificationUri}`,
+                `  user code${separator}${challenge.userCode}`,
+                ...(openResult ? [field('open', String(openResult))] : []),
+                `  expires${separator}${challenge.expiresIn}s`,
+              ].join('\n'),
+            ));
+          }
+          // Print the device-code prompt immediately to stderr so interactive terminals show it before polling finishes.
+          process.stderr.write(
+            `Open ${challenge.verificationUri} and enter code: ${challenge.userCode}\nWaiting for GitHub authorization (${challenge.domain})…\n`,
+          );
+          const token = await pollCopilotDeviceToken(challenge);
+          await services.secretsManager.set('COPILOT_GITHUB_TOKEN', token.accessToken);
+          return cliCommandDone(formatJsonOrText(runtime.cli)(
+            {
+              provider: 'github-copilot',
+              domain: token.domain,
+              tokenType: token.tokenType,
+              scope: token.scope,
+              stored: true,
+            },
+            [
+              `GitHub Copilot signed in${separator}${token.domain}`,
+              field('tokenType', token.tokenType),
+              field('stored', 'COPILOT_GITHUB_TOKEN'),
+            ].join('\n'),
+          ));
+        }
         const mode = sub === 'start' ? 'start' : rest[1]?.toLowerCase();
         if (!provider || mode !== 'start') return usage(`Usage: ${policy.binary(runtime)} subscription login <provider> start [--open]`);
         const resolved = getSubscriptionProviderConfig(provider, services.serviceRegistry.get(provider));

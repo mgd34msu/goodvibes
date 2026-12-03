@@ -402,7 +402,7 @@ export const MessageItem = memo(function MessageItem({
         {toolActivity && <ToolActivityGroup toolActivity={toolActivity} />}
         {content}
         {branches && onSwitchBranch && !isEditing && (
-          <BranchSwitcher choice={branches} disabled={isSendPending || isStreaming} onSwitch={onSwitchBranch} />
+          <BranchSwitcher choice={branches} currentMessage={message} disabled={isSendPending || isStreaming} onSwitch={onSwitchBranch} />
         )}
         {footer}
         {/* Memory provenance. Owner-ruled, default OFF (see ui-preferences.ts). Renders

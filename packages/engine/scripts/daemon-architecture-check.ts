@@ -258,6 +258,7 @@ export const PRODUCT_PROGRAM_SPAWN_FILES: ReadonlySet<string> = new Set([
   'platform/orchestration/dirty-guard.ts',
   'platform/orchestration/worktree-isolation.ts',
   'platform/pairing/stable-host.ts',
+  'platform/runtime/remote/ssh-tool-shim.ts', // fixed ssh / tailscale product CLI invocations for zero-install remote tool shim & discovery
   'platform/power/child-hygiene.ts',
   'platform/power/darwin-caffeinate.ts',
   'platform/power/linux-logind.ts',

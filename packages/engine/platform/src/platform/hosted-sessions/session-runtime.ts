@@ -389,6 +389,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     // Per SESSION: without it every task-tool ref lands in the unowned legacy
     // namespace and owner-existence reaping cannot run.
     resolveSessionId: () => sessionId,
+    resolveConversation: () => conversation,
     ...(options.isSessionResumable ? { isSessionResumable: options.isSessionResumable } : {}),
     // A model changing a hook is always put to the owner, whatever the mode or earlier answers.
     hookDispatcher: services.hookDispatcher,

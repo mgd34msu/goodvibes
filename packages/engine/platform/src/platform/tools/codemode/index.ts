@@ -6,7 +6,7 @@ import type { ToolRegistry } from '../registry.js';
 import { runRegisteredTool } from '../registry.js';
 import type { ConfigManager } from '../../config/manager.js';
 import type { ConversationManager } from '../../core/conversation.js';
-import type { MediaGenerationRequest, MediaGenerationResult } from '../../media/index.js';
+import type { MediaGenerationRequest, MediaGenerationResult, MediaProviderRegistry } from '../../media/index.js';
 import { codemodeClassify } from './classify-decision.js';
 import {
   CODEMODE_DEFINITION,
@@ -74,6 +74,21 @@ function readCodemodeSettings(configManager?: Pick<ConfigManager, 'get'>): {
  * 2-pass `/v1/systemone` gate, permission rules, and Pre/Post/Fail hooks apply
  * identically to direct tool calls.
  */
+/**
+ * Bridge a {@link MediaProviderRegistry} into `codemode`'s `models.generateImages(...)` helper.
+ */
+export function createCodemodeImageGenerator(
+  mediaProviders: Pick<MediaProviderRegistry, 'resolveProvider'>,
+): (request: MediaGenerationRequest, lifetime?: { readonly signal?: AbortSignal | undefined }) => Promise<MediaGenerationResult> {
+  return async (request, lifetime) => {
+    const provider = await mediaProviders.resolveProvider('generate', undefined, { output: 'image' });
+    if (!provider || typeof provider.generate !== 'function') {
+      throw new Error('No image-generation media provider is configured. Configure a media provider first.');
+    }
+    return provider.generate(request, lifetime);
+  };
+}
+
 export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
   const fallbackStore = new Map<string, unknown>();
 

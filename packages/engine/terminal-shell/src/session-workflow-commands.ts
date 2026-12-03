@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { resolveSessionTarget, type SessionManager, type SessionMeta } from '@goodvibes/engine/platform/platform/sessions';
+import { resolveSessionTarget, type SessionManager, type SessionMeta, type SessionTreeState } from '@goodvibes/engine/platform/platform/sessions';
 import { formatReturnContextForDisplay } from '@goodvibes/engine/platform/platform/runtime/operations';
 import type { TerminalConversationManager } from './terminal-conversation.js';
 import {
@@ -99,8 +99,11 @@ export function createSessionWorkflowCommands<Context extends SessionWorkflowCon
       conversationId: switchTo ? sm.sanitizeName(name) : source,
     };
     try {
+      const tree: SessionTreeState | undefined = typeof ctx.session.conversationManager.getSessionTree === 'function'
+        ? ctx.session.conversationManager.getSessionTree().toState()
+        : undefined;
       const result = sm.save(name, snapshot.messages, metadata, records, undefined, ctx.session.conversationManager.branchState(),
-        { replace, savingConversationId: source, open: switchTo });
+        { replace, savingConversationId: source, open: switchTo, ...(tree ? { tree } : {}) });
       if (switchTo) {
         const destination = result.sanitizedName;
         policy.copySidecars(ctx, source, destination);
@@ -209,6 +212,9 @@ export function createSessionWorkflowCommands<Context extends SessionWorkflowCon
         const sessionId = ctx.session.runtime.sessionId;
         if (!sm.getMeta(sessionId)) {
           const snapshot = policy.captureSession(ctx);
+          const tree: SessionTreeState | undefined = typeof ctx.session.conversationManager.getSessionTree === 'function'
+            ? ctx.session.conversationManager.getSessionTree().toState()
+            : undefined;
           sm.save(sessionId, snapshot.messages, {
             title: ctx.session.conversationManager.title || '',
             model: ctx.session.runtime.model,
@@ -218,7 +224,7 @@ export function createSessionWorkflowCommands<Context extends SessionWorkflowCon
             // Materializing a file for an explicit rename is a user save;
             // retention must preserve this deliberately named conversation.
             saveSource: 'user',
-          }, undefined, undefined, ctx.session.conversationManager.branchState());
+          }, undefined, undefined, ctx.session.conversationManager.branchState(), tree ? { tree } : undefined);
         }
         sm.rename(sessionId, newName);
         ctx.session.conversationManager.title = newName;
@@ -250,8 +256,11 @@ export function createSessionWorkflowCommands<Context extends SessionWorkflowCon
         saveSource: 'user',
       };
       try {
+        const tree: SessionTreeState | undefined = typeof ctx.session.conversationManager.getSessionTree === 'function'
+          ? ctx.session.conversationManager.getSessionTree().toState()
+          : undefined;
         // The fork becomes the live session, so this terminal opens it for writing.
-        sm.save(newId, snapshot.messages, metadata, undefined, undefined, ctx.session.conversationManager.branchState(), { open: true });
+        sm.save(newId, snapshot.messages, metadata, undefined, undefined, ctx.session.conversationManager.branchState(), { open: true, ...(tree ? { tree } : {}) });
         policy.copySidecars(ctx, source, newId);
         policy.beforeSwitch(ctx, 'fork', source, newId);
         ctx.session.runtime.sessionId = newId;

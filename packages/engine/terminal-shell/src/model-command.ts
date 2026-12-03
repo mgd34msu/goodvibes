@@ -239,6 +239,11 @@ function switchTo(ctx: ModelCommandContext, registryKey: string): Promise<string
       const switchedTo = toEffortModel(ctx.provider.providerRegistry.getCurrentModel());
       const serving = resolveRequestedEffortForServingModel(ctx.platform.configManager, switchedTo);
       ctx.session.runtime.reasoningEffort = serving.effective ?? '';
+      (ctx.session as { readonly conversationManager?: { recordModelChange?: (p: string, m: string, effort?: string) => void } }).conversationManager?.recordModelChange?.(
+        selected.providerId,
+        selected.registryKey,
+        ctx.session.runtime.reasoningEffort || undefined,
+      );
       void api.recordModelUsage(selected.registryKey).catch((error: unknown) => logger.debug('model usage record failed', { error }));
       resolve([
         // Says whose choice it is: this conversation's; the shared default is left as it was.

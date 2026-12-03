@@ -24,8 +24,7 @@ export function sessionsPlaceHostOf(ctx: CommandContext): SessionsPlaceHost {
       model: ctx.session.runtime.model,
       provider: ctx.session.runtime.provider,
     }),
-    // The Agent keeps one line of conversation: the list is empty, which is what is true ("This conversation has no branches.").
-    branches: () => [],
+    branches: () => ctx.session.conversationManager.listBranches(),
     bookmarks: () => {
       try { return requireBookmarkManager(ctx).list(); } catch { return []; }
     },

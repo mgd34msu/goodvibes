@@ -15,21 +15,78 @@ export interface DiffLine {
   readonly text: string;
 }
 
-/** Simple line-by-line diff between a previous version and the active version. */
+/**
+ * Line-by-line LCS diff between a previous version and the active version.
+ * Uses bounded prefix/suffix trimming and O(m*n) LCS DP for clean alignment
+ * of insertions, deletions, and unchanged lines without false shifts.
+ */
 export function computeLineDiff(previousText: string, currentText: string): readonly DiffLine[] {
-  const prevLines = previousText.split('\n');
-  const currLines = currentText.split('\n');
+  const prevLines = previousText === '' ? [] : previousText.split('\n');
+  const currLines = currentText === '' ? [] : currentText.split('\n');
+
+  // Trim shared prefix and suffix to keep the DP table small and crisp.
+  let prefix = 0;
+  while (prefix < prevLines.length && prefix < currLines.length && prevLines[prefix] === currLines[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < prevLines.length - prefix
+    && suffix < currLines.length - prefix
+    && prevLines[prevLines.length - 1 - suffix] === currLines[currLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const a = prevLines.slice(prefix, prevLines.length - suffix);
+  const b = currLines.slice(prefix, currLines.length - suffix);
+  const m = a.length;
+  const n = b.length;
+
   const out: DiffLine[] = [];
-  const max = Math.max(prevLines.length, currLines.length);
-  for (let i = 0; i < max; i++) {
-    const a = prevLines[i];
-    const b = currLines[i];
-    if (a === b && a !== undefined) {
-      out.push({ kind: 'same', text: a });
-    } else {
-      if (a !== undefined) out.push({ kind: 'removed', text: a });
-      if (b !== undefined) out.push({ kind: 'added', text: b });
+  for (let i = 0; i < prefix; i++) out.push({ kind: 'same', text: prevLines[i]! });
+
+  // Guard extreme transcripts (> 400k DP cells) with a clean remove-then-add block.
+  if (m * n > 400_000) {
+    for (const line of a) out.push({ kind: 'removed', text: line });
+    for (const line of b) out.push({ kind: 'added', text: line });
+  } else if (m > 0 || n > 0) {
+    const width = n + 1;
+    const dp = new Uint32Array((m + 1) * width);
+    for (let i = m - 1; i >= 0; i--) {
+      const row = i * width;
+      const nextRow = (i + 1) * width;
+      for (let j = n - 1; j >= 0; j--) {
+        if (a[i] === b[j]) {
+          dp[row + j] = dp[nextRow + j + 1]! + 1;
+        } else {
+          const down = dp[nextRow + j]!;
+          const right = dp[row + j + 1]!;
+          dp[row + j] = down >= right ? down : right;
+        }
+      }
     }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        out.push({ kind: 'same', text: a[i]! });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * width + j]! >= dp[i * width + (j + 1)]!) {
+        out.push({ kind: 'removed', text: a[i]! });
+        i++;
+      } else {
+        out.push({ kind: 'added', text: b[j]! });
+        j++;
+      }
+    }
+    while (i < m) out.push({ kind: 'removed', text: a[i++]! });
+    while (j < n) out.push({ kind: 'added', text: b[j++]! });
+  }
+
+  for (let i = prevLines.length - suffix; i < prevLines.length; i++) {
+    out.push({ kind: 'same', text: prevLines[i]! });
   }
   return out;
 }

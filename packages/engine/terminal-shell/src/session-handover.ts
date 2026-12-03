@@ -137,7 +137,11 @@ export function handOverLiveSession(deps: {
   if (deps.liveSessionId() !== sessionId) return false;
   let saved = true;
   try {
-    const messages = (deps.conversation.toJSON() as { messages?: unknown[] }).messages ?? [];
+    const snapshot = deps.conversation.toJSON() as {
+      messages?: unknown[];
+      tree?: import('@goodvibes/engine/platform/platform/sessions').SessionTreeState;
+    };
+    const messages = snapshot.messages ?? [];
     deps.sessionManager.save(sessionId, messages as Parameters<SessionManager['save']>[1], {
       title: deps.conversation.title,
       model: deps.runtime.model,
@@ -145,7 +149,7 @@ export function handOverLiveSession(deps: {
       timestamp: Date.now(),
       titleSource: deps.conversation.getTitleSource(),
       saveSource: 'auto',
-    }, undefined, undefined, deps.conversation.branchState());
+    }, undefined, undefined, deps.conversation.branchState(), snapshot.tree ? { tree: snapshot.tree } : undefined);
   } catch {
     saved = false;
   }

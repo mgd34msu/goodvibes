@@ -455,10 +455,40 @@ export class SessionTree {
     return abandoned;
   }
 
-  /** Messages along `leafId` (default: active leaf), projecting `branch_summary` entries as contextual system/user-carried notes when present. */
+  /**
+   * Messages along `leafId` (default: active leaf).
+   * When a `compaction` entry appears along the branch, earlier non-system messages
+   * are replaced by the compaction summary while later messages (kept tail + new turns)
+   * replay verbatim. Pre-compaction nodes remain intact in the DAG for `/tree goto`.
+   */
   getMessages(leafId: string | null = this.activeLeafId): ConversationMessageSnapshot[] {
+    const branch = this.getBranch(leafId);
+    let lastCompactionIdx = -1;
+    for (let i = 0; i < branch.length; i++) {
+      if (branch[i]?.type === 'compaction') lastCompactionIdx = i;
+    }
     const out: ConversationMessageSnapshot[] = [];
-    for (const entry of this.getBranch(leafId)) {
+    if (lastCompactionIdx !== -1) {
+      // Preserve any system messages recorded before compaction
+      for (let i = 0; i < lastCompactionIdx; i++) {
+        const entry = branch[i]!;
+        if (entry.type === 'message' && entry.message.role === 'system') {
+          out.push(structuredClone(entry.message));
+        }
+      }
+      const comp = branch[lastCompactionIdx]!;
+      if (comp.type === 'compaction') {
+        out.push({ role: 'user', content: comp.summary });
+      }
+      for (let i = lastCompactionIdx + 1; i < branch.length; i++) {
+        const entry = branch[i]!;
+        if (entry.type === 'message') {
+          out.push(structuredClone(entry.message));
+        }
+      }
+      return out;
+    }
+    for (const entry of branch) {
       if (entry.type === 'message') {
         out.push(structuredClone(entry.message));
       }

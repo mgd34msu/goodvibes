@@ -44,6 +44,8 @@ export interface RemoteConversationWiringOptions {
 export interface RemoteConversationWiring {
   /** Request cancellation while retaining observation until terminal settlement. */
   cancelHostedTurn(): boolean;
+  /** Steer an active daemon-hosted turn mid-flight via `sessions.steer`; false when no hosted turn is running. */
+  steerHostedTurn(text: string): boolean;
   /**
    * The tool a hosted turn is running right now, for the shell's tool preview
    * and Activity modal, both of which otherwise read a local snapshot that
@@ -468,6 +470,20 @@ export function installRemoteConversationRouting(
         return true;
       }
       return false;
+    },
+    steerHostedTurn: (text: string) => {
+      const hostedSessionId = router.hostedSessionId();
+      if (!hostedSessionId || !activity.isActive()) return false;
+      void ctx.services.daemonVerbs.invoke<unknown>('sessions.steer', {
+        sessionId: hostedSessionId,
+        body: text,
+        surfaceKind: 'agent',
+      }).catch((error: unknown) => {
+        logger.debug('[remote-conversation] steering hosted turn failed', { hostedSessionId, error: String(error) });
+        options.notify(`Could not steer hosted turn: ${error instanceof Error ? error.message : String(error)}`);
+        options.render();
+      });
+      return true;
     },
     hostedToolPreview: () => activity.toolPreview(),
     detachHostedSession: () => router.detach(),

@@ -154,8 +154,24 @@ import {
   FOCUS_DISABLE,
 } from './renderer/terminal-escapes.ts';
 import { installBackgroundThemeProbe } from './renderer/terminal-bg-probe.ts';
-import { registerThemeRefresh } from './renderer/theme.ts';
+import { registerThemeRefresh, setActiveThemeName } from './renderer/theme.ts';
 import { VERSION } from './version.ts';
+import { GOODVIBES_TUI_SURFACE_ROOT } from './config/surface.ts';
+import { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
+import { detectInlineImageProtocol, emitToolResultImages } from '@goodvibes/engine/terminal-shell/inline-images';
+import {
+  createSshRemoteToolClient,
+  createSshStdioTransport,
+  installSshToolOverrides,
+  parseSshTarget,
+} from '@goodvibes/engine/platform/platform/runtime/remote';
+import {
+  computeComposerHardwareCursor,
+  createBugDiagnosticsCollector,
+  createInlineFrameController,
+  createRuntimeReloader,
+  initCustomThemesWithWatcher,
+} from '@goodvibes/engine/terminal-shell/interactive-surface-helpers';
 import { SessionViews } from './shell/session-views.ts';
 import { capabilityBinding } from './input/commands/capability-binding.ts';
 import { setupPlace } from './input/commands/onboarding-runtime.ts';
@@ -736,6 +752,78 @@ async function main(prepared: PreparedShellCliRuntime) {
     input.cursorPos = text.length;
     render();
   };
+  commandContext.setComposerText = (text) => {
+    input.prompt = text;
+    input.cursorPos = text.length;
+    render();
+  };
+  commandContext.reloadRuntime = createRuntimeReloader({
+    homeDirectory,
+    workingDirectory: workingDir,
+    surfaceRoot: GOODVIBES_TUI_SURFACE_ROOT,
+    hooksFilePath: (configManager.get('tools.hooksFile') as string | undefined) || undefined,
+    pluginManager: ctx.services.pluginManager,
+    hookDispatcher: ctx.hookDispatcher,
+    onThemesReloaded: () => {
+      setActiveThemeName(configManager.get('display.theme'));
+      conversation.clearLineCache();
+      render();
+    },
+  });
+  commandContext.collectBugDiagnostics = createBugDiagnosticsCollector({
+    version: VERSION,
+    product: 'goodvibes',
+    workingDirectory: workingDir,
+    getRuntime: () => runtime,
+    getRecentMessages: () => conversation.getMessageSnapshot(),
+  });
+  ctx.pluginUiHost.bindInteractive({
+    openSelection: () => commandContext.openSelection,
+    beginConcealedInput: () => commandContext.beginConcealedInput,
+    beginPlainInput: () => commandContext.beginConcealedInput,
+  });
+  const inlineFrameController = (cli.flags.inline || cli.flags.accessible)
+    ? createInlineFrameController(stdout, { accessible: cli.flags.accessible })
+    : null;
+  if (cli.flags.ssh) {
+    try {
+      const sshTarget = parseSshTarget(cli.flags.ssh);
+      const sshTransport = createSshStdioTransport(sshTarget);
+      unsubs.push(() => sshTransport.close());
+      const sshClient = createSshRemoteToolClient({
+        target: sshTarget,
+        authorize: async (tool, params) => {
+          const allowed = await ctx.permissions.check(tool, params);
+          return allowed ? { allowed: true } : { allowed: false, reason: `Local permission gate denied remote ${tool} on ${sshTarget.host}.` };
+        },
+        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal),
+      });
+      const overridden = installSshToolOverrides(ctx.toolRegistry, sshClient);
+      systemMessageRouter.high(
+        `[SSH] Remote tool shim active for ${sshTarget.user ? `${sshTarget.user}@` : ''}${sshTarget.host} (${overridden.join(', ')}). Credentials and permission gate stay local.`,
+        'info',
+      );
+    } catch (error) {
+      systemMessageRouter.high(`[SSH] Could not attach remote tool shim: ${summarizeError(error)}`, 'error');
+    }
+  }
+  let renderedInlineImageCount = 0;
+  const emitPendingInlineImages = (): void => {
+    if (detectInlineImageProtocol() === 'none') return;
+    const snapshots = conversation.getMessageSnapshot();
+    const images: { base64: string; mediaType: string }[] = [];
+    for (const msg of snapshots) {
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part.type === 'image') images.push({ base64: part.data, mediaType: part.mediaType });
+        }
+      }
+    }
+    if (images.length > renderedInlineImageCount) {
+      emitToolResultImages(images.slice(renderedInlineImageCount), stdout);
+      renderedInlineImageCount = images.length;
+    }
+  };
   commandContext.jumpToBookmark = jumpToBookmark;
   commandContext.scrollToLine = scrollToLine;
   commandContext.clearScreen = () => {
@@ -1118,7 +1206,7 @@ async function main(prepared: PreparedShellCliRuntime) {
       contextStatusHint,
       submissionStatus,
       retryHint: actionHint(actionOffers),
-      scriptableStatusLine: scriptableStatusline.current(),
+      scriptableStatusLine: [scriptableStatusline.current(), ctx.pluginUiHost.getStatusSummary()].filter(Boolean).join(' · ') || undefined,
       // behavior.autoCompactThreshold is stored as a percent integer (e.g. 80);
       // the bar expects a fraction [0..1]. Clamp to [0,1] to guard nonsense values.
       compactThreshold: Math.min(1, Math.max(0, (configManager.get('behavior.autoCompactThreshold') as number) / 100)),
@@ -1213,11 +1301,18 @@ async function main(prepared: PreparedShellCliRuntime) {
       if (partialToolPreview) viewport.push(UIFactory.createToolPreviewRow(conversationWidth, partialToolPreview));
     }
 
-    if (!viewFrame)
+    if (!viewFrame) {
+      const pluginWidgetRows = [
+        ...ctx.pluginUiHost.getWidgetLines('above-editor'),
+        ...ctx.pluginUiHost.getWidgetLines('below-editor'),
+        ...ctx.pluginUiHost.getWidgetLines('footer'),
+      ].map((line) => stringToLine(line, conversationWidth));
       viewport.push(
         ...UIFactory.createQueuedMessageList(conversationWidth, orchestrator.listQueuedMessages()),
         ...memoryProvenanceUi.renderChip(conversationWidth, configManager),
+        ...pluginWidgetRows,
       );
+    }
 
     const overlayContext = { input, conversation, commandRegistry, keybindingsManager: ctx.services.keybindingsManager, contextWindow };
     viewport = applyConversationOverlays(viewport, { ...overlayContext, conversationWidth, viewportHeight: vHeight });
@@ -1232,30 +1327,53 @@ async function main(prepared: PreparedShellCliRuntime) {
         : null,
     }), ownerQuestionCard, { width, height, footerRows: shellFooterLines.length, hidden: pendingPermission !== null || Boolean(viewFrame) || onboardingOwnsScreen });
     input.surfacePointer.layers = layers;
-    compositor.composite({
-      width,
-      height,
-      header: shellHeaderLines,
-      viewport,
-      footer: shellFooterLines,
-      selection:
-        onboardingOwnsScreen || viewFrame
-          ? undefined
-          : {
-              isCellSelected: (col, row) => selection.isCellSelected(col, row),
-              scrollTop,
-              lineCount: conversation.history.getLineCount(),
-            },
-      search:
-        !onboardingOwnsScreen && !viewFrame && input.searchManager.active
-          ? {
-              manager: input.searchManager,
-              scrollTop,
-              viewportStartY: shellHeaderLines.length,
-            }
-          : undefined,
-      layers,
+    const promptFocusedNow = !input.indicatorFocused && !conversation.workTree.focused && viewFrame?.footer.disabledReason === undefined;
+    const hardwareCursor = computeComposerHardwareCursor({
+      screenWidth: width,
+      screenHeight: height,
+      footerHeight: shellFooterLines.length,
+      promptFocused: promptFocusedNow,
+      hasModalOverlay: layers.length > 0 || onboardingOwnsScreen || pendingPermission !== null,
+      promptText: input.prompt,
+      cursorPos: input.cursorPos,
     });
+    if (inlineFrameController && !onboardingOwnsScreen && !viewFrame && layers.length === 0) {
+      const totalLines = conversation.history.getLineCount();
+      inlineFrameController.renderFrame({
+        totalHistoryLines: totalLines,
+        readHistorySlice: (start, count) => conversation.history.getSnapshot(start, count, conversationWidth),
+        footerLines: shellFooterLines,
+        cursor: hardwareCursor ? { x: hardwareCursor.x, y: Math.max(0, hardwareCursor.y - Math.max(0, height - shellFooterLines.length)) } : null,
+      });
+      emitPendingInlineImages();
+    } else {
+      compositor.composite({
+        width,
+        height,
+        header: shellHeaderLines,
+        viewport,
+        footer: shellFooterLines,
+        hardwareCursor,
+        selection:
+          onboardingOwnsScreen || viewFrame
+            ? undefined
+            : {
+                isCellSelected: (col, row) => selection.isCellSelected(col, row),
+                scrollTop,
+                lineCount: conversation.history.getLineCount(),
+              },
+        search:
+          !onboardingOwnsScreen && !viewFrame && input.searchManager.active
+            ? {
+                manager: input.searchManager,
+                scrollTop,
+                viewportStartY: shellHeaderLines.length,
+              }
+            : undefined,
+        layers,
+      });
+      emitPendingInlineImages();
+    }
   };
   let renderRequested = false;
   const renderNow = () => {
@@ -1591,6 +1709,15 @@ async function main(prepared: PreparedShellCliRuntime) {
   // forced dark/light applies before first paint; auto (TTY only) repaints once if the OSC 11 probe says light. probePalette adds OSC 10 + OSC 4;0..15
   // and retries until the terminal answers (the shared terminal-palette reader); the `system` theme re-themes when it arrives. filterInput strips replies from stdin.
   registerThemeRefresh(() => conversation.clearLineCache()); // theme/mode change: cached transcript lines re-render in the new colours
+  unsubs.push(initCustomThemesWithWatcher({
+    homeDirectory,
+    workingDirectory: workingDir,
+    onReload: () => {
+      setActiveThemeName(configManager.get('display.theme'));
+      conversation.clearLineCache();
+      render();
+    },
+  }));
   const themeProbe = installBackgroundThemeProbe({
     configManager,
     isTTY: Boolean(stdout.isTTY),

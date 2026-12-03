@@ -63,6 +63,8 @@ export interface GoodVibesCliFlags {
   readonly inline?: boolean | undefined;
   /** `--accessible`: linear screen-reader-friendly main-screen mode (implies `inline` and `noAltScreen`). */
   readonly accessible?: boolean | undefined;
+  /** `--ssh [user@]host[:port][:/remote/dir]`: run core file/exec tools over SSH stdio with local gate and credentials. */
+  readonly ssh?: string | undefined;
   /** `--just-vibes` or `--yolo`: the execution mode for this launch. */
   readonly permissionMode?: 'just-vibes' | 'yolo' | undefined;
   readonly port: number | undefined;

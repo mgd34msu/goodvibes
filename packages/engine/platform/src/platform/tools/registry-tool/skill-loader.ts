@@ -92,3 +92,26 @@ export async function loadSkillByTrigger(input: string, roots: SkillLoaderRoots)
   }
   return null;
 }
+
+/**
+ * List loadable skills (approved/enabled and within live registry scope) for
+ * interactive `/skill:<name>` slash-command autocomplete.
+ */
+export async function listAvailableSkills(
+  roots: SkillLoaderRoots,
+): Promise<readonly { readonly name: string; readonly description: string }[]> {
+  const scope = liveRegistryScope(roots);
+  const entries = await listSkillIndex(resolveSkillRoots(
+    { workingDirectory: roots.workingDirectory, homeDirectory: roots.homeDirectory || undefined },
+    roots.surfaceRoot ?? '',
+  ));
+  const out: { readonly name: string; readonly description: string }[] = [];
+  for (const entry of entries) {
+    if (!locatedSkillMayLoad(entry, roots.homeDirectory) || !isInsideLiveRegistryScope(scope, entry.path)) continue;
+    out.push({
+      name: entry.name,
+      description: entry.description || `Run skill ${entry.name}`,
+    });
+  }
+  return out;
+}

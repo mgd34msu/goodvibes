@@ -755,13 +755,21 @@ async function runCompaction(
     logger.warn('Context compaction: validation warnings', { warnings: validationWarnings });
   }
 
-  // Build the new message list: a single user message containing the compacted context
+  // Build the new message list: compacted summary followed by any preserved split-turn tail
   const newMessages: ProviderMessage[] = [
     {
       role: 'user',
       content: compactedText,
     },
   ];
+  if (turnSplit.wasSplit && turnSplit.keptTailMessages.length > 0) {
+    const firstTail = turnSplit.keptTailMessages[0];
+    if (firstTail && firstTail.role === 'user') {
+      // Keep alternating role order valid when the retained tail starts with a user message.
+      newMessages.push({ role: 'assistant', content: 'Understood. Continuing with the active turn context.' });
+    }
+    newMessages.push(...turnSplit.keptTailMessages);
+  }
 
   const tokensAfterEstimate = estimateConversationTokens(newMessages);
 

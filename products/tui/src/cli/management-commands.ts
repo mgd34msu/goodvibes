@@ -26,6 +26,7 @@ import { classifyBindPosture, isNetworkFacing } from '@goodvibes/engine/terminal
 import type { CliCommandRuntime } from '@goodvibes/engine/terminal-shell';
 import type { DaemonVerbCaller } from '@goodvibes/engine/platform/platform/runtime/client';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
+import { discoverRemoteNodes, readLocalTailscaleStatusJson } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { createDaemonVerbCaller } from '../runtime/client/operator-endpoint.ts';
 import { withProviderServices, withSessionServices, type OneShotProviderServices, type OneShotSessionServices } from './one-shot-services.ts';
 import {
@@ -286,14 +287,36 @@ async function renderPairingTailscaleLines(daemonVerbs: DaemonVerbCaller): Promi
 }
 
 export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' | 'bridge'): Promise<string> {
+  if (label === 'remote' && runtime.cli.commandArgs[0]?.toLowerCase() === 'discover') {
+    const tailscaleStatusJson = readLocalTailscaleStatusJson();
+    const nodes = discoverRemoteNodes({
+      ...(tailscaleStatusJson ? { tailscaleStatusJson } : {}),
+    });
+    return formatJsonOrText(runtime.cli)(
+      { nodes },
+      nodes.length === 0
+        ? 'No remote SSH or Tailscale nodes discovered (checked ~/.ssh/config and tailscale status).'
+        : [
+            `Discovered remote nodes (${nodes.length})`,
+            ...nodes.map((node) => {
+              const userPart = node.user ? `${node.user}@` : '';
+              const portPart = node.port ? `:${node.port}` : '';
+              const state = node.online ? 'online' : 'offline';
+              return `  ${node.label}  [${node.source}, ${state}]  ${userPart}${node.address}${portPart}`;
+            }),
+          ].join('\n'),
+    );
+  }
   return await withRuntimeServices(runtime, (services) => {
     const pools = services.remoteRunnerRegistry.listPools?.() ?? [];
     const contracts = services.remoteRunnerRegistry.listContracts();
     const artifacts = services.remoteRunnerRegistry.listArtifacts();
+    const discoveredNodes = discoverRemoteNodes();
     const value = {
       pools: pools.length,
       contracts: contracts.length,
       artifacts: artifacts.length,
+      discoveredNodes: discoveredNodes.length,
       remoteFetchPrivateHosts: runtime.configManager.get('network.remoteFetch.allowPrivateHosts'),
     };
     return formatJsonOrText(runtime.cli)(
@@ -303,6 +326,7 @@ export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' |
         `  runner pools: ${value.pools}`,
         `  contracts: ${value.contracts}`,
         `  review artifacts: ${value.artifacts}`,
+        `  discovered SSH/Tailscale nodes: ${value.discoveredNodes}`,
         `  private-host remote fetch: ${yesNo(value.remoteFetchPrivateHosts)}`,
       ].join('\n'),
     );

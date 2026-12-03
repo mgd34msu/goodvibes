@@ -9,6 +9,7 @@ import {
   projectOrchestratorCoreServices,
 } from '@goodvibes/engine/terminal-shell/bootstrap-orchestrator';
 import { buildPluginStartupContext } from '@goodvibes/engine/terminal-shell/plugin-startup';
+import { createTerminalPluginUIHost, type TerminalPluginUIHost } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { createTaskInterventions } from '@goodvibes/engine/terminal-shell/task-interventions';
 import { bindCapabilityHost, hiddenLineFrom } from '@goodvibes/engine/terminal-shell/capability-host';
 import { sessionCapabilityServices } from '../input/commands/session-capabilities.ts';
@@ -93,6 +94,8 @@ export type BootstrapContext = RuntimeContext & {
   selection: SelectionManager;
   /** Context object passed to slash-command handlers. */
   commandContext: CommandContext;
+  /** Terminal UI host backing PluginAPI.ui.* and PluginAPI.registerPanel(...). */
+  pluginUiHost: TerminalPluginUIHost;
   /** Shell-facing read models, events, and narrow runtime services. */
   uiServices: UiRuntimeServices;
   /** Persists and navigates input history across sessions. */
@@ -554,10 +557,14 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
     requestRender,
   });
 
+  const pluginUiHost = createTerminalPluginUIHost({
+    notify: (message, level) => systemMessageRouter.high(message, level),
+    requestRender,
+  });
   deferredStartup.schedule(
     createPluginStartupTask(
       pluginManager,
-      () => buildPluginStartupContext({ runtimeBus, commandRegistry: pluginCommandRegistry, providerRegistry, toolRegistry }, services),
+      () => buildPluginStartupContext({ runtimeBus, commandRegistry: pluginCommandRegistry, providerRegistry, toolRegistry, uiHost: pluginUiHost }, services),
       requestRender,
       (message) => systemMessageRouter.high(message),
     ),
@@ -776,6 +783,7 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
     compositor,
     selection,
     commandContext,
+    pluginUiHost,
     uiServices,
     inputHistory,
     bootstrapUnsubs,

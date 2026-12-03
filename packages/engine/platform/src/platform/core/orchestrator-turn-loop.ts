@@ -26,6 +26,11 @@ import { buildFallbackModelDefinition } from '../providers/fallback-model.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { ToolCall, ToolResult } from '../types/tools.js';
+import { captureAgentModelPoolSettings } from '../config/agent-model-pool-settings.js';
+import {
+  formatModelPoolPromptBlock,
+  summarizeModelPool,
+} from '../providers/model-pool.js';
 import type { ChatRequest, ContentPart, LLMProvider, StreamDelta } from '../providers/interface.js';
 import { isContextOverflowSignal } from '../providers/stop-reason-maps.js';
 import type { HookEvent, HookResult } from '../hooks/types.js';
@@ -714,10 +719,29 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
     }
     // The system prompt is the same on every request of the session, so the
     // provider's cached prefix covers the whole history. The open tier of the
-    // owner profile is standing context and stays in it. The turn's knowledge
-    // block rides in the host channel after the history, re-checked against
-    // live tokens before each request and left out when it no longer fits.
-    const systemPromptForCall = withOpenTierProfileBlock(composedBaseSystemPrompt);
+    // owner profile is standing context and stays in it. When an owner-configured
+    // subagent model pool is enabled, expose its live ZeroEval benchmarks, pricing,
+    // and allowed reasoning efforts so the orchestrator selects subagent models honestly.
+    const modelPoolSettings = captureAgentModelPoolSettings(context.configManager.get('agents.modelPool'));
+    const modelPoolBlock = modelPoolSettings.enabled && modelPoolSettings.entries.length > 0
+      ? formatModelPoolPromptBlock(
+          summarizeModelPool(modelPoolSettings, {
+            resolveModelPricing: (modelRef, providerId) =>
+              context.providerRegistry.resolveModelPricing(modelRef, providerId),
+            getContextWindow: (providerId, modelId) => {
+              const found = context.providerRegistry.listModels().find(
+                (m) => m.provider === providerId && (m.id === modelId || m.registryKey === modelId),
+              );
+              return found ? context.providerRegistry.getContextWindowForModel(found) : undefined;
+            },
+            isProviderConfigured: (providerId) => context.providerRegistry.tryGet(providerId) !== undefined,
+          }),
+        )
+      : '';
+    const promptWithModelPool = modelPoolBlock
+      ? `${composedBaseSystemPrompt}\n\n${modelPoolBlock}`
+      : composedBaseSystemPrompt;
+    const systemPromptForCall = withOpenTierProfileBlock(promptWithModelPool);
     let hookMutatedSystemPrompt: string | undefined;
     let hookMutatedMessages: ChatRequest['messages'] | undefined;
     if (context.hookDispatcher) {

@@ -2,6 +2,8 @@ import { completeArguments, type ArgumentCompletion } from './command-actions/co
 import { readList, type ListRow } from './command-actions/lists.js';
 import type { CommandDescription, ListName } from './command-actions/types.js';
 import { isAcceptedCommandWord } from './command-registry.js';
+import { TemplateManager } from '@goodvibes/engine/platform/platform/templates';
+import { listAvailableSkills } from '@goodvibes/engine/platform/platform/tools';
 
 export interface AutocompleteCommand {
   readonly name: string;
@@ -72,12 +74,93 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
 
   /** Live list rows read for this dropdown, by list and earlier answers; cleared when the dropdown closes. */
   private listRows = new Map<string, readonly ListRow[] | 'reading'>();
+  /** Cached dynamic prompt templates and skills for this open dropdown; cleared on reset(). */
+  private dynamicEntries: readonly AutocompleteCommand[] | null = null;
+  private skillEntries: readonly AutocompleteCommand[] | 'loading' | null = null;
+  /** True only after the user explicitly pressed Up/Down on the current query. */
+  private userNavigated = false;
 
   constructor(
     private readonly registry: AutocompleteRegistry<Command>,
     private readonly commonNames: ReadonlySet<string> = new Set(),
     private readonly lists?: AutocompleteListSource | undefined,
   ) {}
+
+  private resolveShellPaths(): { readonly workingDirectory: string; readonly homeDirectory: string } | null {
+    const ctx = this.lists?.context() as
+      | { readonly workspace?: { readonly shellPaths?: { readonly workingDirectory: string; readonly homeDirectory: string } | undefined } | undefined }
+      | undefined;
+    return ctx?.workspace?.shellPaths ?? null;
+  }
+
+  /** Read templates synchronously and trigger one async skill-index load per open dropdown. */
+  private getDynamicEntries(): readonly AutocompleteCommand[] {
+    const shellPaths = this.resolveShellPaths();
+    if (!shellPaths) return [];
+    if (this.dynamicEntries === null) {
+      try {
+        const templates = new TemplateManager({
+          projectRoot: shellPaths.workingDirectory,
+          homeDirectory: shellPaths.homeDirectory,
+        });
+        this.dynamicEntries = templates.list().map((entry) => ({
+          name: entry.name,
+          description: `Prompt template (${entry.scope})${entry.preview ? `: ${entry.preview.slice(0, 60)}` : ''}`,
+        }));
+      } catch {
+        this.dynamicEntries = [];
+      }
+    }
+    if (this.skillEntries === null && this.lists) {
+      this.skillEntries = 'loading';
+      const source = this.lists;
+      void listAvailableSkills({
+        workingDirectory: shellPaths.workingDirectory,
+        homeDirectory: shellPaths.homeDirectory,
+      }).then(
+        (skills) => {
+          this.skillEntries = skills.map((skill) => ({
+            name: `skill:${skill.name}`,
+            description: `Skill: ${skill.description}`,
+          }));
+          if (this.state.active && !this.state.argument) {
+            this.update(this.state.query);
+            source.rowsArrived();
+          }
+        },
+        () => {
+          this.skillEntries = [];
+        },
+      );
+    }
+    const skills = Array.isArray(this.skillEntries) ? this.skillEntries : [];
+    return [...this.dynamicEntries, ...skills];
+  }
+
+  /** Score dynamic templates and `/skill:<name>` entries against the typed query. */
+  private matchDynamicEntries(query: string, existingNames: ReadonlySet<string>): AutocompleteResult<Command>[] {
+    const entries = this.getDynamicEntries();
+    if (entries.length === 0) return [];
+    const lower = query.toLowerCase();
+    const matched: AutocompleteResult<Command>[] = [];
+    for (const entry of entries) {
+      if (existingNames.has(entry.name)) continue;
+      const nameLower = entry.name.toLowerCase();
+      if (lower === '') {
+        // Show templates and skills only once the user types at least one character (or `skill:`).
+        continue;
+      }
+      let score = 0;
+      if (nameLower === lower) score = 120;
+      else if (nameLower.startsWith(lower)) score = 90;
+      else if (nameLower.includes(lower)) score = 50;
+      else if (entry.name.startsWith('skill:') && entry.name.slice('skill:'.length).toLowerCase().startsWith(lower)) score = 70;
+      if (score > 0) {
+        matched.push({ command: entry as Command, score });
+      }
+    }
+    return matched;
+  }
 
   /** Rows of a live list for completion: read once per open dropdown, in the background. */
   private readRows(list: ListName, earlier: Readonly<Record<string, string>>): readonly ListRow[] | undefined {
@@ -117,7 +200,10 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
    */
   update(query: string): void {
     // A re-ranked list makes the old numeric index point at an unrelated command; only a repeat of the same query keeps the highlight.
-    if (query !== this.state.query || !this.state.active) this.state.selectedIndex = 0;
+    if (query !== this.state.query || !this.state.active) {
+      this.state.selectedIndex = 0;
+      this.userNavigated = false;
+    }
     this.state.query = query;
     if (query.includes(' ')) {
       const argument = this.argumentCompletion(query);
@@ -129,7 +215,13 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
       return;
     }
     this.state.argument = undefined;
-    this.state.results = this.registry.fuzzyMatch(query);
+    const baseResults = this.registry.fuzzyMatch(query);
+    const existingNames = new Set(baseResults.map((result) => result.command.name));
+    const dynamicResults = this.matchDynamicEntries(query, existingNames);
+    const mergedResults = dynamicResults.length > 0
+      ? [...baseResults, ...dynamicResults].sort((a, b) => b.score - a.score || a.command.name.localeCompare(b.command.name))
+      : baseResults;
+    this.state.results = mergedResults;
     this.state.active = true;
     // fuzzyMatch('') sorts the curated common tier first (score 2),
     // then the alphabetical rest (score 1), both tiers alphabetical within
@@ -158,12 +250,24 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
     // An unlisted command typed in full (`/memory`) is never offered, and nothing offered is highlighted over it:
     // Enter runs the line as typed.
     if (!exact && query !== '' && this.registry.get?.(query) !== undefined) this.state.selectedIndex = -1;
+    // Never silently hijack a typed template/skill name (e.g. `/my-tpl` or `/skill:foo`) with an unrelated
+    // subsequence fuzzy match when the user has not explicitly arrowed to it.
+    if (!exact && !this.userNavigated && query !== '' && this.state.selectedIndex >= 0) {
+      const top = this.state.results[this.state.selectedIndex]?.command;
+      const lowerQuery = query.toLowerCase();
+      const isPrefix = top !== undefined && (
+        top.name.toLowerCase().startsWith(lowerQuery)
+        || (top.aliases?.some((alias) => alias.toLowerCase().startsWith(lowerQuery)) ?? false)
+      );
+      if (!isPrefix) this.state.selectedIndex = -1;
+    }
   }
 
   /** Move selection down one item (wraps around). */
   moveDown(): void {
     const count = this.state.argument?.items.length ?? this.state.results.length;
     if (count === 0) return;
+    this.userNavigated = true;
     this.state.selectedIndex = (this.state.selectedIndex + 1) % count;
   }
 
@@ -171,6 +275,7 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
   moveUp(): void {
     const count = this.state.argument?.items.length ?? this.state.results.length;
     if (count === 0) return;
+    this.userNavigated = true;
     this.state.selectedIndex = (Math.max(0, this.state.selectedIndex) - 1 + count) % count;
   }
 
@@ -195,6 +300,9 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
   /** Reset autocomplete to inactive state. */
   reset(): void {
     this.listRows = new Map();
+    this.dynamicEntries = null;
+    this.skillEntries = null;
+    this.userNavigated = false;
     this.state = {
       active: false,
       query: '',

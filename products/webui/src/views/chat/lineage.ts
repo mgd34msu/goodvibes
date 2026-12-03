@@ -57,6 +57,8 @@ export interface BranchChoice {
   readonly count: number;
   readonly previousId?: string;
   readonly nextId?: string;
+  /** Every version in this turn's family, oldest first (for read-only diff comparison). */
+  readonly versions?: readonly ChatMessage[];
 }
 
 /**
@@ -153,6 +155,7 @@ function branchChoices(messages: readonly ChatMessage[]): { choices: Map<string,
       count: ordered.length,
       ...(at > 0 ? { previousId: bestId(ordered[at - 1]!) } : {}),
       ...(at < ordered.length - 1 ? { nextId: bestId(ordered[at + 1]!) } : {}),
+      versions: ordered,
     });
   }
   return { choices, linked };

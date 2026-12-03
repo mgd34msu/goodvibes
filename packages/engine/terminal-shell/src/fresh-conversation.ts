@@ -16,7 +16,7 @@
 import { randomBytes } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import type { SessionMeta, SessionManager } from '@goodvibes/engine/platform/platform/sessions';
+import type { SessionMeta, SessionManager, SessionTreeState } from '@goodvibes/engine/platform/platform/sessions';
 import { clearTurnAnchors, getTurnAnchors, persistTurnAnchors, recordTurnAnchor } from '@goodvibes/engine/platform/platform/rewind';
 import type { TerminalConversationManager } from './terminal-conversation.js';
 import type { SessionSurface } from '@goodvibes/engine/platform/platform/runtime/operations';
@@ -73,7 +73,7 @@ export function startFreshConversation(ctx: FreshConversationContext, surface?: 
   const sessionManager = ctx.session.sessionManager;
   if (keep && sessionManager) {
     const id = `user-${randomBytes(4).toString('hex')}`;
-    const exported = conversation.toJSON() as { messages?: unknown[] };
+    const exported = conversation.toJSON() as { messages?: unknown[]; tree?: SessionTreeState };
     const meta: SessionMeta = {
       title: conversation.title,
       model: ctx.session.runtime.model,
@@ -83,7 +83,15 @@ export function startFreshConversation(ctx: FreshConversationContext, surface?: 
       // The user asked for this conversation to be set aside; it is not turn machinery.
       saveSource: 'user',
     };
-    sessionManager.save(id, (exported.messages ?? []) as Parameters<SessionManager['save']>[1], meta, undefined, undefined, conversation.branchState());
+    sessionManager.save(
+      id,
+      (exported.messages ?? []) as Parameters<SessionManager['save']>[1],
+      meta,
+      undefined,
+      undefined,
+      conversation.branchState(),
+      exported.tree ? { tree: exported.tree } : undefined,
+    );
     try {
       if (surface) {
         // The saved copy keeps its view (folds, failed/cancelled turn headers)
@@ -103,8 +111,10 @@ export function startFreshConversation(ctx: FreshConversationContext, surface?: 
   const liveId = ctx.session.runtime.sessionId;
   // Close the durable snapshot boundary before changing memory. A crash or
   // immediate resume must see the same empty conversation as the screen.
-  const liveMessages = (conversation.toJSON() as { messages?: unknown[] }).messages ?? [];
+  const liveSnapshot = conversation.toJSON() as { messages?: unknown[]; tree?: SessionTreeState };
+  const liveMessages = liveSnapshot.messages ?? [];
   const liveBranches = conversation.branchState();
+  const liveTree = liveSnapshot.tree;
   const liveMeta: SessionMeta = {
     title: conversation.title, model: ctx.session.runtime.model, provider: ctx.session.runtime.provider,
     timestamp: Date.now(), titleSource: conversation.getTitleSource(), saveSource: 'auto',
@@ -119,7 +129,17 @@ export function startFreshConversation(ctx: FreshConversationContext, surface?: 
     if (surface) deleteRecoveryFile({ surface }, liveId);
   } catch (error) {
     // Memory still holds the conversation, so disk must not say it is empty.
-    try { sessionManager?.save(liveId, liveMessages as Parameters<SessionManager['save']>[1], liveMeta, undefined, undefined, liveBranches); } catch { /* the next autosave rewrites it */ }
+    try {
+      sessionManager?.save(
+        liveId,
+        liveMessages as Parameters<SessionManager['save']>[1],
+        liveMeta,
+        undefined,
+        undefined,
+        liveBranches,
+        liveTree ? { tree: liveTree } : undefined,
+      );
+    } catch { /* the next autosave rewrites it */ }
     throw error;
   }
   conversation.resetAll();

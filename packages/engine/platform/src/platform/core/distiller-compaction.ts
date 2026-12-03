@@ -38,6 +38,8 @@ import { estimateConversationTokens } from './context-compaction.js';
 import {
   extractCumulativeTrackedFiles,
   formatTrackedFilesSection,
+  splitOversizedTurn,
+  summarizeSplitTurnPrefix,
 } from './compaction-split.js';
 import {
   buildHandoffHeader,
@@ -249,6 +251,11 @@ export async function distillConversation(
     parts.push(reinjected.header, reinjected.content, '');
   }
   parts.push('## Continuation Brief (distilled)', '', brief);
+  const turnSplit = splitOversizedTurn(ctx.messages, 4_000);
+  if (turnSplit.wasSplit && turnSplit.turnPrefixMessages.length > 0) {
+    const prefixSummary = summarizeSplitTurnPrefix(turnSplit.turnPrefixMessages);
+    parts.push('', '## Active Turn Prefix', '', prefixSummary);
+  }
   const trackedText = formatTrackedFilesSection(extractCumulativeTrackedFiles(ctx.messages, ctx.trackedFiles));
   if (trackedText) {
     parts.push('', '## Tracked Files', '', trackedText);
@@ -256,6 +263,13 @@ export async function distillConversation(
   const compactedText = parts.join('\n').trimEnd();
 
   const newMessages: ProviderMessage[] = [{ role: 'user', content: compactedText }];
+  if (turnSplit.wasSplit && turnSplit.keptTailMessages.length > 0) {
+    const firstTail = turnSplit.keptTailMessages[0];
+    if (firstTail && firstTail.role === 'user') {
+      newMessages.push({ role: 'assistant', content: 'Understood. Continuing with the active turn context.' });
+    }
+    newMessages.push(...turnSplit.keptTailMessages);
+  }
   const tokensAfterEstimate = estimateConversationTokens(newMessages);
 
   const sectionsIncluded = [

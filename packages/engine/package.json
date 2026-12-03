@@ -1088,6 +1088,11 @@
       "types": "./platform/dist/platform/runtime/operations.d.ts",
       "import": "./platform/dist/platform/runtime/operations.js"
     },
+    "./platform/platform/runtime/remote": {
+      "bun": "./platform/src/platform/runtime/remote/index.ts",
+      "types": "./platform/dist/platform/runtime/remote/index.d.ts",
+      "import": "./platform/dist/platform/runtime/remote/index.js"
+    },
     "./platform/platform/runtime/permissions/exec-prompt-wiring": {
       "bun": "./platform/src/platform/runtime/permissions/exec-prompt-wiring.ts",
       "types": "./platform/dist/platform/runtime/permissions/exec-prompt-wiring.d.ts",
@@ -2902,6 +2907,16 @@
       "bun": "./terminal-shell/src/plugin-startup.ts",
       "types": "./terminal-shell/dist/plugin-startup.d.ts",
       "import": "./terminal-shell/dist/plugin-startup.js"
+    },
+    "./terminal-shell/plugin-ui-host": {
+      "bun": "./terminal-shell/src/plugin-ui-host.ts",
+      "types": "./terminal-shell/dist/plugin-ui-host.d.ts",
+      "import": "./terminal-shell/dist/plugin-ui-host.js"
+    },
+    "./terminal-shell/interactive-surface-helpers": {
+      "bun": "./terminal-shell/src/interactive-surface-helpers.ts",
+      "types": "./terminal-shell/dist/interactive-surface-helpers.d.ts",
+      "import": "./terminal-shell/dist/interactive-surface-helpers.js"
     },
     "./terminal-shell/tts-settings-actions": {
       "bun": "./terminal-shell/src/tts-settings-actions.ts",

@@ -12,6 +12,7 @@ import { AnthropicVertexProvider } from './anthropic-vertex.js';
 import { GitHubCopilotProvider } from './github-copilot.js';
 import { BUILTIN_COMPAT_PROVIDERS, type BuiltinCompatDefinition } from './builtin-catalog.js';
 import { fetchFireworksModelIds, getProviderModelsCachePath } from './live-model-discovery.js';
+import { fetchOpenRouterUserModelIds } from './openrouter-user-models.js';
 import { normalizeFoundryEndpoint } from './microsoft-foundry-shared.js';
 import { SyntheticProvider } from './synthetic.js';
 import type { BenchmarkEntry } from './model-benchmarks.js';
@@ -216,12 +217,21 @@ export function registerBuiltinProviders(
     }),
   );
 
+  const openRouterKey = apiKey('openrouter');
   registry.register(
     new OpenAICompatProvider({
       name: 'openrouter',
       modelsCachePath: modelsCachePath('openrouter'),
       baseURL: 'https://openrouter.ai/api/v1',
-      apiKey: apiKey('openrouter'),
+      apiKey: openRouterKey,
+      fetchLiveModels: async () => {
+        const liveKey = apiKey('openrouter') || openRouterKey || process.env['OPENROUTER_API_KEY'] || '';
+        const res = await fetchOpenRouterUserModelIds(liveKey, {
+          baseURL: 'https://openrouter.ai/api/v1',
+          cachePath: modelsCachePath('openrouter-user'),
+        });
+        return [...res.modelIds];
+      },
       reasoningFormat: 'openrouter',
       authEnvVars: ['OPENROUTER_API_KEY'],
       serviceNames: ['openrouter'],

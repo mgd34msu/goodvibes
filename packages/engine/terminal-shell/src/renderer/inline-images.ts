@@ -3,6 +3,8 @@
  * with automatic capability detection and clean text fallback for unsupported terminals.
  */
 
+import { allowTerminalWrite } from '../terminal-write.js';
+
 export type InlineImageProtocol = 'kitty' | 'iterm2' | 'none';
 
 export interface InlineImageInput {
@@ -100,4 +102,40 @@ export function renderInlineImage(
   }
   const label = input.alt?.trim() || input.mediaType || 'image';
   return { protocol: 'none', output: `[Image: ${label}]` };
+}
+
+/**
+ * Emit inline terminal graphics sequences for tool-result images (Kitty or iTerm2)
+ * when the active terminal supports them. Safe no-op on unsupported terminals.
+ */
+export function emitToolResultImages(
+  images: readonly { readonly base64: string; readonly mediaType: string; readonly path?: string | undefined }[],
+  stdout: Pick<NodeJS.WriteStream, 'write'> = process.stdout,
+  options?: {
+    readonly protocol?: InlineImageProtocol | undefined;
+    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+    readonly columns?: number | undefined;
+    readonly rows?: number | undefined;
+  },
+): readonly { readonly protocol: InlineImageProtocol; readonly output: string }[] {
+  if (images.length === 0) return [];
+  const protocol = options?.protocol ?? detectInlineImageProtocol(options?.env);
+  const rendered = images.map((image) => renderInlineImage(
+    {
+      base64: image.base64,
+      mediaType: image.mediaType,
+      alt: image.path ?? image.mediaType,
+      columns: options?.columns ?? 48,
+      rows: options?.rows,
+    },
+    { protocol, env: options?.env },
+  ));
+  if (protocol !== 'none') {
+    allowTerminalWrite(() => {
+      for (const item of rendered) {
+        stdout.write(`${item.output}\n`);
+      }
+    });
+  }
+  return rendered;
 }

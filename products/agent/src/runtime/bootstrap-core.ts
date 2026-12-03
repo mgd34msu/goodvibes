@@ -258,6 +258,7 @@ export async function initializeBootstrapCore(
     homeDirectory,
     // Task refs are owned by the REAL runtime session, read fresh on every call.
     resolveSessionId: () => runtimeSessionIdRef.value,
+    resolveConversation: () => conversation,
     researchReportSourceOwner: services.researchReportSourceOwner,
     // First-party local reads need no hosted screening: a code-only local owner, always bound.
     researchSourceOwner: services.localReadSourceOwner,

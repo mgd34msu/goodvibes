@@ -836,10 +836,53 @@ export class ConversationManager {
     const kept = restoreKeptMessages(newMessages, this.getMessagesForLLM(), this.messages);
     archiveVerificationCompaction(this, this.getMessageSnapshot(), cloneMessages([...systemMessages, ...kept]));
     this.messages = [...systemMessages, ...kept];
+    // Keep SessionTree strictly coherent with compacted history while preserving pre-compaction nodes in the DAG.
+    const previousLeaf = this.sessionTree.getActiveLeafId();
+    const estimatedBeforeTokens = Math.ceil(
+      this.messages.reduce((sum, m) => {
+        const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
+        return sum + text.length;
+      }, 0) / 4,
+    );
+    const firstKept = kept[0];
+    if (firstKept && firstKept.role === 'user') {
+      const summaryText = typeof firstKept.content === 'string'
+        ? firstKept.content
+        : firstKept.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n');
+      this.sessionTree.append({
+        type: 'compaction',
+        summary: summaryText,
+        firstKeptEntryId: previousLeaf,
+        tokensBefore: estimatedBeforeTokens,
+      });
+      for (let i = 1; i < kept.length; i++) {
+        this.sessionTree.appendMessage(kept[i]!);
+      }
+    } else if (kept.length > 0) {
+      this.sessionTree.append({
+        type: 'compaction',
+        summary: '[Compacted conversation]',
+        firstKeptEntryId: previousLeaf,
+        tokensBefore: estimatedBeforeTokens,
+      });
+      for (const msg of kept) {
+        this.sessionTree.appendMessage(msg);
+      }
+    }
     this.streamingMessageIndex = -1;
     // A turn undone before the rewrite no longer follows the history it was removed from.
     this.undoStack = [];
     this._messagesRevision++;
+  }
+
+  /** Record a model/provider transition in the durable session DAG. */
+  public recordModelChange(provider: string, model: string, thinkingLevel?: string): void {
+    this.sessionTree.append({
+      type: 'model_change',
+      provider,
+      model,
+      ...(thinkingLevel ? { thinkingLevel } : {}),
+    });
   }
 
   public async compact(

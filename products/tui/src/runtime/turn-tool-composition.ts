@@ -1,5 +1,6 @@
 /** The actual local-turn producer shared by bootstrap and product regressions. */
-import type { registerAllTools, ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
+import { createCodemodeImageGenerator, type registerAllTools, type ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
+import type { ConversationManager } from '@goodvibes/engine/platform/platform/core';
 import { composeTurnTools, programProjectFacilities } from '@goodvibes/engine/platform/platform/agents';
 import { projectIdentityOf } from '@goodvibes/engine/platform/platform/workspace';
 import { PermissionManager, capabilityCommandsResolver, createPermissionConfigReader } from '@goodvibes/engine/platform/platform/permissions';
@@ -31,6 +32,7 @@ const turnPermissionManagers = new WeakMap<RuntimeServices, PermissionManager>()
 
 interface TuiTurnToolOptions {
   readonly resolveSessionId: () => string;
+  readonly resolveConversation?: (() => ConversationManager | undefined) | undefined;
   readonly onSandboxedRun?: NonNullable<Parameters<typeof registerAllTools>[1]>['onSandboxedRun'];
   /** Approval for a model-requested hook change; the turn's permission manager is built after the tools, so the host binds it late. */
   readonly hookChangeGate?: NonNullable<Parameters<typeof registerAllTools>[1]>['hookChangeGate'] | undefined;
@@ -143,6 +145,8 @@ function registerTerminalTurnTools(toolRegistry: ToolRegistry, services: Runtime
     contextAccountingHolder: services.contextAccountingHolder,
     // First contained (sandboxed) command run announces "commands now run contained" once, recorded and surfaced now.
     onSandboxedRun: options.onSandboxedRun,
+    ...(options.resolveConversation ? { resolveConversation: options.resolveConversation } : {}),
+    generateImage: createCodemodeImageGenerator(services.mediaProviders),
     hookDispatcher: services.hookDispatcher,
     // find, repo_map and the agent tool apply the same per-file read decision the read tool gets.
     readAccessFilter: async (absolutePath) => {

@@ -221,12 +221,17 @@ export async function executeCodemodeScript(
 
   // Timer that rejects if async host promises hang past deadline or signal aborts.
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   const abortPromise = new Promise<never>((_, reject) => {
-    const onAbort = () => {
+    onAbort = () => {
       interruptedReason = 'Codemode execution aborted.';
       reject(new Error(interruptedReason));
     };
     if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
       signal.addEventListener('abort', onAbort, { once: true });
     }
     timeoutTimer = setTimeout(() => {
@@ -551,6 +556,9 @@ export async function executeCodemodeScript(
     };
   } finally {
     if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
     disposed = true;
     try {
       ctx.dispose();

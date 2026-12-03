@@ -1,9 +1,10 @@
 /**
  * Your conversations are one set of session capabilities shared with the
- * other terminal app (terminal-shell/session-command.ts), with `/resume` and
- * `/fork` the two that stay typed. The Agent resumes, saves, copies and exports
- * sessions as Markdown or text; it reads the project's cross-session task graph
- * but does not change it, keeps no conversation branches and uploads nothing.
+ * other terminal app (terminal-shell/session-command.ts), with `/resume`,
+ * `/fork`, and `/tree` staying typed. The Agent resumes, saves, copies,
+ * branches and exports sessions as Markdown, HTML, or plain text; it reads
+ * the project's cross-session task graph (changing only its own session's part)
+ * and uploads nothing.
  */
 import { existsSync } from 'node:fs';
 import { createSessionGraphHandler } from '@goodvibes/engine/terminal-shell/session-graph-command';
@@ -35,7 +36,9 @@ function savedSessionName(ctx: CommandContext, id: string): string {
   return `session ${id}`;
 }
 
-const NO_BRANCHES = 'The Agent keeps one line of conversation and no branches. Continue in a copy to try another way: Sessions, "continue in a copy".';
+function refuseWhileGenerating(ctx: CommandContext, what: string): void {
+  if (ctx.isGenerating?.()) throw commandRefusal(`A turn is still running, so ${what}.`, 'Stop it with Esc or let it finish, then try again.');
+}
 
 const commands = createSessionCommands<CommandContext>({
   workflow: sessionWorkflow,
@@ -43,7 +46,7 @@ const commands = createSessionCommands<CommandContext>({
   exportSaved: exportSavedSession,
   fileExists: (ctx, path) => existsSync(requireShellPaths(ctx).resolveWorkspacePath(path)),
   async saveFile(ctx, input) {
-    if (input.format !== 'markdown' && input.format !== 'text') throw commandRefusal('The Agent writes a conversation as Markdown or plain text; nothing was written.');
+    if (input.format !== 'markdown' && input.format !== 'text' && input.format !== 'html') throw commandRefusal('The Agent writes a conversation as Markdown, HTML, or plain text; nothing was written.');
     if (!input.redact) throw commandRefusal('The Agent always hides keys and paths in a conversation file; nothing was written.');
     if (input.open || input.copy) throw commandRefusal('The Agent does not open or copy a conversation file; nothing was written.');
     return contentCommands.exportConversation(ctx, { format: input.format, path: input.path });
@@ -51,14 +54,39 @@ const commands = createSessionCommands<CommandContext>({
   async upload() {
     throw commandRefusal('The Agent does not upload conversations.', 'Save it as a file: This conversation, "Save or export this conversation as a file".');
   },
-  // The Sessions place offers no branch or upload control here (capabilities/builtin/sessions.ts `available`).
-  keepsBranches: false,
   uploads: false,
   branches: {
-    create() { throw commandRefusal(NO_BRANCHES); },
-    list() { throw commandRefusal(NO_BRANCHES); },
-    switchTo() { throw commandRefusal(NO_BRANCHES); },
-    merge() { throw commandRefusal(NO_BRANCHES); },
+    create(ctx, name) {
+      const conversation = ctx.session.conversationManager;
+      if (name && conversation.hasBranch(name)) throw commandRefusal(`Branch "${name}" already exists; it was not replaced.`, 'Pick another name, or switch to it: Sessions, Branches.');
+      const branchName = conversation.forkBranch(name || undefined);
+      const count = conversation.getMessageCount();
+      ctx.print(`Kept branch "${branchName}" (${count} message${count === 1 ? '' : 's'}).`);
+    },
+    list(ctx) {
+      const conversation = ctx.session.conversationManager;
+      const branches = conversation.listBranches();
+      if (branches.length === 0) { ctx.print('No branches yet. This conversation, "Branch this chat here", keeps one of the conversation as it is now.'); return; }
+      ctx.print([`Branches (current: ${conversation.getCurrentBranch()}):`, ...branches.map((branch) => `  ${branch.isCurrent ? '▶' : ' '} ${branch.name}  (${branch.messageCount} message${branch.messageCount === 1 ? '' : 's'})`)].join('\n'));
+    },
+    switchTo(ctx, name) {
+      refuseWhileGenerating(ctx, 'the branch was not switched');
+      const conversation = ctx.session.conversationManager;
+      if (name === conversation.getCurrentBranch()) throw commandRefusal(`Already on branch "${name}"; nothing changed.`);
+      if (!conversation.switchBranch(name)) throw commandRefusal(`No branch is named "${name}".`, 'Sessions, Branches lists them.');
+      ctx.print(`Switched to branch "${name}".`);
+      ctx.renderRequest();
+    },
+    merge(ctx, name) {
+      refuseWhileGenerating(ctx, 'nothing was merged');
+      const conversation = ctx.session.conversationManager;
+      if (conversation.checkBranchMerge(name) === 'diverged') {
+        throw commandRefusal(`Branch "${name}" and this conversation both changed after the branch was made, so it was not merged.`, 'Switch to it to go on from there: Sessions, Branches.');
+      }
+      if (!conversation.mergeBranch(name)) throw commandRefusal(`No branch is named "${name}".`, 'Sessions, Branches lists them.');
+      ctx.print(`Added the new messages of branch "${name}" to this conversation.`);
+      ctx.renderRequest();
+    },
   },
   look: {
     async find(ctx, words, kind) {

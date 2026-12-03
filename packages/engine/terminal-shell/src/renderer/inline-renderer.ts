@@ -121,7 +121,14 @@ export class InlineViewportRenderer {
   private readonly accessible: boolean;
   private readonly synchronizedOutput: boolean;
   private previousLines: readonly string[] = [];
+  private previousCursorUpRows = 0;
   private committedCount = 0;
+
+  private clearPreviousInlineSequence(): string {
+    if (this.previousLines.length === 0) return '';
+    const moveUp = Math.max(0, this.previousLines.length - this.previousCursorUpRows);
+    return moveUp > 0 ? `\r\x1b[${moveUp}A\x1b[J` : '\r\x1b[J';
+  }
 
   constructor(
     private readonly stdout: Pick<NodeJS.WriteStream, 'write'>,
@@ -141,15 +148,12 @@ export class InlineViewportRenderer {
       this.committedCount += plain.length;
       return;
     }
-    let out = '';
-    if (this.previousLines.length > 0) {
-      // Clear active inline footer before appending committed scrollback lines.
-      out += `\r\x1b[${this.previousLines.length}A\x1b[J`;
-    }
+    let out = this.clearPreviousInlineSequence();
     out += `${sanitized.join('\n')}\n`;
     if (this.previousLines.length > 0) {
       out += `${this.previousLines.join('\n')}\n`;
     }
+    this.previousCursorUpRows = 0;
     const payload = this.synchronizedOutput ? `${SYNC_START}${out}${SYNC_END}` : out;
     allowTerminalWrite(() => this.stdout.write(payload));
     this.committedCount += sanitized.length;
@@ -181,24 +185,23 @@ export class InlineViewportRenderer {
       return cursor;
     }
 
-    let out = '';
-    if (this.previousLines.length > 0) {
-      out += `\r\x1b[${this.previousLines.length}A\x1b[J`;
-    }
+    let out = this.clearPreviousInlineSequence();
     if (lines.length > 0) {
       out += `${lines.join('\n')}\n`;
     }
+    let nextCursorUpRows = 0;
     if (cursor !== null && lines.length > 0) {
       // Position hardware cursor relative to the bottom of the rendered inline block.
-      const upRows = Math.max(1, lines.length - cursor.y);
+      nextCursorUpRows = Math.max(1, lines.length - cursor.y);
       const col = Math.max(0, cursor.x) + 1;
-      out += `\x1b[${upRows}A\x1b[${col}G\x1b[?25h`;
+      out += `\x1b[${nextCursorUpRows}A\x1b[${col}G\x1b[?25h`;
     }
     const payload = this.synchronizedOutput ? `${SYNC_START}${out}${SYNC_END}` : out;
     if (out.length > 0) {
       allowTerminalWrite(() => this.stdout.write(payload));
     }
     this.previousLines = lines;
+    this.previousCursorUpRows = nextCursorUpRows;
     return cursor;
   }
 
@@ -210,5 +213,6 @@ export class InlineViewportRenderer {
   /** Reset tracked inline block state (e.g., on resize or shutdown). */
   reset(): void {
     this.previousLines = [];
+    this.previousCursorUpRows = 0;
   }
 }

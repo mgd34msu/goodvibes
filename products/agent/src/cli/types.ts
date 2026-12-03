@@ -64,6 +64,7 @@ export interface GoodVibesCliFlags {
   readonly noAltScreen: boolean;
   readonly inline?: boolean | undefined;
   readonly accessible?: boolean | undefined;
+  readonly ssh?: string | undefined;
   readonly port: number | undefined;
   readonly hostname: string | undefined;
   readonly open: boolean;

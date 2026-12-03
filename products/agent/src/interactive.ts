@@ -19,6 +19,23 @@ import { createAgentNativeHostSelection } from './runtime/agent-native-host-sele
 import { runExitSequence } from './shell/exit-sequence.ts';
 import { buildAgentHerdrSessionUpdate } from './shell/herdr-session.ts';
 import { installStartupThemeProbe } from './renderer/startup-theme-probe.ts';
+import { setActiveThemeName } from './renderer/theme.ts';
+import { VERSION } from './version.ts';
+import { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
+import { detectInlineImageProtocol, emitToolResultImages } from '@goodvibes/engine/terminal-shell/inline-images';
+import {
+  createSshRemoteToolClient,
+  createSshStdioTransport,
+  installSshToolOverrides,
+  parseSshTarget,
+} from '@goodvibes/engine/platform/platform/runtime/remote';
+import {
+  computeComposerHardwareCursor,
+  createBugDiagnosticsCollector,
+  createInlineFrameController,
+  createRuntimeReloader,
+  initCustomThemesWithWatcher,
+} from '@goodvibes/engine/terminal-shell/interactive-surface-helpers';
 import { ThinkingStallClock, buildThinkingOverlay, createThrobberSource, mainPermissionAsk } from './core/thinking-overlay.ts';
 import { UIFactory } from './renderer/ui-factory.ts';
 import { conversationMessagesAsSessionRecords } from './core/conversation-message-snapshot.ts';
@@ -725,12 +742,16 @@ async function main(prepared: PreparedShellCliRuntime) {
       onModelChanged: (model) => {
         runtime.model = model.id;
         runtime.provider = model.provider;
+        conversation.recordModelChange(model.provider, model.id, runtime.reasoningEffort || undefined);
       },
       notify: (message) => systemMessageRouter.high(message),
     }),
     refuseUnsendable,
     sendTurn: (text, options, turnOptions, how) => ownerTurns.sendTurn(text, options, turnOptions, how),
-    steerTurn: (text, turnOptions) => orchestrator.steerRunningTurn(text, turnOptions),
+    steerTurn: (text, turnOptions) => {
+      if (orchestrator.steerRunningTurn(text, turnOptions)) return true;
+      return remoteConversation.steerHostedTurn(text);
+    },
     // The image control's message runs here with its image (the connected host and the native intake carry text only),
     // as the terminal app sends it; a turn that could not start says so in the conversation.
     sendImageTurn: (text, content) => {
@@ -804,6 +825,78 @@ async function main(prepared: PreparedShellCliRuntime) {
   // Composer line prompts: masked for card material, echoed for addresses (see input/handler-line-prompts.ts).
   commandContext.beginConcealedInput = (request) => input.beginConcealedInput(request);
   commandContext.beginPlainInput = (request) => input.beginPlainInput(request);
+  commandContext.setComposerText = (text) => {
+    input.prompt = text;
+    input.cursorPos = text.length;
+    render();
+  };
+  commandContext.reloadRuntime = createRuntimeReloader({
+    homeDirectory,
+    workingDirectory: workingDir,
+    surfaceRoot: GOODVIBES_AGENT_SURFACE_ROOT,
+    hooksFilePath: (configManager.get('tools.hooksFile') as string | undefined) || undefined,
+    pluginManager: ctx.services.pluginManager,
+    hookDispatcher: ctx.hookDispatcher,
+    onThemesReloaded: () => {
+      setActiveThemeName(configManager.get('display.theme'));
+      conversation.invalidateRenderedLines();
+      render();
+    },
+  });
+  commandContext.collectBugDiagnostics = createBugDiagnosticsCollector({
+    version: VERSION,
+    product: 'goodvibes-agent',
+    workingDirectory: workingDir,
+    getRuntime: () => runtime,
+    getRecentMessages: () => conversation.getMessageSnapshot(),
+  });
+  ctx.pluginUiHost.bindInteractive({
+    openSelection: () => commandContext.openSelection,
+    beginPlainInput: () => commandContext.beginPlainInput,
+    beginConcealedInput: () => commandContext.beginConcealedInput,
+  });
+  const inlineFrameController = (cli.flags.inline || cli.flags.accessible)
+    ? createInlineFrameController(stdout, { accessible: cli.flags.accessible })
+    : null;
+  if (cli.flags.ssh) {
+    try {
+      const sshTarget = parseSshTarget(cli.flags.ssh);
+      const sshTransport = createSshStdioTransport(sshTarget);
+      unsubs.push(() => sshTransport.close());
+      const sshClient = createSshRemoteToolClient({
+        target: sshTarget,
+        authorize: async (tool, params) => {
+          const allowed = await ctx.permissions.check(tool, params);
+          return allowed ? { allowed: true } : { allowed: false, reason: `Local permission gate denied remote ${tool} on ${sshTarget.host}.` };
+        },
+        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal),
+      });
+      const overridden = installSshToolOverrides(ctx.toolRegistry, sshClient);
+      systemMessageRouter.high(
+        `[SSH] Remote tool shim active for ${sshTarget.user ? `${sshTarget.user}@` : ''}${sshTarget.host} (${overridden.join(', ')}). Credentials and permission gate stay local.`,
+        'info',
+      );
+    } catch (error) {
+      systemMessageRouter.high(`[SSH] Could not attach remote tool shim: ${summarizeError(error)}`, 'error');
+    }
+  }
+  let renderedInlineImageCount = 0;
+  const emitPendingInlineImages = (): void => {
+    if (detectInlineImageProtocol() === 'none') return;
+    const snapshots = conversation.getMessageSnapshot();
+    const images: { base64: string; mediaType: string }[] = [];
+    for (const msg of snapshots) {
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part.type === 'image') images.push({ base64: part.data, mediaType: part.mediaType });
+        }
+      }
+    }
+    if (images.length > renderedInlineImageCount) {
+      emitToolResultImages(images.slice(renderedInlineImageCount), stdout);
+      renderedInlineImageCount = images.length;
+    }
+  };
   commandContext.executeCommand = (name, args) => commandRegistry.execute(name, args, commandContext);
   commandContext.cancelGeneration = cancelGeneration;
   commandContext.isGenerating = () => orchestrator.isBusy;
@@ -1233,9 +1326,12 @@ async function main(prepared: PreparedShellCliRuntime) {
       indicatorFocused: input.indicatorFocused,
       promptFocused: !input.indicatorFocused && !conversation.workTree.focused && viewFrame?.footer.disabledReason === undefined,
       workTreeFocused: conversation.workTree.focused && !viewFrame,
-      runningAgentProgress: primaryActiveAgent
-        ? `${primaryActiveAgent.label}: ${primaryActiveAgent.latestProgress?.trim() || primaryActiveAgent.status}`
-        : undefined,
+      runningAgentProgress: [
+        primaryActiveAgent
+          ? `${primaryActiveAgent.label}: ${primaryActiveAgent.latestProgress?.trim() || primaryActiveAgent.status}`
+          : undefined,
+        ctx.pluginUiHost.getStatusSummary() || undefined,
+      ].filter(Boolean).join(' · ') || undefined,
       composerMode: composerState.modeLabel,
       composerFlags: composerState.flags,
       composerPendingRisk: composerState.pendingRisk,
@@ -1298,7 +1394,14 @@ async function main(prepared: PreparedShellCliRuntime) {
         ? drawSplashAdditions(centerViewportContent(conversationViewport.viewport, conversationViewport.effectiveHeight, conversationWidth), conversationViewport.effectiveHeight, conversationWidth, { modeKey: keycapLabel(ctx.services.keybindingsManager.getComboLabel('cycle-permission-mode')) })
         : conversationViewport.viewport;
 
-    if (!viewFrame) viewport.push(...thinkingRows); // main's own rows stay with main
+    if (!viewFrame) {
+      const pluginWidgetRows = [
+        ...ctx.pluginUiHost.getWidgetLines('above-editor'),
+        ...ctx.pluginUiHost.getWidgetLines('below-editor'),
+        ...ctx.pluginUiHost.getWidgetLines('footer'),
+      ].map((line) => stringToLine(line, conversationWidth));
+      viewport.push(...thinkingRows, ...pluginWidgetRows); // main's own rows stay with main
+    }
 
     (viewFrame ? [] : orchestrator.messageQueue).forEach((msg) => {
       viewport.push(...UIFactory.createQueuedMessageFragment(conversationWidth, msg.text));
@@ -1334,29 +1437,52 @@ async function main(prepared: PreparedShellCliRuntime) {
         : null,
     }), ownerQuestionCard, { width, height, footerRows: shellFooterLines.length, hidden: pendingPermission !== null });
     input.surfacePointer.layers = layers;
-    compositor.composite({
-      width,
-      height,
-      header: shellHeaderLines,
-      viewport,
-      footer: shellFooterLines,
-      selection: viewFrame
-        ? undefined
-        : {
-            isCellSelected: (col, row) => selection.isCellSelected(col, row),
-            scrollTop,
-            lineCount: conversation.history.getLineCount(),
-          },
-      search:
-        !viewFrame && input.searchManager.active
-          ? {
-              manager: input.searchManager,
-              scrollTop,
-              viewportStartY: shellHeaderLines.length,
-            }
-          : undefined,
-      layers,
+    const promptFocusedNow = !input.indicatorFocused && !conversation.workTree.focused && viewFrame?.footer.disabledReason === undefined;
+    const hardwareCursor = computeComposerHardwareCursor({
+      screenWidth: width,
+      screenHeight: height,
+      footerHeight: shellFooterLines.length,
+      promptFocused: promptFocusedNow,
+      hasModalOverlay: layers.length > 0 || pendingPermission !== null,
+      promptText: input.prompt,
+      cursorPos: input.cursorPos,
     });
+    if (inlineFrameController && !viewFrame && layers.length === 0) {
+      const totalLines = conversation.history.getLineCount();
+      inlineFrameController.renderFrame({
+        totalHistoryLines: totalLines,
+        readHistorySlice: (start, count) => conversation.history.getSnapshot(start, count, conversationWidth),
+        footerLines: shellFooterLines,
+        cursor: hardwareCursor ? { x: hardwareCursor.x, y: Math.max(0, hardwareCursor.y - Math.max(0, height - shellFooterLines.length)) } : null,
+      });
+      emitPendingInlineImages();
+    } else {
+      compositor.composite({
+        width,
+        height,
+        header: shellHeaderLines,
+        viewport,
+        footer: shellFooterLines,
+        hardwareCursor,
+        selection: viewFrame
+          ? undefined
+          : {
+              isCellSelected: (col, row) => selection.isCellSelected(col, row),
+              scrollTop,
+              lineCount: conversation.history.getLineCount(),
+            },
+        search:
+          !viewFrame && input.searchManager.active
+            ? {
+                manager: input.searchManager,
+                scrollTop,
+                viewportStartY: shellHeaderLines.length,
+              }
+            : undefined,
+        layers,
+      });
+      emitPendingInlineImages();
+    }
   }
   unsubs.push(announceSettingsIngestionNotices(configManager, (line, level) => {
     if (!exiting) systemMessageRouter.high(line, level);
@@ -1407,6 +1533,15 @@ async function main(prepared: PreparedShellCliRuntime) {
   });
 
   // Theme + forced dark/light before first paint; auto (TTY) probes + repaints once if light; the palette feeds `system`.
+  unsubs.push(initCustomThemesWithWatcher({
+    homeDirectory,
+    workingDirectory: workingDir,
+    onReload: () => {
+      setActiveThemeName(configManager.get('display.theme'));
+      conversation.invalidateRenderedLines();
+      render();
+    },
+  }));
   const themeProbe = installStartupThemeProbe({
     configManager,
     stdout,

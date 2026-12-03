@@ -12,7 +12,7 @@
  * settings UI should list and persist for it.
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import { basename, join } from 'node:path';
 import { CATPPUCCIN_THEME } from './bundled/catppuccin.js';
 import { DRACULA_THEME } from './bundled/dracula.js';
@@ -83,6 +83,60 @@ export function reloadCustomThemes(directories: readonly string[]): readonly Bun
 /** Currently loaded custom user/project themes. */
 export function listCustomThemes(): BundledTheme[] {
   return [...customThemes.values()];
+}
+
+/**
+ * Watch custom theme directories (`~/.goodvibes/themes`, `<project>/.goodvibes/themes`)
+ * and hot-reload whenever a `.json` theme file is added, edited, or removed.
+ * Returns a disposer that stops all watchers and cancels any pending debounce timer.
+ */
+export function watchCustomThemes(
+  directories: readonly string[],
+  onReload: (themes: readonly BundledTheme[]) => void,
+  debounceMs = 150,
+): () => void {
+  const watchers: FSWatcher[] = [];
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const schedule = (): void => {
+    if (disposed) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      if (disposed) return;
+      const themes = reloadCustomThemes(directories);
+      onReload(themes);
+    }, debounceMs);
+  };
+
+  for (const dir of directories) {
+    if (!dir || !existsSync(dir)) continue;
+    try {
+      const watcher = watch(dir, (_event, filename) => {
+        if (filename && !String(filename).endsWith('.json')) return;
+        schedule();
+      });
+      watcher.on('error', () => {
+        // Directory deleted or permissions changed; keep the app alive.
+      });
+      watchers.push(watcher);
+    } catch {
+      // Filesystem watch unavailable on this mount/platform.
+    }
+  }
+
+  return () => {
+    disposed = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    for (const watcher of watchers) {
+      try { watcher.close(); } catch { /* ignore */ }
+    }
+    watchers.length = 0;
+  };
 }
 
 /** The theme a fresh install uses. */

@@ -1,5 +1,6 @@
 import { stringToLine } from './renderer/string-to-line.js';
 import { renderUserMessage } from './renderer/user-message.js';
+import { renderInlineImage } from './renderer/inline-images.js';
 import { activeTheme, activeTokens } from './renderer/theme.js';
 import type { ToolCall } from '@goodvibes/engine/platform/platform/types';
 import { renderSystemMessage } from './renderer/system-message.js';
@@ -85,6 +86,17 @@ export function createConversationRenderer(presentation: ConversationPresentatio
             return;
         }
         context.history.addLines(messageBar(width, displayText));
+        if (Array.isArray(message.content)) {
+          for (const part of message.content) {
+            if (part.type === 'image') {
+              const fallback = renderInlineImage(
+                { base64: part.data, mediaType: part.mediaType, alt: part.mediaType },
+                { protocol: 'none' },
+              );
+              context.history.addLines(messageBar(width, fallback.output, activeTokens().backgroundPanel, activeTokens().textMuted, activeTokens().secondary));
+            }
+          }
+        }
     }
     function renderConversationSystemMessage(context: ConversationRenderContext, message: Extract<Message, {
         role: 'system';

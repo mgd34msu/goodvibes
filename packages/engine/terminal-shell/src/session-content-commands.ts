@@ -48,7 +48,8 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
   async function exportConversation(ctx: Context, input: { readonly format: TranscriptFormat; readonly path: string }): Promise<string> {
     const shellPaths = policy.paths(ctx);
     const format = input.format;
-    const outPath = input.path || './conversation-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + (format === 'markdown' ? '.md' : '.txt');
+    const ext = format === 'markdown' ? '.md' : format === 'html' ? '.html' : '.txt';
+    const outPath = input.path || './conversation-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + ext;
     const resolvedPath = shellPaths.resolveWorkspacePath(outPath);
     if (!shellPaths.isWithinWorkingDirectory(resolvedPath)) throw commandRefusal(policy.invalidPath);
     try {

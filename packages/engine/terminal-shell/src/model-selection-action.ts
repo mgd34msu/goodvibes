@@ -41,7 +41,10 @@ export function createModelSelectionAction(
   options: {
     readonly providerRegistry: Pick<ProviderRegistry, 'setCurrentModel' | 'setModelContextCap' | 'getCurrentModel'>;
     readonly configManager: ConfigManager;
-    readonly conversation: { log(message: string, style: { readonly fg: string }): unknown };
+    readonly conversation: {
+      log(message: string, style: { readonly fg: string }): unknown;
+      recordModelChange?(provider: string, model: string, thinkingLevel?: string): void;
+    };
     readonly runtime: { model: string; provider: string; reasoningEffort: string };
     readonly requestRender: () => void;
     readonly completeModelSelectionSideEffect?: (() => void) | undefined;
@@ -149,6 +152,7 @@ export function createModelSelectionAction(
         if (effortChosenByUser && effort) write('provider.reasoningEffort', effort);
         const serving = resolveRequestedEffortForServingModel(configManager, effortModel);
         runtime.reasoningEffort = serving.effective ?? '';
+        conversation.recordModelChange?.(def.provider, key, runtime.reasoningEffort || undefined);
         write('provider.model', key);
         const ctxNote = contextCap != null && contextCap > 0 ? `, context cap: ${contextCap.toLocaleString()}` : '';
         const effortNote =
@@ -203,6 +207,7 @@ export function createModelSelectionAction(
       const effortModel = policy.effortModel(def);
       const serving = resolveRequestedEffortForServingModel(configManager, effortModel);
       runtime.reasoningEffort = serving.effective ?? '';
+      conversation.recordModelChange?.(def.provider, def.registryKey, runtime.reasoningEffort || undefined);
       const effortNote =
         policy.alwaysShowEffort || serving.requested !== '' ? `, with reasoning effort ${describeServingEffort(serving, effortModel)}` : '';
       conversation.log(`The default model is now ${def.displayName} (${def.provider})${effortNote}. This conversation uses it from its next message.`, {
@@ -226,6 +231,7 @@ export function createModelSelectionAction(
       const effortModel = policy.effortModel(def);
       const serving = resolveRequestedEffortForServingModel(configManager, effortModel);
       runtime.reasoningEffort = serving.effective ?? '';
+      conversation.recordModelChange?.(def.provider, def.registryKey, runtime.reasoningEffort || undefined);
       // Any level on the ladder is stored; say when this model will send a different one.
       if (serving.capped) {
         conversation.log(`Reasoning effort saved; this model uses ${describeServingEffort(serving, effortModel)}.`, { fg: policy.noteColor() });

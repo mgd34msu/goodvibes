@@ -105,19 +105,26 @@ export type {
 } from './host/peer-registry.js';
 export type { RemoteHostCredentialStore, RemoteHostLogger } from './host/context.js';
 export {
+  buildSshToolShimRemoteCommand,
   createSshRemoteToolClient,
+  createSshStdioTransport,
   decodeShimFrame,
   discoverRemoteNodes,
   encodeShimFrame,
+  installSshToolOverrides,
   parseSshConfigHosts,
+  parseSshTarget,
   parseTailscaleStatusJson,
+  readLocalTailscaleStatusJson,
 } from './ssh-tool-shim.js';
 export type {
   DiscoveredRemoteNode,
   SshConfigHostEntry,
   SshRemoteAuthorizationDecision,
+  SshRemoteTarget,
   SshRemoteToolClientOptions,
   SshShimToolName,
+  SshStdioTransport,
   SshToolShimRequest,
   SshToolShimResponse,
   TailscalePeerEntry,

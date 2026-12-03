@@ -123,6 +123,7 @@ function createDefaultFlags(): GoodVibesCliFlags {
     noAltScreen: false,
     inline: false,
     accessible: false,
+    ssh: undefined,
     port: undefined,
     hostname: undefined,
     open: false,
@@ -187,6 +188,14 @@ const GLOBAL_FLAGS: readonly CommandFlagSpec<FlagField>[] = [
     tokens: ['--accessible'],
     kind: 'boolean',
     summary: 'Run in screen-reader-friendly linear inline mode (implies --inline and --no-alt-screen).',
+    allowInlineValue: true,
+  },
+  {
+    field: 'ssh',
+    tokens: ['--ssh'],
+    kind: 'string',
+    valueName: 'target',
+    summary: 'Run file and exec tools on a remote SSH host ([user@]host[:port][:/dir]) with local credentials and permission gate.',
     allowInlineValue: true,
   },
   {

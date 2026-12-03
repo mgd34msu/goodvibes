@@ -130,31 +130,61 @@ export function MessageLineage({ currentMessage, priorMessages, reason, revision
  * that version on the conversation in the daemon, so it is the one shown on every
  * device and after leaving the chat and coming back, and the one the model continues.
  */
-export function BranchSwitcher({ choice, disabled = false, onSwitch }: {
+export function BranchSwitcher({ choice, currentMessage, disabled = false, onSwitch }: {
   choice: BranchChoice;
+  currentMessage?: ChatMessage;
   disabled?: boolean;
   onSwitch: (messageId: string) => void;
 }) {
   const { previousId, nextId } = choice;
+  const [showCompare, setShowCompare] = useState(false);
+  const currentId = currentMessage ? bestId(currentMessage) : '';
+  const otherVersions = (choice.versions ?? []).filter((msg) => {
+    const id = bestId(msg);
+    return id !== '' && id !== currentId;
+  });
+  const canCompare = Boolean(currentMessage) && otherVersions.length > 0;
   return (
-    <div className="message-branches" role="group" aria-label={`Version ${String(choice.position)} of ${String(choice.count)}`}>
-      <IconButton
-        size="sm"
-        label="Previous version"
-        icon={<ChevronLeft />}
-        tooltipPlacement="top"
-        disabled={disabled || !previousId}
-        onClick={() => { if (previousId) onSwitch(previousId); }}
-      />
-      <span className="message-branches__place">{choice.position} of {choice.count}</span>
-      <IconButton
-        size="sm"
-        label="Next version"
-        icon={<ChevronRight />}
-        tooltipPlacement="top"
-        disabled={disabled || !nextId}
-        onClick={() => { if (nextId) onSwitch(nextId); }}
-      />
+    <div>
+      <div className="message-branches" role="group" aria-label={`Version ${String(choice.position)} of ${String(choice.count)}`}>
+        <IconButton
+          size="sm"
+          label="Previous version"
+          icon={<ChevronLeft />}
+          tooltipPlacement="top"
+          disabled={disabled || !previousId}
+          onClick={() => { if (previousId) onSwitch(previousId); }}
+        />
+        <span className="message-branches__place">{choice.position} of {choice.count}</span>
+        <IconButton
+          size="sm"
+          label="Next version"
+          icon={<ChevronRight />}
+          tooltipPlacement="top"
+          disabled={disabled || !nextId}
+          onClick={() => { if (nextId) onSwitch(nextId); }}
+        />
+        {canCompare && (
+          <button
+            type="button"
+            className="message-lineage__toggle"
+            aria-expanded={showCompare}
+            onClick={() => setShowCompare((open) => !open)}
+            title="Compare active version with other versions"
+          >
+            <GitBranch size={12} />
+            <span>Compare versions</span>
+          </button>
+        )}
+      </div>
+      {showCompare && currentMessage && otherVersions.length > 0 && (
+        <BranchCompareDrawer
+          currentMessage={currentMessage}
+          priorMessages={otherVersions}
+          onSwitchBranch={onSwitch}
+          onClose={() => setShowCompare(false)}
+        />
+      )}
     </div>
   );
 }

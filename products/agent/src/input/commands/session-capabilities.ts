@@ -63,10 +63,14 @@ export function conversationOf(ctx: CommandContext): SessionCapabilityServices['
       ctx.renderRequest();
       return result;
     },
-    compact: async () => {
+    compact: async (instructions?: string) => {
       refuseWhileTurnRuns(ctx, '/compact');
       ctx.print('Compacting conversation...');
-      const receipt = await compactConversation(ctx);
+      const receipt = await compactConversation(ctx, instructions);
+      if (receipt && 'denied' in receipt) {
+        ctx.renderRequest();
+        return `[Context] Nothing was compacted: ${receipt.reason}.`;
+      }
       if (!receipt) throw new NothingToCompactError(NOTHING_TO_COMPACT_YET);
       ctx.renderRequest();
       return `Conversation compacted (${receipt.messagesBefore} to ${receipt.messagesAfter} messages).`;

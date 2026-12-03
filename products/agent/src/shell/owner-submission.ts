@@ -14,6 +14,7 @@
  */
 import type { ContentPart } from '@goodvibes/engine/platform/platform/providers';
 import type { NoticeLevel, OrchestratorUserInputOptions } from '@goodvibes/engine/platform/platform/core';
+import { firePreInputHook, firePreShellHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { captureNativeConversationInput, type NativeConversationInput, type ProductInputContext } from '@goodvibes/engine/terminal-shell/native';
 import { applyComposerCapture, createShellCommandTracker, readComposerMarker, shouldSendAfterCapture, type ComposerCaptureDeps } from '@goodvibes/engine/terminal-shell/submission-router';
@@ -27,7 +28,7 @@ export interface OwnerTurnHow {
 
 export interface OwnerSubmissionPorts {
   /** Runs `!` commands; their output is held for the next message, which waits for a running one to finish. */
-  readonly shellPassthrough: Pick<ShellPassthrough, 'run'>;
+  readonly shellPassthrough: Pick<ShellPassthrough, 'run'> & Partial<Pick<ShellPassthrough, 'consumeContext'>>;
   readonly workingDir: string;
   readonly sessionMemoryStore: ComposerCaptureDeps['sessionMemoryStore'];
   /** Every submission starts here (a setup takeover let go, the view back at the bottom). */
@@ -58,6 +59,9 @@ export interface OwnerSubmissionPorts {
   /** A `!` command's output, drawn in the transcript where it ran. */
   readonly showShellOutput: (result: ShellRunResult) => void;
   readonly render: () => void;
+  /** Optional hook dispatcher for Pre:input:submit and fail-closed Pre:shell:run hooks. */
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
+  readonly getSessionId?: (() => string) | undefined;
 }
 
 export interface OwnerSubmission {
@@ -88,12 +92,26 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       ports.render();
       return;
     }
-    ports.notify(includeContext ? `[Shell] $ ${command}` : `[Shell (no-context)] $ ${command}`);
-    ports.render();
-    const run = ports.shellPassthrough
-      .run(command, ports.workingDir, { includeContext })
-      .then((result) => ports.showShellOutput(result))
-      .catch((error: unknown) => ports.notify(`[Shell] Failed to run: ${summarizeError(error)}`, 'error'));
+    const executeShell = async (): Promise<void> => {
+      const gate = await firePreShellHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
+        command,
+        includeContext,
+        workingDir: ports.workingDir,
+      });
+      if (!gate.allowed) {
+        ports.notify(`[Shell] Blocked by Pre:shell:run hook: ${gate.reason ?? 'denied'}`, 'warning');
+        ports.render();
+        return;
+      }
+      const effectiveCommand = gate.command;
+      ports.notify(includeContext ? `[Shell] $ ${effectiveCommand}` : `[Shell (no-context)] $ ${effectiveCommand}`);
+      ports.render();
+      const result = await ports.shellPassthrough.run(effectiveCommand, ports.workingDir, { includeContext });
+      ports.showShellOutput(result);
+    };
+    const run = executeShell().catch((error: unknown) => {
+      ports.notify(`[Shell] Failed to run: ${summarizeError(error)}`, 'error');
+    });
     if (includeContext) {
       void shellCommands.track(command, run).then(() => {
         ports.onShellCommandsRunning(shellCommands.running());
@@ -135,16 +153,49 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     const expandedReferences = options.source?.unsupportedSources.some((part) => part.kind === 'file' || part.kind === 'context') === true;
     const resendable = (unsent: string): string => !expandedReferences ? unsent
       : marker.kind === 'memory-pin' ? draft.replace(/^\s*!#\s*/, '') : draft;
-    if (options.delivery === 'steer' && !content && ports.steerTurn?.(processedText, undefined)) {
-      ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
-      ports.render();
-      return;
+    const dispatchTurn = (finalText: string): void => {
+      if (options.delivery === 'steer' && !content) {
+        const steeredText = ports.shellPassthrough.consumeContext
+          ? ports.shellPassthrough.consumeContext(finalText)
+          : finalText;
+        if (ports.steerTurn?.(steeredText, undefined)) {
+          ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
+          ports.render();
+          return;
+        }
+        shellCommands.afterShellCommands(() => ports.sendTurn(steeredText, options, undefined, {
+          notSent: (unsent) => ports.restoreDraft(resendable(unsent)),
+          attachShellOutput: !ports.shellPassthrough.consumeContext,
+        }));
+        return;
+      }
+      // The held `!` output goes with this message, once every running command has finished.
+      shellCommands.afterShellCommands(() => ports.sendTurn(finalText, options, undefined, {
+        notSent: (unsent) => ports.restoreDraft(resendable(unsent)),
+        attachShellOutput: true,
+      }));
+    };
+    if (ports.hookDispatcher) {
+      void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
+        text: processedText,
+        surface: 'agent',
+        delivery: options.delivery === 'steer' ? 'steer' : 'turn',
+        spokenOutput: options.spokenOutput,
+      }).then((outcome) => {
+        if (!outcome.allowed) {
+          ports.notify(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
+          ports.restoreDraft(resendable(processedText));
+          ports.render();
+          return;
+        }
+        const finalText = outcome.additionalContext
+          ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
+          : outcome.text;
+        dispatchTurn(finalText);
+      });
+    } else {
+      dispatchTurn(processedText);
     }
-    // The held `!` output goes with this message, once every running command has finished.
-    shellCommands.afterShellCommands(() => ports.sendTurn(processedText, options, undefined, {
-      notSent: (unsent) => ports.restoreDraft(resendable(unsent)),
-      attachShellOutput: true,
-    }));
   };
 
   const submitTurn = (text: string, content?: ContentPart[], options: ProductInputContext = {}): void => {

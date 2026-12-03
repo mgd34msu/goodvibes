@@ -53,8 +53,8 @@ export interface HookResult {
   code?: 'OWNED_PROCESS_GROUP_UNSUPPORTED' | 'OWNED_AGENT_EXECUTION_UNSUPPORTED' | undefined;
 }
 
-/** The 5 hook types */
-export type HookType = 'command' | 'prompt' | 'agent' | 'http' | 'ts';
+/** The 5 declarative hook types plus internal programmatic callback hooks. */
+export type HookType = 'command' | 'prompt' | 'agent' | 'http' | 'ts' | 'callback';
 
 /** Hook definition in hooks.json */
 export interface HookDefinition {
@@ -81,6 +81,8 @@ export interface HookDefinition {
   url?: string | undefined;
   /** For ts hooks: path to TypeScript file */
   path?: string | undefined;
+  /** For programmatic callback hooks (registered via PluginAPI.registerHook, never loaded from hooks.json). */
+  handler?: ((event: HookEvent) => Promise<HookResult | void | undefined> | HookResult | void | undefined) | undefined;
   /** For http hooks: custom headers */
   headers?: Record<string, string> | undefined;
   /** For prompt/agent hooks: LLM model to use */

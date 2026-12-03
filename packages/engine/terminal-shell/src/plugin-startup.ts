@@ -26,7 +26,7 @@ export function createPluginStartupTask(
 }
 type PluginStartupContext = Omit<Parameters<PluginManager['init']>[0], 'getPluginConfig' | 'isEnabled'>;
 export function buildPluginStartupContext(
-  base: Pick<PluginStartupContext, 'runtimeBus' | 'commandRegistry' | 'providerRegistry' | 'toolRegistry'>,
+  base: Pick<PluginStartupContext, 'runtimeBus' | 'commandRegistry' | 'providerRegistry' | 'toolRegistry' | 'uiHost'>,
   services: {
     readonly gatewayMethods: PluginStartupContext['gatewayMethods'];
     readonly channelPlugins: PluginStartupContext['channelRegistry'];
@@ -37,6 +37,7 @@ export function buildPluginStartupContext(
     readonly voiceProviders: PluginStartupContext['voiceProviderRegistry'];
     readonly mediaProviders: PluginStartupContext['mediaProviderRegistry'];
     readonly webSearchProviders: PluginStartupContext['webSearchProviderRegistry'];
+    readonly hookDispatcher?: PluginStartupContext['hookDispatcher'];
   },
 ): PluginStartupContext {
   return {
@@ -48,5 +49,6 @@ export function buildPluginStartupContext(
     voiceProviderRegistry: services.voiceProviders,
     mediaProviderRegistry: services.mediaProviders,
     webSearchProviderRegistry: services.webSearchProviders,
+    ...(services.hookDispatcher ? { hookDispatcher: services.hookDispatcher } : {}),
   };
 }

@@ -55,6 +55,18 @@ function runHook(
       }
       return tsRunner.run(hook, event, projectRoot, execution);
     }
+    case 'callback': {
+      if (typeof hook.handler !== 'function') {
+        return Promise.resolve({ ok: false, error: 'callback hook missing "handler" function' });
+      }
+      return Promise.resolve()
+        .then(() => hook.handler!(event))
+        .then((res): HookResult => {
+          if (typeof res !== 'object' || res === null || Array.isArray(res)) return { ok: true };
+          return { ...res, ok: res.ok ?? true };
+        })
+        .catch((err: unknown): HookResult => ({ ok: false, error: summarizeError(err) }));
+    }
     default:
       return Promise.resolve({ ok: false, error: `unknown hook type: ${(hook as HookDefinition).type}` });
   }
@@ -382,14 +394,25 @@ export class HookDispatcher {
     });
   }
 
-  /** Register a hook programmatically */
+  /** Register a hook programmatically. Deduplicates by (eventPattern, name) when named so reloads never leave duplicate listeners. */
   register(eventPattern: string, hook: HookDefinition): void {
     const existing = this.hooks.get(eventPattern);
     if (existing) {
+      if (hook.name) {
+        for (let i = existing.length - 1; i >= 0; i--) {
+          if (existing[i]?.name === hook.name) existing.splice(i, 1);
+        }
+      }
       existing.push(hook);
     } else {
       this.hooks.set(eventPattern, [hook]);
     }
+  }
+
+  /** Atomically replace all file-loaded hooks from a hooks.json path without touching programmatic or plugin hooks. */
+  reloadFromFile(filePath: string): void {
+    this.clearLoaded();
+    this.loadFromFile(filePath);
   }
 
   /**
@@ -736,18 +759,20 @@ export class HookDispatcher {
   }
 
   /**
-   * Remove a named hook from the registry.
-   * Returns true if removed, false if not found.
+   * Remove all occurrences of a named hook from the registry across every pattern.
+   * Returns true if at least one hook was removed, false if not found.
    */
   unregister(name: string): boolean {
-    for (const [pattern, defs] of this.hooks.entries()) {
-      const idx = defs.findIndex((h) => h.name === name);
-      if (idx !== -1) {
-        defs.splice(idx, 1);
-        if (defs.length === 0) this.hooks.delete(pattern);
-        return true;
+    let removed = false;
+    for (const [pattern, defs] of [...this.hooks.entries()]) {
+      for (let i = defs.length - 1; i >= 0; i--) {
+        if (defs[i]?.name === name) {
+          defs.splice(i, 1);
+          removed = true;
+        }
       }
+      if (defs.length === 0) this.hooks.delete(pattern);
     }
-    return false;
+    return removed;
   }
 }

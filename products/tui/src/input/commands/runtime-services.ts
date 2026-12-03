@@ -1,4 +1,5 @@
 import { GOODVIBES_TUI_SURFACE_ROOT } from '../../config/surface.ts';
+import { firePreCompactManualHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import {
   createCommandServiceAccessors,
   createCommandPathAccessors,
@@ -127,7 +128,7 @@ export class CompactBusyError extends Error {
 }
 
 /** Compact the conversation and say what happened (see CompactionRunResult). */
-export async function compactConversation(context: CommandContext): Promise<CompactionRunResult> {
+export async function compactConversation(context: CommandContext, userInstructions?: string): Promise<CompactionRunResult> {
   const conversationManager = context.session.conversationManager;
   const providerRegistry = context.provider.providerRegistry;
   // Resolve the live context window for the current model so manual /compact
@@ -136,6 +137,17 @@ export async function compactConversation(context: CommandContext): Promise<Comp
   // 0 when the window is unknown (a guess, or disproven by a larger accepted
   // request): an unknown window is never treated as a small one.
   const contextWindow = providerRegistry.getKnownContextWindowForModel(providerRegistry.getCurrentModel()) ?? 0;
+  const messagesNow = conversationManager.getMessagesForLLM();
+  const hookDispatcher = (context as { readonly toolCallHooks?: HookDispatcherFire | undefined }).toolCallHooks;
+  const hookGate = await firePreCompactManualHook(hookDispatcher, context.session.runtime.sessionId, {
+    messageCount: messagesNow.length,
+    estimatedTokens: estimateConversationTokens(messagesNow),
+    contextWindow,
+    ...(userInstructions ? { userInstructions } : {}),
+  });
+  if (!hookGate.allowed) {
+    return { kind: 'unchanged', reason: hookGate.reason ?? 'a Pre:compact:manual hook denied compaction' };
+  }
 
   // Small-window models lack room for the structured (multi-LLM) extraction
   // pipeline, so mirror the platform auto-compaction path and degrade to the
@@ -211,6 +223,9 @@ export async function compactConversation(context: CommandContext): Promise<Comp
     extractionProvider: context.session.runtime.provider,
     // A dedicated helper route writes the summary when one is configured, as in an automatic compaction.
     helperModel: context.clients?.providerApi?.helperModel,
+    ...(hookGate.customInstructions !== undefined ? { customInstructions: hookGate.customInstructions } : {}),
+    ...(hookGate.budgetOverrides !== undefined ? { budgetOverrides: hookGate.budgetOverrides } : {}),
+    ...(hookGate.summaryOverride !== undefined ? { summaryOverride: hookGate.summaryOverride } : {}),
   };
   const receipt = await conversationManager.compact(
     providerRegistry,

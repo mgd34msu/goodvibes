@@ -61,6 +61,8 @@ import type { KnowledgeApi } from '@goodvibes/engine/platform/platform/knowledge
 
 
 
+import { firePreCompactManualHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
+import { estimateConversationTokens } from '@goodvibes/engine/platform/platform/core';
 import { GOODVIBES_AGENT_SURFACE_ROOT } from '../../config/surface.ts';
 
 
@@ -74,28 +76,48 @@ export function requireMemoryGovernor(context: CommandContext) {
 }
 
 /** The compaction receipt, or undefined when nothing was compacted. */
-export async function compactConversation(context: CommandContext) {
+export async function compactConversation(context: CommandContext, userInstructions?: string) {
   const conversation = context.session.conversationManager;
+  const messagesNow = conversation.getMessagesForLLM();
+  const contextWindow = context.provider.providerRegistry.getKnownContextWindowForModel(context.provider.providerRegistry.getCurrentModel()) ?? 0;
+  const hookDispatcher = (context as { readonly toolCallHooks?: HookDispatcherFire | undefined }).toolCallHooks;
+  const hookGate = await firePreCompactManualHook(hookDispatcher, context.session.runtime.sessionId, {
+    messageCount: messagesNow.length,
+    estimatedTokens: estimateConversationTokens(messagesNow),
+    contextWindow,
+    ...(userInstructions ? { userInstructions } : {}),
+  });
+  if (!hookGate.allowed) {
+    return { denied: true as const, reason: hookGate.reason ?? 'a Pre:compact:manual hook denied compaction' };
+  }
   const helperModel = context.clients?.providerApi?.helperModel;
+  const hasCtx = Boolean(
+    helperModel
+    || hookGate.customInstructions !== undefined
+    || hookGate.budgetOverrides !== undefined
+    || hookGate.summaryOverride !== undefined,
+  );
   return await conversation.compact(
     context.provider.providerRegistry,
     context.session.runtime.model,
     'manual',
     context.session.runtime.provider,
-    // A dedicated helper route writes the summary when one is configured, as in an automatic compaction.
-    helperModel ? {
-      messages: conversation.getMessagesForLLM(),
+    hasCtx ? {
+      messages: messagesNow,
       trigger: 'manual',
       extractionModelId: context.session.runtime.model,
       extractionProvider: context.session.runtime.provider,
-      helperModel,
+      ...(helperModel ? { helperModel } : {}),
       sessionMemories: [],
       agents: [],
       contracts: [],
       activePlan: null,
       lineageEntries: [],
       compactionCount: 0,
-      contextWindow: 0,
+      contextWindow,
+      ...(hookGate.customInstructions !== undefined ? { customInstructions: hookGate.customInstructions } : {}),
+      ...(hookGate.budgetOverrides !== undefined ? { budgetOverrides: hookGate.budgetOverrides } : {}),
+      ...(hookGate.summaryOverride !== undefined ? { summaryOverride: hookGate.summaryOverride } : {}),
     } : undefined,
   );
 }

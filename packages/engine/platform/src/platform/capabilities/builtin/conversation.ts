@@ -18,7 +18,7 @@ export interface LiveConversation {
   /** Save this conversation as its own session and start a fresh one; the name it was saved as, or null. */
   startFresh(): { readonly savedAs: string | null };
   /** Summarise the older part (the program's own compaction); what happened, in words. */
-  compact(): Promise<string>;
+  compact(instructions?: string): Promise<string>;
   /** Take back the last turn; false when there is none. */
   undoTurn(): boolean;
 }
@@ -59,12 +59,26 @@ export const CONVERSATION_CLEAR: CapabilityDefinition<ClearServices> = {
 
 export const CONVERSATION_COMPACT: CapabilityDefinition<CompactServices> = {
   capability: { id: 'conversation.compact', group: 'conversation', home: 'session', repeat: 'unsafe' },
-  actionId: 'compact', label: 'Compact the conversation now', word: '', inputs: [],
+  actionId: 'compact', label: 'Compact the conversation now', word: '',
+  inputs: [
+    {
+      id: 'instructions',
+      label: 'Focus instructions',
+      help: 'Optional note telling compaction what to keep or focus on',
+      kind: 'text',
+      freeTextReason: 'Focus instructions for compaction are free-form notes written by the person.',
+      required: { default: '', defaultMeans: 'compact with the default summary rubric' },
+      typed: { tail: true },
+    },
+  ],
   sentence: 'The conversation is made shorter: the older messages are replaced by a summary, so the model has room again; "See what compaction removed" lists what each compaction removed.', done: '',
   touches: 'this-machine', lasts: 'not-a-change', risk: 'none', example: {},
-  async run(_values, services) {
+  async run(values, services) {
     if (services.conversation.messageCount() === 0) throw new NothingToCompactError(NOTHING_TO_COMPACT_YET);
-    return { text: await services.conversation.compact() };
+    const instructions = typeof values.instructions === 'string' && values.instructions.trim().length > 0
+      ? values.instructions.trim()
+      : undefined;
+    return { text: await services.conversation.compact(instructions) };
   },
 };
 

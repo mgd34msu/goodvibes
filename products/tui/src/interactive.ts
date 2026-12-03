@@ -607,6 +607,8 @@ async function main(prepared: PreparedShellCliRuntime) {
     notify: (message, level) => systemMessageRouter.high(message, level),
     showShellOutput: (result) => conversation.addShellOutput(result.display, result.failed),
     render: () => render(),
+    hookDispatcher,
+    getSessionId: () => runtime.sessionId,
   });
   const { submitInput, submitTurn } = submission;
 

@@ -102,6 +102,7 @@ export function createDaemonPluginLoaderDeps(services: RuntimeServices): PluginL
     voiceProviderRegistry: services.voiceProviders,
     mediaProviderRegistry: services.mediaProviders,
     webSearchProviderRegistry: services.webSearchProviders,
+    hookDispatcher: services.hookDispatcher,
     // Surface-side: accepted and named, never silently swallowed.
     commandRegistry: createUnservedCommandRegistry(),
     toolRegistry: new UnservedToolRegistry(),

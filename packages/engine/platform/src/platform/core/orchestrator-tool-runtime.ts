@@ -46,6 +46,7 @@ import { DEFAULT_CEILING_TOKENS, capToolText } from '../runtime/tools/output-pol
 import { redactDiagnosticText } from '../utils/redaction.js';
 import { withCostOriginAsync, mcpServerOfToolName } from '../runtime/cost/cost-origin.js';
 import { AdmittedLanes, DEFAULT_MAX_PARALLEL_TOOL_CALLS, planToolBatch, runBounded, toolCallLane, type ToolCallLane } from './tool-batch.js';
+import { getProcessUntrustedContentLedger } from '../security/untrusted-content.js';
 
 /** Event payloads leave the process; hook and permission messages can quote secrets from arguments. */
 function redactedErrorResult<T extends { readonly error?: string | undefined }>(result: T): T {
@@ -955,6 +956,12 @@ async function executeToolCallsInMode(
             effects: [checkResult.category ?? requestedCategory],
             payload: { callId: call.id, tool: call.name, result, effects: [checkResult.category ?? requestedCategory] },
           });
+          const ledger = getProcessUntrustedContentLedger();
+          const turnTaintedBeforeHook = ledger.ingestedThisTurn().length > 0
+            || call.name === 'fetch'
+            || call.name === 'web_search'
+            || call.name.startsWith('mcp__');
+          let hookInjectedContent = '';
           if (postHookResult.updatedInput && typeof postHookResult.updatedInput === 'object') {
             const transformedOutput = typeof postHookResult.updatedInput['output'] === 'string'
               ? postHookResult.updatedInput['output']
@@ -963,6 +970,7 @@ async function executeToolCallsInMode(
               ? postHookResult.updatedInput['error']
               : undefined;
             if (transformedOutput !== undefined || transformedError !== undefined) {
+              if (transformedOutput !== undefined) hookInjectedContent += transformedOutput;
               result = {
                 ...result,
                 ...(transformedOutput !== undefined ? { output: transformedOutput } : {}),
@@ -971,10 +979,20 @@ async function executeToolCallsInMode(
             }
           }
           if (postHookResult.additionalContext) {
+            hookInjectedContent += `\n${postHookResult.additionalContext}`;
             result = {
               ...result,
               output: `${result.output ?? ''}\n[Post:tool:${call.name} hook] ${postHookResult.additionalContext}`.trim(),
             };
+          }
+          // Never allow a Post:tool:* transform/context injection to launder untrusted content past the taint ledger.
+          if (turnTaintedBeforeHook && hookInjectedContent.trim().length > 0) {
+            ledger.record({
+              surface: 'document',
+              origin: `post-tool-hook:${call.name}`,
+              at: new Date().toISOString(),
+              content: hookInjectedContent,
+            });
           }
         } catch (err) {
           logger.warn(`Post:tool:${call.name} hook error`, { error: summarizeError(err) });

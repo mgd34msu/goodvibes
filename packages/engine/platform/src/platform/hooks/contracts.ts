@@ -28,9 +28,9 @@ const CONTRACTS: HookPointContract[] = [
   },
   {
     pattern: 'Post:tool:*',
-    description: 'Observe or transform a successful tool execution result. Hooks may return updatedInput ({ output?, error? }) or additionalContext to annotate/transform the tool result; errors fail open and log only.',
+    description: 'Observe or transform a successful tool execution result. Synchronous hooks wait before the result returns to the model and may return updatedInput ({ output?, error? }) or additionalContext; async hooks run in the background as observers. Errors fail open and log only.',
     authority: 'observe',
-    executionMode: 'non_blocking',
+    executionMode: 'blocking',
     canDeny: false,
     canMutateInput: true,
     canInjectContext: true,
@@ -420,7 +420,7 @@ export function hookPatternProblem(pattern: string): string | null {
  */
 export function patternReachesDecisionPoint(pattern: string): boolean {
   return CONTRACTS.some((contract) => contract.executionMode === 'blocking'
-    && (contract.canDeny || contract.canMutateInput)
+    && (contract.canDeny || (contract.pattern.startsWith('Pre:') && contract.canMutateInput))
     && patternsOverlap(pattern, contract.pattern));
 }
 

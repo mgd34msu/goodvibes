@@ -614,56 +614,6 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
 
     const tokenLimits = context.providerRegistry.getTokenLimitsForModel(model);
 
-    let hookMutatedSystemPrompt: string | undefined;
-    let hookMutatedMessages: ChatRequest['messages'] | undefined;
-    if (context.hookDispatcher) {
-      markNativeConversationTurnEffectsPossible();
-      const currentLlmMessages = context.conversation.getMessagesForLLM();
-      const preEvent: HookEvent = {
-        path: 'Pre:llm:chat',
-        phase: 'Pre',
-        category: 'llm',
-        specific: 'chat',
-        sessionId: context.sessionId,
-        timestamp: Date.now(),
-        payload: {
-          model: model.id,
-          provider: model.provider,
-          messageCount: currentLlmMessages.length,
-          messages: currentLlmMessages,
-        },
-      };
-      const preResult = await context.hookDispatcher.fire(preEvent);
-      assertActiveTurn();
-      if (preResult.decision === 'deny') {
-        // The stream opened above never reached the provider; close it so the
-        // turn does not end with STREAM_START unmatched.
-        endStream(true);
-        const reason = preResult.reason ?? 'LLM call blocked by hook';
-        context.conversation.addTurnFailure(readTurnFailure({ turnId: context.turnId, stopReason: 'hook_denied', error: reason }));
-        return failTurn(reason, () => emitTurnError(context.runtimeBus!, context.emitterContext(context.turnId), {
-          turnId: context.turnId,
-          error: reason,
-          stopReason: 'hook_denied',
-        }));
-      }
-      if (preResult.updatedInput && typeof preResult.updatedInput === 'object') {
-        if (typeof preResult.updatedInput['systemPrompt'] === 'string') {
-          hookMutatedSystemPrompt = preResult.updatedInput['systemPrompt'];
-        }
-        if (Array.isArray(preResult.updatedInput['messages'])) {
-          const valid = (preResult.updatedInput['messages'] as unknown[]).every(
-            (m) => m !== null && typeof m === 'object' && typeof (m as Record<string, unknown>)['role'] === 'string',
-          );
-          if (valid) {
-            hookMutatedMessages = preResult.updatedInput['messages'] as ChatRequest['messages'];
-          }
-        }
-      }
-      // The hook's note reaches the model with this request, in the host channel after the history.
-      if (preResult.additionalContext) hostInstructions.set('correction', `[Pre:llm:chat hook] ${preResult.additionalContext}`, { once: true, append: true });
-    }
-
     // Per-turn passive knowledge injection for the main interactive session,
     // the counterpart of the agent-runner's wiring in agents/orchestrator-runner.ts.
     // Retrieval runs on the turn's first request (the fresh human message);
@@ -768,6 +718,56 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
     // block rides in the host channel after the history, re-checked against
     // live tokens before each request and left out when it no longer fits.
     const systemPromptForCall = withOpenTierProfileBlock(composedBaseSystemPrompt);
+    let hookMutatedSystemPrompt: string | undefined;
+    let hookMutatedMessages: ChatRequest['messages'] | undefined;
+    if (context.hookDispatcher) {
+      markNativeConversationTurnEffectsPossible();
+      const currentLlmMessages = context.conversation.getMessagesForLLM();
+      const preEvent: HookEvent = {
+        path: 'Pre:llm:chat',
+        phase: 'Pre',
+        category: 'llm',
+        specific: 'chat',
+        sessionId: context.sessionId,
+        timestamp: Date.now(),
+        payload: {
+          model: model.id,
+          provider: model.provider,
+          messageCount: currentLlmMessages.length,
+          messages: currentLlmMessages,
+          systemPrompt: systemPromptForCall,
+        },
+      };
+      const preResult = await context.hookDispatcher.fire(preEvent);
+      assertActiveTurn();
+      if (preResult.decision === 'deny') {
+        // The stream opened above never reached the provider; close it so the
+        // turn does not end with STREAM_START unmatched.
+        endStream(true);
+        const reason = preResult.reason ?? 'LLM call blocked by hook';
+        context.conversation.addTurnFailure(readTurnFailure({ turnId: context.turnId, stopReason: 'hook_denied', error: reason }));
+        return failTurn(reason, () => emitTurnError(context.runtimeBus!, context.emitterContext(context.turnId), {
+          turnId: context.turnId,
+          error: reason,
+          stopReason: 'hook_denied',
+        }));
+      }
+      if (preResult.updatedInput && typeof preResult.updatedInput === 'object') {
+        if (typeof preResult.updatedInput['systemPrompt'] === 'string') {
+          hookMutatedSystemPrompt = preResult.updatedInput['systemPrompt'];
+        }
+        if (Array.isArray(preResult.updatedInput['messages'])) {
+          const valid = (preResult.updatedInput['messages'] as unknown[]).every(
+            (m) => m !== null && typeof m === 'object' && typeof (m as Record<string, unknown>)['role'] === 'string',
+          );
+          if (valid) {
+            hookMutatedMessages = preResult.updatedInput['messages'] as ChatRequest['messages'];
+          }
+        }
+      }
+      // The hook's note reaches the model with this request, in the host channel after the history.
+      if (preResult.additionalContext) hostInstructions.set('correction', `[Pre:llm:chat hook] ${preResult.additionalContext}`, { once: true, append: true });
+    }
     const knowledgeFits = (block: string): boolean => {
       if (knowledgeContextWindow <= 0) return true;
       const liveTokens = estimateConversationTokens(context.conversation.getMessagesForLLM()) + estimateTokens(systemPromptForCall) + estimateTokens(block);

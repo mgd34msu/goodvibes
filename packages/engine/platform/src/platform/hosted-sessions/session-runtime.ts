@@ -28,6 +28,7 @@ import { readSessionContextUsage, type SessionLiveTurnControls } from '../contro
 import { estimateConversationTokens } from '../core/context-compaction.js';
 import type { ModelDefinition } from '../providers/registry.js';
 import { withHostedSessionModel } from './model-route.js';
+import { firePreInputHook } from '../hooks/dispatch-helpers.js';
 import { HostedSessionUnavailableError } from './errors.js';
 import type { HostedWorkspaceFloor } from './workspace-floor.js';
 import { createContractIntake } from '../contract/intake-route.js';
@@ -616,10 +617,22 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       // not erase the evidence that turn's pending send is judged against.
       // Channel and automation input never starts one, so their exposure accumulates.
       const ownerTyped = submitOptions?.operatorInput === true && submitOptions.ownerTyped === true;
+      const inputHook = await firePreInputHook(services.hookDispatcher, sessionId, {
+        text,
+        surface: 'daemon',
+        delivery: 'turn',
+      });
+      if (!inputHook.allowed) {
+        busyEnded();
+        throw new Error(inputHook.reason ?? 'Input blocked by Pre:input:submit hook.');
+      }
+      const finalText = inputHook.additionalContext
+        ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
+        : inputHook.text;
       try {
         await withUntrustedContentScope(contentScope, async () => {
           if (submitOptions?.operatorInput === true && !orchestrator.isTurnInFlight && !orchestrator.isThinking) ledger.startTurn();
-          await withExecutionModeOwner(modeOwner, () => orchestrator.handleUserInput(text, undefined, {
+          await withExecutionModeOwner(modeOwner, () => orchestrator.handleUserInput(finalText, undefined, {
             awaitQueuedTurn: true,
             ...hostedInputOptions(ownerTyped, correlationId, submitOptions),
           }));

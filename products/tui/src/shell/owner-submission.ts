@@ -14,6 +14,7 @@
  */
 import type { ContentPart } from '@goodvibes/engine/platform/platform/providers';
 import type { NoticeLevel, OrchestratorUserInputOptions } from '@goodvibes/engine/platform/platform/core';
+import { firePreInputHook, firePreShellHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { captureNativeConversationInput, type ProductInputContext } from '@goodvibes/engine/terminal-shell/native';
 import { createShellCommandTracker, readComposerMarker } from '@goodvibes/engine/terminal-shell/submission-router';
@@ -38,6 +39,9 @@ export interface OwnerSubmissionPorts {
   /** A `!` command's output, drawn in the transcript where it ran. */
   readonly showShellOutput: (result: ShellRunResult) => void;
   readonly render: () => void;
+  /** Optional hook dispatcher for Pre:input:submit and fail-closed Pre:shell:run hooks. */
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
+  readonly getSessionId?: (() => string) | undefined;
 }
 
 export interface OwnerSubmission {
@@ -70,12 +74,27 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       ports.render();
       return;
     }
-    ports.notify(includeContext ? `[Shell] $ ${command}` : `[Shell (no-context)] $ ${command}`);
-    ports.render();
-    const run = ports.shellPassthrough
-      .run(command, ports.workingDir, { includeContext })
-      .then((result) => ports.showShellOutput(result))
-      .catch((error: unknown) => ports.notify(`[Shell] Failed to run: ${summarizeError(error)}`, 'error'));
+    const executeShell = async (): Promise<void> => {
+      const sessionId = ports.getSessionId?.() ?? '';
+      const gate = await firePreShellHook(ports.hookDispatcher, sessionId, {
+        command,
+        includeContext,
+        workingDir: ports.workingDir,
+      });
+      if (!gate.allowed) {
+        ports.notify(`[Shell] Blocked by Pre:shell:run hook: ${gate.reason ?? 'denied'}`, 'warning');
+        ports.render();
+        return;
+      }
+      const effectiveCommand = gate.command;
+      ports.notify(includeContext ? `[Shell] $ ${effectiveCommand}` : `[Shell (no-context)] $ ${effectiveCommand}`);
+      ports.render();
+      const result = await ports.shellPassthrough.run(effectiveCommand, ports.workingDir, { includeContext });
+      ports.showShellOutput(result);
+    };
+    const run = executeShell().catch((error: unknown) => {
+      ports.notify(`[Shell] Failed to run: ${summarizeError(error)}`, 'error');
+    });
     if (includeContext) {
       void shellCommands.track(command, run).then(() => ports.render());
     } else {
@@ -96,13 +115,41 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     });
     if (shouldSendAfterCapture(capture, Boolean(content))) {
       const inputOptions = options.spokenOutput ? createSpokenTurnInputOptions() : undefined;
-      if (options.delivery === 'steer' && !content && ports.steerTurn?.(capture.text, inputOptions)) {
-        ports.notify(`[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).`, 'info');
-        ports.render();
-        return;
+      const dispatch = (finalText: string): void => {
+        if (options.delivery === 'steer' && !content) {
+          const steeredText = ports.shellPassthrough.consumeContext(finalText);
+          if (ports.steerTurn?.(steeredText, inputOptions)) {
+            ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
+            ports.render();
+            return;
+          }
+          // Fall through if steer wasn't accepted; pass steeredText directly so consumed context isn't lost.
+          shellCommands.afterShellCommands(() => ports.sendTurn(steeredText, content, inputOptions));
+          return;
+        }
+        // The output of `!` commands run since the last message goes with this one.
+        shellCommands.afterShellCommands(() => ports.sendTurn(ports.shellPassthrough.consumeContext(finalText), content, inputOptions));
+      };
+      if (ports.hookDispatcher) {
+        void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
+          text: capture.text,
+          surface: 'tui',
+          delivery: options.delivery === 'steer' ? 'steer' : 'turn',
+          spokenOutput: options.spokenOutput,
+        }).then((outcome) => {
+          if (!outcome.allowed) {
+            ports.notify(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
+            ports.render();
+            return;
+          }
+          const finalText = outcome.additionalContext
+            ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
+            : outcome.text;
+          dispatch(finalText);
+        });
+      } else {
+        dispatch(capture.text);
       }
-      // The output of `!` commands run since the last message goes with this one.
-      shellCommands.afterShellCommands(() => ports.sendTurn(ports.shellPassthrough.consumeContext(capture.text), content, inputOptions));
     } else {
       ports.render();
     }

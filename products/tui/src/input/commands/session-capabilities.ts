@@ -82,7 +82,7 @@ function agentContractsOf(ctx: CommandContext): NonNullable<SessionCapabilitySer
 }
 
 /** `/compact`'s own compaction: the preview, then what happened, in words. */
-export async function compactInWords(ctx: CommandContext): Promise<string> {
+export async function compactInWords(ctx: CommandContext, instructions?: string): Promise<string> {
   const messages = ctx.session.conversationManager.getMessagesForLLM();
   // 0 when the window is unknown: the preview then leaves out the capacity clause.
   const contextWindow = ctx.provider.providerRegistry.getKnownContextWindowForModel(ctx.provider.providerRegistry.getCurrentModel()) ?? 0;
@@ -92,7 +92,7 @@ export async function compactInWords(ctx: CommandContext): Promise<string> {
   ctx.print(buildCompactionPreview({ messages, contextWindow, pinnedMemoryCount, trigger: 'manual' }));
   let result: Awaited<ReturnType<typeof compactConversation>>;
   try {
-    result = await compactConversation(ctx);
+    result = await compactConversation(ctx, instructions);
   } catch (error) {
     if (!(error instanceof CompactBusyError)) throw error;
     return error.message;
@@ -113,8 +113,8 @@ export function conversationOf(ctx: CommandContext): SessionCapabilityServices['
       ctx.renderRequest();
       return result;
     },
-    compact: async () => {
-      const words = await compactInWords(ctx);
+    compact: async (instructions?: string) => {
+      const words = await compactInWords(ctx, instructions);
       ctx.renderRequest();
       return words;
     },

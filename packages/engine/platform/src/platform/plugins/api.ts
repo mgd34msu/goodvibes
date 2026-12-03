@@ -6,6 +6,7 @@ import type { Tool, ToolDefinition } from '../types/tools.js';
 import type { RuntimeEventBus, AnyRuntimeEvent, RuntimeEventPayload } from '../runtime/events/index.js';
 import type { HookDefinition } from '../hooks/types.js';
 import type { HookDispatcher } from '../hooks/dispatcher.js';
+import { hookPatternProblem } from '../hooks/contracts.js';
 import type { VirtualModelDefinition } from '../providers/virtual-models.js';
 import type { GatewayMethodCatalog, GatewayMethodDescriptor, GatewayMethodHandler } from '../control-plane/index.js';
 import {
@@ -674,12 +675,22 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
     registerHook(eventPattern, definition) {
       return register(() => {
         const pattern = eventPattern.trim();
+        const patternError = hookPatternProblem(pattern);
+        if (patternError !== null) {
+          throw new Error(`Plugin '${ctx.pluginName}' invalid hook pattern '${pattern}': ${patternError}`);
+        }
         permit('register.hook', { kind: 'hook', names: [pattern] });
         if (!ctx.hookDispatcher) {
           throw new Error(`Plugin '${ctx.pluginName}' cannot register hook '${definition.name}': no hook dispatcher is wired.`);
         }
         const namespacedName = `plugin:${ctx.pluginName}:${definition.name}`;
-        const ownedDef: HookDefinition = { ...definition, name: namespacedName };
+        const ownedDef: HookDefinition = definition.type === 'callback' && typeof definition.handler === 'function'
+          ? {
+            ...definition,
+            name: namespacedName,
+            handler: (event) => track(() => definition.handler!(event)),
+          }
+          : { ...definition, name: namespacedName };
         ctx.hookDispatcher.register(pattern, ownedDef);
         const unregister = () => {
           ctx.hookDispatcher?.unregister(namespacedName);

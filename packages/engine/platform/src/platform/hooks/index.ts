@@ -44,6 +44,19 @@ export {
 } from './contracts.js';
 export { matchesEventPath, matchesMatcher, patternsOverlap } from './matcher.js';
 export { safeEvaluate } from './chain-engine.js';
+export {
+  firePreInputHook,
+  firePreShellHook,
+  firePreBranchHook,
+  firePreCompactManualHook,
+} from './dispatch-helpers.js';
+export type {
+  HookDispatcherFire,
+  PreInputHookOutcome,
+  PreShellHookOutcome,
+  PreBranchHookOutcome,
+  PreCompactManualHookOutcome,
+} from './dispatch-helpers.js';
 
 import type { HookActivityTracker } from './activity.js';
 import { HookDispatcher, type HookRunnerDeps } from './dispatcher.js';

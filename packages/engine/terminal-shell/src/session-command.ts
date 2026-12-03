@@ -13,6 +13,7 @@ import { VALID_SCOPES } from '@goodvibes/engine/platform/platform/sessions';
 import type { ShellSessionOrchestrationService } from '@goodvibes/engine/platform/platform/runtime/shell';
 import { SESSION_FORK, SESSION_RESUME, type ListName, type LiveSessions, type SessionsCapabilityServices } from '@goodvibes/engine/platform/platform/capabilities';
 import type { ConversationRecord } from '@goodvibes/engine/platform/platform/capabilities';
+import { firePreBranchHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { commandRefusal } from './command-confirmation.js';
 import { sessionCapabilityAction } from './command-actions/capability-actions.js';
 import { defineCommand, type DescribedCommand } from './command-actions/define.js';
@@ -427,15 +428,37 @@ export function createSessionCommands<Ctx extends SessionCommandContext>(policy:
             throw commandRefusal('Wait for the active turn to finish before switching tree nodes.');
           }
           const nodeId = String(values.node ?? '').trim();
-          const summarizeAbandoned = String(values.summarize ?? '').toLowerCase() === 'yes';
+          let summarizeAbandoned = String(values.summarize ?? '').toLowerCase() === 'yes';
           const conversation = ctx.session.conversationManager as BranchingConversation;
-          const result = conversation.navigateToTreeNode?.(nodeId, { summarizeAbandoned });
+          const currentLeafId = conversation.getTreeView?.().find((n) => n.isActiveLeaf)?.id ?? null;
+          const hookDispatcher = (ctx as { readonly toolCallHooks?: HookDispatcherFire | undefined }).toolCallHooks;
+          const branchGate = await firePreBranchHook(hookDispatcher, ctx.session.runtime.sessionId, {
+            targetNodeId: nodeId,
+            currentLeafId,
+            summarizeAbandoned,
+          });
+          if (!branchGate.allowed) {
+            throw commandRefusal(branchGate.reason ?? 'Branch navigation blocked by Pre:branch:navigate hook.');
+          }
+          summarizeAbandoned = branchGate.summarizeAbandoned;
+          const result = conversation.navigateToTreeNode?.(nodeId, {
+            summarizeAbandoned,
+            ...(branchGate.customSummary !== undefined ? { customSummary: branchGate.customSummary } : {}),
+          });
           if (!result?.navigated) {
             throw commandRefusal(`Tree node "${nodeId}" was not found in this conversation.`, 'Run /tree to list node IDs.');
           }
           const parts = [`Moved active conversation branch to ${nodeId}.`];
           if (result.branchSummary) parts.push('Attached a summary of the previous branch.');
-          if (result.prefillPrompt) parts.push(`Prompt ready to edit and re-send: ${result.prefillPrompt.slice(0, 120)}`);
+          if (result.prefillPrompt) {
+            const setPrompt = (ctx as { readonly setComposerText?: ((text: string) => void) | undefined }).setComposerText;
+            if (setPrompt) {
+              setPrompt(result.prefillPrompt);
+              parts.push('Loaded original prompt into composer to edit and re-send.');
+            } else {
+              parts.push(`Prompt ready to edit and re-send: ${result.prefillPrompt.slice(0, 120)}`);
+            }
+          }
           ctx.print(parts.join(' '));
           ctx.renderRequest?.();
         },

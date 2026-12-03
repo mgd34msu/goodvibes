@@ -315,9 +315,9 @@
 }
 
 /* ─────────────────────────────────────────
-   REDUCED MOTION: every transition becomes instant. Only when the person
-   turns on Settings > General > Reduce motion (this browser); it follows
-   nothing else, not the operating system's preference.
+   REDUCED MOTION: every transition becomes instant. Follows the OS
+   `prefers-reduced-motion: reduce` setting by default, or the explicit
+   Settings > General > Reduce motion toggle (this browser) once chosen.
 ───────────────────────────────────────── */
 :root[data-motion="reduce"] {
   --motion-fast: 0ms;

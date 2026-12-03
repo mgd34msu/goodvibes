@@ -54,7 +54,7 @@ export type PaletteSection = 'chats' | 'goto' | 'actions' | 'settings';
 export const PALETTE_SECTION_ORDER: readonly PaletteSection[] = ['chats', 'goto', 'actions', 'settings'];
 
 export const PALETTE_SECTION_LABELS: Record<PaletteSection, string> = {
-  chats: 'Chats',
+  chats: 'Recent chats',
   goto: 'Go to',
   actions: 'Actions',
   settings: 'Settings',

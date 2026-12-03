@@ -7,11 +7,12 @@ work uses Jev admission and recorded outcomes.
 
 ## Navigation
 
-GoodVibes has four places: Chat, Work, Library and Personal. The sidebar lists
-them in order:
+GoodVibes has four daily workspaces—Chat, Work, Library and Personal—plus
+Places for the full fourteen-group directory shared with the terminal app and
+the Agent. The sidebar lists them in order:
 
 - New chat, a fresh conversation (G then N, outside a text field)
-- Search (Ctrl K), the command palette
+- Search (Ctrl K), the command palette (recent chats, places, actions and settings)
 
 Every key named on the page follows the platform: on a Mac, iPhone or iPad,
 Ctrl reads ⌘ (⌘ K, ⌘ B, ⌘ comma) and so does the key that works.
@@ -19,6 +20,9 @@ Ctrl reads ⌘ (⌘ K, ⌘ B, ⌘ comma) and so does the key that works.
   number of items waiting on you.
 - Library, what GoodVibes remembers and knows
 - Personal, your calendar, mail and occasions
+- Places, the full fourteen-group console shared with the terminal app and the
+  Agent (work and agents, memory and knowledge, mail/calendar/channels,
+  automation, models/providers, devices/network, system, and more)
 - Recent, your chats, newest first. Each row's "…" menu (shown on hover, on
   the open chat, and always on a touch screen and in the phone drawer) holds
   Rename, which opens the chat with its title ready to edit, and "Delete
@@ -84,7 +88,7 @@ palette or the model menu carries an accent bar at its start.
 | Voice | Voice | Dictation, spoken replies and the wake word |
 | Notifications | Notifications, Check-ins | Push notifications and install, occasion reminders, and the proactive check-in schedule and receipts |
 | Memory | Memory | Provenance chips, consolidation and the daemon's memory use |
-| Permissions | Permissions | The four permission modes as cards, each with what it does, and why the mode in force differs when it does; under Advanced, approval rules, MCP tool rules, the permission evaluator, the sandbox and tool policy |
+| Permissions | Permissions | The four saved daemon-wide permission modes as cards (`Ask me`, `Jev decides`, `Just vibes`, `YOLO`), each with what it does and why the mode in force differs when it does (`Plan` is a per-session read-only posture rather than a saved daemon default); under Advanced, approval rules, MCP tool rules, the permission evaluator, the sandbox and tool policy |
 
 Settings read and write the daemon's own configuration through typed editors:
 secrets are masked and write-only, a refusal for lack of admin scope is
@@ -111,8 +115,9 @@ indicator offers "Listen again" to start it at once.
 
 Reduce motion (Settings, General) holds the page still in this browser: menus,
 panels and notices appear without moving, the "Thinking…" line does not shimmer
-and nothing scrolls smoothly. It is off until you turn it on and follows nothing
-else, not your system's own motion setting. A screen reader hears "GoodVibes
+and nothing scrolls smoothly. It follows your operating system's
+`prefers-reduced-motion` preference by default until you explicitly turn it on
+or off in Settings, General (kept in this browser). A screen reader hears "GoodVibes
 is replying…" when a reply starts and "GoodVibes replied." when it ends, not the
 reply word by word as it streams; the finished reply is the newest message.
 
@@ -204,8 +209,10 @@ Supported chat behavior:
   version chosen goes on the conversation, the model continues from it, and it
   is still the one shown after leaving the chat and coming back, on any device.
   It waits while a reply is being written
-- search chat history, both session titles across full history (a daemon-side
-  search) and message text within recently loaded sessions
+- search chat history via the daemon across both session titles across all
+  history (`sessions.search`) and message text across all chats
+  (`chat.messages.search`), newest first and paged, with an explicit toggle to
+  include closed chats
 - see queued messages while a turn is active, and dictate or speak replies
   with the voice controls. A queued message whose chat closed, or whose daemon
   restarted, before it ran is marked "Not answered"; send it again to get a

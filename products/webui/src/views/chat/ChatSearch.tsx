@@ -215,6 +215,11 @@ export function ChatSearch({ onSelect, className, onClose, hint }: ChatSearchPro
         )}
       </div>
       {hint && <p className="chat-search__section-caption chat-search__hint">{hint}</p>}
+      {!hasQuery && (
+        <p className="chat-search__section-caption chat-search__hint">
+          Searches titles and message text across all open chats (closed chats optional).
+        </p>
+      )}
 
       {hasQuery && (
         <section className="chat-search__section" aria-label="Sessions matching your search">

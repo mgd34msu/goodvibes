@@ -6,7 +6,8 @@
  * daemon / update config groups.
  */
 import { useTheme } from '../../../../hooks/useTheme';
-import { useWebUiPreferences } from '../../../../lib/ui-preferences';
+import { chooseReduceMotion, useWebUiPreferences } from '../../../../lib/ui-preferences';
+import { useReducedMotion } from '../../../motion/useReducedMotion';
 import type { Theme } from '../../../../lib/theme';
 import { Segmented } from '../../../ui/Segmented';
 import { Toggle } from '../../../ui/Toggle';
@@ -28,6 +29,7 @@ const THEME_OPTIONS: readonly { value: BaseTheme; label: string }[] = [
 export function GeneralSection() {
   const { theme, setTheme, density, setDensity } = useTheme();
   const [preferences, setPreference] = useWebUiPreferences();
+  const reducedMotion = useReducedMotion();
   const { groups } = useConfigSettings();
   const neon = theme === 'neon';
 
@@ -75,12 +77,12 @@ export function GeneralSection() {
           />
           <SettingRow
             label="Reduce motion"
-            description='Menus, panels and notices appear without moving, and the "Thinking…" line holds still.'
+            description='Menus, panels and notices appear without moving, and the "Thinking…" line holds still. Follows your system setting until you change it here.'
             control={(
               <Toggle
-                checked={preferences.reduceMotion}
+                checked={reducedMotion}
                 aria-label="Reduce motion"
-                onChange={(on) => setPreference('reduceMotion', on)}
+                onChange={(on) => chooseReduceMotion(on)}
               />
             )}
           />

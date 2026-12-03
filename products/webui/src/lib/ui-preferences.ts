@@ -34,10 +34,16 @@ export interface WebUiPreferences {
   codeBlockWrapChosen: boolean;
   /**
    * Hold still in this browser: menus, panels and toasts appear without moving,
-   * the "Thinking…" line does not shimmer, nothing scrolls smoothly. Off unless
-   * the person turns it on; it follows nothing else (not the system's preference).
+   * the "Thinking…" line does not shimmer, nothing scrolls smoothly. Once chosen
+   * here, this value overrides the operating system's `prefers-reduced-motion`.
    */
   reduceMotion: boolean;
+  /**
+   * The person explicitly toggled Reduce motion in Settings > General. Until
+   * then, the WebUI follows the operating system's `prefers-reduced-motion`
+   * media query (reduceMotionFor).
+   */
+  reduceMotionChosen: boolean;
   /** Setup checklist steps the person chose "Skip for now" on, in this browser (SetupChecklist). */
   setupSkipped: readonly string[];
   /**
@@ -54,30 +60,61 @@ export const DEFAULT_WEBUI_PREFERENCES: WebUiPreferences = {
   codeBlockWrap: false,
   codeBlockWrapChosen: false,
   reduceMotion: false,
+  reduceMotionChosen: false,
   setupSkipped: [],
   browserDictation: false,
 };
 
-/** Whether motion is reduced right now: this browser's Reduce motion setting, and nothing else. */
+/** System reduced-motion media query followed until the user explicitly chooses in Settings. */
+export const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+
+/** True when the browser/OS currently requests reduced motion. */
+export function systemPrefersReducedMotion(): boolean {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia(REDUCED_MOTION_QUERY).matches;
+}
+
+/** Whether motion is reduced: the person's explicit choice once made, else the OS preference. */
+export function reduceMotionFor(
+  preferences: Pick<WebUiPreferences, 'reduceMotion' | 'reduceMotionChosen'>,
+  systemReduced: boolean,
+): boolean {
+  return preferences.reduceMotionChosen ? preferences.reduceMotion : systemReduced;
+}
+
+/** Explicit toggle in Settings > General: records the choice so the OS preference no longer decides. */
+export function chooseReduceMotion(reduce: boolean): WebUiPreferences {
+  writeWebUiPreference('reduceMotionChosen', true);
+  return writeWebUiPreference('reduceMotion', reduce);
+}
+
+/** Whether motion is reduced right now: explicit browser choice if set, else OS `prefers-reduced-motion`. */
 export function motionReduced(): boolean {
-  return readWebUiPreferences().reduceMotion;
+  return reduceMotionFor(readWebUiPreferences(), systemPrefersReducedMotion());
 }
 
 /**
- * Keep the setting on the page root (`data-motion="reduce"`), the only thing
- * the stylesheets read for reduced motion: set at boot, and again whenever the
- * preference changes in this tab or another.
+ * Keep the effective reduced-motion state on the page root (`data-motion="reduce"`),
+ * the single hook the stylesheets read: set at boot, and updated whenever the
+ * preference changes in this tab, another tab, or the OS accessibility setting.
  */
 export function applyMotionPreference(): void {
   if (typeof document === 'undefined') return;
   const apply = () => {
     const root = document.documentElement;
-    if (readWebUiPreferences().reduceMotion) root.dataset.motion = 'reduce';
+    if (motionReduced()) root.dataset.motion = 'reduce';
     else delete root.dataset.motion;
   };
   apply();
   window.addEventListener('storage', apply);
   window.addEventListener(WEBUI_PREFERENCES_EVENT, apply);
+  if (typeof window.matchMedia === 'function') {
+    const media = window.matchMedia(REDUCED_MOTION_QUERY);
+    if (typeof media.addEventListener === 'function') {
+      media.addEventListener('change', apply);
+    }
+  }
 }
 
 /** Below this width an unchosen code block wraps (a phone held upright). */
@@ -118,6 +155,8 @@ export function readWebUiPreferences(): WebUiPreferences {
       codeBlockWrap: Boolean(parsed.codeBlockWrap),
       codeBlockWrapChosen: parsed.codeBlockWrapChosen === true,
       reduceMotion: parsed.reduceMotion === true,
+      // Existing profiles that previously enabled Reduce motion explicitly keep that choice.
+      reduceMotionChosen: parsed.reduceMotionChosen === true || parsed.reduceMotion === true,
       browserDictation: parsed.browserDictation === true,
       setupSkipped: Array.isArray(parsed.setupSkipped) ? parsed.setupSkipped.filter((id): id is string => typeof id === 'string') : [],
     };

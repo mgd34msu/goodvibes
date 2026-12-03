@@ -137,8 +137,11 @@ run.
   ([Google setup](packages/engine/docs/google-setup-runbook.md))
 - **Search what it knows.** In Memory and knowledge (the menu, `Ctrl+G` then `m`,
   or `/memory`), "add a page" saves a web page, and "search" or "ask your
-  knowledge" finds it later. The terminal app, the assistant and the web app's
-  Library share one knowledge store: `goodvibes-agent search "release checklist"`.
+  knowledge" finds it later. Memory is shared across the terminal app, the
+  assistant and the web app's Library; Knowledge has two segments on the same
+  daemon—the terminal app and web app's Library share one store, while
+  `goodvibes-agent` keeps its own isolated Agent Knowledge store
+  (`goodvibes-agent search "release checklist"`).
   ([knowledge](products/tui/docs/knowledge-artifacts-and-multimodal.md))
 - **Buy something within limits.** Purchases are off until you set
   `payments.enabled`. Add a card in Money, on its Cards tab, then set your limits:

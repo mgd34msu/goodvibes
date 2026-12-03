@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronLeft, ChevronRight, History, Paperclip } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, GitBranch, History, Paperclip } from 'lucide-react';
 import { useCallback, useState } from 'react';
 import type { ChatMessage } from './types';
 import type { BranchChoice, SupersededReason } from './lineage';
@@ -6,14 +6,19 @@ import { IconButton } from '../../components/ui/IconButton';
 import { retainedHistoryLabel, sortByCreatedAt, supersededReason as reasonOf } from './lineage';
 import { MarkdownMessage } from '../../components/MarkdownMessage';
 import { attachmentLabel, bestId, messageAttachments, messageText, messageTone } from './message-utils';
+import { BranchCompareDrawer } from './BranchCompareDrawer';
 
 interface MessageLineageProps {
+  /** Active message heading this fork (for read-only version comparison). */
+  currentMessage?: ChatMessage | undefined;
   /** Superseded messages retained behind this message's fork, oldest first. */
   priorMessages?: readonly ChatMessage[];
   /** Why the retained run was superseded ('regenerate' | 'edit'). */
   reason?: SupersededReason;
   /** Present when this message replaced an edited one (labels it "Edited" even with no run). */
   revisionOf?: string;
+  /** Explicit branch-switch callback passed to the comparison drawer. */
+  onSwitchBranch?: ((messageId: string) => void) | undefined;
 }
 
 /**
@@ -50,9 +55,11 @@ function RetainedMessage({ message }: { message: ChatMessage }) {
  * state coupling that the retained history introduces. Renders nothing when there is no
  * retained history and the message is not an edit replacement.
  */
-export function MessageLineage({ priorMessages, reason, revisionOf }: MessageLineageProps) {
+export function MessageLineage({ currentMessage, priorMessages, reason, revisionOf, onSwitchBranch }: MessageLineageProps) {
   const [showRetained, setShowRetained] = useState(false);
+  const [showCompare, setShowCompare] = useState(false);
   const toggleRetained = useCallback(() => setShowRetained((current) => !current), []);
+  const toggleCompare = useCallback(() => setShowCompare((current) => !current), []);
 
   const retained = priorMessages ? sortByCreatedAt(priorMessages) : [];
   const hasRetained = retained.length > 0;
@@ -65,19 +72,41 @@ export function MessageLineage({ priorMessages, reason, revisionOf }: MessageLin
 
   return (
     <div className="message-lineage">
-      <button
-        type="button"
-        className="message-lineage__toggle"
-        aria-expanded={showRetained}
-        disabled={!hasRetained}
-        onClick={toggleRetained}
-        title={hasRetained ? 'Show or hide retained history' : 'Edited message'}
-      >
-        {hasRetained
-          ? (showRetained ? <ChevronDown size={12} /> : <ChevronRight size={12} />)
-          : <History size={12} />}
-        <span>{hasRetained ? retainedHistoryLabel(retainedReason, retained.length) : 'Edited'}</span>
-      </button>
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+        <button
+          type="button"
+          className="message-lineage__toggle"
+          aria-expanded={showRetained}
+          disabled={!hasRetained}
+          onClick={toggleRetained}
+          title={hasRetained ? 'Show or hide retained history' : 'Edited message'}
+        >
+          {hasRetained
+            ? (showRetained ? <ChevronDown size={12} /> : <ChevronRight size={12} />)
+            : <History size={12} />}
+          <span>{hasRetained ? retainedHistoryLabel(retainedReason, retained.length) : 'Edited'}</span>
+        </button>
+        {hasRetained && currentMessage && (
+          <button
+            type="button"
+            className="message-lineage__toggle"
+            aria-expanded={showCompare}
+            onClick={toggleCompare}
+            title="Compare active version with prior versions"
+          >
+            <GitBranch size={12} />
+            <span>Compare versions</span>
+          </button>
+        )}
+      </div>
+      {showCompare && hasRetained && currentMessage && (
+        <BranchCompareDrawer
+          currentMessage={currentMessage}
+          priorMessages={retained}
+          onSwitchBranch={onSwitchBranch}
+          onClose={() => setShowCompare(false)}
+        />
+      )}
       {showRetained && hasRetained && (
         <div className="message-lineage__retained" role="group" aria-label="Retained history">
           <p className="message-lineage__note">

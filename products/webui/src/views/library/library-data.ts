@@ -95,23 +95,37 @@ export function includesText(haystack: readonly (string | undefined)[], needle: 
   return haystack.some((part) => part?.toLowerCase().includes(n));
 }
 
+function readTotalField(data: unknown): number | undefined {
+  if (typeof data !== 'object' || data === null) return undefined;
+  const total = (data as { total?: unknown }).total;
+  return typeof total === 'number' && Number.isFinite(total) && total >= 0 ? total : undefined;
+}
+
 /**
  * How many rows the Review tab holds: queued records, pending consolidation
- * proposals and undecided knowledge candidates. The tab label shows exactly this.
- * Neither list reports a total, so a source that returned a full page may have more
- * behind it: `capped` is then true and the number is a lower bound ("50+").
+ * proposals and undecided knowledge candidates. Uses exact server `total`
+ * counts when available, falling back to `capped` only for older daemons.
  */
-export function useReviewTally(): { count: number; capped: boolean } {
+export function useReviewTally(): { count: number; capped: boolean; queueTotal?: number; candidateTotal?: number } {
   const queue = useReviewQueue();
   const receipts = useConsolidationReceipts();
   const candidates = useKnowledgeCandidates();
-  const queued = queue.data?.records.length ?? 0;
+  const queueTotal = readTotalField(queue.data);
+  const candidateTotal = readTotalField(candidates.data);
+  const queued = queueTotal ?? queue.data?.records.length ?? 0;
   const proposals = receipts.data?.pendingProposals.length ?? 0;
   const candidateRows = candidateItems(candidates.data);
-  const undecided = candidateRows
+  const undecidedPage = candidateRows
     .filter((c) => isUndecidedCandidate(firstString(c, ['status']) || 'unknown')).length;
+  const undecided = candidateTotal !== undefined && candidateRows.length >= REVIEW_PAGE_LIMIT
+    ? candidateTotal
+    : undecidedPage;
+  const queueCapped = queueTotal === undefined && (queue.data?.records.length ?? 0) >= REVIEW_PAGE_LIMIT;
+  const candidateCapped = candidateTotal === undefined && candidateRows.length >= REVIEW_PAGE_LIMIT;
   return {
     count: queued + proposals + undecided,
-    capped: queued >= REVIEW_PAGE_LIMIT || candidateRows.length >= REVIEW_PAGE_LIMIT,
+    capped: queueCapped || candidateCapped,
+    ...(queueTotal !== undefined ? { queueTotal } : {}),
+    ...(candidateTotal !== undefined ? { candidateTotal } : {}),
   };
 }

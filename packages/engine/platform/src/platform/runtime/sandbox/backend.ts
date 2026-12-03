@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
-import { buildBwrapArgv, hostSandboxAvailability, runResolverConfigPath } from '../../tools/exec/sandbox.js';
+import { buildBwrapArgv, buildSeatbeltArgv, hostSandboxAvailability, runResolverConfigPath } from '../../tools/exec/sandbox.js';
 import { ContainmentUnavailableError } from './contained-spawn.js';
 import type {
   SandboxBackendProbe,
@@ -17,10 +17,22 @@ import type {
  */
 export function probeSandboxBackends(): SandboxBackendProbe {
   const availability = hostSandboxAvailability();
+  const resolvedBackend = availability.available && availability.backend !== 'none'
+    ? availability.backend
+    : 'host';
   return Object.freeze({
-    resolvedBackend: availability.available ? 'bubblewrap' : 'host',
+    resolvedBackend,
     backends: [
-      Object.freeze({ id: 'bubblewrap' as const, available: availability.available, detail: availability.reason }),
+      Object.freeze({
+        id: 'bubblewrap' as const,
+        available: availability.available && availability.backend === 'bubblewrap',
+        detail: availability.backend === 'bubblewrap' ? availability.reason : 'Linux bubblewrap backend',
+      }),
+      Object.freeze({
+        id: 'seatbelt' as const,
+        available: availability.available && availability.backend === 'seatbelt',
+        detail: availability.backend === 'seatbelt' ? availability.reason : 'macOS Seatbelt (sandbox-exec) backend',
+      }),
       Object.freeze({ id: 'host' as const, available: true, detail: 'runs the process directly on the host, with no boundary' }),
     ],
     warnings: availability.available ? [] : [`processes cannot be contained on this host: ${availability.reason}`],
@@ -54,17 +66,30 @@ export function buildSandboxLaunchPlan(
     });
   }
   const availability = hostSandboxAvailability();
-  if (!availability.available || !availability.bwrapPath) {
+  const hasBwrap = availability.available && availability.backend === 'bubblewrap' && Boolean(availability.bwrapPath);
+  const hasSeatbelt = availability.available && availability.backend === 'seatbelt' && Boolean(availability.seatbeltPath);
+  if (!hasBwrap && !hasSeatbelt) {
     throw new ContainmentUnavailableError(
       `A ${profile.id} sandbox session was not started: no boundary is available on this host (${availability.reason}).`,
-      'Install bubblewrap (the bwrap program), or start a session with no boundary and the host network on purpose: "Start a sandbox session", Boundary "On this machine, with no boundary".');
+      'Install bubblewrap (bwrap) on Linux/WSL or use macOS Seatbelt (sandbox-exec), or start a session with no boundary and the host network on purpose: "Start a sandbox session", Boundary "On this machine, with no boundary".');
   }
   if (profile.network === 'disabled' && !availability.networkIsolationGuaranteed) {
     throw new ContainmentUnavailableError(
       `A ${profile.id} sandbox session was not started: its profile has network off, and this host's boundary cannot take the network away.`,
-      'Allow user namespaces with network isolation for bubblewrap on this host, or start a session with no boundary on purpose: "Start a sandbox session", Boundary "On this machine, with no boundary".');
+      'Allow user namespaces with network isolation on this host, or start a session with no boundary on purpose: "Start a sandbox session", Boundary "On this machine, with no boundary".');
   }
   const extras = writableExtras.filter((path) => isAbsolute(path));
+  if (hasSeatbelt) {
+    return Object.freeze({
+      backend: 'seatbelt',
+      seatbeltPath: availability.seatbeltPath,
+      workspaceRoot: root,
+      writableExtras: extras,
+      network: profile.network,
+      summary: `seatbelt: workspace ${root} writable${extras.length > 0 ? ` (and ${extras.join(', ')})` : ''}, system read-only, sensitive $HOME secrets denied, `
+        + (profile.network === 'enabled' ? 'host network shared' : 'network off'),
+    });
+  }
   return Object.freeze({
     backend: 'bubblewrap',
     bwrapPath: availability.bwrapPath,
@@ -144,8 +169,17 @@ export function sandboxCommandWrapper(
   args: readonly string[],
   cwd?: string | undefined,
 ): readonly string[] {
-  if (plan.backend !== 'bubblewrap' || !plan.bwrapPath) return [];
   const home = homedir();
+  if (plan.backend === 'seatbelt' && plan.seatbeltPath) {
+    return buildSeatbeltArgv({
+      seatbeltPath: plan.seatbeltPath,
+      workspaceDir: plan.workspaceRoot,
+      writableExtras: plan.writableExtras,
+      networkEnabled: plan.network === 'enabled',
+      maskHomeDir: home,
+    });
+  }
+  if (plan.backend !== 'bubblewrap' || !plan.bwrapPath) return [];
   const resolverConfigPath = plan.network === 'enabled' ? runResolverConfigPath() : undefined;
   return buildBwrapArgv({
     bwrapPath: plan.bwrapPath,
@@ -161,7 +195,9 @@ export function sandboxCommandWrapper(
 
 /** What a contained program is given: where it runs, what it may write and read, and whether it has a network. */
 export interface ContainedArgvInput {
-  readonly bwrapPath: string;
+  readonly backend?: 'bubblewrap' | 'seatbelt' | undefined;
+  readonly bwrapPath?: string | undefined;
+  readonly seatbeltPath?: string | undefined;
   readonly command: string;
   readonly args: readonly string[];
   /** Absolute working directory; bound read-write only when it is in `writable`. */
@@ -172,19 +208,31 @@ export interface ContainedArgvInput {
 }
 
 /**
- * The full argv that runs one program inside a bubblewrap boundary: the same
- * boundary a sandbox session's processes get (system read-only, $HOME and
- * /tmp private, the program's own install root readable), with only the
- * paths in `writable` writable. Shared by sessions and `runContained`.
+ * The full argv that runs one program inside a Linux bubblewrap or macOS Seatbelt
+ * boundary, with only the paths in `writable` writable. Shared by sessions and `runContained`.
  */
 export function containedArgv(input: ContainedArgvInput): string[] {
   const home = homedir();
   const cwd = resolve(input.cwd);
   const writable = input.writable.filter((path) => isAbsolute(path)).map((path) => resolve(path));
+  if (input.backend === 'seatbelt' && input.seatbeltPath) {
+    return [
+      ...buildSeatbeltArgv({
+        seatbeltPath: input.seatbeltPath,
+        workspaceDir: cwd,
+        readOnlyWorkspace: !writable.includes(cwd),
+        writableExtras: writable.filter((path) => path !== cwd),
+        networkEnabled: input.network === 'on',
+        maskHomeDir: home,
+      }),
+      input.command,
+      ...input.args,
+    ];
+  }
   const resolverConfigPath = input.network === 'on' ? runResolverConfigPath() : undefined;
   return [
     ...buildBwrapArgv({
-      bwrapPath: input.bwrapPath,
+      bwrapPath: input.bwrapPath ?? 'bwrap',
       workspaceDir: cwd,
       readOnlyWorkspace: !writable.includes(cwd),
       cwd,

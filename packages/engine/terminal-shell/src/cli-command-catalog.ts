@@ -43,6 +43,8 @@ function createDefaultFlags(): GoodVibesCliFlags {
     enableFeatures: [],
     disableFeatures: [],
     noAltScreen: false,
+    inline: false,
+    accessible: false,
     port: undefined,
     hostname: undefined,
     open: false,
@@ -98,6 +100,8 @@ const GLOBAL_FLAGS: readonly CommandFlagSpec<GoodVibesCliFlagField>[] = [
   // --no-worries-just-vibes is kept as an unlisted spelling of --yolo.
   { tokens: ['--yolo', '--no-worries-just-vibes'], unlistedTokens: ['--no-worries-just-vibes'], field: 'permissionMode', kind: 'const', constValue: 'yolo', exclusive: true, summary: 'Run every action without safety denials for this launch (permissions.mode yolo).' },
   { tokens: ['--no-alt-screen'], field: 'noAltScreen', kind: 'boolean', summary: 'Do not use the terminal alt screen.' },
+  { tokens: ['--inline'], field: 'inline', kind: 'boolean', summary: 'Run in inline main-screen mode with native terminal scrollback (implies --no-alt-screen).' },
+  { tokens: ['--accessible'], field: 'accessible', kind: 'boolean', summary: 'Run in screen-reader-friendly linear inline mode (implies --inline and --no-alt-screen).' },
   { tokens: ['--open'], field: 'open', kind: 'boolean', summary: 'Open a browser window for the web surface.', commands: ['web', 'subscription'] },
   { tokens: ['--continue'], field: 'continueLast', kind: 'boolean', summary: 'Resume the last conversation.' },
   {
@@ -322,6 +326,8 @@ function postProcess(
   const errors = [...result.errors];
 
   if (flags.nonInteractive) flags = { ...flags, yes: true };
+  if (flags.accessible) flags = { ...flags, inline: true, noAltScreen: true };
+  else if (flags.inline) flags = { ...flags, noAltScreen: true };
   if (flags.permissionMode) flags = { ...flags, configOverrides: [...flags.configOverrides, `permissions.mode=${flags.permissionMode}`] };
 
   if (flags.model !== undefined && flags.provider === undefined) {

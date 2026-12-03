@@ -55,8 +55,8 @@ export interface QualityGateResult {
   required?: boolean;
   reason?: string;
   completion?: GateCompletion;
-  /** Where the gate's command ran: inside the bubblewrap boundary, or on the host where this machine has none. Absent on records from before gates were contained. */
-  backend?: 'bubblewrap' | 'host';
+  /** Where the gate's command ran: inside a sandbox boundary, or on the host where this machine has none. Absent on records from before gates were contained. */
+  backend?: 'bubblewrap' | 'seatbelt' | 'host';
   provenance?: {
     readonly sourceBefore: string;
     readonly sourceAfter: string;
@@ -75,7 +75,7 @@ interface GateCommandResult {
   readonly exitCode: number | null;
   readonly kind: 'completed' | 'tool-error';
   /** Where the command ran; absent when it could not be started. */
-  readonly backend?: 'bubblewrap' | 'host' | undefined;
+  readonly backend?: 'bubblewrap' | 'seatbelt' | 'host' | undefined;
 }
 
 type GateInputIdentity = GateSourceInputIdentity & { readonly definition: string };

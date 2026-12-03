@@ -45,6 +45,11 @@ export const BUILTIN_PROVIDER_ENV_KEYS: Record<string, readonly string[]> = {
   deepinfra: ['DEEPINFRA_API_KEY'],
   sambanova: ['SAMBANOVA_API_KEY'],
   'opencode-zen': ['OPENCODE_ZEN_API_KEY', 'OPENCODE_API_KEY'],
+  'opencode-go': ['OPENCODE_GO_API_KEY', 'OPENCODE_API_KEY'],
+  'kimi-code': ['KIMI_CODE_API_KEY', 'MOONSHOT_API_KEY'],
+  'zai-coding': ['ZAI_CODING_API_KEY', 'ZAI_API_KEY'],
+  'qwen-token-plan': ['QWEN_TOKEN_PLAN_API_KEY', 'DASHSCOPE_API_KEY'],
+  'xiaomi-token-plan': ['XIAOMI_TOKEN_PLAN_API_KEY', 'XIAOMI_API_KEY'],
   zenmux: ['ZENMUX_API_KEY'],
   'zenmux-anthropic': ['ZENMUX_API_KEY'],
   deepgram: ['DEEPGRAM_API_KEY'],
@@ -68,7 +73,8 @@ export const API_KEY_PROVIDER_IDS: readonly string[] = [
   'ollama-cloud', 'huggingface', 'nvidia', 'llm7', 'deepseek', 'fireworks', 'github-copilot', 'microsoft-foundry',
   'minimax', 'moonshot', 'qianfan', 'qwen', 'sglang', 'stepfun', 'together', 'venice', 'volcengine', 'xai',
   'xiaomi', 'zai', 'cloudflare-ai-gateway', 'vercel-ai-gateway', 'litellm', 'copilot-proxy',
-  'perplexity', 'cohere', 'deepinfra', 'sambanova', 'opencode-zen', 'zenmux', 'zenmux-anthropic',
+  'perplexity', 'cohere', 'deepinfra', 'sambanova', 'opencode-zen', 'opencode-go',
+  'kimi-code', 'zai-coding', 'qwen-token-plan', 'xiaomi-token-plan', 'zenmux', 'zenmux-anthropic',
 ];
 
 export function getBuiltinProviderEnvVars(providerId: string): readonly string[] {

@@ -59,6 +59,10 @@ export interface GoodVibesCliFlags {
   readonly enableFeatures: readonly string[];
   readonly disableFeatures: readonly string[];
   readonly noAltScreen: boolean;
+  /** `--inline`: render on the main screen with native terminal scrollback (implies `noAltScreen`). */
+  readonly inline?: boolean | undefined;
+  /** `--accessible`: linear screen-reader-friendly main-screen mode (implies `inline` and `noAltScreen`). */
+  readonly accessible?: boolean | undefined;
   /** `--just-vibes` or `--yolo`: the execution mode for this launch. */
   readonly permissionMode?: 'just-vibes' | 'yolo' | undefined;
   readonly port: number | undefined;

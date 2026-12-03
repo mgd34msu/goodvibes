@@ -105,6 +105,8 @@ export function renderGoodVibesHelp(binary = 'goodvibes-agent'): string {
     '      --output-format <format>   Alias for --output',
     '      --json                     Alias for --output-format json',
     '      --no-alt-screen            Keep output in normal terminal scrollback',
+    '      --inline                   Render inline on the main screen with native scrollback',
+    '      --accessible               Screen-reader-friendly linear inline mode',
     '      --just-vibes               Work without interrupting you; anything that needs you is held for the end',
     '      --yolo                     Run actions without asking for this launch (sandbox, secrets, payment limits, and channel/hook guards still apply)',
     '  -r, --resume [id|latest]       Resume saved session when supported',

@@ -28,6 +28,8 @@ import { SteerComposer } from '../sessions/SteerComposer';
 import { SessionChanges } from '../sessions/SessionChanges';
 import { SessionRewind } from '../sessions/SessionRewind';
 import { CheckpointsPanel } from './CheckpointsPanel';
+import { outcomeLabel } from '../../lib/compaction';
+import { useCompactionReceipts } from '../../hooks/useCompactionReceipts';
 import { HostedSessionShare, HostedTurnStop, type HostedAttachment } from './HostedSessionDetail';
 import type { SessionTab } from './SessionDetail';
 import { sentenceCase } from './work-items';
@@ -56,10 +58,20 @@ export interface HostedSessionWorkDetailProps {
 
 export function HostedSessionWorkDetail({ sessionId, attachment, record, listed, fallbackTitle, tab, onTabChange, streamPaused, onClose }: HostedSessionWorkDetailProps) {
   const lifecycle = useSessionLifecycle(sessionId, onClose);
+  const compaction = useCompactionReceipts(sessionId, Boolean(sessionId));
   const { session } = attachment;
   // The attached record when there is one, else the hosted list's (an ended session cannot be attached).
   const known = session ?? listed;
   const ended = known?.status === 'terminated';
+  const owners = Array.isArray((known as { owners?: unknown } | undefined)?.owners)
+    ? ((known as { owners?: readonly string[] }).owners ?? [])
+    : [];
+  const originSurface = (known as { originSurface?: string } | undefined)?.originSurface;
+  const ownershipBadge = originSurface === 'agent'
+    ? 'Runs in daemon (Agent)'
+    : originSurface === 'tui'
+      ? 'Runs in daemon (Terminal)'
+      : 'Runs in daemon';
 
   const actions = session || ended ? (
     <>
@@ -137,6 +149,8 @@ export function HostedSessionWorkDetail({ sessionId, attachment, record, listed,
           {ended && <p className="dv-notice" role="status">{hostedTerminationLabel(session) ?? 'terminated'}</p>}
           <Facts
             items={[
+              { label: 'Ownership', value: ownershipBadge },
+              { label: 'Owners', value: owners.length > 0 ? owners.join(', ') : '' },
               { label: 'Turns', value: String(session.turnCount) },
               { label: 'Messages', value: String(session.messageCount) },
               { label: 'Waiting inputs', value: record && record.pendingInputCount > 0 ? String(record.pendingInputCount) : '' },
@@ -144,6 +158,15 @@ export function HostedSessionWorkDetail({ sessionId, attachment, record, listed,
               { label: 'When the last client leaves', value: session.effectiveDetachPolicy === 'kill' ? 'It ends' : 'It keeps running' },
             ]}
           />
+          {compaction.receipts.length > 0 && (
+            <DetailSection title="Compaction receipts">
+              {compaction.receipts.map((receipt, index) => (
+                <p key={`${receipt.receivedAt}-${index}`} className="dv-notice" role="status">
+                  {outcomeLabel(receipt)}
+                </p>
+              ))}
+            </DetailSection>
+          )}
           <DetailSection title="Transcript">
             <ol className="work-transcript" aria-label="Transcript">
               {attachment.history.map((message, index) => (

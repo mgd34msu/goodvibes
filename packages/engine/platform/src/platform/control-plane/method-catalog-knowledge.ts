@@ -388,11 +388,11 @@ export const builtinGatewayKnowledgeMethodDescriptors: readonly GatewayMethodDes
   methodDescriptor({
     id: 'knowledge.candidates.list',
     title: 'List Consolidation Candidates',
-    description: 'Return scored consolidation candidates for durable memory promotion, review, or source refresh.',
+    description: 'Return scored consolidation candidates for durable memory promotion, review, or source refresh, with exact total and optional offset pagination.',
     category: 'knowledge',
     effects: ['knowledge-content.read'],
     http: { method: 'GET', path: '/api/knowledge/candidates' },
-    inputSchema: objectSchema({ limit: NUMBER_SCHEMA, status: STRING_SCHEMA, subjectKind: STRING_SCHEMA, subjectId: STRING_SCHEMA }),
+    inputSchema: objectSchema({ limit: NUMBER_SCHEMA, offset: NUMBER_SCHEMA, status: STRING_SCHEMA, subjectKind: STRING_SCHEMA, subjectId: STRING_SCHEMA }),
     outputSchema: KNOWLEDGE_CANDIDATES_OUTPUT_SCHEMA,
   }),
   methodDescriptor({

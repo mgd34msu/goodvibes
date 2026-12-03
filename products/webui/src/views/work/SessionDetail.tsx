@@ -347,6 +347,14 @@ export function SessionDetail({ record, agents, tab, onTabChange, streamPaused, 
         <>
           <Facts
             items={[
+              {
+                label: 'Ownership',
+                value: record.kind === 'companion-chat'
+                  ? 'Runs in daemon (WebUI)'
+                  : record.surfaceKinds.includes('agent')
+                    ? 'Runs in Agent'
+                    : 'Runs in terminal',
+              },
               { label: 'Messages', value: companionChat && !messages.isSuccess ? '' : `${messageTotal}${retention ? ` (${retention})` : ''}` },
               { label: 'Waiting inputs', value: record.pendingInputCount > 0 ? String(record.pendingInputCount) : '' },
               { label: 'Surfaces', value: record.surfaceKinds.join(', ') },

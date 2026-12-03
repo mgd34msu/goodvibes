@@ -4522,6 +4522,11 @@
       "bun": "./terminal-shell/src/renderer/inline-images.ts",
       "types": "./terminal-shell/dist/renderer/inline-images.d.ts",
       "import": "./terminal-shell/dist/renderer/inline-images.js"
+    },
+    "./terminal-shell/inline-renderer": {
+      "bun": "./terminal-shell/src/renderer/inline-renderer.ts",
+      "types": "./terminal-shell/dist/renderer/inline-renderer.d.ts",
+      "import": "./terminal-shell/dist/renderer/inline-renderer.js"
     }
   },
   "publishConfig": {

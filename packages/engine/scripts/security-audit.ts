@@ -26,6 +26,31 @@ interface PatchedAdvisory {
 interface RootManifest {
   readonly patchedDependencies?: Readonly<Record<string, string>>;
   readonly patchedAdvisories?: Readonly<Record<string, PatchedAdvisory>>;
+  readonly trustedDependencies?: readonly string[];
+}
+
+const TRUSTED_PACKAGE_NAME = /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i;
+
+/**
+ * Verify that `trustedDependencies` (packages allowed to execute install lifecycle
+ * scripts under Bun) contains only valid, explicitly allowlisted package names and
+ * no wildcard entries.
+ */
+export function auditLifecycleAllowlist(manifest: RootManifest): readonly string[] {
+  const problems: string[] = [];
+  const trusted = manifest.trustedDependencies ?? [];
+  const seen = new Set<string>();
+  for (const name of trusted) {
+    if (typeof name !== 'string' || !TRUSTED_PACKAGE_NAME.test(name) || name.includes('*')) {
+      problems.push(`trustedDependencies contains invalid or wildcard entry "${String(name)}".`);
+      continue;
+    }
+    if (seen.has(name)) {
+      problems.push(`trustedDependencies lists "${name}" more than once.`);
+    }
+    seen.add(name);
+  }
+  return problems;
 }
 
 /** Every version of `name` bun.lock resolves, from its `"<name>@<version>"` package entries. */
@@ -63,7 +88,9 @@ export function auditAllowance(manifest: RootManifest, lockText: string): { read
 
 if (import.meta.main) {
   const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as RootManifest;
-  const { ignore, problems } = auditAllowance(manifest, readFileSync(join(REPO_ROOT, 'bun.lock'), 'utf8'));
+  const { ignore, problems: advisoryProblems } = auditAllowance(manifest, readFileSync(join(REPO_ROOT, 'bun.lock'), 'utf8'));
+  const lifecycleProblems = auditLifecycleAllowlist(manifest);
+  const problems = [...advisoryProblems, ...lifecycleProblems];
   if (problems.length > 0) {
     for (const problem of problems) console.error(`security:audit: ${problem}`);
     process.exit(1);

@@ -146,12 +146,22 @@ export function createDaemonKnowledgeRouteHandlers(
       const subjectKind = readKnowledgeFilter(url, 'subjectKind', KNOWLEDGE_SUBJECT_KINDS);
       if (subjectKind instanceof Response) return subjectKind;
       const subjectId = url.searchParams.get('subjectId') ?? undefined;
+      const limit = readLimit(url, 100);
+      const rawOffset = url.searchParams.get('offset');
+      const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+      const offset = Number.isFinite(parsedOffset) && parsedOffset > 0 ? parsedOffset : 0;
+      const all = context.knowledgeService.listConsolidationCandidates(10_000, {
+        ...(status ? { status } : {}),
+        ...(subjectKind ? { subjectKind } : {}),
+        ...(subjectId ? { subjectId } : {}),
+      });
+      const total = all.length;
+      const candidates = all.slice(offset, offset + limit);
+      const nextOffset = offset + candidates.length < total ? offset + candidates.length : undefined;
       return Response.json({
-        candidates: context.knowledgeService.listConsolidationCandidates(readLimit(url, 100), {
-          ...(status ? { status } : {}),
-          ...(subjectKind ? { subjectKind } : {}),
-          ...(subjectId ? { subjectId } : {}),
-        }),
+        candidates,
+        total,
+        ...(nextOffset !== undefined ? { nextOffset } : {}),
       });
     },
     getKnowledgeCandidate: (id) => {

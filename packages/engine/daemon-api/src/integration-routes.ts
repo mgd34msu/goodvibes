@@ -322,12 +322,23 @@ export function createDaemonIntegrationRouteHandlers(
     getMemoryVectorStats: () => Response.json({ vector: context.memoryRegistry.vectorStats() }),
     getMemoryReviewQueue: async (url) => {
       const limit = readBoundedPositiveInteger(url.searchParams.get('limit'), 10, 1_000);
+      const rawOffset = url.searchParams.get('offset');
+      const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+      const offset = Number.isFinite(parsedOffset) && parsedOffset > 0 ? parsedOffset : 0;
       const rawScope = url.searchParams.get('scope');
       if (rawScope !== null && rawScope !== 'session' && rawScope !== 'project' && rawScope !== 'team') {
         return jsonErrorResponse({ error: `Invalid scope: ${rawScope}. Allowed: session, project, team` }, { status: 400 });
       }
       const scope = rawScope ?? undefined;
-      return Response.json({ records: await context.memoryRegistry.reviewQueue(limit, scope) });
+      const all = await context.memoryRegistry.reviewQueue(10_000, scope);
+      const total = all.length;
+      const records = all.slice(offset, offset + limit);
+      const nextOffset = offset + records.length < total ? offset + records.length : undefined;
+      return Response.json({
+        records,
+        total,
+        ...(nextOffset !== undefined ? { nextOffset } : {}),
+      });
     },
     postMemoryVectorRebuild: async (req) => {
       const admin = context.requireAdmin(req);

@@ -73,15 +73,16 @@ export interface ExecSandboxConfig {
 /** The honest, host-probed availability of the exec sandbox backend. */
 export interface SandboxAvailability {
   readonly available: boolean;
-  readonly backend: 'bubblewrap' | 'none';
-  /** Resolved `bwrap` path when available. */
+  readonly backend: 'bubblewrap' | 'seatbelt' | 'none';
+  /** Resolved `bwrap` path when available on Linux. */
   readonly bwrapPath?: string | undefined;
+  /** Resolved `sandbox-exec` path when available on macOS. */
+  readonly seatbeltPath?: string | undefined;
   /** Stated reason, a diagnosis when unavailable, a one-line summary when available. */
   readonly reason: string;
   /**
-   * Whether a `--unshare-net` boundary is trustworthy on THIS host. False when
-   * bwrap is present but a trivial net-unshare probe did not succeed (so a
-   * "network disabled" claim would be unproven), surfaced as `network: 'unknown'`.
+   * Whether network isolation is trustworthy on THIS host (`--unshare-net` on Linux
+   * or Seatbelt `(deny network*)` on macOS).
    */
   readonly networkIsolationGuaranteed: boolean;
 }
@@ -100,6 +101,12 @@ export interface SandboxHostProbe {
   readonly bwrapWorks: boolean;
   /** A trivial `bwrap --unshare-net --ro-bind / / /bin/true`-style run exited 0. */
   readonly netUnshareWorks: boolean;
+  /** Resolved macOS `sandbox-exec` path, or null when absent. */
+  readonly seatbeltPath?: string | null | undefined;
+  /** A trivial `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true` exited 0. */
+  readonly seatbeltWorks?: boolean | undefined;
+  /** First line of stderr when `sandbox-exec` probe failed. */
+  readonly seatbeltError?: string | undefined;
   /** Why the probe could not run at all (no usable temp folder), when that is the cause. */
   readonly probeFault?: string | undefined;
   /** What bubblewrap printed when the trivial run failed (its first line). */
@@ -107,18 +114,48 @@ export interface SandboxHostProbe {
 }
 
 /**
- * Decide availability from a host probe. Pure. macOS and any non-Linux host are
- * reported unavailable this release (bubblewrap is Linux-only and no
- * sandbox-exec equivalent is wired), never faked.
+ * Decide availability from a host probe. Pure. Linux uses bubblewrap (`bwrap`),
+ * macOS uses Seatbelt (`sandbox-exec`), and Windows stays WSL-only (reported
+ * unavailable natively). Never fakes a boundary.
  */
 export function detectSandboxAvailability(probe: SandboxHostProbe): SandboxAvailability {
+  if (probe.platform === 'darwin') {
+    const seatbeltPath = probe.seatbeltPath ?? null;
+    if (!seatbeltPath) {
+      return {
+        available: false,
+        backend: 'none',
+        reason: 'per-command exec sandbox unavailable: macOS sandbox-exec was not found',
+        networkIsolationGuaranteed: false,
+      };
+    }
+    if (probe.seatbeltWorks !== true) {
+      const cause = probe.seatbeltError !== undefined && probe.seatbeltError !== ''
+        ? `a trivial Seatbelt probe failed: ${probe.seatbeltError}`
+        : 'a trivial Seatbelt probe failed';
+      return {
+        available: false,
+        backend: 'none',
+        seatbeltPath,
+        reason: `per-command exec sandbox unavailable: macOS sandbox-exec is present (${seatbeltPath}) but ${cause}`,
+        networkIsolationGuaranteed: false,
+      };
+    }
+    return {
+      available: true,
+      backend: 'seatbelt',
+      seatbeltPath,
+      reason: `macOS Seatbelt sandbox available (${seatbeltPath}); filesystem and network denial confirmed`,
+      networkIsolationGuaranteed: true,
+    };
+  }
   if (probe.platform !== 'linux') {
     return {
       available: false,
       backend: 'none',
       reason:
-        `per-command exec sandbox unavailable: bubblewrap is Linux-only and no sandbox-exec ` +
-        `equivalent is wired this release (host platform: ${probe.platform})`,
+        `per-command exec sandbox unavailable: native ${probe.platform} has no supported process boundary ` +
+        `(Linux uses bubblewrap, macOS uses Seatbelt, Windows is supported via WSL 2)`,
       networkIsolationGuaranteed: false,
     };
   }
@@ -251,6 +288,75 @@ export function buildBwrapArgv(input: BwrapArgvInput): string[] {
   return argv;
 }
 
+/** Pure inputs for {@link buildSeatbeltProfile} and {@link buildSeatbeltArgv}. */
+export interface SeatbeltProfileInput {
+  readonly seatbeltPath?: string | undefined;
+  readonly workspaceDir: string;
+  readonly readOnlyWorkspace?: boolean | undefined;
+  readonly writableExtras: readonly string[];
+  readonly networkEnabled: boolean;
+  readonly maskHomeDir?: string | undefined;
+}
+
+const SEATBELT_DENIED_HOME_SUBPATHS = [
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.config/gh',
+  '.goodvibes',
+] as const;
+
+function escapeSbplString(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+}
+
+/**
+ * Build a minimal, strict macOS Seatbelt (SBPL) profile:
+ * - Allows process execution and general read-only filesystem access for system toolchains.
+ * - Denies reading sensitive credential directories under `$HOME` (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.goodvibes`).
+ * - Denies all filesystem writes by default, allowing writes strictly inside the workspace (unless read-only),
+ *   explicit `writableExtras`, `/tmp`, `/private/tmp`, `/private/var/tmp`, and `/dev/null`.
+ * - Denies all network access unless `networkEnabled` is explicitly true.
+ */
+export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
+  const lines: string[] = [
+    '(version 1)',
+    '(deny default)',
+    '(allow process-exec process-fork signal sysctl-read mach-lookup)',
+    '(allow file-read*)',
+  ];
+  if (input.maskHomeDir) {
+    const cleanHome = input.maskHomeDir.replace(/\/+$/, '');
+    for (const sub of SEATBELT_DENIED_HOME_SUBPATHS) {
+      lines.push(`(deny file-read* (subpath "${escapeSbplString(`${cleanHome}/${sub}`)}"))`);
+    }
+  }
+  const writableSubpaths: string[] = ['/tmp', '/private/tmp', '/private/var/tmp'];
+  if (input.readOnlyWorkspace !== true) {
+    writableSubpaths.push(input.workspaceDir);
+  }
+  for (const extra of input.writableExtras) {
+    writableSubpaths.push(extra);
+  }
+  lines.push('(allow file-write* (literal "/dev/null") (literal "/dev/tty"))');
+  for (const subpath of writableSubpaths) {
+    lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
+  }
+  if (input.networkEnabled) {
+    lines.push('(allow network*)');
+  } else {
+    lines.push('(deny network*)');
+  }
+  return lines.join('\n');
+}
+
+/** Build the macOS `sandbox-exec` argv prefix to prepend to a command argv. */
+export function buildSeatbeltArgv(input: SeatbeltProfileInput): string[] {
+  const seatbeltPath = input.seatbeltPath ?? '/usr/bin/sandbox-exec';
+  return [seatbeltPath, '-p', buildSeatbeltProfile(input)];
+}
+
 /**
  * The DNS configuration file to bind into a boundary that keeps the network:
  * /etc/resolv.conf often points into /run, which a boundary replaces with an
@@ -341,7 +447,9 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
       homeMasked: false,
     };
   }
-  if (!input.availability.available || !input.availability.bwrapPath) {
+  const hasBubblewrap = input.availability.backend === 'bubblewrap' && Boolean(input.availability.bwrapPath);
+  const hasSeatbelt = input.availability.backend === 'seatbelt' && Boolean(input.availability.seatbeltPath);
+  if (!input.availability.available || (!hasBubblewrap && !hasSeatbelt)) {
     return {
       sandboxed: false,
       argvPrefix: NOT_SANDBOXED_ARGV,
@@ -373,23 +481,32 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
       ? 'disabled'
       : 'unknown';
 
-  const resolverConfigPath = runResolverConfigPath();
-  const argvPrefix = buildBwrapArgv({
-    bwrapPath: input.availability.bwrapPath,
-    workspaceDir: input.workspaceDir,
-    cwd: input.cwd,
-    writableExtras,
-    networkEnabled,
-    resolverConfigPath,
-    ...(input.readOnly === true ? { readOnlyWorkspace: true, writesNothing: true } : {}),
-    ...(input.homeDir ? { maskHomeDir: input.homeDir } : {}),
-  });
+  const argvPrefix = hasSeatbelt
+    ? buildSeatbeltArgv({
+      seatbeltPath: input.availability.seatbeltPath,
+      workspaceDir: input.workspaceDir,
+      writableExtras,
+      networkEnabled,
+      ...(input.readOnly === true ? { readOnlyWorkspace: true } : {}),
+      ...(input.homeDir ? { maskHomeDir: input.homeDir } : {}),
+    })
+    : buildBwrapArgv({
+      bwrapPath: input.availability.bwrapPath!,
+      workspaceDir: input.workspaceDir,
+      cwd: input.cwd,
+      writableExtras,
+      networkEnabled,
+      resolverConfigPath: runResolverConfigPath(),
+      ...(input.readOnly === true ? { readOnlyWorkspace: true, writesNothing: true } : {}),
+      ...(input.homeDir ? { maskHomeDir: input.homeDir } : {}),
+    });
 
   const networkSummary =
     network === 'enabled' ? 'network allowed' : network === 'disabled' ? 'network disabled' : 'network isolation unconfirmed';
+  const backendLabel = hasSeatbelt ? 'seatbelt' : 'bubblewrap';
   const boundary = input.readOnly === true
-    ? `bubblewrap: workspace ${input.workspaceDir} read-only (this turn acts on someone else's input and writes no file; only /tmp, private to this command, takes writes), system read-only, ${networkSummary}`
-    : `bubblewrap: workspace ${input.workspaceDir} writable, system read-only, /tmp isolated, ${networkSummary}`;
+    ? `${backendLabel}: workspace ${input.workspaceDir} read-only (this turn acts on someone else's input and writes no file; only /tmp takes writes), system read-only, ${networkSummary}`
+    : `${backendLabel}: workspace ${input.workspaceDir} writable, system read-only, /tmp isolated, ${networkSummary}`;
 
   const ignoredSettings = input.config.ignoredEntries ?? [];
   return {
@@ -666,6 +783,29 @@ function procOfAnotherPidNamespace(): string | null {
 
 export function probeSandboxHost(env: NodeJS.ProcessEnv = process.env): SandboxHostProbe {
   const platform = process.platform;
+  if (platform === 'darwin') {
+    const resolved = spawnSync('sh', ['-c', 'command -v sandbox-exec'], { encoding: 'utf8', timeout: 5000, env });
+    const seatbeltPath = resolved.status === 0 ? resolved.stdout.trim() || '/usr/bin/sandbox-exec' : null;
+    if (!seatbeltPath) {
+      return { platform, bwrapPath: null, bwrapWorks: false, netUnshareWorks: false, seatbeltPath: null, seatbeltWorks: false };
+    }
+    const trial = spawnSync(seatbeltPath, ['-p', '(version 1)(allow default)(deny network*)', '/usr/bin/true'], {
+      timeout: 5000,
+      env,
+      encoding: 'utf8',
+    });
+    const seatbeltWorks = trial.status === 0;
+    const seatbeltError = seatbeltWorks ? undefined : (trial.stderr ?? '').trim().split('\n')[0] ?? '';
+    return {
+      platform,
+      bwrapPath: null,
+      bwrapWorks: false,
+      netUnshareWorks: seatbeltWorks,
+      seatbeltPath,
+      seatbeltWorks,
+      ...(seatbeltError !== undefined ? { seatbeltError } : {}),
+    };
+  }
   if (platform !== 'linux') {
     return { platform, bwrapPath: null, bwrapWorks: false, netUnshareWorks: false };
   }

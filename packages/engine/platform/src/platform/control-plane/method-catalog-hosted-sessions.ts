@@ -68,6 +68,7 @@ export const HOSTED_SESSION_RECORD_SCHEMA = objectSchema({
   terminatedReason: STRING_SCHEMA,
   restoredFromDisk: BOOLEAN_SCHEMA,
   originSurface: STRING_SCHEMA,
+  owners: arraySchema(STRING_SCHEMA),
   permissionMode: { type: 'string', enum: SESSION_GATE_PRESET_NAMES },
   contractIds: arraySchema(STRING_SCHEMA),
   saveError: STRING_SCHEMA,

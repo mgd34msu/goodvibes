@@ -1,0 +1,214 @@
+/**
+ * Dual inline / accessible terminal renderer, IME Focusable contract,
+ * hardware cursor placement, and blocked program-status escape sanitizer.
+ *
+ * Keeps GoodVibes' default fullscreen alt-screen compositor and full-screen
+ * modals unchanged while providing a first-class main-screen inline mode
+ * (`--inline`) and linear screen-reader mode (`--accessible`).
+ */
+
+import { allowTerminalWrite } from '../terminal-write.js';
+
+/** Zero-width APC marker placed where an interactive widget wants the hardware IME cursor. */
+export const CURSOR_MARKER = '\x1b_pi:c\x07';
+
+/** Synchronized output markers (DEC private mode 2026) to prevent flicker on inline redraws. */
+export const SYNC_START = '\x1b[?2026h';
+export const SYNC_END = '\x1b[?2026l';
+
+export interface HardwareCursorPosition {
+  /** 0-based column index. */
+  readonly x: number;
+  /** 0-based row index. */
+  readonly y: number;
+}
+
+/** Component contract for IME-aware hardware cursor tracking. */
+export interface Focusable {
+  focused: boolean;
+  getCursorPosition?(): HardwareCursorPosition | null;
+}
+
+/** Type guard for {@link Focusable}. */
+export function isFocusable(value: unknown): value is Focusable {
+  return typeof value === 'object' && value !== null && 'focused' in value && typeof (value as { focused: unknown }).focused === 'boolean';
+}
+
+/**
+ * Strip blocked terminal program-status / hijack sequences from untrusted or
+ * tool-supplied terminal output before writing to stdout.
+ *
+ * Blocks:
+ * - OSC 0, 1, 2 (window/icon title hijack)
+ * - OSC 9, 777 (desktop notification / ConEmu progress spoofing)
+ * - OSC 52 (clipboard read/write hijack)
+ * - DCS / APC / PM / SOS control strings (except explicit {@link CURSOR_MARKER} when preserved)
+ *
+ * Preserves normal text, SGR color escapes (`\x1b[...m`), and OSC 8 hyperlinks.
+ */
+export function sanitizeTerminalOutput(input: string, options: { readonly preserveCursorMarker?: boolean | undefined } = {}): string {
+  const placeholder = '\u0000GV_CURSOR_MARKER\u0000';
+  let text = options.preserveCursorMarker === true ? input.replaceAll(CURSOR_MARKER, placeholder) : input;
+  // Strip blocked OSC sequences (0, 1, 2, 9, 52, 777) terminated by BEL (\x07) or ST (\x1b\\).
+  text = text.replace(/\x1b\](?:0|1|2|9|52|777);[^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+  // Strip APC (\x1b_...\x1b\\ or \x07), PM (\x1b^...), SOS (\x1bX...), and DCS (\x1bP...) strings.
+  text = text.replace(/\x1b[_^XP][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+  if (options.preserveCursorMarker === true) {
+    text = text.replaceAll(placeholder, CURSOR_MARKER);
+  }
+  return text;
+}
+
+/** Remove all {@link CURSOR_MARKER} occurrences from a rendered line. */
+export function stripCursorMarker(line: string): string {
+  return line.includes(CURSOR_MARKER) ? line.replaceAll(CURSOR_MARKER, '') : line;
+}
+
+/** Visible column width of a terminal string, ignoring ANSI CSI/OSC sequences and cursor markers. */
+function visibleColumnWidth(text: string): number {
+  const stripped = stripCursorMarker(text)
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  return [...stripped].length;
+}
+
+/**
+ * Extract the 0-based `(x, y)` hardware cursor coordinate from rendered lines
+ * containing {@link CURSOR_MARKER}, and return cleaned lines with the marker removed.
+ */
+export function extractCursorMarkerPosition(lines: readonly string[]): {
+  readonly lines: readonly string[];
+  readonly cursor: HardwareCursorPosition | null;
+} {
+  let cursor: HardwareCursorPosition | null = null;
+  const cleaned: string[] = [];
+  for (let y = 0; y < lines.length; y++) {
+    const raw = lines[y] ?? '';
+    const idx = raw.indexOf(CURSOR_MARKER);
+    if (idx !== -1 && cursor === null) {
+      const prefix = raw.slice(0, idx);
+      cursor = { x: visibleColumnWidth(prefix), y };
+    }
+    cleaned.push(stripCursorMarker(raw));
+  }
+  return { lines: cleaned, cursor };
+}
+
+/**
+ * Build the ANSI escape sequence to place and show the hardware cursor at
+ * 0-based `(row, col)` coordinates so IME candidate windows and screen readers
+ * track the active input field.
+ */
+export function placeHardwareCursor(row: number, col: number): string {
+  const safeRow = Math.max(0, Math.floor(row)) + 1;
+  const safeCol = Math.max(0, Math.floor(col)) + 1;
+  return `\x1b[${safeRow};${safeCol}H\x1b[?25h`;
+}
+
+export interface InlineRendererOptions {
+  /** Linear screen-reader mode: avoids cursor-up redraws and ANSI styling clutter. */
+  readonly accessible?: boolean | undefined;
+  /** Whether to wrap inline frames in DEC 2026 synchronized output sequences. */
+  readonly synchronizedOutput?: boolean | undefined;
+}
+
+/**
+ * Main-screen inline renderer (`--inline` / `--accessible`) that preserves
+ * native terminal scrollback while supporting flicker-free footer/composer
+ * updates and hardware IME cursor placement.
+ */
+export class InlineViewportRenderer {
+  private readonly accessible: boolean;
+  private readonly synchronizedOutput: boolean;
+  private previousLines: readonly string[] = [];
+  private committedCount = 0;
+
+  constructor(
+    private readonly stdout: Pick<NodeJS.WriteStream, 'write'>,
+    options: InlineRendererOptions = {},
+  ) {
+    this.accessible = options.accessible === true;
+    this.synchronizedOutput = options.synchronizedOutput !== false && !this.accessible;
+  }
+
+  /** Commit completed transcript lines permanently into native terminal scrollback. */
+  commitLines(lines: readonly string[]): void {
+    if (lines.length === 0) return;
+    const sanitized = lines.map((line) => sanitizeTerminalOutput(stripCursorMarker(line)));
+    if (this.accessible) {
+      const plain = sanitized.map((line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''));
+      allowTerminalWrite(() => this.stdout.write(`${plain.join('\n')}\n`));
+      this.committedCount += plain.length;
+      return;
+    }
+    let out = '';
+    if (this.previousLines.length > 0) {
+      // Clear active inline footer before appending committed scrollback lines.
+      out += `\r\x1b[${this.previousLines.length}A\x1b[J`;
+    }
+    out += `${sanitized.join('\n')}\n`;
+    if (this.previousLines.length > 0) {
+      out += `${this.previousLines.join('\n')}\n`;
+    }
+    const payload = this.synchronizedOutput ? `${SYNC_START}${out}${SYNC_END}` : out;
+    allowTerminalWrite(() => this.stdout.write(payload));
+    this.committedCount += sanitized.length;
+  }
+
+  /**
+   * Render the active inline region (status + composer) in place on the main screen.
+   * Returns the resolved hardware cursor position if a {@link CURSOR_MARKER} or
+   * explicit cursor override was supplied.
+   */
+  renderInline(
+    rawLines: readonly string[],
+    explicitCursor?: HardwareCursorPosition | null | undefined,
+  ): HardwareCursorPosition | null {
+    const sanitizedRaw = rawLines.map((line) => sanitizeTerminalOutput(line, { preserveCursorMarker: true }));
+    const extracted = extractCursorMarkerPosition(sanitizedRaw);
+    const lines = extracted.lines;
+    const cursor = explicitCursor ?? extracted.cursor;
+
+    if (this.accessible) {
+      // Linear, append-only output for screen readers when content actually changes.
+      const prevJoined = this.previousLines.join('\n');
+      const nextPlain = lines.map((line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''));
+      const nextJoined = nextPlain.join('\n');
+      if (nextJoined !== prevJoined && nextJoined.trim().length > 0) {
+        allowTerminalWrite(() => this.stdout.write(`${nextJoined}\n`));
+        this.previousLines = nextPlain;
+      }
+      return cursor;
+    }
+
+    let out = '';
+    if (this.previousLines.length > 0) {
+      out += `\r\x1b[${this.previousLines.length}A\x1b[J`;
+    }
+    if (lines.length > 0) {
+      out += `${lines.join('\n')}\n`;
+    }
+    if (cursor !== null && lines.length > 0) {
+      // Position hardware cursor relative to the bottom of the rendered inline block.
+      const upRows = Math.max(1, lines.length - cursor.y);
+      const col = Math.max(0, cursor.x) + 1;
+      out += `\x1b[${upRows}A\x1b[${col}G\x1b[?25h`;
+    }
+    const payload = this.synchronizedOutput ? `${SYNC_START}${out}${SYNC_END}` : out;
+    if (out.length > 0) {
+      allowTerminalWrite(() => this.stdout.write(payload));
+    }
+    this.previousLines = lines;
+    return cursor;
+  }
+
+  /** Number of transcript lines committed to native scrollback so far. */
+  get committedLineCount(): number {
+    return this.committedCount;
+  }
+
+  /** Reset tracked inline block state (e.g., on resize or shutdown). */
+  reset(): void {
+    this.previousLines = [];
+  }
+}

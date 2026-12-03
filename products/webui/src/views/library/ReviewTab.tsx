@@ -52,7 +52,7 @@ export function ReviewTab({ query = '' }: ReviewTabProps) {
   const queue = useReviewQueue();
   const candidates = useKnowledgeCandidates();
   const receipts = useConsolidationReceipts();
-  const { count: total, capped } = useReviewTally();
+  const { count: total, capped, queueTotal } = useReviewTally();
   const { remove, saveReview, saveEdit } = useMemoryRecordMutations();
   const [selection, setSelection] = useState<Selection | null>(null);
   const [highlight, setHighlight] = useState<ReadonlySet<string>>(new Set());
@@ -119,7 +119,7 @@ export function ReviewTab({ query = '' }: ReviewTabProps) {
       {queue.isPending && <SkeletonRows count={3} label="Loading the review queue" />}
       {queue.error && <ErrorState error={queue.error} onRetry={() => void queue.refetch()} title="Review queue unavailable" />}
       {records.length > 0 && (
-        <RowGroup label="Review queue" count={records.length}>
+        <RowGroup label="Review queue" count={queueTotal ?? records.length}>
           {records.map((record) => (
             <MemoryRecordRow
               key={record.id}
@@ -147,9 +147,11 @@ export function ReviewTab({ query = '' }: ReviewTabProps) {
         <p className="lib-quiet">Nothing in the review queue matches this search.</p>
       )}
 
-      {capped && (
+      {(capped || (queueTotal !== undefined && queueTotal > records.length)) && (
         <p className="lib-quiet" role="note">
-          Showing the first {REVIEW_PAGE_LIMIT} queued records and candidates. More may be waiting: decide some and the next ones appear.
+          {queueTotal !== undefined && queueTotal > records.length
+            ? `Showing ${records.length} of ${queueTotal} queued records. Decide items on this page to bring the next ones forward.`
+            : `Showing the first ${REVIEW_PAGE_LIMIT} queued records and candidates. More may be waiting: decide some and the next ones appear.`}
         </p>
       )}
 

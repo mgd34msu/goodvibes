@@ -121,6 +121,8 @@ function createDefaultFlags(): GoodVibesCliFlags {
     enableFeatures: [],
     disableFeatures: [],
     noAltScreen: false,
+    inline: false,
+    accessible: false,
     port: undefined,
     hostname: undefined,
     open: false,
@@ -171,6 +173,20 @@ const GLOBAL_FLAGS: readonly CommandFlagSpec<FlagField>[] = [
     tokens: ['--no-alt-screen'],
     kind: 'boolean',
     summary: 'Draw on the terminal\'s main screen instead of the alternate screen.',
+    allowInlineValue: true,
+  },
+  {
+    field: 'inline',
+    tokens: ['--inline'],
+    kind: 'boolean',
+    summary: 'Run in inline main-screen mode with native terminal scrollback (implies --no-alt-screen).',
+    allowInlineValue: true,
+  },
+  {
+    field: 'accessible',
+    tokens: ['--accessible'],
+    kind: 'boolean',
+    summary: 'Run in screen-reader-friendly linear inline mode (implies --inline and --no-alt-screen).',
     allowInlineValue: true,
   },
   {
@@ -373,6 +389,8 @@ export const AGENT_CLI_CATALOG: CliCatalog<GoodVibesCliCommand, FlagField, GoodV
   postProcess(result) {
     let flags = result.flags;
     let command = result.command;
+    if (flags.accessible) flags = { ...flags, inline: true, noAltScreen: true };
+    else if (flags.inline) flags = { ...flags, noAltScreen: true };
     if (result.rawCommand === undefined && (flags.print || flags.prompt !== undefined)) command = 'run';
     if (flags.prompt === undefined && (command === 'run' || flags.print) && result.positionals.length)
       flags = { ...flags, prompt: result.positionals.join(' ') };

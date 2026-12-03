@@ -8,6 +8,7 @@ import { probeTermCaps, type TermColorCaps } from '../term-caps.js';
 import { activeTheme, activeTokens } from './theme.js';
 import type { SurfaceLayer } from './surface-kit.js';
 import { composeLayers } from './surface-compose.js';
+import { placeHardwareCursor, type HardwareCursorPosition } from './inline-renderer.js';
 export interface SelectionInfo {
     isCellSelected: (col: number, absoluteRow: number) => boolean;
     scrollTop: number;
@@ -32,6 +33,8 @@ export interface CompositeRequest {
      * everything underneath first) and popups. Screen coordinates.
      */
     layers?: readonly SurfaceLayer[] | undefined;
+    /** Optional 0-based hardware cursor placement for IME candidate windows and screen readers. */
+    hardwareCursor?: HardwareCursorPosition | undefined;
 }
 /**
  * Compositor - Authoritative TUI layout engine with Selection Overlay.
@@ -190,7 +193,10 @@ export class Compositor {
         if (fullRepaint)
             this.diffEngine.reset();
         const diff = this.diffEngine.diff(fullRepaint ? null : this.frontBuffer, newBuffer);
-        const payload = fullRepaint ? `\x1b[H\x1b[2J${diff}` : diff;
+        const cursorSeq = params.hardwareCursor
+            ? placeHardwareCursor(params.hardwareCursor.y, params.hardwareCursor.x)
+            : '';
+        const payload = `${fullRepaint ? `\x1b[H\x1b[2J${diff}` : diff}${cursorSeq}`;
         if (payload) {
             allowTerminalWrite(() => this.stdout.write(payload));
         }

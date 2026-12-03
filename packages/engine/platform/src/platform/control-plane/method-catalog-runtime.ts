@@ -602,15 +602,20 @@ export const builtinGatewayRuntimeMethodDescriptors: readonly GatewayMethodDescr
   methodDescriptor({
     id: 'memory.review-queue',
     title: 'Memory Review Queue',
-    description: 'Return memory records prioritised for review. Accepts optional limit (?limit=N) and scope filter (?scope=session|project|team). A scope query parameter that is present but not one of the three valid values returns 400.',
+    description: 'Return memory records prioritised for review, with exact total and optional offset pagination. Accepts optional limit (?limit=N), offset (?offset=N), and scope filter (?scope=session|project|team). A scope query parameter that is present but not one of the three valid values returns 400.',
     category: 'memory',
     effects: ['memory.read'],
     http: { method: 'GET', path: '/api/memory/review-queue' },
     inputSchema: objectSchema({
       limit: NUMBER_SCHEMA,
+      offset: NUMBER_SCHEMA,
       scope: enumSchema(['session', 'project', 'team']),
     }),
-    outputSchema: objectSchema({ records: arraySchema(objectSchema({}, [], { additionalProperties: true })) }, ['records']),
+    outputSchema: objectSchema({
+      records: arraySchema(objectSchema({}, [], { additionalProperties: true })),
+      total: NUMBER_SCHEMA,
+      nextOffset: NUMBER_SCHEMA,
+    }, ['records']),
   }),
   methodDescriptor({
     id: 'memory.records.add',

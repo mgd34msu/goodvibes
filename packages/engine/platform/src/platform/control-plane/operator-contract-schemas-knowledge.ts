@@ -741,6 +741,8 @@ export const KNOWLEDGE_CANDIDATE_OUTPUT_SCHEMA = objectSchema({
 
 export const KNOWLEDGE_CANDIDATES_OUTPUT_SCHEMA = objectSchema({
   candidates: arraySchema(KNOWLEDGE_CANDIDATE_SCHEMA),
+  total: NUMBER_SCHEMA,
+  nextOffset: NUMBER_SCHEMA,
 }, ['candidates']);
 
 export const KNOWLEDGE_REPORT_OUTPUT_SCHEMA = objectSchema({

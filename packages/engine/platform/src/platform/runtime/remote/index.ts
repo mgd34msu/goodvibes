@@ -104,3 +104,21 @@ export type {
   CloudProvider as RemoteBackendCloudProvider,
 } from './host/peer-registry.js';
 export type { RemoteHostCredentialStore, RemoteHostLogger } from './host/context.js';
+export {
+  createSshRemoteToolClient,
+  decodeShimFrame,
+  discoverRemoteNodes,
+  encodeShimFrame,
+  parseSshConfigHosts,
+  parseTailscaleStatusJson,
+} from './ssh-tool-shim.js';
+export type {
+  DiscoveredRemoteNode,
+  SshConfigHostEntry,
+  SshRemoteAuthorizationDecision,
+  SshRemoteToolClientOptions,
+  SshShimToolName,
+  SshToolShimRequest,
+  SshToolShimResponse,
+  TailscalePeerEntry,
+} from './ssh-tool-shim.js';

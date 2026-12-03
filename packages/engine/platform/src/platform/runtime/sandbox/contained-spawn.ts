@@ -54,7 +54,7 @@ export interface ContainedResult {
   readonly stdout: string;
   readonly stderr: string;
   /** What actually applied; a result is trusted only as far as this says. */
-  readonly applied: { readonly backend: 'bubblewrap' | 'host'; readonly network: 'off' | 'on' };
+  readonly applied: { readonly backend: 'bubblewrap' | 'seatbelt' | 'host'; readonly network: 'off' | 'on' };
   /**
    * When a contained program failed naming a missing path in the hidden home
    * directory: one sentence saying the path is outside what the boundary shows
@@ -94,6 +94,21 @@ function plan(spawn: ContainedSpawn): { readonly argv: readonly string[]; readon
   if (command === undefined) throw new Error('runContained needs a program to run');
   const availability = hostSandboxAvailability();
   const { containment } = spawn;
+  if (availability.available && availability.backend === 'seatbelt' && availability.seatbeltPath) {
+    return {
+      argv: containedArgv({
+        backend: 'seatbelt',
+        seatbeltPath: availability.seatbeltPath,
+        command,
+        args,
+        cwd: spawn.cwd,
+        writable: containment.writable,
+        readOnly: containment.readOnly ?? [],
+        network: containment.network,
+      }),
+      applied: { backend: 'seatbelt', network: containment.network },
+    };
+  }
   if (availability.available && availability.bwrapPath) {
     if (containment.network === 'off' && !availability.networkIsolationGuaranteed) {
       throw new ContainmentUnavailableError(
@@ -102,6 +117,7 @@ function plan(spawn: ContainedSpawn): { readonly argv: readonly string[]; readon
     }
     return {
       argv: containedArgv({
+        backend: 'bubblewrap',
         bwrapPath: availability.bwrapPath, command, args, cwd: spawn.cwd,
         writable: containment.writable, readOnly: containment.readOnly ?? [], network: containment.network,
       }),

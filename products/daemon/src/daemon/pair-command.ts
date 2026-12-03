@@ -354,6 +354,14 @@ async function runLocalReprint(input: RunPairCommandInput, named?: RemoteDaemonT
     };
   }
 
+  const httpsGuidance = origin.origin.startsWith('http://') && lanHttpsPort(input.configManager) === undefined
+    ? [
+      '',
+      'HTTPS tip: plain HTTP on a LAN disables browser clipboard write, microphone/voice, WebAuthn passkeys, and push notifications.',
+      '  Enable HTTPS in one command: goodvibes-daemon webui enable --lan --https',
+    ]
+    : [];
+
   return {
     exitCode: 0,
     lines: [
@@ -361,6 +369,7 @@ async function runLocalReprint(input: RunPairCommandInput, named?: RemoteDaemonT
       ...pairingReadySteps(origin.origin, offers, await lanCertificatePage(input, token, named, origin.origin)),
       '',
       ...banner.lines,
+      ...httpsGuidance,
       ...(fromFiles.length > 0 ? ['', ...fromFiles] : []),
     ],
   };

@@ -392,7 +392,13 @@ export const MessageItem = memo(function MessageItem({
         {/* Honest-lineage disclosure: when this message heads a fork, reveal the retained
             (superseded) history rather than pretending it is gone. */}
         {/* A turn with versions has its switcher instead of the "Edited" mark here. */}
-        <MessageLineage priorMessages={priorMessages} reason={reason} revisionOf={branches ? undefined : revisionOf} />
+        <MessageLineage
+          currentMessage={message}
+          priorMessages={priorMessages}
+          reason={reason}
+          revisionOf={branches ? undefined : revisionOf}
+          onSwitchBranch={onSwitchBranch}
+        />
         {toolActivity && <ToolActivityGroup toolActivity={toolActivity} />}
         {content}
         {branches && onSwitchBranch && !isEditing && (

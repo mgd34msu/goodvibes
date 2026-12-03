@@ -261,6 +261,8 @@ export async function describeHarnessCliCommand(args: AgentHarnessCliArgs, optio
         enableFeatures: parsed.flags.enableFeatures,
         disableFeatures: parsed.flags.disableFeatures,
         noAltScreen: parsed.flags.noAltScreen,
+        inline: parsed.flags.inline ?? false,
+        accessible: parsed.flags.accessible ?? false,
         port: parsed.flags.port,
         hostname: parsed.flags.hostname,
         open: parsed.flags.open,

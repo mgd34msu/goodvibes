@@ -330,3 +330,24 @@ export type {
   ModelPoolSummaryDeps,
   PoolSelectionValidation,
 } from './model-pool.js';
+export {
+  DEFAULT_COPILOT_OAUTH_CLIENT_ID,
+  normalizeGitHubDomain,
+  pollCopilotDeviceToken,
+  startCopilotDeviceFlow,
+} from './github-copilot-device-auth.js';
+export type {
+  CopilotDeviceFlowChallenge,
+  CopilotDeviceFlowPollOptions,
+  CopilotDeviceFlowStartOptions,
+  CopilotDeviceTokenResult,
+} from './github-copilot-device-auth.js';
+export {
+  OPENROUTER_PUBLIC_MODELS_URL,
+  OPENROUTER_USER_MODELS_URL,
+  fetchOpenRouterUserModelIds,
+} from './openrouter-user-models.js';
+export type {
+  OpenRouterUserModelsOptions,
+  OpenRouterUserModelsResult,
+} from './openrouter-user-models.js';

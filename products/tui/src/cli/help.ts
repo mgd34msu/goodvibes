@@ -83,6 +83,8 @@ export function renderGoodVibesHelp(binary = 'goodvibes'): string {
     '      --just-vibes               Work without interrupting you; anything that needs you is held for the end',
     '      --yolo                     Run actions without asking for this launch (sandbox, secrets, payment limits, and channel/hook guards still apply)',
     '      --no-alt-screen            Keep output in normal terminal scrollback',
+    '      --inline                   Render inline on the main screen with native scrollback',
+    '      --accessible               Screen-reader-friendly linear inline mode',
     '      --port <port>              Port for server/web commands',
     '      --hostname <host>          Hostname for server/web commands (--host is an alias)',
     '      --open                     Open browser when supported',

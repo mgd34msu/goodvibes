@@ -313,7 +313,14 @@ export function createHostedSessionListHandler(service: HostedSessionVerbService
   return (invocation) => {
     const params = readInvocationParams(invocation);
     const includeTerminated = params['includeTerminated'] === true;
-    return { sessions: service.list({ includeTerminated }).filter((session) => mayReadSession(invocation, service.ownersOf(session.id))) };
+    const sessions = service
+      .list({ includeTerminated })
+      .filter((session) => mayReadSession(invocation, service.ownersOf(session.id)))
+      .map((session) => ({
+        ...session,
+        owners: [...service.ownersOf(session.id)],
+      }));
+    return { sessions };
   };
 }
 

@@ -23,8 +23,34 @@ export interface CompactionReceiptsState {
   error: string | null;
 }
 
+const RECEIPT_STORAGE_PREFIX = 'goodvibes:compaction-receipts:v1:';
+const MAX_PERSISTED_RECEIPTS = 25;
+
+function loadPersistedReceipts(sessionId: string): CompactionReceipt[] {
+  if (!sessionId || typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(`${RECEIPT_STORAGE_PREFIX}${sessionId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is CompactionReceipt => typeof item === 'object' && item !== null && 'sessionId' in item);
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedReceipts(sessionId: string, receipts: readonly CompactionReceipt[]): void {
+  if (!sessionId || typeof window === 'undefined') return;
+  try {
+    const trimmed = receipts.slice(-MAX_PERSISTED_RECEIPTS);
+    window.localStorage.setItem(`${RECEIPT_STORAGE_PREFIX}${sessionId}`, JSON.stringify(trimmed));
+  } catch {
+    // Storage quota or private browsing: keep in-memory receipts only.
+  }
+}
+
 export function useCompactionReceipts(sessionId: string, enabled: boolean): CompactionReceiptsState {
-  const [receipts, setReceipts] = useState<CompactionReceipt[]>([]);
+  const [receipts, setReceipts] = useState<CompactionReceipt[]>(() => loadPersistedReceipts(sessionId));
   const [latestCheck, setLatestCheck] = useState<CompactionCheck | null>(null);
   const stream = useEventStreamState('detail');
   // Reset the log when the session changes, during render (the React-blessed
@@ -33,7 +59,7 @@ export function useCompactionReceipts(sessionId: string, enabled: boolean): Comp
   const [trackedSessionId, setTrackedSessionId] = useState(sessionId);
   if (trackedSessionId !== sessionId) {
     setTrackedSessionId(sessionId);
-    setReceipts([]);
+    setReceipts(loadPersistedReceipts(sessionId));
     setLatestCheck(null);
   }
 
@@ -46,9 +72,13 @@ export function useCompactionReceipts(sessionId: string, enabled: boolean): Comp
       onEvent: (_name, payload) => {
         const receipt = parseCompactionReceipt(payload);
         if (receipt) {
-          // Every receipt is kept while the pane is open: the frame is its only copy, and one
-          // arrives per compaction, so the log grows with the session's compactions, never faster.
-          if (receipt.sessionId === sessionId) setReceipts((current) => [...current, receipt]);
+          if (receipt.sessionId === sessionId) {
+            setReceipts((current) => {
+              const next = [...current, receipt].slice(-MAX_PERSISTED_RECEIPTS);
+              savePersistedReceipts(sessionId, next);
+              return next;
+            });
+          }
           return;
         }
         const check = parseCompactionCheck(payload);

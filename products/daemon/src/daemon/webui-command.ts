@@ -462,7 +462,19 @@ function runWebui(argv: readonly string[], deps: WebuiCommandDeps): WebuiCommand
     lines.push('  note: controlPlane.hostMode is not one of local|network|custom; the daemon cannot bind until that is corrected.');
   }
   lines.push(...postureLines(serving.origin, serving.loopback, projected.get('controlPlane.enabled') === true, serving.alternate));
-  if (parsed.https) lines.push(...httpsOnLines(projected, serving.origin));
+  if (parsed.https) {
+    lines.push(...httpsOnLines(projected, serving.origin));
+  } else if (parsed.posture === 'lan' && serving.origin.startsWith('http://')) {
+    const hostInfo = stableProbe();
+    const port = Number(projected.get('controlPlane.port') ?? 3421);
+    lines.push('  HTTPS checklist for LAN browsers (unlocks clipboard write, microphone/voice, WebAuthn passkeys, and push notifications):');
+    lines.push('    1. Built-in HTTPS:  goodvibes-daemon webui enable --lan --https [--certificate local-authority|lets-encrypt|own-files]');
+    if (hostInfo.tailscale?.up && hostInfo.tailscale.magicDnsName) {
+      lines.push(`    2. Tailscale Serve detected (${hostInfo.tailscale.magicDnsName}):  tailscale serve --bg http://127.0.0.1:${port}`);
+    } else {
+      lines.push(`    2. Or reverse-proxy / Tailscale Serve in front of http://127.0.0.1:${port} and set web.publicBaseUrl to the https:// origin.`);
+    }
+  }
   // The daemon reads the serving settings per request and rebinds its listener on a host or port change.
   lines.push('  A running daemon applies this within about a second; no restart is needed.');
   if (parsed.json) {

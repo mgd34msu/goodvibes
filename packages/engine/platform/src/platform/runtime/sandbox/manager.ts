@@ -47,7 +47,7 @@ export function detectSandboxHostStatus(): SandboxHostStatus {
   const runningInWsl = isRunningInWsl();
   const windows = process.platform === 'win32';
   const probe = probeSandboxBackends();
-  const secureSandboxReady = probe.resolvedBackend === 'bubblewrap';
+  const secureSandboxReady = probe.resolvedBackend !== 'host';
   const warnings: string[] = [...probe.warnings];
   if (windows) {
     warnings.push('Native Windows has no process boundary; run GoodVibes inside WSL 2 with bubblewrap installed to contain commands and MCP servers.');
@@ -89,9 +89,9 @@ export function listSandboxPresets(): readonly SandboxPreset[] {
     Object.freeze({
       id: 'contained',
       label: 'Contained',
-      summary: 'Commands and every stdio MCP server run inside a bubblewrap boundary.',
+      summary: 'Commands and every stdio MCP server run inside an OS sandbox boundary (bubblewrap on Linux, Seatbelt on macOS).',
       config: { mcpIsolation: 'contained' },
-      notes: ['needs bubblewrap; where it is missing an MCP server is not started and says why'],
+      notes: ['uses bubblewrap on Linux/WSL or Seatbelt on macOS; where missing, an MCP server is not started and says why'],
     } satisfies SandboxPreset),
     Object.freeze({
       id: 'host-mcp',
@@ -142,7 +142,7 @@ export function renderSandboxRecommendation(
     `  current mcp isolation: ${review.config.mcpIsolation}`,
   ];
   if (!review.host.secureSandboxReady) {
-    lines.push('  install bubblewrap (Linux, or WSL 2 on Windows) so commands and MCP servers can run contained.');
+    lines.push('  install bubblewrap (Linux, or WSL 2 on Windows) or use macOS Seatbelt so commands and MCP servers can run contained.');
   } else if (review.config.mcpIsolation === 'disabled') {
     lines.push('  "Run MCP servers inside the sandbox" (Permissions and safety, Sandbox) runs every stdio MCP server inside its own boundary.');
   } else {

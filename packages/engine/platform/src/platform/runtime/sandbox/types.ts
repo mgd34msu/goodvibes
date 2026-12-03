@@ -1,7 +1,7 @@
 /** How stdio MCP servers start: as host processes, or each inside its own bubblewrap boundary. */
 export type SandboxMcpIsolationMode = 'disabled' | 'contained';
 /** What a sandbox session runs its processes through. */
-export type SandboxResolvedBackend = 'bubblewrap' | 'host';
+export type SandboxResolvedBackend = 'bubblewrap' | 'seatbelt' | 'host';
 
 export interface SandboxConfigSnapshot {
   readonly mcpIsolation: SandboxMcpIsolationMode;
@@ -85,6 +85,7 @@ export interface SandboxBackendProbe {
 export interface SandboxLaunchPlan {
   readonly backend: SandboxResolvedBackend;
   readonly bwrapPath?: string | undefined;
+  readonly seatbeltPath?: string | undefined;
   readonly workspaceRoot: string;
   readonly writableExtras: readonly string[];
   readonly network: 'disabled' | 'enabled';

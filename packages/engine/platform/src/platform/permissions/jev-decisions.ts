@@ -26,6 +26,7 @@
  * nothing per ordinary call.
  */
 import type { PolicyRule } from '../runtime/permissions/types.js';
+import { recordDecisionTruth } from '../runtime/judge.js';
 
 /** A call Jev decided for the owner. */
 export interface JevDecisionRecord {
@@ -166,15 +167,41 @@ export function bridgeJevDecisionsToInbox(
     const id = item.key?.slice(prefix.length) ?? '';
     const decision = ledger.get(id);
     if (!decision) throw new Error('This decision is older than the ones this session keeps; add a standing rule in Permissions and safety, Rules ("add a rule") instead.');
+    const recordOwnerChoice = (expected: 'allow' | 'deny' | 'ask'): void => {
+      const got = decision.approved ? 'allow' : 'deny';
+      recordDecisionTruth(decision.decisionId, {
+        source: 'owner',
+        checks: [{
+          fixture: 'live:jev-decision-override',
+          aspect: 'ownerAgreement',
+          expected,
+          got,
+          correct: got === expected,
+          signal: 1,
+          outcome: 'act',
+          answers: ['allow', 'deny', 'ask'],
+        }],
+      }, { site: 'engine.gate.jev-decision' });
+    };
     switch (option) {
       case JEV_DECISION_CHOICES.keep:
+        recordOwnerChoice(decision.approved ? 'allow' : 'deny');
         return `Kept: Jev ${decision.approved ? 'allowed' : 'refused'} it, and nothing changed.`;
-      case JEV_DECISION_CHOICES.never:
-        return `Never again: ${await ledger.remember(id, 'deny')}.`;
-      case JEV_DECISION_CHOICES.always:
-        return `Always: ${await ledger.remember(id, 'allow')}.`;
-      case JEV_DECISION_CHOICES.ask:
-        return `Always ask you: ${await ledger.remember(id, 'ask')}.`;
+      case JEV_DECISION_CHOICES.never: {
+        const remembered = await ledger.remember(id, 'deny');
+        recordOwnerChoice('deny');
+        return `Never again: ${remembered}.`;
+      }
+      case JEV_DECISION_CHOICES.always: {
+        const remembered = await ledger.remember(id, 'allow');
+        recordOwnerChoice('allow');
+        return `Always: ${remembered}.`;
+      }
+      case JEV_DECISION_CHOICES.ask: {
+        const remembered = await ledger.remember(id, 'ask');
+        recordOwnerChoice('ask');
+        return `Always ask you: ${remembered}.`;
+      }
       default:
         throw new Error(`"${option}" is not a choice on a decision.`);
     }

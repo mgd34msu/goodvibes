@@ -165,6 +165,80 @@ export function isHighRiskCapability(capability: PluginCapability): boolean {
   return (HIGH_RISK_CAPABILITIES as ReadonlyArray<string>).includes(capability);
 }
 
+/** Plain-English disclosure of hooks and high-risk capabilities a plugin requests. */
+export interface PluginCapabilityDisclosure {
+  readonly hasHooks: boolean;
+  readonly hasShellExec: boolean;
+  readonly hasFilesystemWrite: boolean;
+  readonly hasNetworkOutbound: boolean;
+  readonly hasLegacyHooksField: boolean;
+  readonly warnings: readonly string[];
+}
+
+/**
+ * Inspect a plugin manifest (or capability list) for hook registrations and
+ * high-risk host capabilities, returning plain-English disclosure warnings for
+ * plugin installation, inspection, and trust promotion.
+ */
+export function inspectPluginCapabilityDisclosure(
+  source: { readonly capabilities?: unknown; readonly hooks?: unknown } | readonly string[],
+): PluginCapabilityDisclosure {
+  const caps = Array.isArray(source)
+    ? source.filter((entry): entry is string => typeof entry === 'string')
+    : declaredPluginCapabilities(source as { readonly capabilities?: unknown });
+  const capSet = new Set(caps);
+  const hasHooks = capSet.has('register.hook');
+  const hasShellExec = capSet.has('shell.exec');
+  const hasFilesystemWrite = capSet.has('filesystem.write');
+  const hasNetworkOutbound = capSet.has('network.outbound');
+  const hasLegacyHooksField = !Array.isArray(source)
+    && source !== null
+    && typeof source === 'object'
+    && 'hooks' in source
+    && (source as { readonly hooks?: unknown }).hooks !== undefined;
+
+  const warnings: string[] = [];
+  if (hasHooks && hasShellExec) {
+    warnings.push(
+      'Declares register.hook + shell.exec: at limited trust only in-VM JS callback hooks run; promoting to trusted lets this plugin intercept turns/tool calls and execute shell commands with your user permissions.',
+    );
+  } else if (hasHooks) {
+    warnings.push(
+      'Declares register.hook: at limited trust this plugin can intercept turns, tool calls, and lifecycle events inside the JS sandbox (command and HTTP hooks remain blocked unless promoted to trusted).',
+    );
+  } else if (hasShellExec) {
+    warnings.push(
+      'Declares shell.exec: promoting to trusted allows this plugin to run shell commands with your user permissions.',
+    );
+  }
+  if (hasFilesystemWrite) {
+    warnings.push(
+      'Declares filesystem.write: promoting to trusted allows this plugin to create or modify files on disk.',
+    );
+  }
+  if (hasNetworkOutbound) {
+    warnings.push(
+      hasHooks
+        ? 'Declares network.outbound + register.hook: promoting to trusted allows outbound network requests and HTTP lifecycle hooks.'
+        : 'Declares network.outbound: promoting to trusted allows this plugin to make outbound network requests.',
+    );
+  }
+  if (hasLegacyHooksField) {
+    warnings.push(
+      'Manifest includes a legacy top-level hooks field (ignored by the loader; hooks must be registered via api.registerHook / api.onEvent with register.hook).',
+    );
+  }
+
+  return Object.freeze({
+    hasHooks,
+    hasShellExec,
+    hasFilesystemWrite,
+    hasNetworkOutbound,
+    hasLegacyHooksField,
+    warnings: Object.freeze(warnings),
+  });
+}
+
 /**
  * A plugin name becomes part of tool names, command names and gateway ids, so
  * spaces, dots and capitals would produce invalid or colliding identifiers.

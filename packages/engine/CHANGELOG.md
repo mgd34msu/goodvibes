@@ -12,8 +12,28 @@ The full write-up is in
   egress proxy with fail-closed domain allowlists, pinned-DNS SSRF/private-IP blocking, and
   host-only `SecretStore` credential injection so sandboxed processes never receive raw API keys.
   Bridged into Linux `bwrap --unshare-net` via a read-only Unix domain socket and loopback relay,
-  and into macOS Seatbelt via per-command `(allow network-outbound (remote ip "localhost:<port>"))`,
+  and into macOS Seatbelt via per-command `(allow network-outbound (remote tcp "localhost:<port>"))`,
   never enabled on read-only third-party turns.
+- **Strictly user-owned OTLP telemetry overhaul, W3C cross-surface tracing, and expanded instrumentation:**
+  Kept remote telemetry `off` by default with zero vendor/creator endpoints; added user config keys
+  (`telemetry.otlpEndpoint`, `telemetry.otlpLogsEnabled`, `telemetry.otlpMetricsIntervalMs`,
+  `telemetry.otlpServiceName`) alongside `OTEL_EXPORTER_OTLP_*` env vars; wired live `platformMeter`
+  periodic export + shutdown flush to `/v1/metrics`; added opt-in redacted non-recursive `/v1/logs`
+  export with active `traceId`/`spanId` correlation; wired native W3C `traceparent`/`tracestate`
+  propagation through `transport-core`, daemon HTTP ingress, and MCP HTTP without `@opentelemetry/api`;
+  and added spans and low-cardinality metrics for Jev judgment/truth, sandbox/egress proxy, codemode,
+  and Streamable HTTP `/mcp`.
+- **OS-aware MCP containment (`auto`), remote peer sandboxing, plugin hook disclosure, and `--inline` per-line diff:**
+  Defaulted `sandbox.mcpIsolation` to OS-aware `'auto'` (containing stdio MCP servers on Linux
+  `bwrap` and macOS Seatbelt with safe OS toolchain/cache paths, hidden home secrets, `network: 'on'`,
+  and per-server `sandbox` config/opt-out in `mcp.json`); routed remote `local-process` peer execution
+  through workspace `runContained`; added plain-English plugin hook/capability disclosure notices on
+  inspection, enable, and trust promotion; added passive measurement-only owner truth notes on existing
+  Jev decision overrides (zero extra HITL); hardened Google loopback & calendar RFC 9207 `iss` checks,
+  `0o600` transcript writes, redacted standalone HTML export, and remaining codemode `safeDumpQuickJS`
+  + error-path output budgets; consolidated shared wake-setup code into `terminal-shell`; and added
+  per-line diffing inside `--inline` (`InlineViewportRenderer`) while leaving the custom fullscreen
+  compositor untouched.
 - **Measurement-only live Jev truth notes and 15-task pass@k eval suite:**
   Wired passive owner-feedback (`sandbox-escalation`) and deterministic retry-outcome (`exec-retry`)
   truth notes onto logged Jev decisions so online statistical drift monitoring computes real ECE,

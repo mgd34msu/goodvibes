@@ -116,6 +116,22 @@
           "items": { "type": "string", "minLength": 1 },
           "description": "Optional denylist of tool names suppressed from this server."
         },
+        "sandbox": {
+          "description": "Per-server OS sandbox override for stdio servers. Set false to run unconfined on the host (e.g. Docker socket servers), or an object to grant extra writable/readOnly paths or disable network.",
+          "oneOf": [
+            { "type": "boolean" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "writable": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "readOnly": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "network": { "type": "string", "enum": ["on", "off"] }
+              }
+            }
+          ]
+        },
         "disabled": {
           "type": "boolean",
           "default": false,

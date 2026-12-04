@@ -74,6 +74,15 @@ export const METRIC_LABEL_ALLOWLIST = new Set<string>([
   'stream_type',
   // Listener/event labels
   'event_type',
+  // Jev judgment, sandbox, egress, codemode, MCP HTTP, channel, and rewind labels (all bounded cardinality)
+  'decision_site',
+  'outcome',
+  'truth_kind',
+  'sandbox_backend',
+  'egress_action',
+  'mcp_method',
+  'channel',
+  'operation',
 ]);
 export const DEFAULT_ERROR_LIMIT = 250;
 export const DEFAULT_SPAN_LIMIT = 250;

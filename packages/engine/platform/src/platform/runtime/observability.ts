@@ -149,6 +149,19 @@ export {
   attachComposedInstrumentation,
   installComposedTelemetry,
   releaseComposedTelemetry,
+  parseTraceparent,
+  formatTraceparent,
+  extractTraceContextFromHeaders,
+  getActiveTraceContext,
+  withActiveTraceContext,
+  withActiveSpan,
+  injectTraceContextHeaders,
+} from './telemetry/index.js';
+export type {
+  TelemetryProviderHandle,
+  TelemetryConfigReader,
+  W3cTraceContext,
+  ActiveTraceContext,
 } from './telemetry/index.js';
 export type {
   LedgerEntry,

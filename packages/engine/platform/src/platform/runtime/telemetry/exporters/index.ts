@@ -25,9 +25,18 @@ export { ExportQueue } from './queue.js';
 export {
   OtlpExporter,
   OtlpMetricsExporter,
+  buildOtlpMetricsDocumentFromMeter,
   buildOtlpMetricsDocumentFromSpans,
   deriveOtlpMetricsEndpoint,
   type OtlpMetricDataPoint,
   type OtlpMetricEntry,
   type OtlpMetricsDocument,
 } from './otlp.js';
+export {
+  OtlpLogExporter,
+  buildOtlpLogsDocument,
+  deriveOtlpLogsEndpoint,
+  type OtlpLogExporterOptions,
+  type OtlpLogRecordEntry,
+  type OtlpLogsDocument,
+} from './otlp-logs.js';

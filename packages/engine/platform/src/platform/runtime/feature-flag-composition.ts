@@ -59,6 +59,6 @@ export function resolveRuntimeFeatureFlags(options: RuntimeFeatureFlagOptions): 
     featureFlags.loadFromConfig({ flags });
     bridgeTeardowns.set(featureFlags, bindFeatureSettingsBridge(options.configManager, featureFlags));
   }
-  installComposedTelemetry(featureFlags); // telemetry.otelMode -> the process tracer
+  installComposedTelemetry(featureFlags, options.configManager); // telemetry.otelMode + user OTLP settings -> the process tracer, live meter exporter, and optional log exporter
   return featureFlags;
 }

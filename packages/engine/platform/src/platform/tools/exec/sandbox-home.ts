@@ -77,6 +77,7 @@ const HOME_BINDS: readonly HomeBindRow[] = [
   { access: 'read', paths: (c) => [envPath(c.env, 'ASDF_DATA_DIR') ?? join(c.home, '.asdf')], why: 'tool versions and shims asdf installed' },
   { access: 'read', paths: (c) => [envPath(c.env, 'MISE_DATA_DIR') ?? join(c.data, 'mise')], why: 'tool versions and shims mise installed' },
   { access: 'read', paths: (c) => [join(c.bun, 'bin')], why: 'the bun binary and globally installed bun tools' },
+  { access: 'read', paths: (c) => [join(c.home, '.local', 'bin'), join(c.data, 'uv'), join(c.home, '.local', 'pipx')], why: 'user-installed CLI shims and Python uv/pipx toolchains (for uvx/pipx MCP servers)' },
   { access: 'read', paths: (c) => c.gopath.map((entry) => join(entry, 'bin')), why: 'go tools installed with go install' },
   { access: 'read', paths: (c) => [join(c.home, '.gitconfig'), join(c.config, 'git')], why: 'the user-level git configuration builds and tools read' },
   { access: 'read', paths: (c) => (c.env.PATH ?? '').split(delimiter).filter((entry) => isAbsolute(entry)).map((entry) => resolve(entry)).filter((entry) => within(entry, c.home)), why: 'programs on PATH installed inside home' },
@@ -88,7 +89,19 @@ const HOME_BINDS: readonly HomeBindRow[] = [
   { access: 'write', paths: (c) => [envPath(c.env, 'npm_config_cache') ?? envPath(c.env, 'NPM_CONFIG_CACHE') ?? join(c.home, '.npm')], why: 'npm package cache' },
   { access: 'write', paths: (c) => [envPath(c.env, 'PNPM_STORE_DIR') ?? join(c.data, 'pnpm', 'store')], why: 'pnpm content-addressed store' },
   { access: 'write', paths: (c) => [envPath(c.env, 'YARN_CACHE_FOLDER') ?? join(c.cache, 'yarn'), join(c.home, '.yarn', 'berry', 'cache')], why: 'yarn package cache' },
-  { access: 'write', paths: (c) => [envPath(c.env, 'PIP_CACHE_DIR') ?? join(c.cache, 'pip'), envPath(c.env, 'UV_CACHE_DIR') ?? join(c.cache, 'uv')], why: 'pip and uv download and wheel caches' },
+  { access: 'write', paths: (c) => [envPath(c.env, 'PIP_CACHE_DIR') ?? join(c.cache, 'pip'), envPath(c.env, 'UV_CACHE_DIR') ?? join(c.cache, 'uv'), join(c.cache, 'npx')], why: 'pip, uv, and npx package caches' },
+  {
+    access: 'write',
+    paths: (c) => process.platform === 'darwin'
+      ? [
+          join(c.home, 'Library', 'Caches', 'pip'),
+          join(c.home, 'Library', 'Caches', 'uv'),
+          join(c.home, 'Library', 'Caches', 'pnpm'),
+          join(c.home, 'Library', 'Caches', 'Yarn'),
+        ]
+      : [],
+    why: 'macOS package-manager caches used by npx, uvx, pip, pnpm, and yarn MCP servers',
+  },
   { access: 'write', paths: (c) => [c.cache], why: 'the XDG cache folder other tools fill (its browser caches stay hidden)' },
 ];
 

@@ -21,7 +21,7 @@
  *    read-only bind mount of a private per-command directory holding the Unix
  *    domain socket (`egress.sock`) and loopback relay script (`bridge.py`). On
  *    macOS (`sandbox-exec`), Seatbelt keeps `(deny network*)` and allows only
- *    `(allow network-outbound (remote ip "localhost:<ephemeralPort>"))`.
+ *    `(allow network-outbound (remote tcp "localhost:<ephemeralPort>"))`.
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -34,6 +34,7 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { logger } from '../../utils/logger.js';
+import { sandboxEgressTotal } from '../../runtime/metrics.js';
 
 export const SANDBOX_EGRESS_MOUNT_DIR = '/run/gv-egress';
 export const SANDBOX_EGRESS_SOCKET_PATH = `${SANDBOX_EGRESS_MOUNT_DIR}/egress.sock`;
@@ -329,30 +330,37 @@ async function resolveAllowedTarget(
 ): Promise<{ readonly ok: true; readonly target: ResolvedTarget } | { readonly ok: false; readonly status: number; readonly reason: string }> {
   const hostname = normalizeTargetHostname(rawHostname);
   if (!hostname) {
+    sandboxEgressTotal.add(1, { egress_action: 'deny' });
     return { ok: false, status: 403, reason: 'Target host is not a permitted domain name.' };
   }
   if (!Number.isInteger(port) || !allowedPorts.has(port)) {
+    sandboxEgressTotal.add(1, { egress_action: 'deny' });
     return { ok: false, status: 403, reason: `Target port ${port} is not permitted by sandbox egress policy.` };
   }
   if (!matchesEgressDomain(hostname, allowedDomains)) {
+    sandboxEgressTotal.add(1, { egress_action: 'deny' });
     return { ok: false, status: 403, reason: `Domain "${hostname}" is not on sandbox.egressDomains.` };
   }
   let addresses: readonly LookupAddress[];
   try {
     addresses = await lookup(hostname);
   } catch {
+    sandboxEgressTotal.add(1, { egress_action: 'dns_error' });
     return { ok: false, status: 502, reason: `DNS resolution failed for "${hostname}".` };
   }
   if (addresses.length === 0) {
+    sandboxEgressTotal.add(1, { egress_action: 'dns_error' });
     return { ok: false, status: 502, reason: `DNS returned no addresses for "${hostname}".` };
   }
   // Reject the host if ANY resolved record points at a blocked/private address
   // (prevents dual-record SSRF / DNS rebinding tricks).
   for (const addr of addresses) {
     if (isBlockedIpAddress(addr.address, allowLoopback)) {
+      sandboxEgressTotal.add(1, { egress_action: 'deny' });
       return { ok: false, status: 403, reason: `Resolved address for "${hostname}" is blocked by SSRF policy.` };
     }
   }
+  sandboxEgressTotal.add(1, { egress_action: 'allow' });
   const chosen = addresses[0]!;
   return {
     ok: true,

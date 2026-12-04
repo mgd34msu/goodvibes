@@ -17,6 +17,8 @@ import {
 } from '@goodvibes/judgment';
 import { DecisionModelsDisabledError, JudgmentPortMissingError, judgmentPort } from '@goodvibes/engine/errors';
 import { isClassicOperation } from './decision-policy.js';
+import { jevDecisionDurationMs, jevDecisionsTotal, jevTruthNotesTotal, platformTracer } from './metrics.js';
+import { SpanStatusCode } from './telemetry/types.js';
 
 export {
   createJudgeCache,
@@ -57,12 +59,47 @@ function installedPort(site: string): { readonly port: JudgmentPort } | { readon
  * with the value and where it came from; rejects only when the caller's
  * signal is aborted or `settle` throws.
  */
+async function observeJudgeCall<R>(
+  site: string,
+  run: () => Promise<JudgeOutcome<R>>,
+): Promise<JudgeOutcome<R>> {
+  const startMs = Date.now();
+  const tracer = platformTracer();
+  const span = tracer.enabled
+    ? tracer.startSpan('jev.judge', { attributes: { 'jev.site': site } })
+    : null;
+  try {
+    const outcome = await run();
+    const durationMs = Math.max(0, Date.now() - startMs);
+    const labelOutcome = outcome.source;
+    jevDecisionsTotal.add(1, { decision_site: site, outcome: labelOutcome });
+    jevDecisionDurationMs.record(durationMs, { decision_site: site });
+    span?.setAttribute('jev.outcome', labelOutcome);
+    if (outcome.decisionId) span?.setAttribute('jev.decision_id', outcome.decisionId);
+    span?.setStatus({ code: SpanStatusCode.OK });
+    return outcome;
+  } catch (error: unknown) {
+    const durationMs = Math.max(0, Date.now() - startMs);
+    jevDecisionsTotal.add(1, { decision_site: site, outcome: 'error' });
+    jevDecisionDurationMs.record(durationMs, { decision_site: site });
+    if (span) {
+      if (error instanceof Error) span.recordException(error);
+      else span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
+    }
+    throw error;
+  } finally {
+    span?.end();
+  }
+}
+
 export function judge<const Items extends BatteryItems, R>(o: EngineJudgeOptions<Items, R>): Promise<JudgeOutcome<R>> {
-  if (o.port === undefined && isClassicOperation()) return judgeWithPort({ ...o, port: undefined, off: true });
-  const resolved = o.port === undefined ? installedPort(o.site) : { port: o.port };
-  return 'port' in resolved
-    ? judgeWithPort({ ...o, port: resolved.port })
-    : judgeWithPort({ ...o, port: undefined, off: resolved.off });
+  return observeJudgeCall(o.site, () => {
+    if (o.port === undefined && isClassicOperation()) return judgeWithPort({ ...o, port: undefined, off: true });
+    const resolved = o.port === undefined ? installedPort(o.site) : { port: o.port };
+    return 'port' in resolved
+      ? judgeWithPort({ ...o, port: resolved.port })
+      : judgeWithPort({ ...o, port: undefined, off: resolved.off });
+  });
 }
 
 /**
@@ -87,6 +124,7 @@ export function recordDecisionTruth(
     }
     if (!port.recorder?.recordTruth) return false;
     port.recorder.recordTruth(decisionId, truth);
+    jevTruthNotesTotal.add(1, { truth_kind: truth.source });
     return true;
   } catch {
     return false;
@@ -95,9 +133,11 @@ export function recordDecisionTruth(
 
 /** `judge` asking only `only`; `settle` receives readings for those questions alone. */
 export function judgeSome<const Items extends BatteryItems, R>(o: EngineJudgeSomeOptions<Items, R>): Promise<JudgeOutcome<R>> {
-  if (o.port === undefined && isClassicOperation()) return judgeSomeWithPort({ ...o, port: undefined, off: true });
-  const resolved = o.port === undefined ? installedPort(o.site) : { port: o.port };
-  return 'port' in resolved
-    ? judgeSomeWithPort({ ...o, port: resolved.port })
-    : judgeSomeWithPort({ ...o, port: undefined, off: resolved.off });
+  return observeJudgeCall(o.site, () => {
+    if (o.port === undefined && isClassicOperation()) return judgeSomeWithPort({ ...o, port: undefined, off: true });
+    const resolved = o.port === undefined ? installedPort(o.site) : { port: o.port };
+    return 'port' in resolved
+      ? judgeSomeWithPort({ ...o, port: resolved.port })
+      : judgeSomeWithPort({ ...o, port: undefined, off: resolved.off });
+  });
 }

@@ -15,6 +15,7 @@
     ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
+        version = "3.8.0";
         isLinux = pkgs.stdenv.isLinux;
         runtimePath = pkgs.lib.makeBinPath (
           [
@@ -30,7 +31,7 @@
         );
         goodvibesPkg = pkgs.stdenvNoCC.mkDerivation {
           pname = "goodvibes";
-          version = "3.8.0";
+          inherit version;
           src = self;
           nativeBuildInputs = [ pkgs.makeWrapper ];
           dontBuild = true;
@@ -56,7 +57,7 @@ if [ -d "$SRC_ROOT/node_modules" ]; then
   exec "@BUN@/bin/bun" run "$SRC_ROOT/$ENTRY" "$@"
 fi
 CACHE_PARENT="''${XDG_CACHE_HOME:-$HOME/.cache}/goodvibes-nix"
-CACHE_ROOT="$CACHE_PARENT/3.8.0-$(basename "@OUT@")"
+CACHE_ROOT="$CACHE_PARENT/@VERSION@-$(basename "@OUT@")"
 READY_FILE="$CACHE_ROOT/.ready"
 if [ ! -f "$READY_FILE" ]; then
   mkdir -p "$CACHE_PARENT"
@@ -96,7 +97,7 @@ if [ ! -f "$READY_FILE" ]; then
       rm -rf "$CACHE_ROOT"
     fi
     # Create TMP_DIR inside CACHE_PARENT (same filesystem) so mv is an atomic rename(2).
-    TMP_DIR="$(mktemp -d "$CACHE_PARENT/.init-3.8.0.XXXXXX")"
+    TMP_DIR="$(mktemp -d "$CACHE_PARENT/.init-@VERSION@.XXXXXX")"
     cp -R --no-preserve=mode "$SRC_ROOT/." "$TMP_DIR/"
     chmod -R u+w "$TMP_DIR"
     (cd "$TMP_DIR" && "@BUN@/bin/bun" install --frozen-lockfile --ignore-scripts >/dev/null 2>&1 || "@BUN@/bin/bun" install --frozen-lockfile)
@@ -111,7 +112,8 @@ exec "@BUN@/bin/bun" run "$CACHE_ROOT/$ENTRY" "$@"
 LAUNCHER
             substituteInPlace $out/libexec/goodvibes/launch.sh \
               --replace-fail "@OUT@" "$out" \
-              --replace-fail "@BUN@" "${pkgs.bun}"
+              --replace-fail "@BUN@" "${pkgs.bun}" \
+              --replace-fail "@VERSION@" "${version}"
             chmod 0755 $out/libexec/goodvibes/launch.sh
 
             makeWrapper $out/libexec/goodvibes/launch.sh $out/bin/goodvibes \
@@ -158,7 +160,7 @@ LAUNCHER
           ];
 
           shellHook = ''
-            echo "GoodVibes v3.8.0 dev shell (${system}) — Bun $(bun --version)"
+            echo "GoodVibes v${version} dev shell (${system}) — Bun $(bun --version)"
           '';
         };
 

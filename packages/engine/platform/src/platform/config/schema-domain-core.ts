@@ -112,7 +112,7 @@ export const coreConfigDefaults = {
     egressDomains: [] as string[],
     secretInjections: [] as string[],
     workspaceWritable: [] as string[],
-    mcpIsolation: 'disabled',
+    mcpIsolation: 'auto',
   },
   ui: {
     voiceEnabled: false,
@@ -712,8 +712,8 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
     key: 'sandbox.mcpIsolation',
     label: 'Run MCP servers in a sandbox',
     type: 'enum',
-    description: 'How stdio MCP servers start: disabled runs each as a host process; contained runs each inside its own bubblewrap boundary (workspace and sandbox.workspaceWritable writable, system files and the server\'s own install read-only, $HOME and /tmp private, host network shared). On a host without bubblewrap a contained server is not started and its status says why. Applies when a server next connects.',
-    enumValues: ['disabled', 'contained'],
+    description: 'How stdio MCP servers start: auto (default) automatically runs each stdio server inside an OS sandbox boundary (bubblewrap on Linux, Seatbelt on macOS) with workspace writable, safe OS toolchain/cache paths, hidden home secrets, and host network shared (falling back to host processes where no OS sandbox exists); contained requires a sandbox and refuses to start without one; disabled runs all MCP servers as host processes. Individual servers can override via their `sandbox` field in mcp.json.',
+    enumValues: ['disabled', 'auto', 'contained'],
   },
   {
     key: 'ui.voiceEnabled',

@@ -159,6 +159,12 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
   return [...paths];
 }
 
+export interface SandboxWrapperOverrides {
+  readonly extraWritable?: readonly string[] | undefined;
+  readonly extraReadOnly?: readonly string[] | undefined;
+  readonly network?: 'enabled' | 'disabled' | undefined;
+}
+
 /**
  * The argv to start `command` through so it runs inside the plan's boundary,
  * or an empty list for a host plan. `cwd` is resolved against the workspace.
@@ -168,27 +174,40 @@ export function sandboxCommandWrapper(
   command: string,
   args: readonly string[],
   cwd?: string | undefined,
+  overrides?: SandboxWrapperOverrides | undefined,
 ): readonly string[] {
   const home = homedir();
+  const networkEnabled = (overrides?.network ?? plan.network) === 'enabled';
+  const writableExtras = [
+    ...plan.writableExtras,
+    ...(overrides?.extraWritable ?? []).filter((p) => isAbsolute(p)).map((p) => resolve(p)),
+  ];
+  const extraReadOnly = (overrides?.extraReadOnly ?? []).filter((p) => isAbsolute(p)).map((p) => resolve(p));
   if (plan.backend === 'seatbelt' && plan.seatbeltPath) {
     return buildSeatbeltArgv({
       seatbeltPath: plan.seatbeltPath,
       workspaceDir: plan.workspaceRoot,
-      writableExtras: plan.writableExtras,
-      networkEnabled: plan.network === 'enabled',
+      writableExtras,
+      ...(extraReadOnly.length > 0 ? { readOnlyExtras: extraReadOnly } : {}),
+      networkEnabled,
       maskHomeDir: home,
     });
   }
   if (plan.backend !== 'bubblewrap' || !plan.bwrapPath) return [];
-  const resolverConfigPath = plan.network === 'enabled' ? runResolverConfigPath() : undefined;
+  const resolverConfigPath = networkEnabled ? runResolverConfigPath() : undefined;
+  const linuxSafeOpt = process.platform === 'linux' && existsSync('/opt') ? ['/opt'] : [];
   return buildBwrapArgv({
     bwrapPath: plan.bwrapPath,
     workspaceDir: plan.workspaceRoot,
     cwd: cwd ? resolve(plan.workspaceRoot, cwd) : plan.workspaceRoot,
-    writableExtras: plan.writableExtras,
-    networkEnabled: plan.network === 'enabled',
+    writableExtras,
+    networkEnabled,
     maskHomeDir: home,
-    readOnlyExtras: programReadOnlyPaths(command, args, plan.workspaceRoot, home),
+    readOnlyExtras: [
+      ...linuxSafeOpt,
+      ...extraReadOnly,
+      ...programReadOnlyPaths(command, args, plan.workspaceRoot, home),
+    ],
     ...(resolverConfigPath ? { resolverConfigPath } : {}),
   });
 }

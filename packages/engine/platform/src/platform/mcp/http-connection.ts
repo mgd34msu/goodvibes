@@ -20,6 +20,7 @@ import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { buildStandardRequestHeaders } from './http-headers.js';
+import { injectTraceContextHeaders } from '../runtime/telemetry/trace-context.js';
 import {
   buildModernMeta,
   isModernVersion,
@@ -359,7 +360,9 @@ export class McpHttpConnection {
       if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
     }
     if (input.extraHeaders) Object.assign(headers, input.extraHeaders);
-    return this.withConfiguredHeaders(headers);
+    const merged = this.withConfiguredHeaders(headers);
+    injectTraceContextHeaders(merged);
+    return merged;
   }
 
   /** Configured headers fill in around the protocol's own; the protocol never loses a header to a same-named (any case) configured one. */

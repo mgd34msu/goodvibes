@@ -17,6 +17,7 @@ export interface OtelApi {
 
 let cachedOtelApi: OtelApi | null | undefined = undefined;
 let otelModuleOverride: OtelApi | null | undefined = undefined;
+let nativeTraceContextProvider: (() => SpanContext | undefined) | null = null;
 
 export function readCachedOtelApi(): OtelApi | null | undefined {
   return cachedOtelApi;
@@ -32,6 +33,20 @@ export function readOtelModuleOverride(): OtelApi | null | undefined {
 
 export function setOtelModuleOverride(api: OtelApi | null | undefined): void {
   otelModuleOverride = api;
+}
+
+export function registerNativeTraceContextProvider(
+  provider: (() => SpanContext | undefined) | null,
+): void {
+  nativeTraceContextProvider = provider;
+}
+
+export function readNativeTraceContext(): SpanContext | undefined {
+  try {
+    return nativeTraceContextProvider?.();
+  } catch {
+    return undefined;
+  }
 }
 
 export function resetOtelState(): void {

@@ -29,6 +29,8 @@ export {
 export {
   resolveCapabilityManifest,
   validateManifestV2,
+  inspectPluginCapabilityDisclosure,
+  type PluginCapabilityDisclosure,
 } from './manifest.js';
 
 // Trust framework.

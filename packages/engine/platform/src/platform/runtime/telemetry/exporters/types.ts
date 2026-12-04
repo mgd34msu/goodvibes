@@ -92,9 +92,32 @@ export interface OtlpConfig {
   readonly metricsEndpoint?: string | undefined;
   /**
    * When true (or when `metricsEndpoint` is set), also emit OTLP/HTTP JSON v1/metrics
-   * payloads (token usage, cost USD, turn latency, tool call counters) derived from spans.
+   * payloads (token usage, cost USD, turn latency, tool call counters, and live
+   * RuntimeMeter snapshots) to the user's configured collector.
    */
   readonly emitMetrics?: boolean | undefined;
+  /**
+   * Interval in milliseconds for periodic live `RuntimeMeter` export to `/v1/metrics`.
+   * Default: 60000 (minimum 5000).
+   */
+  readonly metricsIntervalMs?: number | undefined;
+  /**
+   * Optional OTLP HTTP logs endpoint URL (e.g. 'http://127.0.0.1:4318/v1/logs').
+   * Strictly user-configured; never defaults to any remote vendor endpoint.
+   */
+  readonly logsEndpoint?: string | undefined;
+  /**
+   * When true (or when `logsEndpoint` is explicitly set), export redacted
+   * structured runtime logs as OTLP/HTTP JSON `v1/logs` to the user's collector.
+   */
+  readonly emitLogs?: boolean | undefined;
+  /**
+   * Optional HTTP headers to include in OTLP log export requests
+   * (defaults to `headers` when omitted).
+   */
+  readonly logsHeaders?: Record<string, string> | undefined;
+  /** Resource `service.name` reported to the user's collector (default: 'goodvibes'). */
+  readonly serviceName?: string | undefined;
   /**
    * Maximum number of spans per export batch.
    * Default: 512.

@@ -53,6 +53,7 @@ export const MICROSOFT_SCOPES_DEFAULT = [
 export const GOOGLE_PROFILE: OAuthProviderProfile = {
   provider: 'google',
   displayName: 'Google Calendar',
+  issuer: 'https://accounts.google.com',
   authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
   tokenEndpoint: 'https://oauth2.googleapis.com/token',
   deviceAuthorizationEndpoint: 'https://oauth2.googleapis.com/device/code',
@@ -115,6 +116,7 @@ export function resolveClientConfig(
   const scopes = overrides?.scopes && overrides.scopes.length > 0 ? overrides.scopes : profile.defaultScopes;
   return {
     provider: profile.provider,
+    ...(profile.issuer ? { issuer: profile.issuer } : {}),
     clientId,
     ...(overrides?.clientSecret && overrides.clientSecret.length > 0
       ? { clientSecret: overrides.clientSecret }

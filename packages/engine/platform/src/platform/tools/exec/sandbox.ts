@@ -347,6 +347,8 @@ export interface SeatbeltProfileInput {
   readonly workspaceDir: string;
   readonly readOnlyWorkspace?: boolean | undefined;
   readonly writableExtras: readonly string[];
+  /** Extra absolute paths explicitly granted read-only access inside the Seatbelt boundary. */
+  readonly readOnlyExtras?: readonly string[] | undefined;
   readonly networkEnabled: boolean;
   readonly maskHomeDir?: string | undefined;
   /** Per-command private temp directory (`mkdtempSync`), isolated from shared host `/tmp`. */
@@ -487,11 +489,13 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   }
   lines.push('(allow file-read-metadata)');
 
-  // 3. Read allows: privateTmpDir, workspaceDir, writableExtras, and toolchain/cache binds.
+  // 3. Read allows: privateTmpDir, workspaceDir, writableExtras, readOnlyExtras, and toolchain/cache binds.
+  const readOnlyExtraVariants = [...new Set((input.readOnlyExtras ?? []).flatMap(sbplPathVariants))];
   const readAllowedSubpaths = new Set<string>([
     ...privateTmpVariants,
     ...workspaceVariants,
     ...writableExtraVariants,
+    ...readOnlyExtraVariants,
   ]);
   if (homeView) {
     for (const bind of homeView.binds) {

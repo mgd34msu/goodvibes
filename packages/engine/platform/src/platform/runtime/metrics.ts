@@ -285,6 +285,27 @@ export const telemetryBufferFill = platformMeter.gauge('telemetry.buffer.fill');
 /** Counter: total listener errors caught during event dispatch. */
 export const listenerErrorsTotal = rolledUpCounter(platformMeter.counter('listener_errors_total'));
 
+// ── Jev judgment, sandbox, egress, codemode, MCP HTTP & rewind metrics ──────
+
+/** Counter: total Jev judgment evaluations by decision_site and outcome (judged/fallback/cached/error). */
+export const jevDecisionsTotal = rolledUpCounter(platformMeter.counter('jev.decisions.total'));
+/** Histogram: Jev judgment latency in ms by decision_site. */
+export const jevDecisionDurationMs = rolledUpHistogram(platformMeter.histogram('jev.decision.duration_ms'));
+/** Counter: passive post-hoc Jev truth notes recorded by truth_kind (owner/outcome). */
+export const jevTruthNotesTotal = rolledUpCounter(platformMeter.counter('jev.truth_notes.total'));
+/** Counter: sandboxed process executions by sandbox_backend and outcome. */
+export const sandboxExecutionsTotal = rolledUpCounter(platformMeter.counter('sandbox.executions.total'));
+/** Counter: host egress proxy decisions by egress_action (allow/deny/dns_error). */
+export const sandboxEgressTotal = rolledUpCounter(platformMeter.counter('sandbox.egress.total'));
+/** Counter: QuickJS-WASM codemode script runs by outcome (success/error). */
+export const codemodeRunsTotal = rolledUpCounter(platformMeter.counter('codemode.runs.total'));
+/** Histogram: QuickJS-WASM codemode script duration in ms by outcome. */
+export const codemodeDurationMs = rolledUpHistogram(platformMeter.histogram('codemode.duration_ms'));
+/** Counter: daemon Streamable HTTP /mcp requests by mcp_method and status_class. */
+export const mcpHttpRequestsTotal = rolledUpCounter(platformMeter.counter('mcp.http.requests.total'));
+/** Counter: checkpoint/conversation rewind operations by operation and outcome. */
+export const rewindOperationsTotal = rolledUpCounter(platformMeter.counter('rewind.operations.total'));
+
 /**
  * Reset all metric instruments on the singleton platform meter.
  * Use in afterEach() hooks to prevent singleton state from bleeding between tests.

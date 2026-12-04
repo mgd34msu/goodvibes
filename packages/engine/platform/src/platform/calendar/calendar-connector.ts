@@ -201,7 +201,7 @@ export class CalendarConnector {
   /** Complete the auth-code flow after the redirect delivered a code; saves tokens. */
   async completeConnectAuthCode(
     config: ResolvedClientConfig,
-    input: { readonly code: string; readonly verifier: string; readonly redirectUri: string },
+    input: { readonly code: string; readonly verifier: string; readonly redirectUri: string; readonly iss?: string | undefined; readonly requireIssuer?: boolean | undefined },
   ): Promise<ConnectedAccount> {
     const tokens = await completeAuthCodeFlow(config, this.fetchImpl, input, this.clock());
     return this.persistConnection(config, tokens);
@@ -238,7 +238,7 @@ export class CalendarConnector {
     start: AuthCodeFlowStart,
     pasted: string,
   ): Promise<ConnectedAccount> {
-    const code = readPastedAuthorization(pasted, start.state);
+    const code = readPastedAuthorization(pasted, start.state, config.issuer);
     return this.completeConnectAuthCode(config, { code, verifier: start.verifier, redirectUri: start.redirectUri });
   }
 

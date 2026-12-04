@@ -1,5 +1,5 @@
-/** How stdio MCP servers start: as host processes, or each inside its own bubblewrap boundary. */
-export type SandboxMcpIsolationMode = 'disabled' | 'contained';
+/** How stdio MCP servers start: host processes, auto-contained on supported OSes, or strictly contained. */
+export type SandboxMcpIsolationMode = 'disabled' | 'auto' | 'contained';
 /** What a sandbox session runs its processes through. */
 export type SandboxResolvedBackend = 'bubblewrap' | 'seatbelt' | 'host';
 
@@ -27,7 +27,7 @@ export interface SandboxProfile {
 }
 
 export interface SandboxPreset {
-  readonly id: 'contained' | 'host-mcp';
+  readonly id: 'auto' | 'contained' | 'host-mcp';
   readonly label: string;
   readonly summary: string;
   readonly config: SandboxConfigSnapshot;

@@ -777,10 +777,11 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "key": "sandbox.mcpIsolation",
     "label": "Run MCP servers in a sandbox",
     "type": "enum",
-    "default": "disabled",
-    "description": "How stdio MCP servers start: disabled runs each as a host process; contained runs each inside its own bubblewrap boundary (workspace and sandbox.workspaceWritable writable, system files and the server's own install read-only, $HOME and /tmp private, host network shared). On a host without bubblewrap a contained server is not started and its status says why. Applies when a server next connects.",
+    "default": "auto",
+    "description": "How stdio MCP servers start: auto (default) automatically runs each stdio server inside an OS sandbox boundary (bubblewrap on Linux, Seatbelt on macOS) with workspace writable, safe OS toolchain/cache paths, hidden home secrets, and host network shared (falling back to host processes where no OS sandbox exists); contained requires a sandbox and refuses to start without one; disabled runs all MCP servers as host processes. Individual servers can override via their `sandbox` field in mcp.json.",
     "enumValues": [
       "disabled",
+      "auto",
       "contained"
     ]
   },
@@ -3955,6 +3956,35 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     ]
   },
   {
+    "key": "telemetry.otlpEndpoint",
+    "label": "Your OTLP collector endpoint",
+    "type": "string",
+    "default": "",
+    "description": "User-owned OTLP/HTTP JSON collector base URL (e.g. http://127.0.0.1:4318) used when telemetry.otelMode is remote-export. Empty by default: GoodVibes never transmits telemetry anywhere unless you configure your own collector. Standard OTEL_EXPORTER_OTLP_* environment variables override this when set."
+  },
+  {
+    "key": "telemetry.otlpLogsEnabled",
+    "label": "Export redacted logs to your OTLP collector",
+    "type": "boolean",
+    "default": false,
+    "description": "Export redacted structured runtime logs (correlated with active traceId/spanId) to <collector>/v1/logs when telemetry.otelMode is remote-export and your own collector endpoint is set. Default false."
+  },
+  {
+    "key": "telemetry.otlpMetricsIntervalMs",
+    "label": "OTLP metrics export interval (ms)",
+    "type": "number",
+    "default": 60000,
+    "description": "How often live runtime metrics (HTTP, LLM, Jev, sandbox, codemode, MCP) are flushed to your OTLP collector /v1/metrics endpoint when remote-export is active. Default 60000 ms (minimum 5000).",
+    "validationHint": "integer in [5000, 3600000]"
+  },
+  {
+    "key": "telemetry.otlpServiceName",
+    "label": "OTLP resource service name",
+    "type": "string",
+    "default": "goodvibes",
+    "description": "OpenTelemetry resource service.name reported to your own collector (overridden by OTEL_SERVICE_NAME when set). Default goodvibes."
+  },
+  {
     "key": "batch.mode",
     "label": "Send requests in cheaper batches",
     "type": "enum",
@@ -5891,6 +5921,10 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
     },
     "settings": [
       "telemetry.otelMode",
+      "telemetry.otlpEndpoint",
+      "telemetry.otlpLogsEnabled",
+      "telemetry.otlpMetricsIntervalMs",
+      "telemetry.otlpServiceName",
       "telemetry.decisionOtlpEnabled",
       "telemetry.decisionOtlpEndpoint",
       "telemetry.decisionOtlpSignal"

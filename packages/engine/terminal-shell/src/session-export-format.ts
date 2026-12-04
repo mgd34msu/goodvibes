@@ -1,5 +1,6 @@
 import { findSessionCandidates } from '@goodvibes/engine/platform/platform/sessions';
 import { exportToMarkdown, type ExportMessage, type ExportMetadata } from '@goodvibes/engine/platform/platform/export';
+import { redactSensitiveData, redactStructuredData } from '@goodvibes/engine/platform/platform/utils';
 import type { ContentPart } from '@goodvibes/engine/platform/platform/providers';
 import type { ToolCall } from '@goodvibes/engine/platform/platform/types';
 import { commandRefusal } from './command-confirmation.js';
@@ -36,19 +37,22 @@ function escapeHtml(text: string): string {
 }
 
 function renderStandaloneHtmlTranscript(messages: readonly ExportMessage[], metadata: ExportMetadata): string {
-  const title = escapeHtml(metadata.title ?? metadata.sessionId ?? 'GoodVibes Session');
+  const title = escapeHtml(redactSensitiveData(metadata.title ?? metadata.sessionId ?? 'GoodVibes Session'));
   const subtitle = escapeHtml(
-    [metadata.model, metadata.sessionId, new Date().toISOString()]
-      .filter(Boolean)
-      .join(' · '),
+    redactSensitiveData(
+      [metadata.model, metadata.sessionId, new Date().toISOString()]
+        .filter(Boolean)
+        .join(' · '),
+    ),
   );
   const blocks = messages.map((msg) => {
     const role = escapeHtml(msg.role);
-    const bodyText = typeof msg.content === 'string'
+    const rawBodyText = typeof msg.content === 'string'
       ? msg.content
       : msg.content.map((part) => (part.type === 'text' ? part.text : `[image: ${part.mediaType}]`)).join('\n');
+    const bodyText = redactSensitiveData(rawBodyText);
     const toolsHtml = msg.toolCalls?.length
-      ? `<details class="tools"><summary>${msg.toolCalls.length} tool call(s)</summary><pre>${escapeHtml(JSON.stringify(msg.toolCalls, null, 2))}</pre></details>`
+      ? `<details class="tools"><summary>${msg.toolCalls.length} tool call(s)</summary><pre>${escapeHtml(JSON.stringify(redactStructuredData(msg.toolCalls), null, 2))}</pre></details>`
       : '';
     return `<article class="msg msg-${role}"><header>${role.toUpperCase()}</header><pre class="body">${escapeHtml(bodyText)}</pre>${toolsHtml}</article>`;
   }).join('\n');

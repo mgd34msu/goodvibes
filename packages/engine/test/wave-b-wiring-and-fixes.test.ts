@@ -361,8 +361,9 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
     );
     inline.renderInline([`> hello${CURSOR_MARKER}`, 'status row']);
     inline.renderInline([`> hello world${CURSOR_MARKER}`, 'status row']);
-    expect(writes[1]).toContain('\r\x1b[J');
+    expect(writes[1]).toStartWith('\r> hello world\x1b[K\n');
     expect(writes[1]).not.toContain('\x1b[2A\x1b[J');
+    expect(writes[1]).toContain('\x1b[2A\x1b[14G\x1b[?25h');
 
     // 3. Autocomplete surfaces project templates and never hijacks a non-prefix typed word.
     const workDir = mkdtempSync(join(tmpdir(), 'gv-wave-b-ac-'));

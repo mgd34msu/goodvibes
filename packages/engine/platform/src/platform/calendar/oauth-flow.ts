@@ -13,6 +13,7 @@
  */
 
 import { createSha256Hash, randomBytesBase64url } from '../runtime/auth/crypto-adapter.js';
+import { verifyOAuthCallbackIssuer } from '../runtime/auth/oauth-core.js';
 import type {
   AuthCodeFlowStart,
   DeviceCodeFlowStart,
@@ -226,7 +227,7 @@ export async function beginPastedCodeFlow(config: ResolvedClientConfig): Promise
  * landed on, or the bare code. An address must carry this flow's `state`; one
  * carrying an `error` is the provider's refusal and says so.
  */
-export function readPastedAuthorization(pasted: string, expectedState: string): string {
+export function readPastedAuthorization(pasted: string, expectedState: string, expectedIssuer?: string): string {
   const text = pasted.trim();
   if (text.length === 0) throw new OAuthFlowError('token-request-rejected', 'Nothing was pasted. Paste the address the browser landed on after approving.');
   let url: URL | undefined;
@@ -245,6 +246,20 @@ export function readPastedAuthorization(pasted: string, expectedState: string): 
   if (state !== expectedState) {
     throw new OAuthFlowError('token-request-rejected', 'That address belongs to a different sign-in attempt. Start the connection again and paste the address from that attempt.');
   }
+  const issValues = url.searchParams.getAll('iss');
+  if (issValues.length > 1) {
+    throw new OAuthFlowError('token-request-rejected', 'OAuth callback included multiple "iss" parameters (RFC 9207).');
+  }
+  if (expectedIssuer && issValues.length === 1) {
+    const verdict = verifyOAuthCallbackIssuer({
+      callbackIss: issValues[0]!,
+      expectedIssuer,
+      requireIssuer: true,
+    });
+    if (!verdict.ok) {
+      throw new OAuthFlowError('token-request-rejected', verdict.reason);
+    }
+  }
   const code = url.searchParams.get('code');
   if (!code) throw new OAuthFlowError('token-request-rejected', 'That address carries no authorization code. Paste the address the browser landed on after approving.');
   return code;
@@ -254,9 +269,19 @@ export function readPastedAuthorization(pasted: string, expectedState: string): 
 export async function completeAuthCodeFlow(
   config: ResolvedClientConfig,
   fetchImpl: HttpFetch,
-  input: { readonly code: string; readonly verifier: string; readonly redirectUri: string },
+  input: { readonly code: string; readonly verifier: string; readonly redirectUri: string; readonly iss?: string | undefined; readonly requireIssuer?: boolean | undefined },
   now: number,
 ): Promise<StoredTokenSet> {
+  if (config.issuer && (input.iss !== undefined || input.requireIssuer === true)) {
+    const verdict = verifyOAuthCallbackIssuer({
+      callbackIss: input.iss,
+      expectedIssuer: config.issuer,
+      requireIssuer: input.requireIssuer === true,
+    });
+    if (!verdict.ok) {
+      throw new OAuthFlowError('token-request-rejected', verdict.reason);
+    }
+  }
   const payload: Record<string, string> = {
     grant_type: 'authorization_code',
     client_id: config.clientId,

@@ -15,6 +15,7 @@
 import {
   cacheOtelApi,
   readCachedOtelApi,
+  readNativeTraceContext,
   readOtelModuleOverride,
   type OtelApi,
   type SpanContext,
@@ -93,19 +94,28 @@ function buildTraceparent(ctx: SpanContext): string {
  *
  * @param headers - Mutable header record to augment in-place.
  */
+function applySpanContext(headers: Record<string, string>, ctx: SpanContext | undefined): boolean {
+  if (!ctx || !ctx.traceId || !ctx.spanId) return false;
+  if (!headers['traceparent']) {
+    headers['traceparent'] = buildTraceparent(ctx);
+  }
+  const traceState = ctx.traceState?.serialize();
+  if (traceState && !headers['tracestate']) {
+    headers['tracestate'] = traceState;
+  }
+  return true;
+}
+
 export function injectTraceparent(headers: Record<string, string>): void {
+  if (readOtelModuleOverride() === undefined) {
+    if (applySpanContext(headers, readNativeTraceContext())) return;
+  }
   const api = probeOtelSync();
   if (!api) return;
   try {
     const span = api.trace.getActiveSpan();
     if (!span) return;
-    const ctx = span.spanContext();
-    if (!ctx.traceId || !ctx.spanId) return;
-    headers['traceparent'] = buildTraceparent(ctx);
-    const traceState = ctx.traceState?.serialize();
-    if (traceState) {
-      headers['tracestate'] = traceState;
-    }
+    applySpanContext(headers, span.spanContext());
   } catch {
     // Never let OTel errors propagate into transport logic.
     return;
@@ -119,18 +129,15 @@ export function injectTraceparent(headers: Record<string, string>): void {
  * @param headers - Mutable header record to augment in-place.
  */
 export async function injectTraceparentAsync(headers: Record<string, string>): Promise<void> {
+  if (readOtelModuleOverride() === undefined) {
+    if (applySpanContext(headers, readNativeTraceContext())) return;
+  }
   const api = await probeOtel();
   if (!api) return;
   try {
     const span = api.trace.getActiveSpan();
     if (!span) return;
-    const ctx = span.spanContext();
-    if (!ctx.traceId || !ctx.spanId) return;
-    headers['traceparent'] = buildTraceparent(ctx);
-    const traceState = ctx.traceState?.serialize();
-    if (traceState) {
-      headers['tracestate'] = traceState;
-    }
+    applySpanContext(headers, span.spanContext());
   } catch {
     // Never let OTel errors propagate into transport logic.
     return;

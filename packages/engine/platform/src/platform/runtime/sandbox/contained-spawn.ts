@@ -19,6 +19,8 @@ import { homedir } from 'node:os';
 import { hostSandboxAvailability } from '../../tools/exec/sandbox.js';
 import { hiddenHomePathHint, sandboxHomeView } from '../../tools/exec/sandbox-home.js';
 import { containedArgv } from './backend.js';
+import { platformTracer, sandboxExecutionsTotal } from '../metrics.js';
+import { SpanStatusCode } from '../telemetry/types.js';
 
 /** Who chose the program: one the project, a model or a plugin picks must be contained. */
 export type ProgramOrigin = 'project' | 'model' | 'plugin';
@@ -167,6 +169,16 @@ function readPipe(stream: ReadableStream<Uint8Array>): { readonly text: Promise<
 export async function runContained(spawn: ContainedSpawn): Promise<ContainedResult> {
   const { argv, applied } = plan(spawn);
   spawn.signal?.throwIfAborted();
+  const tracer = platformTracer();
+  const span = tracer.enabled
+    ? tracer.startSpan('sandbox.run_contained', {
+        attributes: {
+          'sandbox.backend': applied.backend,
+          'sandbox.network': applied.network,
+          'sandbox.origin': spawn.origin,
+        },
+      })
+    : null;
   const ownGroup = process.platform !== 'win32';
   const child = Bun.spawn([...argv], {
     cwd: spawn.cwd,
@@ -193,12 +205,26 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
     if (spawn.signal?.aborted) stop();
     const [out, err, exitCode] = await Promise.all([stdout.text, stderr.text, child.exited]);
     const code = stopped || child.signalCode !== null ? null : exitCode;
+    const outcome = code === 0 ? 'ok' : code === null ? 'aborted' : 'nonzero';
+    sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome });
+    if (span) {
+      if (code !== null) span.setAttribute('process.exit_code', code);
+      span.setStatus({ code: code === 0 ? SpanStatusCode.OK : SpanStatusCode.ERROR });
+    }
     const home = homedir();
     const hint = applied.backend === 'bubblewrap' && code !== 0
       ? hiddenHomePathHint(`${err}\n${out}`, home, sandboxHomeView(home), spawn.containment.writable, spawn.containment.honorsExtraPaths === true)
       : undefined;
     return Object.freeze({ exitCode: code, stdout: out, stderr: err, applied: Object.freeze(applied), ...(hint === undefined ? {} : { hint }) });
+  } catch (error: unknown) {
+    sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome: 'error' });
+    if (span) {
+      if (error instanceof Error) span.recordException(error);
+      else span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
+    }
+    throw error;
   } finally {
     spawn.signal?.removeEventListener('abort', stop);
+    span?.end();
   }
 }

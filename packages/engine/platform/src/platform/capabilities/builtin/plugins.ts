@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs';
 import { callerPathOf, unreadableFile } from '../path-inputs.js';
 import type { PluginManager } from '../../plugins/manager.js';
 import { describeUnappliedTier } from '../../runtime/plugins/trust.js';
+import { inspectPluginCapabilityDisclosure } from '../../runtime/plugins/manifest.js';
 import { getPluginDirectories, getUserPluginDirectory, type PluginPathOptions } from '../../plugins/loader.js';
 import {
   loadEcosystemCatalog, removeEcosystemCatalogEntry, upsertEcosystemCatalogEntry, type EcosystemCatalogPathOptions,
@@ -145,11 +146,20 @@ function onOff(on: boolean): CapabilityDefinition<PluginsCapabilityServices> {
       const now = project.manager.list().find((plugin) => plugin.name === name);
       changed();
       if (!result.ok && now?.enabled !== on) throw new CapabilityRefusal(result.error ?? `Plugin ${name} was not switched ${on ? 'on' : 'off'}.`, 'The Plugins list shows each plugin and its state.', 'NOT_DONE');
+      const capInfo = on ? project.manager.capabilities(name) : null;
+      const disclosure = capInfo ? inspectPluginCapabilityDisclosure(capInfo.requested) : null;
+      const notices = disclosure && disclosure.warnings.length > 0
+        ? `\nSecurity & hook notices:\n${disclosure.warnings.map((w) => `  - ${w}`).join('\n')}`
+        : '';
       return {
         text: on
-          ? `Plugin ${name} switched on.${result.ok ? '' : ` ${result.error}.`}`
+          ? `Plugin ${name} switched on.${result.ok ? '' : ` ${result.error}.`}${notices}`
           : `Plugin ${name} switched off.`,
-        data: { plugin: name, enabled: on },
+        data: {
+          plugin: name,
+          enabled: on,
+          ...(disclosure && disclosure.warnings.length > 0 ? { disclosureWarnings: [...disclosure.warnings] } : {}),
+        },
       };
     },
   };
@@ -269,10 +279,25 @@ export const PLUGIN_CAPABILITIES: CapabilityDefinition<PluginsCapabilityServices
         lines.push(`  ${cap.padEnd(32)} ${tag}`);
       }
     }
+    const disclosure = inspectPluginCapabilityDisclosure(info.requested);
+    if (disclosure.warnings.length > 0) {
+      lines.push('', 'Security & hook notices:');
+      for (const warning of disclosure.warnings) lines.push(`  - ${warning}`);
+    }
     const withheldHighRisk = info.blocked.filter((cap) => info.highRisk.includes(cap));
     if (withheldHighRisk.length > 0) lines.push('', `It declares ${withheldHighRisk.join(', ')}, which needs the trusted tier, so it does not start. Set it to trusted to allow it, or remove the capability from its manifest.`);
     else if (info.blocked.length > 0) lines.push('', `Its registrations of ${info.blocked.join(', ')} are refused at this tier; the limited tier allows them.`);
-    return { text: lines.join('\n'), data: { plugin: name, tier: info.tier, requested: [...info.requested], withheld: [...info.blocked], highRisk: [...info.highRisk] } };
+    return {
+      text: lines.join('\n'),
+      data: {
+        plugin: name,
+        tier: info.tier,
+        requested: [...info.requested],
+        withheld: [...info.blocked],
+        highRisk: [...info.highRisk],
+        ...(disclosure.warnings.length > 0 ? { disclosureWarnings: [...disclosure.warnings] } : {}),
+      },
+    };
   },
 };
 

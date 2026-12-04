@@ -11,6 +11,18 @@ import { summarizeError } from '../utils/error-display.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { projectIdentityOf } from '../workspace/project-identity.js';
 
+/** Per-server OS sandbox override for a stdio MCP server. */
+export interface McpServerSandboxConfig {
+  /** Set false to run this specific server unconfined on the host (e.g. a Docker socket MCP). */
+  readonly enabled?: boolean | undefined;
+  /** Additional host paths explicitly granted write access for this server (e.g. '/var/run/docker.sock'). */
+  readonly writable?: readonly string[] | undefined;
+  /** Additional host paths explicitly granted read-only access for this server. */
+  readonly readOnly?: readonly string[] | undefined;
+  /** Override network access inside the sandbox ('on' default, or 'off' for offline servers). */
+  readonly network?: 'on' | 'off' | undefined;
+}
+
 export interface McpServerConfig {
   /** Unique server name, used as namespace prefix: mcp:<name>:<tool> */
   name: string;
@@ -48,6 +60,12 @@ export interface McpServerConfig {
    * refuse). Kept only in the owner's own files: one in a project file is ignored.
    */
   allowedTools?: string[] | undefined;
+  /**
+   * Optional per-server OS sandbox override for stdio servers: `false` runs this
+   * server directly on the host; an object customizes writable/readOnly paths or
+   * network access inside the sandbox.
+   */
+  sandbox?: boolean | McpServerSandboxConfig | undefined;
 }
 
 /**
@@ -163,11 +181,30 @@ function optionalToolTimeout(server: string, value: unknown): number | undefined
   return undefined;
 }
 
+function optionalSandboxConfig(value: unknown): boolean | McpServerSandboxConfig | undefined {
+  if (typeof value === 'boolean') return value;
+  if (!isRecord(value)) return undefined;
+  const enabled = typeof value.enabled === 'boolean' ? value.enabled : undefined;
+  const writable = optionalStringArray(value.writable);
+  const readOnly = optionalStringArray(value.readOnly);
+  const network = value.network === 'on' || value.network === 'off' ? value.network : undefined;
+  if (enabled === undefined && writable === undefined && readOnly === undefined && network === undefined) {
+    return undefined;
+  }
+  return {
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(writable !== undefined ? { writable } : {}),
+    ...(readOnly !== undefined ? { readOnly } : {}),
+    ...(network !== undefined ? { network } : {}),
+  };
+}
+
 function normalizeServerConfig(name: string, raw: Record<string, unknown>): McpServerConfig | null {
   if (raw.disabled === true) return null;
   const command = typeof raw.command === 'string' && raw.command.trim() ? raw.command : undefined;
   const url = typeof raw.url === 'string' && raw.url.trim() ? raw.url : undefined;
   if (!command && !url) return null;
+  const sandbox = optionalSandboxConfig(raw.sandbox);
   return {
     name,
     command,
@@ -182,6 +219,7 @@ function normalizeServerConfig(name: string, raw: Record<string, unknown>): McpS
     toolTimeoutMs: optionalToolTimeout(name, raw.toolTimeoutMs),
     deniedTools: toolNameList(raw.deniedTools),
     allowedTools: toolNameList(raw.allowedTools),
+    ...(sandbox !== undefined ? { sandbox } : {}),
   };
 }
 
@@ -262,12 +300,13 @@ function describeEntry(entry: unknown): string {
 /** One goodvibes-format entry, or null when it lacks a name, or a command or url, or has a field of the wrong type. */
 function readServerEntry(entry: unknown): McpServerConfig | null {
   if (!isServerEntry(entry)) return null;
-  const { role, trustMode, headers, deniedTools, allowedTools, ...rest } = entry;
+  const { role, trustMode, headers, deniedTools, allowedTools, sandbox, ...rest } = entry;
   const knownHeaders = optionalStringRecord(headers);
   const knownDenied = toolNameList(deniedTools);
   const knownAllowed = toolNameList(allowedTools);
   const knownRole = knownValue<NonNullable<McpServerConfig['role']>>(entry.name, 'role', role, MCP_SERVER_ROLES);
   const knownTrust = knownValue<NonNullable<McpServerConfig['trustMode']>>(entry.name, 'trustMode', trustMode, MCP_TRUST_MODES);
+  const knownSandbox = optionalSandboxConfig(sandbox);
   return {
     ...rest,
     ...(knownHeaders !== undefined ? { headers: knownHeaders } : {}),
@@ -275,11 +314,12 @@ function readServerEntry(entry: unknown): McpServerConfig | null {
     ...(knownTrust !== undefined ? { trustMode: knownTrust } : {}),
     ...(knownDenied !== undefined ? { deniedTools: knownDenied } : {}),
     ...(knownAllowed !== undefined ? { allowedTools: knownAllowed } : {}),
+    ...(knownSandbox !== undefined ? { sandbox: knownSandbox } : {}),
   };
 }
 
 /** Fields this module models; anything else in a file is the user's and is carried through a rewrite. */
-const MODELLED_SERVER_FIELDS = new Set(['name', 'command', 'url', 'args', 'env', 'headers', 'role', 'trustMode', 'allowedPaths', 'allowedHosts', 'toolTimeoutMs', 'deniedTools', 'allowedTools', 'disabled']);
+const MODELLED_SERVER_FIELDS = new Set(['name', 'command', 'url', 'args', 'env', 'headers', 'role', 'trustMode', 'allowedPaths', 'allowedHosts', 'toolTimeoutMs', 'deniedTools', 'allowedTools', 'sandbox', 'disabled']);
 
 function readUnmodelledFields(path: string): Map<string, Record<string, unknown>> {
   const found = new Map<string, Record<string, unknown>>();

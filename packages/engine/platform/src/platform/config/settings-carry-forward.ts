@@ -328,14 +328,14 @@ export function copyKeptProgramKeys(programFile: string, daemonTierPath: string,
  * as host processes (or the other way), the daemon keeps them inside. Each key's order of strictness, loosest first.
  */
 export const STRICTER_KEPT_KEYS: Readonly<Record<string, (value: unknown) => number>> = {
-  // Any containment is stricter than none (`disabled`, or no value).
-  'sandbox.mcpIsolation': (value) => (typeof value === 'string' && value !== 'disabled' ? 1 : 0),
+  // Strictness order: disabled (0) < auto (1) < contained (2).
+  'sandbox.mcpIsolation': (value) => (value === 'contained' ? 2 : value === 'auto' ? 1 : value === 'disabled' || typeof value !== 'string' ? 0 : 2),
   // Commands inside the sandbox (on, the default) are stricter than on the host (false).
   'sandbox.enabled': (value) => (value === false ? 0 : 1),
 };
 
 /** Each STRICTER_KEPT_KEYS key's value in a program whose file did not set it. */
-const STRICTER_KEPT_DEFAULTS: Readonly<Record<string, unknown>> = { 'sandbox.mcpIsolation': 'disabled', 'sandbox.enabled': true };
+const STRICTER_KEPT_DEFAULTS: Readonly<Record<string, unknown>> = { 'sandbox.mcpIsolation': 'auto', 'sandbox.enabled': true };
 
 /** What carrying one stricter key did: the value kept and each program's own, for the one line the owner reads. */
 export interface StricterCarry {

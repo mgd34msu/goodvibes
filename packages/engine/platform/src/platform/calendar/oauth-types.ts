@@ -50,6 +50,8 @@ export interface OAuthProviderProfile {
   readonly provider: CalendarProviderId;
   /** Human label, e.g. 'Google Calendar' / 'Microsoft Outlook'. */
   readonly displayName: string;
+  /** Expected RFC 9207 OAuth authorization server issuer (`iss`), when fixed for the provider. */
+  readonly issuer?: string;
   readonly authorizationEndpoint: string;
   readonly tokenEndpoint: string;
   /**
@@ -122,6 +124,7 @@ export interface OAuthClientOverrides {
 /** The fully-resolved client config a flow actually runs with. */
 export interface ResolvedClientConfig {
   readonly provider: CalendarProviderId;
+  readonly issuer?: string;
   readonly clientId: string;
   readonly clientSecret?: string;
   readonly scopes: readonly string[];
@@ -188,8 +191,8 @@ export type HttpFetch = (req: HttpRequest) => Promise<HttpResponse>;
 export interface LoopbackWaiter {
   /** The redirect_uri the listener is bound to (http://127.0.0.1:<port>/<path>). */
   readonly redirectUri: string;
-  /** Resolves with the authorization code once the browser hits the redirect. */
-  waitForCode(): Promise<{ readonly code: string; readonly state: string }>;
+  /** Resolves with the authorization code (and RFC 9207 `iss` when present) once the browser hits the redirect. */
+  waitForCode(): Promise<{ readonly code: string; readonly state: string; readonly iss?: string | undefined }>;
   close(): void;
 }
 

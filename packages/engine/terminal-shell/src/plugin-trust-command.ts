@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describeUnappliedTier, type PluginManager } from '@goodvibes/engine/platform/platform/plugins';
+import { describeUnappliedTier, inspectPluginCapabilityDisclosure, type PluginManager } from '@goodvibes/engine/platform/platform/plugins';
 import { PLUGIN_CATALOG_LIST, PLUGINS_LIST } from '@goodvibes/engine/platform/platform/capabilities';
 import { RefusalError, refusal } from '@goodvibes/engine/errors';
 import { commandRefusal, type CommandConfirmation } from './command-confirmation.js';
@@ -38,14 +38,41 @@ export const PLUGIN_TRUST_USAGE = 'trust <name> <untrusted|limited|trusted> [not
  * signature does not verify vouches for code nobody signed.
  */
 export function pluginTrustConfirmation(manager: PluginTrustControls | undefined, args: readonly string[]): CommandConfirmation | undefined {
-  if (args[0] !== 'trust' || !args[1] || args[2] !== 'trusted') return undefined;
-  const verification = manager?.verify(args[1]);
-  if (!verification || verification.valid || (!verification.ok && verification.reason?.includes('not found'))) return undefined;
-  return {
-    title: `Mark plugin ${args[1]} trusted although its signature does not verify?`,
-    detail: `The manifest signature check failed: ${verification.reason ?? 'unknown reason'}. The override and that reason are kept in the plugin's trust note. Setting it to untrusted takes it back.`,
-    confirmLabel: 'Trust',
-  };
+  if (args[0] !== 'trust' || !args[1]) return undefined;
+  const name = args[1];
+  const targetTier = args[2];
+  const capInfo = manager?.capabilities(name);
+  const disclosure = capInfo ? inspectPluginCapabilityDisclosure(capInfo.requested) : undefined;
+  const noticeSuffix = disclosure && disclosure.warnings.length > 0
+    ? ` ${disclosure.warnings.join(' ')}`
+    : '';
+  if (targetTier === 'trusted') {
+    const verification = manager?.verify(name);
+    if (!verification || (!verification.ok && verification.reason?.includes('not found'))) return undefined;
+    if (!verification.valid) {
+      return {
+        title: `Mark plugin ${name} trusted although its signature does not verify?`,
+        detail: `The manifest signature check failed: ${verification.reason ?? 'unknown reason'}.${noticeSuffix} The override and that reason are kept in the plugin's trust note. Setting it to untrusted takes it back.`,
+        confirmLabel: 'Trust',
+      };
+    }
+    if (disclosure && disclosure.warnings.length > 0) {
+      return {
+        title: `Grant trusted access to plugin ${name}?`,
+        detail: `${disclosure.warnings.join(' ')} Setting it to untrusted takes it back.`,
+        confirmLabel: 'Trust',
+      };
+    }
+    return undefined;
+  }
+  if (targetTier === 'limited' && disclosure?.hasHooks) {
+    return {
+      title: `Allow plugin ${name} to register lifecycle hooks?`,
+      detail: `${disclosure.warnings.join(' ')} Setting it to untrusted takes it back.`,
+      confirmLabel: 'Allow',
+    };
+  }
+  return undefined;
 }
 
 /** Starts one switched-on plugin that is not running (the manager's `enable`); absent where plugins do not run. */
@@ -130,6 +157,13 @@ export function pluginCapabilitiesText(manager: PluginTrustControls, name: strin
         ? (info.highRisk.includes(cap) ? '[withheld: needs trusted]' : '[withheld: needs limited]')
         : info.highRisk.includes(cap) ? '[granted, high-risk]' : '[granted]';
       lines.push(`  ${cap.padEnd(32)} ${tag}`);
+    }
+  }
+  const disclosure = inspectPluginCapabilityDisclosure(info.requested);
+  if (disclosure.warnings.length > 0) {
+    lines.push('', 'Security & hook notices:');
+    for (const warning of disclosure.warnings) {
+      lines.push(`  - ${warning}`);
     }
   }
   const withheldHighRisk = info.blocked.filter((cap) => info.highRisk.includes(cap));

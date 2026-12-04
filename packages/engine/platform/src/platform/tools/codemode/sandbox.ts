@@ -11,6 +11,8 @@ import {
 } from 'quickjs-emscripten-core';
 import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
 import type { ToolExecuteOptions, ToolResult } from '../../types/tools.js';
+import { codemodeDurationMs, codemodeRunsTotal, platformTracer } from '../../runtime/metrics.js';
+import { SpanStatusCode } from '../../runtime/telemetry/types.js';
 import {
   describeToolNamespace,
   describeToolSchema,
@@ -236,6 +238,40 @@ export async function executeCodemodeScript(
   host: CodemodeSandboxHost,
   options: CodemodeExecutionOptions,
 ): Promise<CodemodeExecutionResult> {
+  const startedAtMs = Date.now();
+  const tracer = platformTracer();
+  const span = tracer.enabled
+    ? tracer.startSpan('codemode.execute', {
+        attributes: {
+          'codemode.timeout_ms': options.timeoutMs,
+          'codemode.max_memory_mb': options.maxMemoryMb,
+        },
+      })
+    : null;
+  const finish = (result: CodemodeExecutionResult): CodemodeExecutionResult => {
+    const outcome = result.success ? 'success' : 'error';
+    const durationMs = Math.max(0, Date.now() - startedAtMs);
+    codemodeRunsTotal.add(1, { outcome });
+    codemodeDurationMs.record(durationMs, { outcome });
+    if (span) {
+      span.setAttribute('codemode.tool_calls', result.toolCallsInvoked);
+      span.setAttribute('codemode.success', result.success);
+      span.setStatus({
+        code: result.success ? SpanStatusCode.OK : SpanStatusCode.ERROR,
+        ...(result.error ? { message: result.error } : {}),
+      });
+      span.end();
+    }
+    return result;
+  };
+  return finish(await executeCodemodeScriptInner(source, host, options));
+}
+
+async function executeCodemodeScriptInner(
+  source: string,
+  host: CodemodeSandboxHost,
+  options: CodemodeExecutionOptions,
+): Promise<CodemodeExecutionResult> {
   const signal = options.executeOptions?.signal;
   if (signal?.aborted) {
     return {
@@ -304,6 +340,24 @@ export async function executeCodemodeScript(
   const textOutputs: string[] = [];
   const consoleLines: string[] = [];
   const images: CodemodeImageOutput[] = [];
+  const MAX_CONSOLE_LINES = 2_000;
+  const MAX_TEXT_OUTPUTS = 500;
+  const MAX_BUFFERED_OUTPUT_CHARS = 4 * 1024 * 1024;
+  const MAX_IMAGES = 16;
+  const MAX_IMAGE_DATA_CHARS = 10 * 1024 * 1024;
+  let bufferedOutputChars = 0;
+  let outputCapped = false;
+  const pushCappedLine = (target: string[], maxItems: number, text: string): void => {
+    if (outputCapped || target.length >= maxItems || bufferedOutputChars + text.length > MAX_BUFFERED_OUTPUT_CHARS) {
+      if (!outputCapped) {
+        outputCapped = true;
+        target.push('[codemode output buffer limit reached; additional output dropped]');
+      }
+      return;
+    }
+    target.push(text);
+    bufferedOutputChars += text.length;
+  };
   let toolCallsInvoked = 0;
 
   const drainPendingJobs = (): void => {
@@ -369,7 +423,7 @@ export async function executeCodemodeScript(
           return typeof val === 'string' ? val : JSON.stringify(val);
         });
         const prefix = level === 'log' || level === 'info' ? '' : `[${level}] `;
-        consoleLines.push(`${prefix}${parts.join(' ')}`);
+        pushCappedLine(consoleLines, MAX_CONSOLE_LINES, `${prefix}${parts.join(' ')}`);
         return ctx.undefined;
       });
       ctx.setProp(consoleObj, level, fn);
@@ -380,16 +434,18 @@ export async function executeCodemodeScript(
 
     // 2. text(value) and image(data, mimeType?)
     const textFn = ctx.newFunction('text', (valHandle) => {
-      const val = valHandle ? ctx.dump(valHandle) : '';
-      textOutputs.push(typeof val === 'string' ? val : JSON.stringify(val, null, 2));
+      const val = valHandle ? safeDumpQuickJS(ctx, valHandle) : '';
+      pushCappedLine(textOutputs, MAX_TEXT_OUTPUTS, typeof val === 'string' ? val : JSON.stringify(val, null, 2));
       return ctx.undefined;
     });
     ctx.setProp(ctx.global, 'text', textFn);
     textFn.dispose();
 
     const imageFn = ctx.newFunction('image', (dataHandle, mimeHandle) => {
-      const raw = dataHandle ? String(ctx.dump(dataHandle) ?? '') : '';
-      const mime = mimeHandle ? String(ctx.dump(mimeHandle) ?? '') : undefined;
+      if (images.length >= MAX_IMAGES) return ctx.undefined;
+      const raw = dataHandle ? String(safeDumpQuickJS(ctx, dataHandle) ?? '') : '';
+      if (raw.length > MAX_IMAGE_DATA_CHARS) return ctx.undefined;
+      const mime = mimeHandle ? String(safeDumpQuickJS(ctx, mimeHandle) ?? '') : undefined;
       const normalized = normalizeImageInput(raw, mime);
       if (normalized) images.push(normalized);
       return ctx.undefined;
@@ -399,9 +455,9 @@ export async function executeCodemodeScript(
 
     // 3. Branch-scoped store/load/listStoreKeys
     const storeFn = ctx.newFunction('store', (keyHandle, valHandle) => {
-      const key = keyHandle ? String(ctx.dump(keyHandle) ?? '') : '';
+      const key = keyHandle ? String(safeDumpQuickJS(ctx, keyHandle) ?? '') : '';
       if (!key) throw new Error('store(key, value) requires a non-empty key');
-      const val = valHandle ? ctx.dump(valHandle) : undefined;
+      const val = valHandle ? safeDumpQuickJS(ctx, valHandle) : undefined;
       host.storeValue(key, val);
       return ctx.undefined;
     });
@@ -409,7 +465,7 @@ export async function executeCodemodeScript(
     storeFn.dispose();
 
     const loadFn = ctx.newFunction('load', (keyHandle) => {
-      const key = keyHandle ? String(ctx.dump(keyHandle) ?? '') : '';
+      const key = keyHandle ? String(safeDumpQuickJS(ctx, keyHandle) ?? '') : '';
       return hostValueToQuickJS(ctx, host.loadValue(key));
     });
     ctx.setProp(ctx.global, 'load', loadFn);
@@ -432,8 +488,8 @@ export async function executeCodemodeScript(
     allToolsHandle.dispose();
 
     const searchFn = ctx.newFunction('searchTools', (queryHandle, limitHandle) => {
-      const query = queryHandle ? String(ctx.dump(queryHandle) ?? '') : '';
-      const limitRaw = limitHandle ? Number(ctx.dump(limitHandle)) : 10;
+      const query = queryHandle ? String(safeDumpQuickJS(ctx, queryHandle) ?? '') : '';
+      const limitRaw = limitHandle ? Number(safeDumpQuickJS(ctx, limitHandle)) : 10;
       const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(50, Math.floor(limitRaw)) : 10;
       return hostValueToQuickJS(ctx, searchToolCatalog(host.catalog, query, limit));
     });
@@ -441,14 +497,14 @@ export async function executeCodemodeScript(
     searchFn.dispose();
 
     const describeToolFn = ctx.newFunction('describeTool', (nameHandle) => {
-      const name = nameHandle ? String(ctx.dump(nameHandle) ?? '') : '';
+      const name = nameHandle ? String(safeDumpQuickJS(ctx, nameHandle) ?? '') : '';
       return hostValueToQuickJS(ctx, describeToolSchema(host.catalog, name));
     });
     ctx.setProp(ctx.global, 'describeTool', describeToolFn);
     describeToolFn.dispose();
 
     const describeNsFn = ctx.newFunction('describeNamespace', (prefixHandle) => {
-      const prefix = prefixHandle ? String(ctx.dump(prefixHandle) ?? '') : '';
+      const prefix = prefixHandle ? String(safeDumpQuickJS(ctx, prefixHandle) ?? '') : '';
       return hostValueToQuickJS(ctx, describeToolNamespace(host.catalog, prefix));
     });
     ctx.setProp(ctx.global, 'describeNamespace', describeNsFn);
@@ -477,8 +533,8 @@ export async function executeCodemodeScript(
     };
 
     const callToolHostFn = ctx.newFunction('__invokeTool', (nameHandle, argsHandle) => {
-      const toolName = nameHandle ? String(ctx.dump(nameHandle) ?? '') : '';
-      const dumpedArgs = argsHandle ? ctx.dump(argsHandle) : {};
+      const toolName = nameHandle ? String(safeDumpQuickJS(ctx, nameHandle) ?? '') : '';
+      const dumpedArgs = argsHandle ? safeDumpQuickJS(ctx, argsHandle) : {};
       const args: Record<string, unknown> =
         dumpedArgs && typeof dumpedArgs === 'object' && !Array.isArray(dumpedArgs)
           ? (dumpedArgs as Record<string, unknown>)
@@ -521,8 +577,8 @@ export async function executeCodemodeScript(
     // 6. models.classify & models.generateImages
     const modelsObj = ctx.newObject();
     const classifyFn = ctx.newFunction('classify', (promptHandle, labelsHandle) => {
-      const prompt = promptHandle ? String(ctx.dump(promptHandle) ?? '') : '';
-      const rawLabels = labelsHandle ? ctx.dump(labelsHandle) : [];
+      const prompt = promptHandle ? String(safeDumpQuickJS(ctx, promptHandle) ?? '') : '';
+      const rawLabels = labelsHandle ? safeDumpQuickJS(ctx, labelsHandle) : [];
       const labels = Array.isArray(rawLabels) ? rawLabels.map((item) => String(item)) : [];
       const deferred = ctx.newPromise();
       if (!host.classify) {
@@ -553,8 +609,8 @@ export async function executeCodemodeScript(
     classifyFn.dispose();
 
     const generateImagesFn = ctx.newFunction('generateImages', (promptHandle, optsHandle) => {
-      const prompt = promptHandle ? String(ctx.dump(promptHandle) ?? '') : '';
-      const dumpedOpts = optsHandle ? ctx.dump(optsHandle) : undefined;
+      const prompt = promptHandle ? String(safeDumpQuickJS(ctx, promptHandle) ?? '') : '';
+      const dumpedOpts = optsHandle ? safeDumpQuickJS(ctx, optsHandle) : undefined;
       const optsObj =
         dumpedOpts && typeof dumpedOpts === 'object' && !Array.isArray(dumpedOpts)
           ? (dumpedOpts as Record<string, unknown>)
@@ -677,27 +733,28 @@ export async function executeCodemodeScript(
       throw new Error('Codemode bootstrap failed: unable to allocate settlement callbacks.');
     }
 
-    // 8. Evaluate transpiled script and await top-level promise via C-FFI + captured %Promise.prototype.then%
-    if (signal?.aborted) {
+    const failureResult = (error: string): CodemodeExecutionResult => {
+      const rawPartial = [...consoleLines, ...textOutputs].join('\n');
+      const budgeted = rawPartial.length > 0 ? applyOutputBudget(rawPartial, options.maxOutputTokens) : { text: '' };
       return {
         success: false,
-        output: [...consoleLines, ...textOutputs].join('\n'),
-        error: interruptedReason ?? 'Codemode execution aborted.',
+        output: budgeted.text,
+        error,
         images,
         toolCallsInvoked,
+        ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
       };
+    };
+
+    // 8. Evaluate transpiled script and await top-level promise via C-FFI + captured %Promise.prototype.then%
+    if (signal?.aborted) {
+      return failureResult(interruptedReason ?? 'Codemode execution aborted.');
     }
     const evalResult = ctx.evalCode(jsCode, 'codemode.ts');
     if (evalResult.error) {
       const errText = formatQuickJSError(safeDumpQuickJS(ctx, evalResult.error));
       if (evalResult.error.alive) evalResult.error.dispose();
-      return {
-        success: false,
-        output: [...consoleLines, ...textOutputs].join('\n'),
-        error: interruptedReason ?? errText,
-        images,
-        toolCallsInvoked,
-      };
+      return failureResult(interruptedReason ?? errText);
     }
 
     try {
@@ -742,13 +799,7 @@ export async function executeCodemodeScript(
         if (settled.error.alive) settled.error.dispose();
         unconsumedSettled = undefined;
       }
-      return {
-        success: false,
-        output: [...consoleLines, ...textOutputs].join('\n'),
-        error: interruptedReason ?? errText,
-        images,
-        toolCallsInvoked,
-      };
+      return failureResult(interruptedReason ?? errText);
     }
 
     let returnVal: unknown;
@@ -777,12 +828,15 @@ export async function executeCodemodeScript(
     };
   } catch (err) {
     const message = interruptedReason ?? (err instanceof Error ? err.message : String(err));
+    const rawPartial = [...consoleLines, ...textOutputs].join('\n');
+    const budgeted = rawPartial.length > 0 ? applyOutputBudget(rawPartial, options.maxOutputTokens) : { text: '' };
     return {
       success: false,
-      output: [...consoleLines, ...textOutputs].join('\n'),
+      output: budgeted.text,
       error: message,
       images,
       toolCallsInvoked,
+      ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
     };
   } finally {
     if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);

@@ -74,13 +74,32 @@ export interface TelemetryConfig {
   decisionOtlpSignal: 'span' | 'log' | 'both';
   /**
    * OpenTelemetry instrumentation mode: off (no OTel platform init), in-process
-   * (spans created and exported in-process only), or remote-export (spans and
-   * derived v1/metrics exported as OTLP/HTTP JSON to the collector named by
-   * OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
-   * or OTEL_EXPORTER_OTLP_ENDPOINT).
+   * (spans created and exported in-process only), or remote-export (spans,
+   * live RuntimeMeter metrics, and optional redacted logs exported as OTLP/HTTP
+   * JSON strictly to the user's own collector configured via `telemetry.otlpEndpoint`
+   * or `OTEL_EXPORTER_OTLP_*` environment variables — never sent anywhere by default).
    * Changes require a restart. Default off.
    */
   otelMode: 'off' | 'in-process' | 'remote-export';
+  /**
+   * User-owned OTLP/HTTP collector base URL (e.g. `http://127.0.0.1:4318`).
+   * Empty by default — GoodVibes never transmits telemetry to any creator or
+   * third-party endpoint. `OTEL_EXPORTER_OTLP_*` env vars take precedence when set.
+   */
+  otlpEndpoint: string;
+  /**
+   * Opt-in export of redacted structured runtime logs to `<collector>/v1/logs`
+   * when `telemetry.otelMode` is `remote-export` and a collector endpoint is configured.
+   * Default false.
+   */
+  otlpLogsEnabled: boolean;
+  /**
+   * Interval in milliseconds for periodic OTLP `/v1/metrics` export of live
+   * `platformMeter` counters, gauges, and histograms (min 5000, default 60000).
+   */
+  otlpMetricsIntervalMs: number;
+  /** Resource `service.name` sent to the user's OTLP collector (default `'goodvibes'`). */
+  otlpServiceName: string;
 }
 
 /** At-rest redaction + retention policy for the transcript journal and execution ledger. */

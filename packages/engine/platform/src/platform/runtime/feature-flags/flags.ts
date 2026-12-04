@@ -179,6 +179,10 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
     runtimeToggleable: false,
     settings: { key: 'telemetry.otelMode', kind: 'enum', enabledValues: ['remote-export'] },
     tuningKeys: [
+      'telemetry.otlpEndpoint',
+      'telemetry.otlpLogsEnabled',
+      'telemetry.otlpMetricsIntervalMs',
+      'telemetry.otlpServiceName',
       'telemetry.decisionOtlpEnabled',
       'telemetry.decisionOtlpEndpoint',
       'telemetry.decisionOtlpSignal',

@@ -32,9 +32,14 @@ export function isRunningInWsl(): boolean {
 export function getSandboxConfigSnapshot(
   manager: ConfigManagerLike,
 ): SandboxConfigSnapshot {
-  // Unset is the default, disabled; a value saved before `contained` existed (a VM mode) still asks for a boundary.
+  // Unset defaults to 'auto' (contain on supported OSes, gracefully fall back to host elsewhere).
   const saved = readConfigValue(manager, 'sandbox.mcpIsolation');
-  const mcpIsolation: SandboxMcpIsolationMode = saved === undefined || saved === 'disabled' ? 'disabled' : 'contained';
+  const mcpIsolation: SandboxMcpIsolationMode =
+    saved === 'disabled'
+      ? 'disabled'
+      : saved === undefined || saved === 'auto'
+        ? 'auto'
+        : 'contained';
   return Object.freeze({ mcpIsolation });
 }
 
@@ -87,9 +92,16 @@ export function listSandboxProfiles(
 export function listSandboxPresets(): readonly SandboxPreset[] {
   return [
     Object.freeze({
+      id: 'auto',
+      label: 'Auto (OS-aware default)',
+      summary: 'Automatically runs stdio MCP servers inside an OS sandbox (bubblewrap on Linux, Seatbelt on macOS) when available, falling back to host processes where unsupported.',
+      config: { mcpIsolation: 'auto' },
+      notes: ['the default', 'workspace writable, safe OS toolchain/cache paths exposed, home secrets hidden, host network shared'],
+    } satisfies SandboxPreset),
+    Object.freeze({
       id: 'contained',
-      label: 'Contained',
-      summary: 'Commands and every stdio MCP server run inside an OS sandbox boundary (bubblewrap on Linux, Seatbelt on macOS).',
+      label: 'Strictly contained',
+      summary: 'Commands and every stdio MCP server must run inside an OS sandbox boundary (bubblewrap on Linux, Seatbelt on macOS).',
       config: { mcpIsolation: 'contained' },
       notes: ['uses bubblewrap on Linux/WSL or Seatbelt on macOS; where missing, an MCP server is not started and says why'],
     } satisfies SandboxPreset),
@@ -98,7 +110,7 @@ export function listSandboxPresets(): readonly SandboxPreset[] {
       label: 'Host MCP servers',
       summary: 'Commands run inside the boundary; MCP servers run as host processes.',
       config: { mcpIsolation: 'disabled' },
-      notes: ['the default'],
+      notes: ['disables automatic MCP sandboxing'],
     } satisfies SandboxPreset),
   ] as const;
 }
@@ -125,7 +137,7 @@ export function renderSandboxReview(
   return [
     'Sandbox Review',
     `  commands: ${manager.get('sandbox.enabled') === false ? 'run on the host (sandbox.enabled is off)' : 'run inside the boundary where this host has one'}`,
-    `  mcp servers: ${review.config.mcpIsolation === 'contained' ? 'each inside its own boundary' : 'host processes'} (sandbox.mcpIsolation ${review.config.mcpIsolation})`,
+    `  mcp servers: ${review.config.mcpIsolation === 'contained' ? 'each strictly inside its own boundary' : review.config.mcpIsolation === 'auto' ? 'auto-contained on supported OSes' : 'host processes'} (sandbox.mcpIsolation ${review.config.mcpIsolation})`,
     `  backend: ${review.backendProbe?.resolvedBackend ?? 'host'}`,
     `  platform: ${review.host.platform}${review.host.runningInWsl ? ' (WSL)' : ''}`,
     `  containment: ${review.host.secureSandboxReady ? 'available' : 'unavailable on this host'}`,

@@ -267,8 +267,12 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
     let sandboxSessionId: string | null = null;
     let processSpec: McpProcessSpec | undefined;
     let assertExecutionCurrent: (() => void) | undefined;
-    const isolated = !!serverConfig.command && !!state.sandboxConfigManager
-      && getSandboxConfigSnapshot(state.sandboxConfigManager).mcpIsolation !== 'disabled';
+    const serverSandboxOptOut = serverConfig.sandbox === false
+      || (typeof serverConfig.sandbox === 'object' && serverConfig.sandbox !== null && serverConfig.sandbox.enabled === false);
+    const mcpIsolationMode = state.sandboxConfigManager
+      ? getSandboxConfigSnapshot(state.sandboxConfigManager).mcpIsolation
+      : 'disabled';
+    const isolated = !!serverConfig.command && !serverSandboxOptOut && mcpIsolationMode !== 'disabled';
     // A server from the person's own files in their home folder (not contained) starts there, in their home context: it is
     // not the workspace's, so the workspace's trust does not decide whether it starts (a daemon serving a restricted
     // folder still starts a server added for all your projects). Its tool calls are gated as every call is.
@@ -456,11 +460,13 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
 }
 
 /**
- * With `sandbox.mcpIsolation: contained`, a stdio server starts inside its
- * own bubblewrap boundary (sandbox session profile `mcp-server`): workspace
- * writable, system files and the server's own install read-only, $HOME and
- * /tmp private, host network shared. A host that cannot give the boundary
- * refuses the start rather than run the server unconfined.
+ * Resolve the OS sandbox launch wrapper for a stdio MCP server.
+ *
+ * - `disabled` (or per-server `sandbox: false` / `{ enabled: false }`): runs directly on the host.
+ * - `auto` (default): runs inside Linux bubblewrap or macOS Seatbelt when available;
+ *   falls back cleanly to host execution where no OS sandbox exists (native Windows or
+ *   Linux without bubblewrap/user namespaces).
+ * - `contained`: fail-closed strict containment — refuses to start if no OS sandbox exists.
  */
 async function resolveSandboxProcessSpec(
   state: McpRegistryState,
@@ -471,27 +477,53 @@ async function resolveSandboxProcessSpec(
   if (!configManager) return null;
   // HTTP servers are remote endpoints, there is no local process to sandbox.
   if (!serverConfig.command) return null;
-  if (getSandboxConfigSnapshot(configManager).mcpIsolation === 'disabled') return null;
+  const serverSandbox = serverConfig.sandbox;
+  if (serverSandbox === false || (typeof serverSandbox === 'object' && serverSandbox !== null && serverSandbox.enabled === false)) {
+    return null;
+  }
+  const mode = getSandboxConfigSnapshot(configManager).mcpIsolation;
+  if (mode === 'disabled') return null;
 
   assertCurrent?.();
   let session: Awaited<ReturnType<SandboxSessionRegistry['start']>>;
   try { session = await state.sandboxSessions.start('mcp-server', `${serverConfig.name} MCP`, configManager); }
   catch (error) {
+    if (mode === 'auto') {
+      logger.info('McpRegistry: OS sandbox unavailable in auto mode; starting stdio server on host', {
+        server: serverConfig.name,
+        reason: summarizeError(error),
+      });
+      return null;
+    }
     throw new Error(
       `MCP server '${serverConfig.name}' was not started: sandbox.mcpIsolation is 'contained' but this host cannot contain it `
-      + `(${summarizeError(error)}). Install bubblewrap, or set sandbox.mcpIsolation to disabled to run MCP servers as host processes.`,
+      + `(${summarizeError(error)}). Install bubblewrap (Linux) or use macOS Seatbelt, or set sandbox.mcpIsolation to auto/disabled.`,
       { cause: error },
     );
   }
   const plan = session.launchPlan;
-  if (!plan || plan.backend !== 'bubblewrap') {
+  if (!plan || (plan.backend !== 'bubblewrap' && plan.backend !== 'seatbelt')) {
     state.sandboxSessions.stop(session.id);
+    if (mode === 'auto') {
+      logger.info('McpRegistry: no OS sandbox backend in auto mode; starting stdio server on host', {
+        server: serverConfig.name,
+      });
+      return null;
+    }
     throw new Error(
       `MCP server '${serverConfig.name}' was not started: sandbox.mcpIsolation is 'contained' but this host has no boundary `
-      + `(${plan?.summary ?? 'no launch plan'}). Install bubblewrap, or set sandbox.mcpIsolation to disabled to run MCP servers as host processes.`,
+      + `(${plan?.summary ?? 'no launch plan'}). Install bubblewrap (Linux) or use macOS Seatbelt, or set sandbox.mcpIsolation to auto/disabled.`,
     );
   }
   const args = [...(serverConfig.args ?? [])];
+  const sandboxOpts = typeof serverSandbox === 'object' && serverSandbox !== null ? serverSandbox : undefined;
+  const wrapper = sandboxCommandWrapper(plan, serverConfig.command, args, undefined, sandboxOpts
+    ? {
+        ...(sandboxOpts.writable ? { extraWritable: sandboxOpts.writable } : {}),
+        ...(sandboxOpts.readOnly ? { extraReadOnly: sandboxOpts.readOnly } : {}),
+        ...(sandboxOpts.network ? { network: sandboxOpts.network === 'off' ? 'disabled' : 'enabled' } : {}),
+      }
+    : undefined);
   return {
     sessionId: session.id,
     processSpec: {
@@ -501,7 +533,7 @@ async function resolveSandboxProcessSpec(
       cwd: plan.workspaceRoot,
       summary: plan.summary,
       sandboxSessionId: session.id,
-      wrapper: sandboxCommandWrapper(plan, serverConfig.command, args),
+      wrapper,
     },
   };
 }

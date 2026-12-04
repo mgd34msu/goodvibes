@@ -46,6 +46,15 @@ export interface FlushOptions {
   readonly recreateDestination?: boolean | undefined;
 }
 
+export interface StructuredLogRecord {
+  readonly timestampMs: number;
+  readonly level: 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
+  readonly message: string;
+  readonly data?: Record<string, unknown> | undefined;
+}
+
+export type StructuredLogSink = (record: StructuredLogRecord) => void;
+
 export interface ActivityLoggerOptions {
   /** Rotation threshold in bytes; the live file rotates to `.1` once it reaches this size. */
   readonly maxBytes?: number | undefined;
@@ -135,6 +144,16 @@ export class ActivityLogger {
   private consecutiveFailures = 0;
   /** Entries lost to the buffer cap, reported in the log once one lands. */
   private droppedEntries = 0;
+  /** Optional structured log sinks (e.g. user-configured OTLP v1/logs exporter). */
+  private readonly sinks = new Set<StructuredLogSink>();
+
+  /** Register a structured log sink receiving redacted log records. Returns an unsubscribe callback. */
+  addSink(sink: StructuredLogSink): () => void {
+    this.sinks.add(sink);
+    return () => {
+      this.sinks.delete(sink);
+    };
+  }
 
   /**
    * True once a destination has been named. Until then every info/warn/error
@@ -356,23 +375,36 @@ export class ActivityLogger {
     return `[${new Date().toISOString()}] [WARN] ActivityLogger dropped ${dropped} buffered entries before this point (in-memory buffer cap ${MAX_BUFFERED_ENTRIES})\n`;
   }
 
-  private write(level: string, message: string, data?: Record<string, unknown>) {
+  private write(level: 'DEBUG' | 'INFO' | 'WARN' | 'ERROR', message: string, data?: Record<string, unknown>) {
     // Disposed: the owner has torn this logger down. Accepting the entry would
     // re-arm the flush timer and, on the next flush, rebuild a destination the
     // owner deleted. Dropped silently for the same reason `degraded` is,
     // there is nobody left to tell.
     if (this.disposed) return;
-    // Abandoned destination: entries are dropped deliberately and silently.
+    // The message is masked like the fields: a card number, a labelled code or
+    // expiry, or a credential in either never reaches the file or any sink.
+    const nowMs = Date.now();
+    const timestamp = new Date(nowMs).toISOString();
+    const redactedMessage = redactDiagnosticText(redactCardShapes(message), { anonymize: false });
+    const redactedData = data ? (redactActivityLogValue(data) as Record<string, unknown>) : undefined;
+    if (this.sinks.size > 0) {
+      const record: StructuredLogRecord = {
+        timestampMs: nowMs,
+        level,
+        message: redactedMessage,
+        ...(redactedData !== undefined ? { data: redactedData } : {}),
+      };
+      for (const sink of this.sinks) {
+        try { sink(record); } catch { /* a sink must never break logging */ }
+      }
+    }
+    // Abandoned destination: file entries are dropped deliberately and silently.
     // The one report has already been made; counting them here would only grow
     // a number nobody will ever read.
     if (this.degraded) return;
-    const timestamp = new Date().toISOString();
-    // The message is masked like the fields: a card number, a labelled code or
-    // expiry, or a credential in either never reaches the file. Paths stay, the
-    // log is the owner's own.
-    let entry = `[${timestamp}] [${level}] ${redactDiagnosticText(redactCardShapes(message), { anonymize: false })}\n`;
-    if (data) {
-      entry += '```json\n' + redactCardShapes(JSON.stringify(redactActivityLogValue(data), null, 2)) + '\n```\n';
+    let entry = `[${timestamp}] [${level}] ${redactedMessage}\n`;
+    if (redactedData) {
+      entry += '```json\n' + redactCardShapes(JSON.stringify(redactedData, null, 2)) + '\n```\n';
     }
     this.buffer.push(entry);
     this.enforceBufferCap();

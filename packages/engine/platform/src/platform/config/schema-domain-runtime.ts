@@ -95,6 +95,10 @@ export const runtimeConfigDefaults = {
     decisionOtlpEndpoint: '',
     decisionOtlpSignal: 'span',
     otelMode: 'off',
+    otlpEndpoint: '',
+    otlpLogsEnabled: false,
+    otlpMetricsIntervalMs: 60_000,
+    otlpServiceName: 'goodvibes',
   },
   automation: {
     enabled: true,
@@ -710,6 +714,31 @@ export const runtimeSecondaryConfigSettings: ConfigSettingDefinition[] = [
     type: 'enum',
     description: 'Which OTLP record shape each decision is emitted as: span, log, or both',
     enumValues: ['span', 'log', 'both'],
+  },
+  {
+    key: 'telemetry.otlpEndpoint', valueKind: 'endpoint',
+    label: 'Your OTLP collector endpoint',
+    type: 'string',
+    description: 'User-owned OTLP/HTTP JSON collector base URL (e.g. http://127.0.0.1:4318) used when telemetry.otelMode is remote-export. Empty by default: GoodVibes never transmits telemetry anywhere unless you configure your own collector. Standard OTEL_EXPORTER_OTLP_* environment variables override this when set.',
+  },
+  {
+    key: 'telemetry.otlpLogsEnabled', valueKind: 'opening-switch',
+    label: 'Export redacted logs to your OTLP collector',
+    type: 'boolean',
+    description: 'Export redacted structured runtime logs (correlated with active traceId/spanId) to <collector>/v1/logs when telemetry.otelMode is remote-export and your own collector endpoint is set. Default false.',
+  },
+  {
+    key: 'telemetry.otlpMetricsIntervalMs',
+    label: 'OTLP metrics export interval (ms)',
+    type: 'number',
+    description: 'How often live runtime metrics (HTTP, LLM, Jev, sandbox, codemode, MCP) are flushed to your OTLP collector /v1/metrics endpoint when remote-export is active. Default 60000 ms (minimum 5000).',
+    ...intRange(5_000, 3_600_000),
+  },
+  {
+    key: 'telemetry.otlpServiceName',
+    label: 'OTLP resource service name',
+    type: 'string',
+    description: 'OpenTelemetry resource service.name reported to your own collector (overridden by OTEL_SERVICE_NAME when set). Default goodvibes.',
   },
   {
     key: 'batch.mode',

@@ -171,7 +171,7 @@ export interface GoodVibesConfig {
     egressDomains: string[];
     secretInjections: string[];
     workspaceWritable: string[];
-    mcpIsolation: 'disabled' | 'contained';
+    mcpIsolation: 'disabled' | 'auto' | 'contained';
   };
   ui: {
     voiceEnabled: boolean;

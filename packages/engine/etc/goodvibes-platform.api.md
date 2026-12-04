@@ -43092,6 +43092,11 @@ export interface RegexMatch {
 // @public (undocumented)
 export function registeredEventTypes(): readonly string[];
 
+// Warning: (ae-forgotten-export) The symbol "SpanContext" needs to be exported by the entry point index.d.ts
+//
+// @public (undocumented)
+export function registerNativeTraceContextProvider(provider: (() => SpanContext | undefined) | null): void;
+
 // @public
 export interface RelayClient {
     close(): void;

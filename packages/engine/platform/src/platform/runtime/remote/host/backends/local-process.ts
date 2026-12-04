@@ -9,8 +9,9 @@ import {
   BackendDispatchError,
   resolveTimeout,
 } from './types.js';
-import { runProcess } from './process-runner.js';
 import { BackendLifetime } from './backend-lifetime.js';
+import { runContained } from '../../../sandbox/contained-spawn.js';
+import { inheritedEnvWithoutCredentials } from '../../../../tools/exec/credential-env.js';
 
 /** Split a command string into argv, honoring single/double quotes. */
 export function tokenizeCommand(command: string): string[] {
@@ -115,21 +116,66 @@ export function createLocalProcessBackend(ctx: BackendContext): Backend {
           throw new BackendDispatchError(`Command '${executable}' was not found on this host.`, 'REMOTE_BACKEND_BAD_COMMAND', 400);
         }
         const args = [program, ...tokens.slice(1), ...(payload?.args ?? [])];
-        const cwd = payload?.cwd ?? config.cwd;
+        const effectiveCwd = resolve(payload?.cwd ?? config.cwd ?? process.cwd());
+        const readOnlyPaths = config.cwd && resolve(config.cwd) !== effectiveCwd
+          ? [resolve(config.cwd)]
+          : [];
+        const env: Record<string, string> = {};
+        for (const [k, v] of Object.entries(inheritedEnvWithoutCredentials())) {
+          if (v !== undefined) env[k] = v;
+        }
+        if (payload?.env) {
+          for (const [k, v] of Object.entries(payload.env)) {
+            env[k] = v;
+          }
+        }
+        const timeoutMs = resolveTimeout(payload);
+        const runAbort = new AbortController();
+        let timedOut = false;
+        const onOuterAbort = () => { runAbort.abort(signal.reason); };
+        if (signal.aborted) onOuterAbort();
+        else signal.addEventListener('abort', onOuterAbort, { once: true });
+        const timer = setTimeout(() => {
+          timedOut = true;
+          runAbort.abort(new Error('Remote local-process command timed out.'));
+        }, timeoutMs);
+        timer.unref?.();
         ctx.logger.info('remote local-process dispatch', { peerId: peer.peerId, executable });
-        const result = await runProcess({
-          args,
-          timeoutMs: resolveTimeout(payload),
-          signal,
-          ...(cwd !== undefined ? { cwd } : {}),
-          ...(payload?.env !== undefined ? { env: payload.env } : {}),
-          ...(payload?.stdin !== undefined ? { stdin: payload.stdin } : {}),
-        });
-        return {
-          exitCode: result.timedOut ? 124 : result.exitCode,
-          stdout: result.stdout,
-          stderr: result.timedOut ? `${result.stderr}\n[remote] command timed out` : result.stderr,
-        };
+        try {
+          const result = await runContained({
+            argv: args,
+            cwd: effectiveCwd,
+            env,
+            ...(payload?.stdin !== undefined ? { stdin: payload.stdin } : {}),
+            signal: runAbort.signal,
+            origin: 'project',
+            containment: {
+              boundary: 'host-allowed',
+              network: 'on',
+              writable: [effectiveCwd],
+              ...(readOnlyPaths.length > 0 ? { readOnly: readOnlyPaths } : {}),
+              reason: `remote local-process peer "${peer.peerId}" executes inside its workspace boundary`,
+            },
+          });
+          if (timedOut) {
+            return {
+              exitCode: 124,
+              stdout: result.stdout,
+              stderr: `${result.stderr}\n[remote] command timed out`,
+            };
+          }
+          if (signal.aborted) {
+            throw new DOMException('Process execution aborted.', 'AbortError');
+          }
+          return {
+            exitCode: result.exitCode ?? -1,
+            stdout: result.stdout,
+            stderr: result.stderr,
+          };
+        } finally {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', onOuterAbort);
+        }
       });
     },
     teardown: () => lifetime.close(async () => {}),

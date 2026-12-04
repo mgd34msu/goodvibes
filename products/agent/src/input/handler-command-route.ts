@@ -2,11 +2,9 @@ import { createCommandModeTokenHandler } from '@goodvibes/engine/terminal-shell/
 import { GOODVIBES_AGENT_SURFACE_ROOT } from '../config/surface.ts';
 import type { CommandContext, CommandRegistry } from './command-registry.ts';
 import type { AutocompleteEngine } from './autocomplete.ts';
-import type { InputToken } from '@goodvibes/engine/platform/platform/core';
 import type { ConversationManager } from '../core/conversation';
 import { handleClipboardPaste, type ClipboardPasteSource } from './handler-content-actions.ts';
 import { splitSlashCommand } from './slash-command-parser.ts';
-import { activeTokens } from '../renderer/theme.ts';
 
 export type CommandModeRouteState = {
   commandMode: boolean;

@@ -347,11 +347,12 @@ const DEFAULT_FLUSH_INTERVAL_MS = 5000;
 export class OtlpExporter implements SpanExporter {
   readonly name = 'otlp';
 
-  private readonly _config: Required<Omit<OtlpConfig, 'queue' | 'retry' | 'headers' | 'metricsHeaders' | 'onResult' | 'metricsEndpoint' | 'emitMetrics'>> & {
+  private readonly _config: Required<Omit<OtlpConfig, 'queue' | 'retry' | 'headers' | 'metricsHeaders' | 'onResult' | 'metricsEndpoint' | 'emitMetrics' | 'metricsIntervalMs' | 'logsEndpoint' | 'emitLogs' | 'logsHeaders' | 'serviceName'>> & {
     readonly headers: Record<string, string>;
     readonly metricsHeaders: Record<string, string>;
     readonly metricsEndpoint: string | undefined;
     readonly emitMetrics: boolean;
+    readonly serviceName: string;
   };
   private readonly _queue: ExportQueue;
   private readonly _pending: ReadableSpan[] = [];
@@ -378,6 +379,7 @@ export class OtlpExporter implements SpanExporter {
       flushIntervalMs: config.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS,
       headers: config.headers ?? {},
       metricsHeaders: config.metricsHeaders ?? config.headers ?? {},
+      serviceName: config.serviceName ?? 'goodvibes',
     };
 
     const queueConfig = {
@@ -479,7 +481,7 @@ export class OtlpExporter implements SpanExporter {
     if (batch.length === 0) return;
     if (this._config.endpoint.length === 0) {
       if (!this._config.emitMetrics || !this._config.metricsEndpoint) return;
-      const doc = buildOtlpMetricsDocumentFromSpans(batch);
+      const doc = buildOtlpMetricsDocumentFromSpans(batch, this._config.serviceName);
       const metricEntries = doc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
       if (metricEntries.length === 0) return;
     }
@@ -552,7 +554,7 @@ export class OtlpExporter implements SpanExporter {
     metricsEndpoint: string,
     throwOnError = false,
   ): Promise<void> {
-    const metricsDoc = buildOtlpMetricsDocumentFromSpans(batch);
+    const metricsDoc = buildOtlpMetricsDocumentFromSpans(batch, this._config.serviceName);
     const metricEntries = metricsDoc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
     if (metricEntries.length === 0) return;
 

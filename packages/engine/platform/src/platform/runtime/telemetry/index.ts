@@ -23,10 +23,10 @@ import { RuntimeTracer } from './tracer.js';
 import { RuntimeMeter } from './meter.js';
 import type { TelemetryProviderConfig } from './types.js';
 import type { FeatureFlagManager } from '../feature-flags/index.js';
-import { OtlpExporter, deriveOtlpMetricsEndpoint } from './exporters/index.js';
+import { OtlpExporter, OtlpLogExporter, OtlpMetricsExporter, deriveOtlpLogsEndpoint, deriveOtlpMetricsEndpoint } from './exporters/index.js';
 import type { OtlpConfig } from './exporters/index.js';
 import { logger } from '../../utils/logger.js';
-import { installPlatformTracer, platformTracer } from '../metrics.js';
+import { installPlatformTracer, platformMeter, platformTracer } from '../metrics.js';
 import type { RuntimeEventBus } from '../events/index.js';
 import { createInstrumentation } from './instrumentation/index.js';
 
@@ -145,8 +145,42 @@ export {
 } from './spans/index.js';
 
 // Re-export exporters
-export type { LocalLedgerConfig, ConsoleVerbosity, ConsoleExporterConfig, OtlpConfig, OtlpMetricDataPoint, OtlpMetricEntry, OtlpMetricsDocument } from './exporters/index.js';
-export { LocalLedgerExporter, ConsoleExporter, OtlpExporter, OtlpMetricsExporter, buildOtlpMetricsDocumentFromSpans, deriveOtlpMetricsEndpoint } from './exporters/index.js';
+export type {
+  LocalLedgerConfig,
+  ConsoleVerbosity,
+  ConsoleExporterConfig,
+  OtlpConfig,
+  OtlpMetricDataPoint,
+  OtlpMetricEntry,
+  OtlpMetricsDocument,
+  OtlpLogExporterOptions,
+  OtlpLogRecordEntry,
+  OtlpLogsDocument,
+} from './exporters/index.js';
+export {
+  LocalLedgerExporter,
+  ConsoleExporter,
+  OtlpExporter,
+  OtlpMetricsExporter,
+  OtlpLogExporter,
+  buildOtlpMetricsDocumentFromMeter,
+  buildOtlpMetricsDocumentFromSpans,
+  buildOtlpLogsDocument,
+  deriveOtlpMetricsEndpoint,
+  deriveOtlpLogsEndpoint,
+} from './exporters/index.js';
+
+// Re-export W3C Trace Context propagation helpers
+export type { W3cTraceContext, ActiveTraceContext } from './trace-context.js';
+export {
+  parseTraceparent,
+  formatTraceparent,
+  extractTraceContextFromHeaders,
+  getActiveTraceContext,
+  withActiveTraceContext,
+  withActiveSpan,
+  injectTraceContextHeaders,
+} from './trace-context.js';
 
 // Re-export instrumentation
 export type { InstrumentationHandle } from './instrumentation/index.js';
@@ -155,35 +189,79 @@ export { DomainBridge, createInstrumentation } from './instrumentation/index.js'
 /** Alias for TelemetryProviderConfig to match the factory parameter name. */
 export type TelemetryConfig = TelemetryProviderConfig;
 
+export interface TelemetryConfigReader {
+  get(key: string): unknown;
+}
+
 export interface TelemetryProviderOptions {
   readonly featureFlags?: Pick<FeatureFlagManager, 'isEnabled'> | null | undefined;
   readonly otlp?: OtlpConfig | undefined;
+  readonly configReader?: TelemetryConfigReader | null | undefined;
+}
+
+export interface TelemetryProviderHandle {
+  readonly tracer: RuntimeTracer;
+  readonly meter: RuntimeMeter;
+  readonly metricsExporter?: OtlpMetricsExporter | undefined;
+  readonly logExporter?: OtlpLogExporter | undefined;
+  /** Flush pending traces, live RuntimeMeter snapshot, and buffered logs, then stop background timers/sinks. */
+  shutdown(): Promise<void>;
+}
+
+const DEFAULT_METRICS_INTERVAL_MS = 60_000;
+const MIN_METRICS_INTERVAL_MS = 5_000;
+
+function readConfigString(reader: TelemetryConfigReader | null | undefined, key: string): string | undefined {
+  if (!reader) return undefined;
+  try {
+    const val = reader.get(key);
+    return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readConfigBoolean(reader: TelemetryConfigReader | null | undefined, key: string): boolean | undefined {
+  if (!reader) return undefined;
+  try {
+    const val = reader.get(key);
+    return typeof val === 'boolean' ? val : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readConfigNumber(reader: TelemetryConfigReader | null | undefined, key: string): number | undefined {
+  if (!reader) return undefined;
+  try {
+    const val = reader.get(key);
+    return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * The collector `telemetry.otelMode: 'remote-export'` exports to, when the
- * caller named none.
+ * The collector `telemetry.otelMode: 'remote-export'` exports to, strictly from
+ * user-supplied environment variables and/or user settings. GoodVibes ships ZERO
+ * default, fallback, or vendor telemetry endpoints — when the user configures no
+ * collector endpoint, this returns `undefined` and nothing is transmitted anywhere.
  *
- * The mode's description says spans go "to the configured collector", and there
- * is no goodvibes config key naming one, so this reads the OpenTelemetry
- * standard environment variables every collector deployment already sets, rather
- * than inventing a second place to say the same thing. The traces-specific
- * variable wins over the general one, which is the order the OTel specification
- * defines; the general one gets the conventional `/v1/traces` path appended.
- * Metrics export is enabled automatically whenever `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
- * or `OTEL_EXPORTER_OTLP_ENDPOINT` is set (deriving `/v1/metrics` from the
- * general collector URL when no metrics-specific endpoint is configured), and
- * `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` alone enables metrics-only export
- * without posting traces.
- *
- * Returns undefined when neither a traces nor a metrics endpoint is set, in
- * which case remote-export records spans in-process and says so once at
- * construction, instead of silently behaving like the mode below it.
+ * Precedence follows the OpenTelemetry specification:
+ * signal-specific `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT` >
+ * general `OTEL_EXPORTER_OTLP_ENDPOINT` > user config `telemetry.otlpEndpoint`.
  */
-export function otlpFromEnvironment(env: NodeJS.ProcessEnv = process.env): OtlpConfig | undefined {
+export function otlpFromEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  configReader?: TelemetryConfigReader | null,
+): OtlpConfig | undefined {
   const specificTraces = env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT']?.trim();
   const specificMetrics = env['OTEL_EXPORTER_OTLP_METRICS_ENDPOINT']?.trim();
-  const general = env['OTEL_EXPORTER_OTLP_ENDPOINT']?.trim();
+  const specificLogs = env['OTEL_EXPORTER_OTLP_LOGS_ENDPOINT']?.trim();
+  const envGeneral = env['OTEL_EXPORTER_OTLP_ENDPOINT']?.trim();
+  const configGeneral = readConfigString(configReader, 'telemetry.otlpEndpoint');
+  const general = envGeneral && envGeneral.length > 0 ? envGeneral : configGeneral;
+
   const tracesEndpoint = specificTraces && specificTraces.length > 0
     ? specificTraces
     : general && general.length > 0
@@ -194,32 +272,60 @@ export function otlpFromEnvironment(env: NodeJS.ProcessEnv = process.env): OtlpC
     : general && general.length > 0
       ? deriveOtlpMetricsEndpoint(general)
       : undefined;
-  if (tracesEndpoint === undefined && metricsEndpoint === undefined) return undefined;
+  const logsOptIn = readConfigBoolean(configReader, 'telemetry.otlpLogsEnabled') === true;
+  const logsEndpoint = specificLogs && specificLogs.length > 0
+    ? specificLogs
+    : logsOptIn && general && general.length > 0
+      ? deriveOtlpLogsEndpoint(general)
+      : undefined;
+
+  if (tracesEndpoint === undefined && metricsEndpoint === undefined && logsEndpoint === undefined) {
+    return undefined;
+  }
+
   const traceHeaders = otlpHeadersFromEnvironment(env, 'traces');
   const metricsHeaders = otlpHeadersFromEnvironment(env, 'metrics');
+  const logsHeaders = otlpHeadersFromEnvironment(env, 'logs');
+  const envServiceName = env['OTEL_SERVICE_NAME']?.trim();
+  const serviceName = (envServiceName && envServiceName.length > 0 ? envServiceName : undefined)
+    ?? readConfigString(configReader, 'telemetry.otlpServiceName')
+    ?? 'goodvibes';
+  const configuredInterval = readConfigNumber(configReader, 'telemetry.otlpMetricsIntervalMs');
+  const metricsIntervalMs = configuredInterval !== undefined
+    ? Math.max(MIN_METRICS_INTERVAL_MS, Math.min(3_600_000, Math.floor(configuredInterval)))
+    : DEFAULT_METRICS_INTERVAL_MS;
+
   return {
     endpoint: tracesEndpoint ?? '',
     batchSize: 512,
     timeoutMs: 10_000,
+    serviceName,
+    metricsIntervalMs,
     ...(metricsEndpoint !== undefined ? { emitMetrics: true, metricsEndpoint, metricsHeaders: metricsHeaders ?? {} } : {}),
-    ...(tracesEndpoint !== undefined ? (traceHeaders ? { headers: traceHeaders } : {}) : (metricsHeaders ? { headers: metricsHeaders } : {})),
+    ...(logsEndpoint !== undefined ? { emitLogs: true, logsEndpoint, logsHeaders: logsHeaders ?? {} } : {}),
+    ...(tracesEndpoint !== undefined
+      ? (traceHeaders ? { headers: traceHeaders } : {})
+      : metricsEndpoint !== undefined
+        ? (metricsHeaders ? { headers: metricsHeaders } : {})
+        : (logsHeaders ? { headers: logsHeaders } : {})),
   };
 }
 
 /**
  * The collector's request headers (its credentials, usually) from
- * `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (for traces) or
- * `OTEL_EXPORTER_OTLP_METRICS_HEADERS` (for metrics), else
+ * `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_HEADERS`, else
  * `OTEL_EXPORTER_OTLP_HEADERS`, in the specification's `key=value,key=value`
  * form with URL-encoded values.
  */
 function otlpHeadersFromEnvironment(
   env: NodeJS.ProcessEnv = process.env,
-  signal: 'traces' | 'metrics' = 'traces',
+  signal: 'traces' | 'metrics' | 'logs' = 'traces',
 ): Record<string, string> | undefined {
   const specific = signal === 'traces'
     ? env['OTEL_EXPORTER_OTLP_TRACES_HEADERS']?.trim()
-    : env['OTEL_EXPORTER_OTLP_METRICS_HEADERS']?.trim();
+    : signal === 'metrics'
+      ? env['OTEL_EXPORTER_OTLP_METRICS_HEADERS']?.trim()
+      : env['OTEL_EXPORTER_OTLP_LOGS_HEADERS']?.trim();
   const raw = specific && specific.length > 0 ? specific : env['OTEL_EXPORTER_OTLP_HEADERS']?.trim();
   if (!raw) return undefined;
   const headers: Record<string, string> = {};
@@ -235,70 +341,112 @@ function otlpHeadersFromEnvironment(
 }
 
 /**
- * Create a telemetry provider, a paired RuntimeTracer and RuntimeMeter.
- *
- * When no config is supplied, a no-op provider is returned:
- * - Tracer is disabled (all spans are no-ops).
- * - Meter is initialised with the default scope `'goodvibes-platform'`.
- *
- * @param config - Optional telemetry provider configuration.
- * @returns An object with `tracer` and `meter` instances.
+ * Create a telemetry provider: a paired RuntimeTracer and RuntimeMeter, plus
+ * optional periodic OTLP live-metrics export (`platformMeter` → `/v1/metrics`)
+ * and optional redacted structured log export (`/v1/logs`), strictly targeting
+ * only the user's own configured collector when `telemetry.otelMode` is `remote-export`.
  */
-export function createTelemetryProvider(config?: TelemetryConfig, options: TelemetryProviderOptions = {}): {
-  tracer: RuntimeTracer;
-  meter: RuntimeMeter;
-} {
+export function createTelemetryProvider(
+  config?: TelemetryConfig,
+  options: TelemetryProviderOptions = {},
+): TelemetryProviderHandle {
   const foundationEnabled = options.featureFlags?.isEnabled('otel-foundation') ?? false;
   const remoteExportEnabled = foundationEnabled && (options.featureFlags?.isEnabled('otel-remote-export') ?? false);
-  // 'remote-export' asks for an OTLP exporter; the endpoint comes from the
-  // caller when it has one and from the OTel standard environment otherwise.
-  const otlp = remoteExportEnabled ? options.otlp ?? otlpFromEnvironment() : undefined;
+  // 'remote-export' asks for an OTLP exporter; the endpoint comes strictly from
+  // the caller, OTel standard environment variables, or the user's `telemetry.otlpEndpoint`.
+  const otlp = remoteExportEnabled ? options.otlp ?? otlpFromEnvironment(process.env, options.configReader) : undefined;
   if (remoteExportEnabled && otlp === undefined) {
     logger.warn(
       '[telemetry] telemetry.otelMode is remote-export with no OTLP endpoint, spans are recorded in-process only. '
-      + 'Set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, or OTEL_EXPORTER_OTLP_ENDPOINT to export them.',
+      + 'Set telemetry.otlpEndpoint or OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT to export to your collector.',
     );
   }
+
+  const shouldAttachSpanExporter = otlp !== undefined && (otlp.endpoint.trim().length > 0 || (otlp.emitMetrics !== false && Boolean(otlp.metricsEndpoint)));
   const tracer = new RuntimeTracer(
     config?.tracer ?? {
       scope: 'goodvibes-platform',
       enabled: foundationEnabled,
-      exporters: otlp ? [new OtlpExporter(otlp)] : [],
+      exporters: shouldAttachSpanExporter ? [new OtlpExporter(otlp)] : [],
     },
   );
 
-  const meter = new RuntimeMeter(
-    config?.meter ?? {
-      scope: 'goodvibes-platform',
-    },
-  );
+  // Reuse the live singleton `platformMeter` by default so every operational counter,
+  // gauge, and histogram (HTTP, LLM, Jev, sandbox, codemode, MCP, rewind) exports live.
+  const meter = config?.meter ? new RuntimeMeter(config.meter) : platformMeter;
 
-  return { tracer, meter };
+  let metricsExporter: OtlpMetricsExporter | undefined;
+  let metricsTimer: ReturnType<typeof setInterval> | undefined;
+  if (otlp && otlp.emitMetrics !== false && (otlp.metricsEndpoint || otlp.endpoint.trim().length > 0)) {
+    const resolvedMetricsEndpoint = otlp.metricsEndpoint ?? deriveOtlpMetricsEndpoint(otlp.endpoint);
+    metricsExporter = new OtlpMetricsExporter({
+      endpoint: resolvedMetricsEndpoint,
+      headers: otlp.metricsHeaders ?? otlp.headers,
+      timeoutMs: otlp.timeoutMs,
+      serviceName: otlp.serviceName ?? 'goodvibes',
+    });
+    const intervalMs = Math.max(MIN_METRICS_INTERVAL_MS, otlp.metricsIntervalMs ?? DEFAULT_METRICS_INTERVAL_MS);
+    const activeMetricsExporter = metricsExporter;
+    metricsTimer = setInterval(() => {
+      void activeMetricsExporter.exportFromMeter(meter);
+    }, intervalMs);
+    metricsTimer.unref?.();
+  }
+
+  let logExporter: OtlpLogExporter | undefined;
+  let detachLogSink: (() => void) | undefined;
+  if (otlp && otlp.emitLogs === true && otlp.logsEndpoint) {
+    logExporter = new OtlpLogExporter({
+      endpoint: otlp.logsEndpoint,
+      headers: otlp.logsHeaders ?? otlp.headers,
+      timeoutMs: otlp.timeoutMs,
+      serviceName: otlp.serviceName ?? 'goodvibes',
+    });
+    const activeLogExporter = logExporter;
+    detachLogSink = logger.addSink((entry) => activeLogExporter.record(entry));
+  }
+
+  let shutDown = false;
+  const shutdown = async (): Promise<void> => {
+    if (shutDown) return;
+    shutDown = true;
+    if (metricsTimer !== undefined) {
+      clearInterval(metricsTimer);
+      metricsTimer = undefined;
+    }
+    if (detachLogSink) {
+      detachLogSink();
+      detachLogSink = undefined;
+    }
+    const tasks: Promise<unknown>[] = [tracer.shutdown()];
+    if (metricsExporter) {
+      tasks.push(metricsExporter.exportFromMeter(meter));
+    }
+    if (logExporter) {
+      tasks.push(logExporter.shutdown());
+    }
+    await Promise.allSettled(tasks);
+  };
+
+  return {
+    tracer,
+    meter,
+    ...(metricsExporter ? { metricsExporter } : {}),
+    ...(logExporter ? { logExporter } : {}),
+    shutdown,
+  };
 }
 
-/**
- * Build the composed runtime's telemetry and make its tracer the platform's.
- *
- * The one line `createRuntimeServices` calls, and where `telemetry.otelMode`
- * stops being decorative: the mode drives the two feature gates
- * {@link createTelemetryProvider} reads, and installing the resulting tracer is
- * what gives the platform's instrumentation something to open spans on. Until
- * this existed the provider had no callers at all, so every mode behaved like
- * 'off'.
- *
- * The process has one composed tracer: the first composition builds and
- * installs it, and every later one while it is held (the daemon's hosted
- * workspaces) is handed the same provider, so no span still open on it is
- * cut off by a replacement. Its mode follows the first composition.
- *
- * Returns the provider so a host that wants the meter as well can keep it.
- */
 export function installComposedTelemetry(
   featureFlags: Pick<FeatureFlagManager, 'isEnabled'>,
-): { tracer: RuntimeTracer; meter: RuntimeMeter } {
+  configReader?: TelemetryConfigReader | null,
+): TelemetryProviderHandle {
   composedTelemetryHolders += 1;
   if (composedTelemetryProvider !== null) return composedTelemetryProvider;
-  const provider = createTelemetryProvider(undefined, { featureFlags });
+  const provider = createTelemetryProvider(undefined, {
+    featureFlags,
+    ...(configReader ? { configReader } : {}),
+  });
   const previous = platformTracer();
   installPlatformTracer(provider.tracer);
   composedTelemetryProvider = provider;
@@ -342,19 +490,24 @@ const instrumentedBuses = new WeakMap<RuntimeEventBus, { holders: number; readon
 /** Compositions that installed telemetry and have not released it. The tracer is process-wide, so it outlives all but the last. */
 let composedTelemetryHolders = 0;
 /** The provider the first holder built; later holders are handed it until the last one releases. */
-let composedTelemetryProvider: { tracer: RuntimeTracer; meter: RuntimeMeter } | null = null;
+let composedTelemetryProvider: TelemetryProviderHandle | null = null;
 
 /**
  * Release one composition's hold on the process tracer. Only the last release
- * shuts the tracer down (sending the spans its exporters still hold) and puts
- * the recording-nothing tracer back: while another composition is live, its
- * spans still go to this tracer and a shut-down exporter would drop them.
+ * shuts the tracer, periodic live-metrics exporter, and log exporter down
+ * (flushing pending spans, metrics, and logs) and puts the recording-nothing
+ * tracer back.
  */
 export async function releaseComposedTelemetry(): Promise<void> {
   composedTelemetryHolders = Math.max(0, composedTelemetryHolders - 1);
   if (composedTelemetryHolders > 0) return;
+  const provider = composedTelemetryProvider;
   composedTelemetryProvider = null;
   const tracer = platformTracer();
   installPlatformTracer(null);
-  await tracer.shutdown();
+  if (provider) {
+    await provider.shutdown();
+  } else {
+    await tracer.shutdown();
+  }
 }

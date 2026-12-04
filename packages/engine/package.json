@@ -4547,6 +4547,11 @@
       "bun": "./terminal-shell/src/native-data-writer.ts",
       "types": "./terminal-shell/dist/native-data-writer.d.ts",
       "import": "./terminal-shell/dist/native-data-writer.js"
+    },
+    "./terminal-shell/wake-setup-plan": {
+      "bun": "./terminal-shell/src/wake-setup-plan.ts",
+      "types": "./terminal-shell/dist/wake-setup-plan.d.ts",
+      "import": "./terminal-shell/dist/wake-setup-plan.js"
     }
   },
   "publishConfig": {

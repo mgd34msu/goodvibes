@@ -58,6 +58,9 @@ import type { CloudflareTunnelConnector } from '../../cloudflare/tunnel-connecto
 import { createAuthFailureAudit, type AuthFailureAudit } from '../auth-failure-audit.js';
 import { emitCompanionPairRequested, emitCompanionPairVerified } from '../../runtime/emitters/security.js';
 import { clientAddressOf, resolveClientAddress } from '../client-address.js';
+import { extractTraceContextFromHeaders, withActiveTraceContext } from '../../runtime/telemetry/trace-context.js';
+import { SpanKind, SpanStatusCode } from '../../runtime/telemetry/types.js';
+import { httpMethodLabel, mcpHttpRequestsTotal, platformTracer } from '../../runtime/metrics.js';
 import { handleOperatorLogin, handleOperatorLogout, SIGN_IN_ATTEMPTS_PER_MINUTE } from '../operator-login.js';
 import { correlationCtx } from '../../runtime/correlation.js';
 import { TelemetryApiService } from '../../runtime/telemetry/api.js';
@@ -442,8 +445,26 @@ export class DaemonHttpRouter {
   }
 
   async handleRequest(req: Request): Promise<Response> {
-    return withDecisionModelPolicy(() => this.getConfigValue('judgment.policy'), () => correlationCtx.run(
-      { requestId: req.headers.get('x-request-id') ?? crypto.randomUUID() },
+    const requestId = req.headers.get('x-request-id') ?? crypto.randomUUID();
+    const inboundTrace = extractTraceContextFromHeaders(req.headers);
+    const tracer = platformTracer();
+    const method = httpMethodLabel(req.method);
+    let pathname = '/';
+    try { pathname = new URL(req.url).pathname; } catch { /* fallback to root */ }
+    const serverSpan = tracer.enabled
+      ? tracer.startSpan('http.server', {
+          kind: SpanKind.SERVER,
+          ...(inboundTrace ? { traceId: inboundTrace.traceId, parentSpanId: inboundTrace.parentSpanId } : {}),
+          attributes: {
+            'http.method': method,
+            'http.target': pathname,
+            'http.request_id': requestId,
+          },
+        })
+      : null;
+
+    const runRequest = (): Promise<Response> => withDecisionModelPolicy(() => this.getConfigValue('judgment.policy'), () => correlationCtx.run(
+      { requestId },
       async () => {
         // Opt-in cross-origin + bundle-serving posture (both default off → no CORS,
         // no bundle, daemon behaves exactly as before). CORS preflight is answered
@@ -489,6 +510,51 @@ export class DaemonHttpRouter {
         return serving.cors.enabled ? applyCorsHeaders(req, observed, serving) : observed;
       },
     ));
+
+    const executeInTrace = (): Promise<Response> => {
+      if (serverSpan && serverSpan.spanContext.isValid) {
+        return withActiveTraceContext(
+          {
+            traceId: serverSpan.spanContext.traceId,
+            spanId: serverSpan.spanContext.spanId,
+            sampled: true,
+            ...(inboundTrace?.tracestate ? { tracestate: inboundTrace.tracestate } : {}),
+          },
+          runRequest,
+        );
+      }
+      if (inboundTrace) {
+        return withActiveTraceContext(
+          {
+            traceId: inboundTrace.traceId,
+            spanId: inboundTrace.parentSpanId,
+            sampled: inboundTrace.sampled,
+            ...(inboundTrace.tracestate ? { tracestate: inboundTrace.tracestate } : {}),
+          },
+          runRequest,
+        );
+      }
+      return runRequest();
+    };
+
+    try {
+      const response = await executeInTrace();
+      if (serverSpan) {
+        serverSpan.setAttribute('http.status_code', response.status);
+        serverSpan.setStatus({
+          code: response.status >= 500 ? SpanStatusCode.ERROR : SpanStatusCode.OK,
+        });
+      }
+      return response;
+    } catch (error: unknown) {
+      if (serverSpan) {
+        if (error instanceof Error) serverSpan.recordException(error);
+        else serverSpan.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
+      }
+      throw error;
+    } finally {
+      serverSpan?.end();
+    }
   }
 
   /**
@@ -1124,7 +1190,29 @@ export class DaemonHttpRouter {
             return res.body;
           },
         });
-        return createStreamableHttpMcpHandler(server, { allowedOrigins })(req);
+        const mcpSpan = platformTracer().enabled
+          ? platformTracer().startSpan('mcp.http.server', {
+              kind: SpanKind.SERVER,
+              attributes: { 'http.method': httpMethodLabel(req.method) },
+            })
+          : null;
+        try {
+          const mcpResponse = await createStreamableHttpMcpHandler(server, { allowedOrigins })(req);
+          const statusClass = `${Math.floor(mcpResponse.status / 100)}xx`;
+          mcpHttpRequestsTotal.add(1, { mcp_method: httpMethodLabel(req.method), status_class: statusClass });
+          mcpSpan?.setAttribute('http.status_code', mcpResponse.status);
+          mcpSpan?.setStatus({ code: mcpResponse.status >= 500 ? SpanStatusCode.ERROR : SpanStatusCode.OK });
+          return mcpResponse;
+        } catch (err: unknown) {
+          mcpHttpRequestsTotal.add(1, { mcp_method: httpMethodLabel(req.method), status_class: '5xx' });
+          if (mcpSpan) {
+            if (err instanceof Error) mcpSpan.recordException(err);
+            else mcpSpan.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
+          }
+          throw err;
+        } finally {
+          mcpSpan?.end();
+        }
       }
 
       if (url.pathname.startsWith('/api/mcp')) {

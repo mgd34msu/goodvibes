@@ -122,6 +122,7 @@ export class InlineViewportRenderer {
   private readonly synchronizedOutput: boolean;
   private previousLines: readonly string[] = [];
   private previousCursorUpRows = 0;
+  private previousCursor: HardwareCursorPosition | null = null;
   private committedCount = 0;
 
   private clearPreviousInlineSequence(): string {
@@ -154,6 +155,7 @@ export class InlineViewportRenderer {
       out += `${this.previousLines.join('\n')}\n`;
     }
     this.previousCursorUpRows = 0;
+    this.previousCursor = null;
     const payload = this.synchronizedOutput ? `${SYNC_START}${out}${SYNC_END}` : out;
     allowTerminalWrite(() => this.stdout.write(payload));
     this.committedCount += sanitized.length;
@@ -185,14 +187,54 @@ export class InlineViewportRenderer {
       return cursor;
     }
 
-    let out = this.clearPreviousInlineSequence();
-    if (lines.length > 0) {
-      out += `${lines.join('\n')}\n`;
+    const prevLen = this.previousLines.length;
+    const nextLen = lines.length;
+    const cursorUnchanged = (this.previousCursor === null && cursor === null)
+      || (this.previousCursor !== null && cursor !== null
+        && this.previousCursor.x === cursor.x && this.previousCursor.y === cursor.y);
+
+    let firstDiff = 0;
+    const sharedLen = Math.min(prevLen, nextLen);
+    while (firstDiff < sharedLen && this.previousLines[firstDiff] === lines[firstDiff]) {
+      firstDiff += 1;
     }
+    const contentUnchanged = prevLen === nextLen && firstDiff === nextLen;
+    if (contentUnchanged && cursorUnchanged) {
+      return cursor;
+    }
+
+    let out = '';
+    if (prevLen === 0) {
+      if (nextLen > 0) {
+        out += `${lines.join('\n')}\n`;
+      }
+    } else if (nextLen === 0) {
+      out += this.clearPreviousInlineSequence();
+    } else {
+      // Per-line diff inside the active inline block: move from the current row
+      // directly to `firstDiff`, rewrite only rows from `firstDiff` onward with
+      // clear-to-EOL (`\x1b[K`), and clear trailing lines only if the block shrank.
+      const currentRow = Math.max(0, prevLen - this.previousCursorUpRows);
+      const targetRow = contentUnchanged ? nextLen : firstDiff;
+      const delta = currentRow - targetRow;
+      if (delta > 0) out += `\r\x1b[${delta}A`;
+      else if (delta < 0) out += `\r\x1b[${-delta}B`;
+      else out += '\r';
+
+      if (!contentUnchanged) {
+        for (let i = firstDiff; i < nextLen; i++) {
+          out += `${lines[i]}\x1b[K\n`;
+        }
+        if (nextLen < prevLen) {
+          out += '\x1b[J';
+        }
+      }
+    }
+
     let nextCursorUpRows = 0;
-    if (cursor !== null && lines.length > 0) {
+    if (cursor !== null && nextLen > 0) {
       // Position hardware cursor relative to the bottom of the rendered inline block.
-      nextCursorUpRows = Math.max(1, lines.length - cursor.y);
+      nextCursorUpRows = Math.max(1, nextLen - cursor.y);
       const col = Math.max(0, cursor.x) + 1;
       out += `\x1b[${nextCursorUpRows}A\x1b[${col}G\x1b[?25h`;
     }
@@ -202,6 +244,7 @@ export class InlineViewportRenderer {
     }
     this.previousLines = lines;
     this.previousCursorUpRows = nextCursorUpRows;
+    this.previousCursor = cursor;
     return cursor;
   }
 
@@ -226,5 +269,6 @@ export class InlineViewportRenderer {
   reset(): void {
     this.previousLines = [];
     this.previousCursorUpRows = 0;
+    this.previousCursor = null;
   }
 }

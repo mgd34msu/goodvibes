@@ -134,7 +134,7 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
       }
       const dir = dirname(resolvedPath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      await writeFile(resolvedPath, fileContent, 'utf-8');
+      await writeFile(resolvedPath, fileContent, { encoding: 'utf-8', mode: 0o600 });
       return policy.exported(messages.length, resolvedPath);
     } catch (error) {
       if (readRefusal(error)) throw error;

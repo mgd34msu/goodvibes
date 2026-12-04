@@ -24,6 +24,7 @@ import { SpanKind, SpanStatusCode } from './types.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { logger } from '../../utils/logger.js';
 import { generateSpanId, generateTraceId } from './ids.js';
+import { getActiveTraceContext } from './trace-context.js';
 
 // ── ID generation ───────────────────────────────────────────────────────────────
 
@@ -229,13 +230,20 @@ export class RuntimeTracer {
       return new NoopSpan();
     }
 
+    // Inherit ambient W3C / AsyncLocalStorage trace context when the caller did not specify one.
+    const ambient = opts?.traceId === undefined ? getActiveTraceContext() : undefined;
     // An empty id (an envelope with no trace) is absent, not a valid trace id.
-    const traceId = opts?.traceId ? otlpTraceId(opts.traceId) : generateTraceId();
+    const traceId = opts?.traceId
+      ? otlpTraceId(opts.traceId)
+      : ambient?.traceId
+        ? otlpTraceId(ambient.traceId)
+        : generateTraceId();
+    const parentSpanId = opts?.parentSpanId ?? (opts?.traceId === undefined ? ambient?.spanId : undefined);
     const span = new SpanImpl({
       name,
       kind: opts?.kind ?? SpanKind.INTERNAL,
       traceId,
-      parentSpanId: opts?.parentSpanId,
+      parentSpanId,
       startTimeMs: opts?.startTimeMs,
       scope: this.config.scope,
       onEnd: (readable) => this._export([readable]),

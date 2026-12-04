@@ -291,6 +291,20 @@ export function classifyLoopbackRedirect(
       settlesWait: true,
     };
   }
+  const requiredIssVerdict = verifyOAuthCallbackIssuer({
+    callbackIss: issParam,
+    expectedIssuer: GOOGLE_OAUTH_ISSUER,
+    requireIssuer: true,
+  });
+  if (!requiredIssVerdict.ok) {
+    return {
+      kind: 'error',
+      error: new Error(requiredIssVerdict.reason),
+      body: renderLoopbackErrorPage('The sign-in response did not carry the expected Google issuer. Please try again.'),
+      status: 400,
+      settlesWait: true,
+    };
+  }
   return {
     kind: 'code',
     result: { code: codeParam, state: stateParam },

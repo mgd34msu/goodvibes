@@ -644,6 +644,14 @@ export function registerAllTools(
           availability: hostSandboxAvailability(),
           featureEnabled: true,
           homeDir: sandboxConfigManager.getHomeDirectory() ?? undefined,
+          ...(deps.secretsManager
+            ? {
+                resolveSecret: async (secretKey: string) => {
+                  const secret = await deps.secretsManager!.get(secretKey);
+                  return secret && !secret.empty ? secret.reveal('dispatch') : null;
+                },
+              }
+            : {}),
           ...(deps.sandboxEscalationHandler ? { requestEscalation: deps.sandboxEscalationHandler } : {}),
           ...(deps.onSandboxedRun ? { onSandboxedRun: deps.onSandboxedRun } : {}),
         }

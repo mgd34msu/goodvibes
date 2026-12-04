@@ -168,6 +168,8 @@ export interface GoodVibesConfig {
     // (additionally auto-approves looks-safe verdicts; explicit opt-in).
     judgment: 'off' | 'annotate' | 'auto-approve';
     egressAllowlist: string[];
+    egressDomains: string[];
+    secretInjections: string[];
     workspaceWritable: string[];
     mcpIsolation: 'disabled' | 'contained';
   };

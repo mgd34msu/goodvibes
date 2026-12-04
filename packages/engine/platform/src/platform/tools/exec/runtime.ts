@@ -40,6 +40,7 @@ import {
   type ExecSandboxPlan,
   type SandboxEscalationPermit,
 } from './sandbox.js';
+import { SANDBOX_EGRESS_GATEWAY_PREFIX, SANDBOX_EGRESS_SOCKET_PATH } from './egress-proxy.js';
 import {
   shouldRerunUnderPty,
   shouldRunInteractive,
@@ -368,10 +369,16 @@ async function runCommand(
   let privateTmpHandedOff = false;
   const deferPrivateTmpCleanup = (completion: Promise<unknown>): void => {
     const tmpDir = plan?.privateTmpDir;
-    if (!tmpDir) return;
+    const egressProxy = plan?.egressProxy ?? resolved?.egressProxy;
+    if (!tmpDir && !egressProxy) return;
     privateTmpHandedOff = true;
     const cleanup = (): void => {
-      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+      if (tmpDir) {
+        try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+      }
+      if (egressProxy) {
+        void egressProxy.close().catch(() => {});
+      }
     };
     void completion.then(cleanup, cleanup);
   };
@@ -412,8 +419,14 @@ async function runCommand(
   } finally {
     admission?.close();
     const tmpDir = plan?.privateTmpDir ?? resolved?.privateTmpDir;
-    if (tmpDir && !privateTmpHandedOff) {
-      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+    const egressProxy = plan?.egressProxy ?? resolved?.egressProxy;
+    if (!privateTmpHandedOff) {
+      if (tmpDir) {
+        try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+      }
+      if (egressProxy) {
+        try { await egressProxy.close(); } catch { /* best-effort proxy cleanup */ }
+      }
     }
   }
 }
@@ -460,7 +473,25 @@ async function runAdmittedCommand(
   // runs; the exec tool does not read it again.
   const cwd = resolveCwd(cmdInput.cwd, workingDirectory);
   const timeoutMs = cmdInput.timeout_ms ?? globalTimeout;
-  const sandboxArgv = sandboxPlan?.sandboxed ? sandboxPlan.argvPrefix : [];
+  const sandboxArgv = sandboxPlan?.sandboxed
+    ? [...sandboxPlan.argvPrefix, ...(sandboxPlan.egressProxy?.bridgeArgv ?? [])]
+    : [];
+  const egressEnv: Record<string, string> = {};
+  if (sandboxPlan?.sandboxed && sandboxPlan.egressProxy) {
+    if (sandboxPlan.egressProxy.mode === 'tcp' && sandboxPlan.egressProxy.port !== undefined) {
+      const proxyUrl = `http://127.0.0.1:${sandboxPlan.egressProxy.port}`;
+      egressEnv['HTTP_PROXY'] = proxyUrl;
+      egressEnv['HTTPS_PROXY'] = proxyUrl;
+      egressEnv['http_proxy'] = proxyUrl;
+      egressEnv['https_proxy'] = proxyUrl;
+      egressEnv['ALL_PROXY'] = proxyUrl;
+      egressEnv['NO_PROXY'] = 'localhost,127.0.0.1,::1';
+      egressEnv['no_proxy'] = 'localhost,127.0.0.1,::1';
+      egressEnv['GOODVIBES_EGRESS_GATEWAY'] = `${proxyUrl}${SANDBOX_EGRESS_GATEWAY_PREFIX.slice(0, -1)}`;
+    } else if (sandboxPlan.egressProxy.mode === 'unix') {
+      egressEnv['GOODVIBES_EGRESS_SOCKET'] = SANDBOX_EGRESS_SOCKET_PATH;
+    }
+  }
   // Scrub credential-bearing vars out of the inherited base env, then layer the
   // model-supplied per-command env on top (an explicit per-command opt-in that a
   // withheld var is legitimately wanted). withheld_env reports only names the
@@ -471,6 +502,7 @@ async function runAdmittedCommand(
     ...scrubbed.env,
     ...(sandboxPlan?.privateTmpDir ? { TMPDIR: sandboxPlan.privateTmpDir, TEMP: sandboxPlan.privateTmpDir, TMP: sandboxPlan.privateTmpDir } : {}),
     ...cmdInput.env,
+    ...egressEnv,
   });
   if (sandboxPlan?.sandboxed && sandboxPlan.backend === 'bubblewrap' && cmdInput.env?.PATH === undefined)
     mergedEnv.PATH = `${SANDBOX_RUNTIME_BIN}:${mergedEnv.PATH ?? '/usr/bin:/bin'}`;

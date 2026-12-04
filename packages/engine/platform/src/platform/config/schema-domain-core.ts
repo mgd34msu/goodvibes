@@ -109,6 +109,8 @@ export const coreConfigDefaults = {
     enabled: true,
     judgment: 'annotate',
     egressAllowlist: [] as string[],
+    egressDomains: [] as string[],
+    secretInjections: [] as string[],
     workspaceWritable: [] as string[],
     mcpIsolation: 'disabled',
   },

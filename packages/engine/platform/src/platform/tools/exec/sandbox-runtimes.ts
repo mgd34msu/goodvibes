@@ -95,6 +95,10 @@ export function withSandboxRuntimes(plan: ExecSandboxPlan, workspace: string): E
       }
     } catch { /* A standalone non-distribution executable is not a Go toolchain. */ }
   }
-  return { ...plan, argvPrefix: [...plan.argvPrefix.slice(0, -1), ...mounts, '--'],
+  const sepIndex = plan.argvPrefix.indexOf('--');
+  const nextArgvPrefix = sepIndex === -1
+    ? [...plan.argvPrefix, ...mounts, '--']
+    : [...plan.argvPrefix.slice(0, sepIndex), ...mounts, ...plan.argvPrefix.slice(sepIndex)];
+  return { ...plan, argvPrefix: nextArgvPrefix,
     boundary: `${plan.boundary}; installed language runtimes read-only` };
 }

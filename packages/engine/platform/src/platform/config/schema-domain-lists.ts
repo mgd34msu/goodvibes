@@ -28,6 +28,35 @@ export interface ListConfigSetting extends Omit<ConfigSetting, 'key' | 'type' | 
   readonly type: 'object';
 }
 
+const EGRESS_DOMAIN_RE =
+  /^(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const EGRESS_BLOCKED_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa'] as const;
+const SECRET_INJECTION_FORBIDDEN_HEADERS = new Set([
+  'host', 'content-length', 'transfer-encoding', 'connection', 'keep-alive',
+  'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'upgrade',
+]);
+
+function egressDomainPattern(raw: string): boolean {
+  const s = raw.trim().toLowerCase();
+  if (!s || s.length > 253 || !EGRESS_DOMAIN_RE.test(s)) return false;
+  const base = s.startsWith('*.') ? s.slice(2) : s;
+  if (base === 'localhost' || EGRESS_BLOCKED_SUFFIXES.some((suffix) => base.endsWith(suffix))) return false;
+  const labels = base.split('.');
+  return /[a-z]/.test(labels[labels.length - 1] ?? '');
+}
+
+function secretInjectionEntry(raw: string): boolean {
+  const parts = raw.split('|');
+  if (parts.length !== 3 && parts.length !== 4) return false;
+  if (!egressDomainPattern(parts[0] ?? '')) return false;
+  const header = (parts[1] ?? '').trim();
+  if (!/^[A-Za-z0-9-]+$/.test(header) || SECRET_INJECTION_FORBIDDEN_HEADERS.has(header.toLowerCase())) return false;
+  if (parts.length === 4 && /[\r\n\0]/.test(parts[2] ?? '')) return false;
+  const key = (parts.length === 4 ? parts[3] : parts[2])?.trim() ?? '';
+  if (!key || /[\r\n\0\s]/.test(key)) return false;
+  return key.startsWith('goodvibes://secrets/') ? key.length > 'goodvibes://secrets/'.length : true;
+}
+
 /**
  * A notification webhook list member: a `goodvibes://secrets/` reference to
  * the stored URL (the form the `notify.add` capability writes), or an http or https URL, the
@@ -113,6 +142,24 @@ export const listConfigSettings: readonly ListConfigSetting[] = [
     validate: (value) => stringList(value) && value.every((entry) => entry.trim().length > 0),
     closedShape: true,
     validationHint: 'list of non-empty command names, for example ["git", "npm"]',
+  },
+  {
+    key: 'sandbox.egressDomains',
+    label: 'Domains allowed through the sandbox egress proxy',
+    type: 'object',
+    description: 'Domain patterns (exact or *.domain) reachable from sandboxed commands through the host-side egress proxy while keeping direct network access off. Rejects wildcards (*), IP literals, localhost, and private/SSRF targets. Applies from the next command',
+    validate: (value) => stringList(value) && value.every(egressDomainPattern),
+    closedShape: true,
+    validationHint: 'list of domain names or *.domain wildcards, for example ["api.github.com", "*.npmjs.org"]',
+  },
+  {
+    key: 'sandbox.secretInjections',
+    label: 'Host-injected secret headers for sandboxed egress',
+    type: 'object',
+    description: 'Rules of the form "domain|Header-Name|secretKey" or "domain|Header-Name|prefix|secretKey" resolved strictly on the host from the secret store and injected only into matching egress-proxy requests, so sandboxed processes never see raw credentials. Applies from the next command',
+    validate: (value) => stringList(value) && value.every(secretInjectionEntry),
+    closedShape: true,
+    validationHint: 'list of "domain|Header|secretKey" or "domain|Header|prefix|secretKey" rules',
   },
   {
     key: 'sandbox.workspaceWritable',

@@ -36,15 +36,27 @@ export function sandboxAbsolutePaths(value: unknown): string[] {
   return checkedList('sandbox.workspaceWritable', value).entries;
 }
 
+export function sandboxEgressDomains(value: unknown): string[] {
+  return checkedList('sandbox.egressDomains', value).entries;
+}
+
+export function sandboxSecretInjections(value: unknown): string[] {
+  return checkedList('sandbox.secretInjections', value).entries;
+}
+
 /** The sandbox settings as the exec tool reads them: live at each command, with the lists checked. */
 export function createSandboxRuntimeConfig(configManager: ConfigManager): ExecSandboxConfig {
   const egress = (): CheckedList => checkedList('sandbox.egressAllowlist', configManager.getCategory('sandbox').egressAllowlist);
+  const domains = (): CheckedList => checkedList('sandbox.egressDomains', configManager.getCategory('sandbox').egressDomains);
+  const secrets = (): CheckedList => checkedList('sandbox.secretInjections', configManager.getCategory('sandbox').secretInjections);
   const writable = (): CheckedList => checkedList('sandbox.workspaceWritable', configManager.getCategory('sandbox').workspaceWritable);
   return {
     get enabled() { return configManager.getCategory('sandbox').enabled; },
     get egressAllowlist() { return egress().entries; },
+    get egressDomains() { return domains().entries; },
+    get secretInjections() { return secrets().entries; },
     get workspaceWritable() { return writable().entries; },
-    get ignoredEntries() { return [...egress().ignored, ...writable().ignored]; },
+    get ignoredEntries() { return [...egress().ignored, ...domains().ignored, ...secrets().ignored, ...writable().ignored]; },
     get daemonPort() {
       const port = configManager.get('controlPlane.port');
       return typeof port === 'number' && Number.isInteger(port) && port > 0 ? port : undefined;

@@ -5647,6 +5647,22 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "validationHint": "list of non-empty command names, for example [\"git\", \"npm\"]"
   },
   {
+    "key": "sandbox.egressDomains",
+    "label": "Domains allowed through the sandbox egress proxy",
+    "type": "object",
+    "default": [],
+    "description": "Domain patterns (exact or *.domain) reachable from sandboxed commands through the host-side egress proxy while keeping direct network access off. Rejects wildcards (*), IP literals, localhost, and private/SSRF targets. Applies from the next command",
+    "validationHint": "list of domain names or *.domain wildcards, for example [\"api.github.com\", \"*.npmjs.org\"]"
+  },
+  {
+    "key": "sandbox.secretInjections",
+    "label": "Host-injected secret headers for sandboxed egress",
+    "type": "object",
+    "default": [],
+    "description": "Rules of the form \"domain|Header-Name|secretKey\" or \"domain|Header-Name|prefix|secretKey\" resolved strictly on the host from the secret store and injected only into matching egress-proxy requests, so sandboxed processes never see raw credentials. Applies from the next command",
+    "validationHint": "list of \"domain|Header|secretKey\" or \"domain|Header|prefix|secretKey\" rules"
+  },
+  {
     "key": "sandbox.workspaceWritable",
     "label": "Extra folders commands may write in the sandbox",
     "type": "object",

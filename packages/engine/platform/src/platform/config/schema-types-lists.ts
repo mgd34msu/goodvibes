@@ -11,6 +11,8 @@ export type ListConfigKey =
   | 'notifications.webhookUrls'
   | 'provider.fallbackModels'
   | 'sandbox.egressAllowlist'
+  | 'sandbox.egressDomains'
+  | 'sandbox.secretInjections'
   | 'sandbox.workspaceWritable'
   | 'surfaces.email.imap.authservIds'
   | 'worktree.setup.commands'

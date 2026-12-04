@@ -245,6 +245,8 @@ declareLoosening('permissions.mode', PERMISSION_MODE);
 declareLoosening('behavior.autoApprove', AUTO_APPROVE);
 declareLoosening('sandbox.enabled', SANDBOX);
 declareLoosening('sandbox.egressAllowlist', widensList('let another command reach the network from the sandbox'));
+declareLoosening('sandbox.egressDomains', widensList('let sandboxed commands reach another domain through the egress proxy'));
+declareLoosening('sandbox.secretInjections', widensList('inject another host secret into sandboxed egress requests'));
 declareLoosening('sandbox.workspaceWritable', widensList('let sandboxed commands write another path'));
 declareLoosening('permissions.tools.', TOOL_PERMISSION);
 for (const key of OPENING_SWITCHES) declareLoosening(key, OPENING);

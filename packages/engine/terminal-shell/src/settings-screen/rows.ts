@@ -89,7 +89,13 @@ const LISTED_WITH: Readonly<Record<string, string>> = { worktree: 'orchestration
 const UI_PRIORITY: Readonly<Record<string, number>> = { 'ui.systemMessages': 0, 'ui.operationalMessages': 1, 'ui.contractMessages': 2, 'ui.voiceEnabled': 3 };
 
 const WORKTREE_KEYS: ReadonlySet<string> = new Set(['worktree.setup.commands', 'worktree.setup.carryOverGlobs']);
-const LIST_KEYS: ReadonlySet<string> = new Set(['sandbox.egressAllowlist', 'sandbox.workspaceWritable', 'permissions.execEnvScrubAllowlist']);
+const LIST_KEYS: ReadonlySet<string> = new Set([
+  'sandbox.egressAllowlist',
+  'sandbox.egressDomains',
+  'sandbox.secretInjections',
+  'sandbox.workspaceWritable',
+  'permissions.execEnvScrubAllowlist',
+]);
 
 /** The threat-model note every relay setting carries. */
 export const RELAY_THREAT_MODEL_NOTE =

@@ -39,6 +39,16 @@ import { decideSandboxedExec, egressAllowed, readCommandNeeds } from '../../runt
 import { DEFAULT_CONTROL_PLANE_PORT } from '../../config/control-plane-base-url.js';
 import type { ExecCommandResult } from './schema.js';
 import {
+  parseEgressDomainPattern,
+  parseSecretInjectionRule,
+  resolveHostPython3Path,
+  SANDBOX_EGRESS_BRIDGE_PATH,
+  SANDBOX_EGRESS_MOUNT_DIR,
+  startSandboxEgressProxy,
+  type RunningSandboxEgressProxy,
+  type SecretResolver,
+} from './egress-proxy.js';
+import {
   buildHomeSecretsList,
   goodVibesStateCoverArgs,
   goodVibesStateCovers,
@@ -64,6 +74,16 @@ export interface ExecSandboxConfig {
    * disables network for every command.
    */
   readonly egressAllowlist: readonly string[];
+  /**
+   * Allowed domain patterns (`api.github.com`, `*.npmjs.org`) reachable through
+   * the host-side egress proxy while keeping direct network access off.
+   */
+  readonly egressDomains?: readonly string[] | undefined;
+  /**
+   * Host-side secret injection rules (`domain|Header|secretKey` or
+   * `domain|Header|prefix|secretKey`) resolved strictly on the host.
+   */
+  readonly secretInjections?: readonly string[] | undefined;
   /**
    * Absolute paths outside the workspace that are bound writable into the
    * boundary as a NAMED escalation. Empty → only the workspace (and an isolated
@@ -238,6 +258,8 @@ export interface BwrapArgvInput {
   readonly writesNothing?: boolean | undefined;
   /** Resolved regular DNS configuration file when /etc/resolv.conf points into /run. */
   readonly resolverConfigPath?: string | undefined;
+  /** Host temp directory containing the per-command egress proxy Unix socket + bridge script (mounted read-only). */
+  readonly egressSocketDir?: string | undefined;
 }
 
 /**
@@ -304,6 +326,9 @@ export function buildBwrapArgv(input: BwrapArgvInput): string[] {
     maskedDirs,
   ));
   if (!input.networkEnabled) {
+    if (input.egressSocketDir) {
+      argv.push('--ro-bind', input.egressSocketDir, SANDBOX_EGRESS_MOUNT_DIR);
+    }
     argv.push('--unshare-net');
   }
   argv.push('--unshare-pid');
@@ -326,6 +351,8 @@ export interface SeatbeltProfileInput {
   readonly maskHomeDir?: string | undefined;
   /** Per-command private temp directory (`mkdtempSync`), isolated from shared host `/tmp`. */
   readonly privateTmpDir?: string | undefined;
+  /** Ephemeral host loopback port for the sandbox egress proxy (only permitted outbound endpoint when networkEnabled is false). */
+  readonly egressProxyPort?: number | undefined;
 }
 
 const SEATBELT_MACOS_SENSITIVE_HOME_SUBPATHS = [
@@ -735,6 +762,14 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     lines.push('(allow network*)');
   } else {
     lines.push('(deny network*)');
+    if (
+      input.egressProxyPort !== undefined
+      && Number.isInteger(input.egressProxyPort)
+      && input.egressProxyPort >= 1
+      && input.egressProxyPort <= 65535
+    ) {
+      lines.push(`(allow network-outbound (remote ip "localhost:${input.egressProxyPort}"))`);
+    }
   }
   return lines.join('\n');
 }
@@ -760,6 +795,18 @@ export function runResolverConfigPath(): string | undefined {
 
 /** Where the boundary sits on network access for a given command. */
 export type SandboxNetworkState = 'disabled' | 'enabled' | 'unknown';
+
+/** Active host-side egress proxy attached to one sandboxed command plan. */
+export interface ActiveSandboxEgressProxy {
+  readonly mode: 'unix' | 'tcp';
+  readonly port?: number | undefined;
+  readonly socketDir?: string | undefined;
+  readonly allowedDomains: readonly string[];
+  readonly injectionTargets: readonly string[];
+  /** Command wrapper prefix inside Linux `--unshare-net` (e.g. `['/usr/bin/python3', '/run/gv-egress/bridge.py', '--']`). */
+  readonly bridgeArgv: readonly string[];
+  readonly close: () => Promise<void>;
+}
 
 /** The resolved per-command plan the exec runtime acts on. */
 export interface ExecSandboxPlan {
@@ -797,6 +844,8 @@ export interface ExecSandboxPlan {
   readonly ignoredSettings?: readonly string[] | undefined;
   /** Per-command private temp directory created for Seatbelt runs (passed as TMPDIR and cleaned up after exit). */
   readonly privateTmpDir?: string | undefined;
+  /** Active per-command host egress proxy handle (torn down after command exit). */
+  readonly egressProxy?: ActiveSandboxEgressProxy | undefined;
 }
 
 /** Inputs to {@link resolveExecSandboxPlan}. */
@@ -811,6 +860,8 @@ export interface ResolveSandboxPlanInput {
   readonly homeDir?: string | undefined;
   /** Optional per-command private temp directory for macOS Seatbelt containment. */
   readonly privateTmpDir?: string | undefined;
+  /** Optional host-side egress proxy already started for this command. */
+  readonly egressProxy?: ActiveSandboxEgressProxy | undefined;
   /** What host access the command needs, read by Jev (readCommandNeeds). */
   readonly needs: CommandNeeds;
   /**
@@ -891,6 +942,7 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
       ? 'disabled'
       : 'unknown';
 
+  const activeEgressProxy = !networkEnabled && input.readOnly !== true ? input.egressProxy : undefined;
   const argvPrefix = hasSeatbelt
     ? buildSeatbeltArgv({
       seatbeltPath: input.availability.seatbeltPath,
@@ -900,6 +952,9 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
       ...(input.readOnly === true ? { readOnlyWorkspace: true } : {}),
       ...(input.homeDir ? { maskHomeDir: input.homeDir } : {}),
       ...(input.privateTmpDir ? { privateTmpDir: input.privateTmpDir } : {}),
+      ...(activeEgressProxy?.mode === 'tcp' && activeEgressProxy.port !== undefined
+        ? { egressProxyPort: activeEgressProxy.port }
+        : {}),
     })
     : buildBwrapArgv({
       bwrapPath: input.availability.bwrapPath!,
@@ -910,10 +965,18 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
       resolverConfigPath: runResolverConfigPath(),
       ...(input.readOnly === true ? { readOnlyWorkspace: true, writesNothing: true } : {}),
       ...(input.homeDir ? { maskHomeDir: input.homeDir } : {}),
+      ...(activeEgressProxy?.mode === 'unix' && activeEgressProxy.socketDir
+        ? { egressSocketDir: activeEgressProxy.socketDir }
+        : {}),
     });
 
-  const networkSummary =
-    network === 'enabled' ? 'network allowed' : network === 'disabled' ? 'network disabled' : 'network isolation unconfirmed';
+  const networkSummary = network === 'enabled'
+    ? 'network allowed'
+    : activeEgressProxy
+      ? `network disabled except host egress proxy (${activeEgressProxy.allowedDomains.join(', ')})`
+      : network === 'disabled'
+        ? 'network disabled'
+        : 'network isolation unconfirmed';
   const backendLabel = hasSeatbelt ? 'seatbelt' : 'bubblewrap';
   const tmpSummary = hasSeatbelt
     ? (input.privateTmpDir ? 'private TMPDIR isolated' : 'shared host /tmp')
@@ -937,6 +1000,7 @@ export function resolveExecSandboxPlan(input: ResolveSandboxPlanInput): ExecSand
     ...(networkEnabled && classicFallback ? { classicNetworkFallback: true } : {}),
     ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir, extraShown: writableExtras }),
     ...(input.privateTmpDir === undefined ? {} : { privateTmpDir: input.privateTmpDir }),
+    ...(activeEgressProxy === undefined ? {} : { egressProxy: activeEgressProxy }),
     ...(input.config.daemonPort === undefined ? {} : { daemonPort: input.config.daemonPort }),
     ...(ignoredSettings.length > 0 ? { ignoredSettings } : {}),
   };
@@ -991,6 +1055,8 @@ export interface ExecSandboxRuntime {
    */
   readonly onSandboxedRun?: (() => void) | undefined;
   readonly requestEscalation?: SandboxEscalationHandler | undefined;
+  /** Host-side secret resolver backing `sandbox.secretInjections` on the egress proxy. */
+  readonly resolveSecret?: SecretResolver | undefined;
 }
 
 /**
@@ -1015,14 +1081,55 @@ export async function resolveRuntimeSandboxPlan(
   // command that needs no network the host network. A Classic fallback reads
   // no need (null), so the network stays closed.
   const needs = await readCommandNeeds(command, workspaceDir, options);
-  const privateTmpDir = sandbox.featureEnabled
+  const isSandboxedEligible = sandbox.featureEnabled
     && sandbox.config.enabled
     && sandbox.availability.available
-    && sandbox.availability.backend === 'seatbelt'
-    && Boolean(sandbox.availability.seatbeltPath)
+    && (
+      (sandbox.availability.backend === 'seatbelt' && Boolean(sandbox.availability.seatbeltPath))
+      || (sandbox.availability.backend === 'bubblewrap' && Boolean(sandbox.availability.bwrapPath))
+    );
+  const privateTmpDir = isSandboxedEligible && sandbox.availability.backend === 'seatbelt'
     ? mkdtempSync(join(tmpdir(), 'gv-seatbelt-tmp-'))
     : undefined;
+  const parsedDomains = (sandbox.config.egressDomains ?? [])
+    .map(parseEgressDomainPattern)
+    .filter((d): d is string => d !== null);
+  const classicFallback = needs.needsNetwork === null && needs.provenance === 'classic';
+  const explicitClassicAllowlist = classicFallback
+    ? sandbox.config.egressAllowlist.filter((entry) => entry !== '*')
+    : [];
+  const willEnableDirectNetwork = needs.needsNetwork === true
+    ? egressAllowed(command, sandbox.config.egressAllowlist)
+    : classicFallback
+      && explicitClassicAllowlist.length > 0
+      && egressAllowed(command, explicitClassicAllowlist);
+  let startedProxy: RunningSandboxEgressProxy | undefined;
   try {
+    let activeProxy: ActiveSandboxEgressProxy | undefined;
+    if (isSandboxedEligible && !readOnly && !willEnableDirectNetwork && parsedDomains.length > 0) {
+      const secretRules = (sandbox.config.secretInjections ?? [])
+        .map(parseSecretInjectionRule)
+        .filter((rule): rule is NonNullable<typeof rule> => rule !== null);
+      startedProxy = await startSandboxEgressProxy({
+        allowedDomains: parsedDomains,
+        secretInjections: secretRules,
+        ...(sandbox.resolveSecret ? { resolveSecret: sandbox.resolveSecret } : {}),
+        listenMode: sandbox.availability.backend === 'seatbelt' ? 'tcp' : 'unix',
+      });
+      const hostPython = sandbox.availability.backend === 'bubblewrap' ? resolveHostPython3Path() : null;
+      const sandboxPython = hostPython && (hostPython.startsWith('/usr/') || hostPython.startsWith('/bin/'))
+        ? hostPython
+        : null;
+      activeProxy = {
+        mode: startedProxy.mode,
+        ...(startedProxy.port !== undefined ? { port: startedProxy.port } : {}),
+        ...(startedProxy.socketDir !== undefined ? { socketDir: startedProxy.socketDir } : {}),
+        allowedDomains: startedProxy.allowedDomains,
+        injectionTargets: startedProxy.injectionTargets,
+        bridgeArgv: sandboxPython ? [sandboxPython, SANDBOX_EGRESS_BRIDGE_PATH, '--'] : [],
+        close: startedProxy.close,
+      };
+    }
     const plan = resolveExecSandboxPlan({
       needs,
       ...(readOnly ? { readOnly: true } : {}),
@@ -1034,14 +1141,23 @@ export async function resolveRuntimeSandboxPlan(
       cwd,
       ...(sandbox.homeDir ? { homeDir: sandbox.homeDir } : {}),
       ...(privateTmpDir ? { privateTmpDir } : {}),
+      ...(activeProxy ? { egressProxy: activeProxy } : {}),
     });
-    if (!plan.sandboxed && privateTmpDir) {
-      try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+    if (!plan.sandboxed) {
+      if (privateTmpDir) {
+        try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+      }
+      if (startedProxy) {
+        await startedProxy.close();
+      }
     }
     return plan;
   } catch (err) {
     if (privateTmpDir) {
       try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+    }
+    if (startedProxy) {
+      try { await startedProxy.close(); } catch { /* best-effort proxy cleanup */ }
     }
     throw err;
   }
@@ -1140,6 +1256,13 @@ export function buildSandboxNote(plan: ExecSandboxPlan): string {
   } else if (plan.network === 'unknown') {
     parts.push(
       'network isolation requested but unconfirmed on this host, so localhost reachability here is not something to reason from',
+    );
+  } else if (plan.egressProxy) {
+    const injNote = plan.egressProxy.injectionTargets.length > 0
+      ? `; host-side secret injection active for ${plan.egressProxy.injectionTargets.join(', ')} (raw credentials never enter the sandbox; use GOODVIBES_EGRESS_GATEWAY for authenticated HTTPS)`
+      : '';
+    parts.push(
+      `separate network namespace with host-side egress proxy restricted to domains [${plan.egressProxy.allowedDomains.join(', ')}] (direct network and host localhost services remain unreachable${injNote})`,
     );
   } else {
     parts.push(

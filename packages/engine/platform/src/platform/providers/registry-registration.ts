@@ -342,6 +342,9 @@ export class RegistryRegistrationController {
       if (virtualProvider.models.length === 0) {
         unregisterProvider();
       } else {
+        if (this.deps.providers.get(providerName) !== virtualProvider || !this.runtimeProviderNames.has(providerName)) {
+          return;
+        }
         this.runtimeModels = this.runtimeModels.filter((m) => m.registryKey !== modelDef.registryKey);
         this.deps.removeProviderNativeModels(providerName);
         this.deps.admit(virtualProvider, { nativeModels: true });

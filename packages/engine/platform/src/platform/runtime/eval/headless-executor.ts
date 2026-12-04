@@ -64,15 +64,40 @@ export interface HeadlessRunExecutorOptions {
 
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 
-/** The last JSON object the run printed, when it printed one. */
+/** The last JSON object the run printed, even if trailing non-JSON text followed it. */
 function lastJson(stdout: string): Record<string, unknown> | undefined {
   const text = stdout.trim();
-  for (let start = text.lastIndexOf('{'); start >= 0; start = start > 0 ? text.lastIndexOf('{', start - 1) : -1) {
-    try {
-      const value: unknown = JSON.parse(text.slice(start));
-      if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
-    } catch {
-      // Not the start of the final object; keep looking.
+  for (let end = text.lastIndexOf('}'); end >= 0; end = end > 0 ? text.lastIndexOf('}', end - 1) : -1) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = end; i >= 0; i--) {
+      const ch = text[i]!;
+      // Fast balanced-brace backward scan is approximate for escaped quotes, so also fall back
+      // to trying each candidate '{' before `end` when needed.
+      if (ch === '}' && !inString) depth++;
+      else if (ch === '{' && !inString) {
+        depth--;
+        if (depth === 0) {
+          try {
+            const value: unknown = JSON.parse(text.slice(i, end + 1));
+            if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+          } catch {
+            // Try scanning remaining '{' candidates before `end`.
+          }
+        }
+      }
+      if (ch === '"' && !escaped) inString = !inString;
+      escaped = false;
+    }
+    // Fallback for strings containing braces or escaped quotes: try each '{' before `end`.
+    for (let start = text.lastIndexOf('{', end); start >= 0; start = start > 0 ? text.lastIndexOf('{', start - 1) : -1) {
+      try {
+        const value: unknown = JSON.parse(text.slice(start, end + 1));
+        if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+      } catch {
+        // Not the matching object start; continue searching earlier '{'.
+      }
     }
   }
   return undefined;
@@ -83,7 +108,7 @@ export function createHeadlessRunExecutor(options: HeadlessRunExecutorOptions = 
   const [program, ...lead] = options.command && options.command.length > 0 ? options.command : ['goodvibes'];
   return (ctx) => new Promise((resolve) => {
     const timeoutMs = ctx.timeoutMs ?? options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const args = [...lead, 'run', '--output', 'json', '--timeout', `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, ctx.instruction];
+    const args = [...lead, 'run', '--output', 'json', '--timeout', `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, '--', ctx.instruction];
     if (ctx.signal?.aborted) {
       resolve({ completed: false, summary: 'stopped by the owner' });
       return;

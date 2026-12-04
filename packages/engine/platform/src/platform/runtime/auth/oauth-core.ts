@@ -156,6 +156,9 @@ function isLoopbackIssuerHost(hostname: string): boolean {
 
 function normalizeOAuthIssuer(raw: string): string | null {
   if (!raw || raw !== raw.trim()) return null;
+  // Reject any ASCII control/whitespace character (WHATWG URL strips \t/\n/\r before resolving dot segments).
+  if (/[\x00-\x20\x7f]/.test(raw)) return null;
+  if (!/^https?:\/\//i.test(raw)) return null;
   if (raw.includes('?') || raw.includes('#') || raw.includes('\\')) return null;
   let parsed: URL;
   try {

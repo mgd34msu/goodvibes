@@ -97,7 +97,7 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
       const error = url.searchParams.get('error');
       const issValues = url.searchParams.getAll('iss');
 
-      if (state !== expectedState) {
+      if (!expectedState || state !== expectedState) {
         res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(errorHtml('State mismatch.'));
         return;

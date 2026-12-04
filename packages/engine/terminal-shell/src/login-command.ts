@@ -15,7 +15,10 @@ import type { ActionValues } from './command-actions/types.js';
 
 export interface LoginCommandContext {
   readonly platform?: {
-    readonly secretsManager?: Pick<SecretsManager, 'get' | 'set' | 'delete'> | undefined;
+    readonly secretsManager?: (
+      Pick<SecretsManager, 'get' | 'set' | 'delete'>
+      & Partial<Pick<SecretsManager, 'getStored' | 'deleteWithReceipt'>>
+    ) | undefined;
     readonly subscriptionManager?: SubscriptionManager | undefined;
   } | undefined;
   readonly print: (text: string) => void;
@@ -54,7 +57,9 @@ function extractStoredCopilotDomain(raw: string): string | undefined {
  */
 export function createLoginCommand<Ctx extends LoginCommandContext>(): DescribedCommand<Ctx> {
   let activeOpenAiSignInClose: (() => void) | null = null;
+  let openAiSignInGen = 0;
   const closeActiveOpenAiSignIn = (): void => {
+    openAiSignInGen++;
     const prev = activeOpenAiSignInClose;
     activeOpenAiSignInClose = null;
     try { prev?.(); } catch { /* best-effort listener close */ }
@@ -90,8 +95,12 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
           } else {
             lines.push('  openai (Codex OAuth): not signed in (run /login openai)');
           }
-          const copilotSecret = secrets ? await secrets.get(COPILOT_SECRET_KEY) : null;
           const copilotEnv = Boolean(process.env[COPILOT_SECRET_KEY]);
+          const copilotSecret = secrets
+            ? (secrets.getStored
+                ? await secrets.getStored(COPILOT_SECRET_KEY)
+                : (copilotEnv ? null : await secrets.get(COPILOT_SECRET_KEY)))
+            : null;
           if (copilotSecret && !copilotSecret.empty) {
             const copilotDomain = extractStoredCopilotDomain(copilotSecret.reveal('owner-screen'));
             lines.push(`  github-copilot: signed in via stored credential${copilotDomain ? ` (${copilotDomain})` : ''}`);
@@ -188,11 +197,16 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
             return;
           }
           closeActiveOpenAiSignIn();
+          const myGen = openAiSignInGen;
           const started = await beginSubscriptionSignIn(
             { manager: subs, service: () => undefined },
             'openai',
             true,
           );
+          if (myGen !== openAiSignInGen) {
+            try { started.close(); } catch { /* superseded by another login or logout */ }
+            return;
+          }
           if (started.completion) {
             activeOpenAiSignInClose = started.close;
           }
@@ -213,12 +227,13 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
             const closeThis = started.close;
             void started.completion.then(
               () => {
+                if (myGen !== openAiSignInGen) return;
                 if (activeOpenAiSignInClose === closeThis) activeOpenAiSignInClose = null;
                 ctx.print('OpenAI Codex OAuth sign-in completed and saved.');
                 ctx.renderRequest?.();
               },
               (err: unknown) => {
-                if (activeOpenAiSignInClose !== closeThis) return;
+                if (myGen !== openAiSignInGen || activeOpenAiSignInClose !== closeThis) return;
                 activeOpenAiSignInClose = null;
                 const detail = err instanceof Error ? err.message : String(err);
                 ctx.print(`OpenAI Codex OAuth callback did not complete (${detail}). Run \`goodvibes subscription login openai finish <code-or-url>\` if you copied the redirect URL.`);
@@ -268,13 +283,27 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
               ctx.renderRequest?.();
               return;
             }
-            const existing = await secrets.get(COPILOT_SECRET_KEY);
-            await secrets.delete(COPILOT_SECRET_KEY);
-            await secrets.delete(COPILOT_SECRET_KEY, { scope: 'user' }).catch(() => {});
+            let removedStored = false;
+            if (secrets.deleteWithReceipt) {
+              const primaryReceipts = await secrets.deleteWithReceipt(COPILOT_SECRET_KEY);
+              const userReceipts = await secrets.deleteWithReceipt(COPILOT_SECRET_KEY, { scope: 'user' });
+              removedStored = primaryReceipts.length > 0 || userReceipts.length > 0;
+            } else {
+              const copilotEnv = Boolean(process.env[COPILOT_SECRET_KEY]);
+              const existing = secrets.getStored
+                ? await secrets.getStored(COPILOT_SECRET_KEY)
+                : (copilotEnv ? null : await secrets.get(COPILOT_SECRET_KEY));
+              await secrets.delete(COPILOT_SECRET_KEY);
+              await secrets.delete(COPILOT_SECRET_KEY, { scope: 'user' });
+              removedStored = Boolean(existing && !existing.empty);
+            }
+            const envNote = process.env[COPILOT_SECRET_KEY]
+              ? ' Note: COPILOT_GITHUB_TOKEN is still set in your shell environment.'
+              : '';
             ctx.print(
-              existing && !existing.empty
-                ? 'Cleared stored GitHub Copilot credentials.'
-                : 'No stored GitHub Copilot credential was found.',
+              removedStored
+                ? `Cleared stored GitHub Copilot credentials.${envNote}`
+                : `No stored GitHub Copilot credential was found.${envNote}`,
             );
           } else {
             ctx.print(`Unknown provider "${provider}". Choose "openai-codex" or "github-copilot".`);

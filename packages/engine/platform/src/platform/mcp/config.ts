@@ -561,6 +561,32 @@ function projectAllowRefusal(serverName: string): string {
  * Supplying one still replaces it wholesale, so clearing stays possible and
  * explicit: send the list or map you want (an empty one clears it).
  */
+/**
+ * Read a specific disabled server entry from disk without activating it, so
+ * upsert (re-enabling) preserves its omitted args/env/headers/tool rules and
+ * remove reports `removed: true` when deleting a disabled entry.
+ */
+function readDisabledServerEntry(path: string, serverName: string): McpServerConfig | null {
+  let raw: unknown;
+  try { raw = JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+  if (!isRecord(raw)) return null;
+  if (isRecord(raw.mcpServers)) {
+    const val = raw.mcpServers[serverName];
+    if (isRecord(val) && val.disabled === true) {
+      return normalizeServerConfig(serverName, { ...val, disabled: false });
+    }
+    return null;
+  }
+  if (Array.isArray(raw.servers)) {
+    for (const entry of raw.servers) {
+      if (isRecord(entry) && entry.name === serverName && entry.disabled === true) {
+        return readServerEntry({ ...entry, disabled: false });
+      }
+    }
+  }
+  return null;
+}
+
 export function upsertMcpServerConfig(
   roots: McpConfigRoots,
   scope: McpConfigScope,
@@ -570,7 +596,9 @@ export function upsertMcpServerConfig(
   if (scope === 'project' && (server.allowedTools?.length ?? 0) > 0) throw new Error(projectAllowRefusal(server.name));
   const location = writableMcpConfigLocation(roots, scope);
   const current = readMcpConfigAtPath(location.path);
-  const existing = current.servers.find((entry) => entry.name === server.name);
+  const existing = current.servers.find((entry) => entry.name === server.name)
+    ?? readDisabledServerEntry(location.path, server.name)
+    ?? undefined;
   const nextServers = current.servers.filter((entry) => entry.name !== server.name);
   const preservedArgs = server.args === undefined ? existing?.args : undefined;
   const preservedEnv = server.env === undefined ? existing?.env : undefined;
@@ -676,8 +704,10 @@ export function removeMcpServerConfig(
   const location = writableMcpConfigLocation(roots, scope);
   const current = readMcpConfigAtPath(location.path);
   const config = { servers: current.servers.filter((entry) => entry.name !== serverName) };
-  const removed = config.servers.length !== current.servers.length;
-  if (removed || existsSync(location.path)) writeMcpConfigFile(location.path, config, serverName);
+  const removedActive = config.servers.length !== current.servers.length;
+  const removedDisabled = !removedActive && readDisabledServerEntry(location.path, serverName) !== null;
+  const removed = removedActive || removedDisabled;
+  if (removed) writeMcpConfigFile(location.path, config, serverName);
   return { path: location.path, removed, config };
 }
 

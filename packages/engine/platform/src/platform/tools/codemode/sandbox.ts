@@ -85,7 +85,9 @@ function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle 
   if (value === null) return ctx.null;
   if (typeof value === 'boolean') return value ? ctx.true : ctx.false;
   if (typeof value === 'number') return ctx.newNumber(value);
-  if (typeof value === 'string') return ctx.newString(value);
+  // Marshal strings via evalCode(JSON.stringify(...)) too so QuickJS OOM sets
+  // `parsed.error` and throws cleanly instead of silently returning a JS_EXCEPTION
+  // handle from `ctx.newString` (which would resolve a guest promise with an exception).
   const serialized = JSON.stringify(value);
   if (serialized === undefined) return ctx.undefined;
   const parsed = ctx.evalCode(`(${serialized})`);
@@ -375,16 +377,19 @@ export async function executeCodemodeScript(
     ): void => {
       if (disposed || aborted) return;
       const msg = reason instanceof Error ? reason.message : String(reason);
+      let settled = false;
       try {
         const errHandle = ctx.newError(msg);
-        try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
+        try { deferred.reject(errHandle); settled = true; } finally { errHandle.dispose(); }
       } catch {
         // Under QuickJS OOM even ctx.newError can fail; still reject the promise so
         // awaited guest code settles immediately instead of hanging until timeout.
-        try { deferred.reject(ctx.undefined); } catch { /* context already torn down */ }
+        try { deferred.reject(ctx.undefined); settled = true; } catch { /* leave in pendingDeferreds for finally teardown */ }
       }
-      pendingDeferreds.delete(deferred);
-      try { drainPendingJobs(); } catch { /* handled on eval teardown */ }
+      if (settled) {
+        pendingDeferreds.delete(deferred);
+        try { drainPendingJobs(); } catch { /* handled on eval teardown */ }
+      }
     };
 
     const callToolHostFn = ctx.newFunction('__invokeTool', (nameHandle, argsHandle) => {
@@ -438,9 +443,8 @@ export async function executeCodemodeScript(
       const labels = Array.isArray(rawLabels) ? rawLabels.map((item) => String(item)) : [];
       const deferred = ctx.newPromise();
       if (!host.classify) {
-        const err = ctx.newError('models.classify is unavailable: no Jev judgment model is configured.');
-        deferred.reject(err);
-        err.dispose();
+        pendingDeferreds.add(deferred);
+        rejectDeferredSafely(deferred, 'models.classify is unavailable: no Jev judgment model is configured.');
         return deferred.handle;
       }
       pendingDeferreds.add(deferred);
@@ -474,9 +478,8 @@ export async function executeCodemodeScript(
           : undefined;
       const deferred = ctx.newPromise();
       if (!host.generateImages) {
-        const err = ctx.newError('models.generateImages is unavailable: no image generation provider is configured.');
-        deferred.reject(err);
-        err.dispose();
+        pendingDeferreds.add(deferred);
+        rejectDeferredSafely(deferred, 'models.generateImages is unavailable: no image generation provider is configured.');
         return deferred.handle;
       }
       pendingDeferreds.add(deferred);
@@ -563,8 +566,12 @@ export async function executeCodemodeScript(
       };
     }
 
-    const promiseState = ctx.resolvePromise(evalResult.value);
-    evalResult.value.dispose();
+    let promiseState: ReturnType<QuickJSContext['resolvePromise']>;
+    try {
+      promiseState = ctx.resolvePromise(evalResult.value);
+    } finally {
+      evalResult.value.dispose();
+    }
     void promiseState.then((res) => {
       if (disposed) return;
       unconsumedSettled = res;
@@ -642,12 +649,13 @@ export async function executeCodemodeScript(
     try {
       ctx.dispose();
     } catch {
-      // ignore teardown errors after interrupt
+      // A QuickJS WASM abort invalidates the shared module instance; drop cache so next call recovers cleanly.
+      cachedModulePromise = null;
     }
     try {
       runtime.dispose();
     } catch {
-      // ignore teardown errors after interrupt
+      cachedModulePromise = null;
     }
   }
 }

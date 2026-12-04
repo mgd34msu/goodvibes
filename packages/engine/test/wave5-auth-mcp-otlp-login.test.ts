@@ -54,6 +54,14 @@ describe('Wave 5 OAuth RFC 9207, Streamable HTTP MCP, OTLP meter export, and /lo
       callbackIss: 'https://auth.openai.com\\other\\..\\tenant',
     }).ok).toBe(false);
     expect(verifyOAuthCallbackIssuer({
+      expectedIssuer: 'https://auth.openai.com/tenant',
+      callbackIss: 'https:auth.openai.com/other/../tenant',
+    }).ok).toBe(false);
+    expect(verifyOAuthCallbackIssuer({
+      expectedIssuer: 'https://auth.openai.com/tenant',
+      callbackIss: 'https://auth.openai.com/other/.\t./tenant',
+    }).ok).toBe(false);
+    expect(verifyOAuthCallbackIssuer({
       expectedIssuer: 'http://auth.openai.com',
       callbackIss: 'http://auth.openai.com',
     }).ok).toBe(false);

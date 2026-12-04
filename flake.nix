@@ -20,6 +20,7 @@
           [
             pkgs.bun
             pkgs.nodejs_22
+            pkgs.coreutils
             pkgs.git
             pkgs.ripgrep
             pkgs.python3
@@ -54,21 +55,53 @@ SRC_ROOT="@OUT@/share/goodvibes"
 if [ -d "$SRC_ROOT/node_modules" ]; then
   exec "@BUN@/bin/bun" run "$SRC_ROOT/$ENTRY" "$@"
 fi
-CACHE_ROOT="''${XDG_CACHE_HOME:-$HOME/.cache}/goodvibes-nix/3.8.0-$(basename "@OUT@")"
+CACHE_PARENT="''${XDG_CACHE_HOME:-$HOME/.cache}/goodvibes-nix"
+CACHE_ROOT="$CACHE_PARENT/3.8.0-$(basename "@OUT@")"
 READY_FILE="$CACHE_ROOT/.ready"
 if [ ! -f "$READY_FILE" ]; then
-  TMP_DIR="$(mktemp -d "''${TMPDIR:-/tmp}/goodvibes-nix-init.XXXXXX")"
-  trap 'rm -rf "$TMP_DIR"' EXIT
-  mkdir -p "$(dirname "$CACHE_ROOT")"
-  cp -a "$SRC_ROOT/." "$TMP_DIR/"
-  chmod -R u+w "$TMP_DIR"
-  (cd "$TMP_DIR" && "@BUN@/bin/bun" install --frozen-lockfile --ignore-scripts >/dev/null 2>&1 || "@BUN@/bin/bun" install --frozen-lockfile)
-  touch "$TMP_DIR/.ready"
-  if [ ! -e "$CACHE_ROOT" ]; then
-    mv "$TMP_DIR" "$CACHE_ROOT" 2>/dev/null || rm -rf "$TMP_DIR"
-  else
-    rm -rf "$TMP_DIR"
+  mkdir -p "$CACHE_PARENT"
+  LOCK_DIR="$CACHE_ROOT.lock"
+  LOCKED=0
+  TMP_DIR=""
+  cleanup() {
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+      rm -rf "$TMP_DIR"
+    fi
+    if [ "$LOCKED" -eq 1 ]; then
+      rmdir "$LOCK_DIR" 2>/dev/null || true
+    fi
+  }
+  trap cleanup EXIT
+  # Serialize first-launch initialization across concurrent invocations using an atomic mkdir lock.
+  for _ in $(seq 1 300); do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      LOCKED=1
+      break
+    fi
+    if [ -f "$READY_FILE" ]; then
+      break
+    fi
+    sleep 0.2
+  done
+  if [ ! -f "$READY_FILE" ]; then
+    if [ "$LOCKED" -ne 1 ]; then
+      echo "Timed out waiting for GoodVibes Nix cache initialization lock: $LOCK_DIR" >&2
+      exit 1
+    fi
+    # Clean any partial directory from an interrupted previous run before initializing.
+    if [ -e "$CACHE_ROOT" ]; then
+      rm -rf "$CACHE_ROOT"
+    fi
+    # Create TMP_DIR inside CACHE_PARENT (same filesystem) so mv is an atomic rename(2).
+    TMP_DIR="$(mktemp -d "$CACHE_PARENT/.init-3.8.0.XXXXXX")"
+    cp -a "$SRC_ROOT/." "$TMP_DIR/"
+    chmod -R u+w "$TMP_DIR"
+    (cd "$TMP_DIR" && "@BUN@/bin/bun" install --frozen-lockfile --ignore-scripts >/dev/null 2>&1 || "@BUN@/bin/bun" install --frozen-lockfile)
+    touch "$TMP_DIR/.ready"
+    mv "$TMP_DIR" "$CACHE_ROOT"
+    TMP_DIR=""
   fi
+  cleanup
   trap - EXIT
 fi
 exec "@BUN@/bin/bun" run "$CACHE_ROOT/$ENTRY" "$@"

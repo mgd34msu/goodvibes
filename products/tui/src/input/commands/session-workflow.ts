@@ -85,13 +85,11 @@ async function exportSessionTranscript(
   output: { readonly printOnly: boolean; readonly path: string | undefined },
 ): Promise<void> {
   // The same renderer `/session save-file` uses, so both commands give one transcript of a session.
-  // HTML uses exportToHTML({ redact: true }) so structured tool-call arguments and binary attachments
-  // are redacted BEFORE HTML escaping, followed by text redaction.
+  // HTML uses exportToHTML({ redact: true }) directly so structured tool-call arguments, metadata,
+  // text content, and binary attachments are redacted BEFORE HTML escaping (never running text
+  // redaction on rendered HTML tags).
   const redacted = format === 'html'
-    ? await redactSensitiveDataAsync(
-        await exportToHTML(messages.map(exportMessageFromRecord), { sessionId, title: title || undefined }, { redact: true }),
-        { purpose: 'export' },
-      )
+    ? await exportToHTML(messages.map(exportMessageFromRecord), { sessionId, title: title || undefined }, { redact: true })
     : await redactSensitiveDataAsync(
         formatTranscript(messages, format, {
           markdown: (all) => all.map(exportMessageFromRecord),

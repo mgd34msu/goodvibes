@@ -24,54 +24,92 @@ import {
 
 const args = process.argv.slice(2);
 const USAGE = 'Usage: eval-tasks.ts [suiteDir] [--command "<program and args>"] [--trials <k>] [--variant-a <label>=<prefix>] [--variant-b <label>=<prefix>]';
-const flagValue = (flag: string): string | undefined => {
-  const idx = args.indexOf(flag);
-  if (idx < 0) return undefined;
-  const next = args[idx + 1];
-  return next !== undefined && !next.startsWith('--') ? next : undefined;
-};
-const commandRaw = flagValue('--command');
-const command = commandRaw ? commandRaw.split(/\s+/).filter(Boolean) : undefined;
-if (args.includes('--command') && (!command || command.length === 0)) {
-  console.error(USAGE);
-  process.exit(2);
-}
-const hasTrialsFlag = args.includes('--trials');
-const trialsRaw = flagValue('--trials');
-if (hasTrialsFlag && (!trialsRaw || !/^[1-9]\d*$/.test(trialsRaw))) {
-  console.error('Invalid --trials value (expected an integer from 1 to 20).');
-  process.exit(2);
-}
-const trialsCount = trialsRaw ? Number(trialsRaw) : 1;
-if (!Number.isInteger(trialsCount) || trialsCount < 1 || trialsCount > 20) {
-  console.error('Invalid --trials value (expected an integer from 1 to 20).');
-  process.exit(2);
-}
-const hasVariantA = args.includes('--variant-a');
-const hasVariantB = args.includes('--variant-b');
-const variantARaw = flagValue('--variant-a');
-const variantBRaw = flagValue('--variant-b');
-if (hasVariantA !== hasVariantB || (hasVariantA && !variantARaw) || (hasVariantB && !variantBRaw)) {
-  console.error('Both --variant-a and --variant-b must be provided with non-empty values for A/B comparison.');
+function failUsage(message: string): never {
+  console.error(message);
   console.error(USAGE);
   process.exit(2);
 }
 
-const consumedFlags = new Set(['--command', '--trials', '--variant-a', '--variant-b']);
+const KNOWN_VALUE_FLAGS = new Set(['--command', '--trials', '--variant-a', '--variant-b']);
+const flagValues = new Map<string, string>();
 const positional: string[] = [];
+let endOfOptions = false;
 for (let i = 0; i < args.length; i++) {
-  if (consumedFlags.has(args[i]!)) {
-    i++;
+  const token = args[i]!;
+  if (endOfOptions) {
+    positional.push(token);
     continue;
   }
-  if (!args[i]!.startsWith('-')) positional.push(args[i]!);
+  if (token === '--') {
+    endOfOptions = true;
+    continue;
+  }
+  if (token === '-h' || token === '--help') {
+    failUsage('Help requested.');
+  }
+  if (token.startsWith('-')) {
+    const eq = token.indexOf('=');
+    const flag = eq >= 0 ? token.slice(0, eq) : token;
+    if (!KNOWN_VALUE_FLAGS.has(flag)) {
+      failUsage(`Unknown option: ${token}`);
+    }
+    if (flagValues.has(flag)) {
+      failUsage(`Duplicate option: ${flag}`);
+    }
+    let val: string | undefined;
+    if (eq >= 0) {
+      val = token.slice(eq + 1);
+    } else {
+      const next = args[i + 1];
+      if (next === undefined || KNOWN_VALUE_FLAGS.has(next) || next === '--' || next === '--help' || next === '-h') {
+        failUsage(`Missing value for option: ${flag}`);
+      }
+      val = next;
+      i++;
+    }
+    if (!val || val.trim().length === 0) {
+      failUsage(`Empty value for option: ${flag}`);
+    }
+    flagValues.set(flag, val);
+    continue;
+  }
+  positional.push(token);
+}
+if (positional.length > 1) {
+  failUsage(`Unexpected extra positional argument: ${positional[1]}`);
+}
+
+const commandRaw = flagValues.get('--command');
+const command = commandRaw ? commandRaw.trim().split(/\s+/).filter(Boolean) : undefined;
+if (flagValues.has('--command') && (!command || command.length === 0)) {
+  failUsage('Invalid --command value.');
+}
+const trialsRaw = flagValues.get('--trials');
+if (trialsRaw !== undefined && !/^[1-9]\d*$/.test(trialsRaw.trim())) {
+  failUsage('Invalid --trials value (expected an integer from 1 to 20).');
+}
+const trialsCount = trialsRaw !== undefined ? Number(trialsRaw.trim()) : 1;
+if (!Number.isInteger(trialsCount) || trialsCount < 1 || trialsCount > 20) {
+  failUsage('Invalid --trials value (expected an integer from 1 to 20).');
+}
+const variantARaw = flagValues.get('--variant-a');
+const variantBRaw = flagValues.get('--variant-b');
+if (Boolean(variantARaw) !== Boolean(variantBRaw)) {
+  failUsage('Both --variant-a and --variant-b must be provided with non-empty values for A/B comparison.');
 }
 const suiteDir = resolve(positional[0] ?? join(import.meta.dir, '..', 'eval', 'tasks'));
 
-function parseVariant(raw: string): { readonly label: string; readonly prefix: string } {
+function parseVariant(raw: string, flag: string): { readonly label: string; readonly prefix: string } {
   const eq = raw.indexOf('=');
-  if (eq <= 0) return { label: raw.trim(), prefix: '' };
-  return { label: raw.slice(0, eq).trim(), prefix: raw.slice(eq + 1).trim() };
+  if (eq === 0) failUsage(`${flag} requires a non-empty label before '='.`);
+  if (eq < 0) {
+    const label = raw.trim();
+    if (!label) failUsage(`${flag} requires a non-empty label.`);
+    return { label, prefix: '' };
+  }
+  const label = raw.slice(0, eq).trim();
+  if (!label) failUsage(`${flag} requires a non-empty label before '='.`);
+  return { label, prefix: raw.slice(eq + 1).trim() };
 }
 
 async function runVariantTrials(label: string | undefined, prefix: string | undefined) {
@@ -98,8 +136,8 @@ async function runVariantTrials(label: string | undefined, prefix: string | unde
 }
 
 if (variantARaw && variantBRaw) {
-  const aSpec = parseVariant(variantARaw);
-  const bSpec = parseVariant(variantBRaw);
+  const aSpec = parseVariant(variantARaw, '--variant-a');
+  const bSpec = parseVariant(variantBRaw, '--variant-b');
   const aRun = await runVariantTrials(aSpec.label, aSpec.prefix);
   const bRun = await runVariantTrials(bSpec.label, bSpec.prefix);
   console.log(`=== A/B Eval Comparison (${suiteDir}, ${trialsCount} trial(s)) ===`);

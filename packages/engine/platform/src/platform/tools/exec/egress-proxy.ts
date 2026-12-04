@@ -847,6 +847,16 @@ export async function startSandboxEgressProxy(
 
   server.on('connect', (req, clientSocket, head) => {
     const netClient = clientSocket as net.Socket;
+    let upstream: net.Socket | null = null;
+    let tunnelEstablished = false;
+    const teardown = (): void => {
+      if (upstream && !upstream.destroyed) upstream.destroy();
+      if (!netClient.destroyed) netClient.destroy();
+    };
+    // Attach an error handler immediately: http.Server detaches its default socket
+    // error listener before emitting 'connect', so an early RST during DNS lookup
+    // would otherwise crash the host process with an unhandled 'error' event.
+    netClient.on('error', teardown);
     trackSocket(netClient);
     if (tcpAuthToken !== undefined && !verifyProxyBasicAuth(req.headers['proxy-authorization'], tcpAuthToken)) {
       netClient.end(
@@ -880,48 +890,48 @@ export async function startSandboxEgressProxy(
         return;
       }
 
-      const upstream = net.connect({
+      const up = net.connect({
         host: resolved.target.pinnedAddress,
         port: resolved.target.port,
         family: resolved.target.family,
       });
-      trackSocket(upstream);
+      upstream = up;
+      trackSocket(up);
       if (closed || netClient.destroyed) {
-        upstream.destroy();
+        up.destroy();
         return;
       }
 
-      const teardown = (): void => {
-        if (!upstream.destroyed) upstream.destroy();
-        if (!netClient.destroyed) netClient.destroy();
-      };
-
-      upstream.once('connect', () => {
-        if (netClient.destroyed) {
-          upstream.destroy();
+      up.once('connect', () => {
+        if (closed || netClient.destroyed) {
+          up.destroy();
           return;
         }
+        tunnelEstablished = true;
         netClient.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-        if (head.length > 0) upstream.write(head);
-        upstream.pipe(netClient);
-        netClient.pipe(upstream);
+        if (head.length > 0) up.write(head);
+        up.pipe(netClient);
+        netClient.pipe(up);
       });
-      upstream.on('error', () => {
-        if (!netClient.destroyed) {
+      up.on('error', () => {
+        if (!tunnelEstablished && !netClient.destroyed) {
           netClient.end('HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\nUpstream connection failed.\n');
+          if (!up.destroyed) up.destroy();
+        } else {
+          teardown();
         }
-        teardown();
       });
-      netClient.on('error', teardown);
       netClient.on('close', () => {
-        if (!upstream.destroyed) upstream.destroy();
+        if (!up.destroyed) up.destroy();
       });
-      upstream.on('close', () => {
+      up.on('close', () => {
         if (!netClient.destroyed) netClient.destroy();
       });
     })().catch(() => {
-      if (!netClient.destroyed) {
+      if (!tunnelEstablished && !netClient.destroyed) {
         netClient.end('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+      } else {
+        teardown();
       }
     });
   });

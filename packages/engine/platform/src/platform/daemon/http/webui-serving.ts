@@ -74,7 +74,7 @@ export interface WebuiServingPosture {
  * bindings, so a route added there is reserved without a second list to keep
  * in step.
  */
-export const BASE_RESERVED_API_PATHS: readonly string[] = ['/api', '/login', '/webhook', '/task'];
+export const BASE_RESERVED_API_PATHS: readonly string[] = ['/api', '/login', '/webhook', '/task', '/mcp'];
 
 /**
  * The reserved set, from the operator contract's advertised paths.

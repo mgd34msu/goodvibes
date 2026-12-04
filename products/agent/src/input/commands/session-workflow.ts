@@ -45,16 +45,23 @@ async function printSessionExport(
   // profile's closed-tier values, the owner's address, their contact details, the People
   // section, so an exported session cannot become the copy of the dossier that
   // the file itself is careful not to be (docs/owner-profile.md §10, §11.3).
-  // HTML uses exportToHTML({ redact: true }) so structured tool-call arguments and binary attachments
-  // are redacted BEFORE HTML escaping, then passed through canonical redaction with cancellation signal.
-  const formatted = format === 'html'
-    ? await exportToHTML([...messages], { sessionId, title: title || undefined }, { redact: true })
-    : formatTranscript(messages, format, {
-        markdown: (all) => [...all],
-        text: conversationMessageContentText,
-        role: (message) => message.role,
-      }, { sessionId, title: title || undefined });
-  const redacted = await redactSensitiveDataAsync(formatted, { ...(signal ? { signal } : {}), purpose: 'export' });
+  // HTML uses exportToHTML({ redact: true, signal }) directly so structured tool-call arguments,
+  // text, metadata, and binary attachments are redacted BEFORE HTML escaping (never running text
+  // redaction on rendered HTML tags).
+  const redacted = format === 'html'
+    ? await exportToHTML(
+        [...messages],
+        { sessionId, title: title || undefined },
+        { redact: true, ...(signal ? { signal } : {}) },
+      )
+    : await redactSensitiveDataAsync(
+        formatTranscript(messages, format, {
+          markdown: (all) => [...all],
+          text: conversationMessageContentText,
+          role: (message) => message.role,
+        }, { sessionId, title: title || undefined }),
+        { ...(signal ? { signal } : {}), purpose: 'export' },
+      );
   const changed = live !== undefined && live.revision() !== liveRevision;
   const lag = 'The chat changed while exporting: this transcript is the saved session from before the change; write it out again for the newest messages.';
   if (output.printOnly) {

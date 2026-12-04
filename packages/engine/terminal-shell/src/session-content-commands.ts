@@ -63,11 +63,63 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
       let fileContent: string;
       if (format === 'html') {
         const exportMessages = policy.markdown(messages);
-        // Built-in exportToHTML redaction strips binary attachments and runs structured + text redaction before HTML escaping.
-        const rendered = await exportToHTML(exportMessages, metadata, { redact: true });
-        // Always run custom policy.redact (if provided) on the rendered output so custom redaction rules
-        // and any cancellation/source-lifetime checks apply across all content, tool calls, reasoning, and metadata.
-        fileContent = policy.redact ? await policy.redact(rendered, ctx) : rendered;
+        if (policy.redact) {
+          const customRedact = policy.redact;
+          const redactLeafStrings = async (value: unknown): Promise<unknown> => {
+            if (typeof value === 'string') return customRedact(value, ctx);
+            if (Array.isArray(value)) return Promise.all(value.map((item) => redactLeafStrings(item)));
+            if (value !== null && typeof value === 'object') {
+              const out: Record<string, unknown> = {};
+              for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+                out[k] = await redactLeafStrings(v);
+              }
+              return out;
+            }
+            return value;
+          };
+          // Always invoke custom policy.redact BEFORE HTML escaping (and even for empty transcripts
+          // so any cancellation/source-lifetime guard bound to policy.redact runs), never on rendered HTML tags.
+          if (exportMessages.length === 0 && !metadata.title) {
+            await customRedact('', ctx);
+          }
+          const redactedMetadata = {
+            ...metadata,
+            ...(metadata.title !== undefined ? { title: await customRedact(metadata.title, ctx) } : {}),
+          };
+          const preRedacted = await Promise.all(
+            exportMessages.map(async (m) => ({
+              ...m,
+              content: typeof m.content === 'string'
+                ? await customRedact(m.content, ctx)
+                : await Promise.all(
+                    m.content.map(async (part) => (
+                      part.type === 'text'
+                        ? { ...part, text: await customRedact(part.text, ctx) }
+                        : part
+                    )),
+                  ),
+              ...(m.reasoningSummary !== undefined ? { reasoningSummary: await customRedact(m.reasoningSummary, ctx) } : {}),
+              ...(m.reasoningContent !== undefined ? { reasoningContent: await customRedact(m.reasoningContent, ctx) } : {}),
+              ...(m.toolName !== undefined ? { toolName: await customRedact(m.toolName, ctx) } : {}),
+              ...(m.callId !== undefined ? { callId: await customRedact(m.callId, ctx) } : {}),
+              ...(m.toolCalls !== undefined
+                ? {
+                    toolCalls: await Promise.all(
+                      m.toolCalls.map(async (tc) => ({
+                        ...tc,
+                        name: await customRedact(tc.name, ctx),
+                        arguments: (await redactLeafStrings(tc.arguments)) as Record<string, unknown>,
+                      })),
+                    ),
+                  }
+                : {}),
+            })),
+          );
+          fileContent = await exportToHTML(preRedacted, redactedMetadata, { redact: true });
+        } else {
+          // Built-in exportToHTML redaction strips binary attachments and runs structured + text redaction before HTML escaping.
+          fileContent = await exportToHTML(exportMessages, metadata, { redact: true });
+        }
       } else {
         fileContent = formatTranscript(messages, format, policy, metadata);
         fileContent = await (policy.redact ? policy.redact(fileContent, ctx) : redactSensitiveDataAsync(fileContent, { purpose: 'export' }));

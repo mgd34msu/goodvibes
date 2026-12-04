@@ -81,6 +81,44 @@ export function transpileCodemodeTypeScript(source: string): string {
   return transpiler.transformSync(wrappedTs);
 }
 
+/**
+ * Safely dump a QuickJS handle without tripping quickjs-emscripten-core's
+ * double-dispose bug on multi-layer rejected Promises (Promise rejected with
+ * another Promise). Does NOT dispose the caller's `handle`.
+ */
+function safeDumpQuickJS(ctx: QuickJSContext, handle: QuickJSHandle, maxDepth = 8): unknown {
+  if (!handle.alive) return undefined;
+  let current: QuickJSHandle = handle;
+  let ownsCurrent = false;
+  try {
+    for (let depth = 0; depth < maxDepth; depth++) {
+      const pState = ctx.getPromiseState(current);
+      if ('notAPromise' in pState && pState.notAPromise) {
+        return ctx.dump(current);
+      }
+      if (pState.type === 'pending') {
+        return '[Promise <pending>]';
+      }
+      if (pState.type === 'fulfilled') {
+        if (ownsCurrent && current.alive) current.dispose();
+        current = pState.value;
+        ownsCurrent = true;
+        continue;
+      }
+      if (pState.type === 'rejected') {
+        if (ownsCurrent && current.alive) current.dispose();
+        current = pState.error;
+        ownsCurrent = true;
+        continue;
+      }
+      return ctx.dump(current);
+    }
+    return '[Promise <nested>]';
+  } finally {
+    if (ownsCurrent && current.alive) current.dispose();
+  }
+}
+
 /** Convert an arbitrary JSON-compatible host value into a QuickJS handle. */
 function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle {
   if (value === undefined) return ctx.undefined;
@@ -94,7 +132,7 @@ function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle 
   if (serialized === undefined) return ctx.undefined;
   const parsed = ctx.evalCode(`(${serialized})`);
   if (parsed.error) {
-    const errVal = ctx.dump(parsed.error);
+    const errVal = safeDumpQuickJS(ctx, parsed.error);
     if (parsed.error.alive) parsed.error.dispose();
     throw new Error(`Failed to marshal value into QuickJS: ${String(errVal)}`);
   }
@@ -172,7 +210,8 @@ function applyOutputBudget(
   fullOutput: string,
   maxOutputTokens: number,
 ): { readonly text: string; readonly spilledToFile?: string | undefined } {
-  const maxChars = Math.max(2000, maxOutputTokens * 4);
+  const safeMaxTokens = Number.isFinite(maxOutputTokens) ? maxOutputTokens : 16_000;
+  const maxChars = Math.max(2000, safeMaxTokens * 4);
   if (fullOutput.length <= maxChars) {
     return { text: fullOutput };
   }
@@ -317,14 +356,16 @@ export async function executeCodemodeScript(
 
   let unconsumedSettled: { readonly value?: QuickJSHandle; readonly error?: QuickJSHandle } | undefined;
   let intrinsicMakeError: QuickJSHandle | undefined;
-  let intrinsicAwaitValue: QuickJSHandle | undefined;
+  let intrinsicPromiseThen: QuickJSHandle | undefined;
+  let onOkHandle: QuickJSHandle | undefined;
+  let onErrHandle: QuickJSHandle | undefined;
   try {
     // 1. console.{log,info,warn,error}
     const consoleObj = ctx.newObject();
     for (const level of ['log', 'info', 'warn', 'error'] as const) {
       const fn = ctx.newFunction(level, (...argHandles) => {
         const parts = argHandles.map((h) => {
-          const val = ctx.dump(h);
+          const val = safeDumpQuickJS(ctx, h);
           return typeof val === 'string' ? val : JSON.stringify(val);
         });
         const prefix = level === 'log' || level === 'info' ? '' : `[${level}] `;
@@ -548,15 +589,24 @@ export async function executeCodemodeScript(
     ctx.setProp(ctx.global, 'models', modelsObj);
     modelsObj.dispose();
 
-    // 7. Capture untamperable %Error% and %Promise% intrinsics before guest code runs,
+    // 7. Capture untamperable %Error% and %Promise.prototype.then% intrinsics before guest code runs,
+    //    lock Promise species/constructor so guest mutations cannot hijack top-level settlement,
     //    and build ergonomic `tools` object with flat calls + nested namespace proxies.
     const toolNamesJson = JSON.stringify(host.catalog.map((c) => c.name));
     const bootstrapResult = ctx.evalCode(`
       (() => {
         const IntrinsicError = Error;
         const IntrinsicPromise = Promise;
-        const intrinsicPromiseResolve = IntrinsicPromise.resolve.bind(IntrinsicPromise);
         const intrinsicPromiseThen = IntrinsicPromise.prototype.then;
+        Object.defineProperty(IntrinsicPromise.prototype, 'constructor', {
+          value: IntrinsicPromise,
+          writable: false,
+          configurable: false,
+        });
+        Object.defineProperty(IntrinsicPromise, Symbol.species, {
+          get() { return IntrinsicPromise; },
+          configurable: false,
+        });
         const names = ${toolNamesJson};
         const nameSet = new Set(names);
         const invoke = (name, args) => __invokeTool(name, args === undefined ? {} : args);
@@ -583,30 +633,51 @@ export async function executeCodemodeScript(
         });
         return {
           makeError: (msg) => new IntrinsicError(msg),
-          awaitValue: (val, onOk, onErr) => {
-            let done = false;
-            intrinsicPromiseThen.call(
-              intrinsicPromiseResolve(val),
-              (v) => { if (!done) { done = true; onOk(v); } },
-              (e) => { if (!done) { done = true; onErr(e); } },
-            );
-          },
+          promiseThen: intrinsicPromiseThen,
         };
       })();
     `);
     if (bootstrapResult.error) {
-      const errText = formatQuickJSError(ctx.dump(bootstrapResult.error));
+      const errText = formatQuickJSError(safeDumpQuickJS(ctx, bootstrapResult.error));
       if (bootstrapResult.error.alive) bootstrapResult.error.dispose();
       throw new Error(`Codemode bootstrap failed: ${errText}`);
     }
     try {
       intrinsicMakeError = ctx.getProp(bootstrapResult.value, 'makeError');
-      intrinsicAwaitValue = ctx.getProp(bootstrapResult.value, 'awaitValue');
+      intrinsicPromiseThen = ctx.getProp(bootstrapResult.value, 'promiseThen');
     } finally {
       if (bootstrapResult.value.alive) bootstrapResult.value.dispose();
     }
 
-    // 8. Evaluate transpiled script and await top-level promise via captured %Promise% intrinsics
+    // Pre-allocate top-level settlement callbacks before untrusted guest code runs
+    // so guest heap exhaustion cannot cause ctx.newFunction to return JS_EXCEPTION.
+    type SettledQuickJS = { readonly value?: QuickJSHandle; readonly error?: QuickJSHandle };
+    let resolveTopPromise!: (res: SettledQuickJS) => void;
+    let hostSettled = false;
+    const promiseState = new Promise<SettledQuickJS>((resolve) => {
+      resolveTopPromise = resolve;
+    });
+    onOkHandle = ctx.newFunction('__gvAwaitOk', (valHandle) => {
+      if (hostSettled || disposed) return;
+      hostSettled = true;
+      const dup = (valHandle ?? ctx.undefined).dup();
+      const settledResult: SettledQuickJS = { value: dup };
+      unconsumedSettled = settledResult;
+      resolveTopPromise(settledResult);
+    });
+    onErrHandle = ctx.newFunction('__gvAwaitErr', (errHandle) => {
+      if (hostSettled || disposed) return;
+      hostSettled = true;
+      const dup = (errHandle ?? ctx.undefined).dup();
+      const settledResult: SettledQuickJS = { error: dup };
+      unconsumedSettled = settledResult;
+      resolveTopPromise(settledResult);
+    });
+    if (ctx.typeof(onOkHandle) !== 'function' || ctx.typeof(onErrHandle) !== 'function') {
+      throw new Error('Codemode bootstrap failed: unable to allocate settlement callbacks.');
+    }
+
+    // 8. Evaluate transpiled script and await top-level promise via C-FFI + captured %Promise.prototype.then%
     if (signal?.aborted) {
       return {
         success: false,
@@ -618,7 +689,7 @@ export async function executeCodemodeScript(
     }
     const evalResult = ctx.evalCode(jsCode, 'codemode.ts');
     if (evalResult.error) {
-      const errText = formatQuickJSError(ctx.dump(evalResult.error));
+      const errText = formatQuickJSError(safeDumpQuickJS(ctx, evalResult.error));
       if (evalResult.error.alive) evalResult.error.dispose();
       return {
         success: false,
@@ -629,49 +700,48 @@ export async function executeCodemodeScript(
       };
     }
 
-    type SettledQuickJS = { readonly value?: QuickJSHandle; readonly error?: QuickJSHandle };
-    let resolveTopPromise!: (res: SettledQuickJS) => void;
-    let hostSettled = false;
-    const promiseState = new Promise<SettledQuickJS>((resolve) => {
-      resolveTopPromise = resolve;
-    });
-    const onOkHandle = ctx.newFunction('__gvAwaitOk', (valHandle) => {
-      if (hostSettled || disposed) return;
-      hostSettled = true;
-      const dup = (valHandle ?? ctx.undefined).dup();
-      const settledResult: SettledQuickJS = { value: dup };
-      unconsumedSettled = settledResult;
-      resolveTopPromise(settledResult);
-    });
-    const onErrHandle = ctx.newFunction('__gvAwaitErr', (errHandle) => {
-      if (hostSettled || disposed) return;
-      hostSettled = true;
-      const dup = (errHandle ?? ctx.undefined).dup();
-      const settledResult: SettledQuickJS = { error: dup };
-      unconsumedSettled = settledResult;
-      resolveTopPromise(settledResult);
-    });
     try {
-      const attachRes = ctx.callFunction(intrinsicAwaitValue, ctx.undefined, evalResult.value, onOkHandle, onErrHandle);
-      if (attachRes.error) {
-        const errText = formatQuickJSError(ctx.dump(attachRes.error));
-        if (attachRes.error.alive) attachRes.error.dispose();
-        throw new Error(errText);
+      // Check C-level promise state first (untamperable by guest JS); attach C-FFI reaction only if pending.
+      const immediateState = ctx.getPromiseState(evalResult.value);
+      if ('notAPromise' in immediateState && immediateState.notAPromise) {
+        hostSettled = true;
+        const settledResult: SettledQuickJS = { value: evalResult.value.dup() };
+        unconsumedSettled = settledResult;
+        resolveTopPromise(settledResult);
+      } else if (immediateState.type === 'fulfilled') {
+        hostSettled = true;
+        const settledResult: SettledQuickJS = { value: immediateState.value };
+        unconsumedSettled = settledResult;
+        resolveTopPromise(settledResult);
+      } else if (immediateState.type === 'rejected') {
+        hostSettled = true;
+        const settledResult: SettledQuickJS = { error: immediateState.error };
+        unconsumedSettled = settledResult;
+        resolveTopPromise(settledResult);
+      } else if (immediateState.type === 'pending') {
+        const attachRes = ctx.callFunction(intrinsicPromiseThen, evalResult.value, onOkHandle, onErrHandle);
+        if (attachRes.error) {
+          const errText = formatQuickJSError(safeDumpQuickJS(ctx, attachRes.error));
+          if (attachRes.error.alive) attachRes.error.dispose();
+          throw new Error(errText);
+        }
+        if (attachRes.value.alive) attachRes.value.dispose();
       }
-      if (attachRes.value.alive) attachRes.value.dispose();
     } finally {
-      if (onOkHandle.alive) onOkHandle.dispose();
-      if (onErrHandle.alive) onErrHandle.dispose();
       if (evalResult.value.alive) evalResult.value.dispose();
     }
     drainPendingJobs();
 
     const settled = await Promise.race([promiseState, abortPromise]);
-    unconsumedSettled = undefined;
 
     if (settled.error) {
-      const errText = formatQuickJSError(ctx.dump(settled.error));
-      if (settled.error.alive) settled.error.dispose();
+      let errText: string;
+      try {
+        errText = formatQuickJSError(safeDumpQuickJS(ctx, settled.error));
+      } finally {
+        if (settled.error.alive) settled.error.dispose();
+        unconsumedSettled = undefined;
+      }
       return {
         success: false,
         output: [...consoleLines, ...textOutputs].join('\n'),
@@ -681,8 +751,13 @@ export async function executeCodemodeScript(
       };
     }
 
-    const returnVal = settled.value ? ctx.dump(settled.value) : undefined;
-    if (settled.value?.alive) settled.value.dispose();
+    let returnVal: unknown;
+    try {
+      returnVal = settled.value ? safeDumpQuickJS(ctx, settled.value) : undefined;
+    } finally {
+      if (settled.value?.alive) settled.value.dispose();
+      unconsumedSettled = undefined;
+    }
 
     const sections: string[] = [];
     if (consoleLines.length > 0) sections.push(consoleLines.join('\n'));
@@ -730,9 +805,17 @@ export async function executeCodemodeScript(
       try { if (intrinsicMakeError.alive) intrinsicMakeError.dispose(); } catch { /* ignore */ }
       intrinsicMakeError = undefined;
     }
-    if (intrinsicAwaitValue) {
-      try { if (intrinsicAwaitValue.alive) intrinsicAwaitValue.dispose(); } catch { /* ignore */ }
-      intrinsicAwaitValue = undefined;
+    if (intrinsicPromiseThen) {
+      try { if (intrinsicPromiseThen.alive) intrinsicPromiseThen.dispose(); } catch { /* ignore */ }
+      intrinsicPromiseThen = undefined;
+    }
+    if (onOkHandle) {
+      try { if (onOkHandle.alive) onOkHandle.dispose(); } catch { /* ignore */ }
+      onOkHandle = undefined;
+    }
+    if (onErrHandle) {
+      try { if (onErrHandle.alive) onErrHandle.dispose(); } catch { /* ignore */ }
+      onErrHandle = undefined;
     }
     for (const deferred of pendingDeferreds) {
       try {

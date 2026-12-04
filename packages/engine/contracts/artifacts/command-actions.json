@@ -1048,6 +1048,123 @@
       ]
     },
     {
+      "name": "login",
+      "title": "Sign in to model providers",
+      "summary": "Check provider login status or sign in via OpenAI Codex OAuth or GitHub Copilot device code.",
+      "group": "System",
+      "report": "login.status",
+      "actions": [
+        {
+          "id": "login.status",
+          "label": "Show provider login status",
+          "word": "status",
+          "line": "/login status",
+          "sentence": "Show which OAuth and device-code provider logins are active on this machine.",
+          "done": "Showed provider login status.",
+          "touches": "this-machine",
+          "lasts": "not-a-change",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "Provider OAuth and device-code logins require direct owner interaction in the terminal."
+          },
+          "inputs": []
+        },
+        {
+          "id": "login.copilot",
+          "label": "Sign in to GitHub Copilot",
+          "word": "copilot",
+          "line": "/login copilot [--domain <github domain>]",
+          "sentence": "Sign in to GitHub Copilot on {domain} using GitHub device code and store the credential {lasts}.",
+          "done": "Signed in to GitHub Copilot on {domain} {lasts}.",
+          "touches": "this-machine",
+          "lasts": "kept",
+          "risk": "none",
+          "ownerOnly": {
+            "reason": "Signing in or out of provider accounts changes stored credentials.",
+            "instead": "Ask the owner to run /login directly in the terminal."
+          },
+          "operator": {
+            "terminalOnly": "Provider OAuth and device-code logins require direct owner interaction in the terminal."
+          },
+          "inputs": [
+            {
+              "id": "domain",
+              "label": "GitHub domain",
+              "help": "Optional GitHub Enterprise hostname (defaults to github.com).",
+              "kind": "text",
+              "freeTextReason": "GitHub Enterprise hostnames vary by organization.",
+              "required": {
+                "default": "github.com",
+                "defaultMeans": "sign in against github.com"
+              },
+              "typed": {
+                "flag": "--domain"
+              }
+            }
+          ]
+        },
+        {
+          "id": "login.openai",
+          "label": "Sign in to OpenAI Codex",
+          "word": "openai",
+          "line": "/login openai",
+          "sentence": "Start OpenAI Codex PKCE OAuth sign-in in your browser and store the session {lasts}.",
+          "done": "Started OpenAI Codex OAuth sign-in {lasts}.",
+          "touches": "this-machine",
+          "lasts": "kept",
+          "risk": "none",
+          "ownerOnly": {
+            "reason": "Signing in or out of provider accounts changes stored credentials.",
+            "instead": "Ask the owner to run /login directly in the terminal."
+          },
+          "operator": {
+            "terminalOnly": "Provider OAuth and device-code logins require direct owner interaction in the terminal."
+          },
+          "inputs": []
+        },
+        {
+          "id": "login.logout",
+          "label": "Sign out of a provider",
+          "word": "logout",
+          "line": "/login logout <provider>",
+          "sentence": "Remove stored {provider} sign-in credentials {lasts}.",
+          "done": "Signed out of {provider} {lasts}.",
+          "touches": "this-machine",
+          "lasts": "kept",
+          "risk": "none",
+          "ownerOnly": {
+            "reason": "Signing in or out of provider accounts changes stored credentials.",
+            "instead": "Ask the owner to run /login directly in the terminal."
+          },
+          "operator": {
+            "terminalOnly": "Provider OAuth and device-code logins require direct owner interaction in the terminal."
+          },
+          "inputs": [
+            {
+              "id": "provider",
+              "label": "Provider",
+              "help": "Which provider login to clear.",
+              "kind": "choice",
+              "choices": [
+                {
+                  "value": "openai-codex",
+                  "label": "OpenAI Codex OAuth"
+                },
+                {
+                  "value": "github-copilot",
+                  "label": "GitHub Copilot"
+                }
+              ],
+              "required": true,
+              "typed": {
+                "position": 1
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "mcp",
       "title": "MCP servers and tools",
       "summary": "Opens Tools and extensions, where your tool servers (MCP) are",

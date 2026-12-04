@@ -12,22 +12,31 @@ import { FixtureCheck } from '@goodvibes/judgment';
 import { JevContinuation } from '@goodvibes/judgment/decisions';
 import { JevDecision } from '@goodvibes/judgment/decisions';
 import type { JevDecisionBinding } from '@goodvibes/judgment/decisions';
+import { JevDecisionContext } from '@goodvibes/judgment/decisions';
 import { JevVersionRef } from '@goodvibes/judgment/decisions';
 import type { JsonValue } from '@goodvibes/judgment';
 import type { JudgmentBackendSettings } from '@goodvibes/judgment/decisions';
 import type { JudgmentPort } from '@goodvibes/judgment/decisions';
 import { JudgmentPort as JudgmentPort_2 } from '@goodvibes/judgment';
 import { JudgmentRetryProgress } from '@goodvibes/judgment';
+import { Language } from 'web-tree-sitter';
 import type { Outcome } from '@goodvibes/judgment';
 import { PartialBatteryRun } from '@goodvibes/judgment';
+import type { QueryMatch } from 'web-tree-sitter';
 import type { Questions } from '@goodvibes/judgment/decisions';
 import type { ReplyReadingName } from '@goodvibes/judgment';
 import { RunOptions } from '@goodvibes/judgment';
 import type { Socket } from 'node:net';
 import type { Stakes } from '@goodvibes/judgment';
 import type { StoreApi } from 'zustand';
+import { Tree } from 'web-tree-sitter';
 import { YesNoItem } from '@goodvibes/judgment';
 import { z } from 'zod/v4';
+
+// Warning: (ae-forgotten-export) The symbol "admitInstalledClientDataWriter" needs to be exported by the entry point index.d.ts
+//
+// @public
+export function admitInstalledDataWriterOrExplain(options: InstalledClientDataOptions, admit?: typeof admitInstalledClientDataWriter): InstalledDataWriterAdmission;
 
 // @public
 export function allowTerminalWrite<T>(fn: () => T): T;
@@ -73,6 +82,9 @@ export type ArchivableProcessRegistry = ProcessRegistry & FleetArchiveView;
 
 // @public
 export function assertEveryDescriptorHasHandler(catalog: GatewayCatalogConformanceView, options?: ConformanceOptions): void;
+
+// @public
+export function attachInteractiveSshTools(options: InteractiveSshAttachOptions): Promise<void>;
 
 // Warning: (ae-forgotten-export) The symbol "GatewayMethodCatalog" needs to be exported by the entry point index.d.ts
 //
@@ -311,8 +323,19 @@ export function createCliFlagParser<Flags>(parse: (argv: readonly string[], bina
 export function createHerdrSessionReporter(options?: HerdrSessionReporterOptions): HerdrSessionReporter;
 
 // @public
+export function createInlineImageEmitter(options: InlineImageEmitterOptions): (inInlineMode: boolean) => void;
+
+// Warning: (ae-forgotten-export) The symbol "DescribedCommand" needs to be exported by the entry point index.d.ts
+//
+// @public
+export function createLoginCommand<Ctx extends LoginCommandContext>(): DescribedCommand<Ctx>;
+
+// @public
 export function createRenderScheduler(renderNow: () => void, scheduleFlush?: (flush: () => void) => void,
 isReleased?: () => boolean): RenderScheduler;
+
+// @public (undocumented)
+export function createSessionCapabilitySlots<Context>(appLabel: string): SessionCapabilitySlots<Context>;
 
 // @public (undocumented)
 export function createShellLayout(request: ShellLayoutRequest): ShellLayout;
@@ -908,6 +931,51 @@ export class InfiniteBuffer {
 }
 
 // @public (undocumented)
+export interface InlineImageConversationSource {
+    // (undocumented)
+    getMessageAt(index: number): {
+        readonly content: unknown;
+    } | undefined;
+    // (undocumented)
+    getMessageCount(): number;
+    // (undocumented)
+    readonly revisionSource: {
+        revision(): number;
+    };
+}
+
+// @public (undocumented)
+export interface InlineImageEmitterOptions {
+    // (undocumented)
+    readonly accessible: boolean;
+    // (undocumented)
+    readonly clearInline: () => void;
+    // (undocumented)
+    readonly conversation: InlineImageConversationSource;
+    // (undocumented)
+    readonly getSessionId: () => string;
+    // (undocumented)
+    readonly stdout: {
+        write(chunk: string): boolean;
+    };
+}
+
+// @public (undocumented)
+export type InstalledClientDataOptions = Parameters<typeof admitInstalledClientDataWriter>[0];
+
+// @public (undocumented)
+export type InstalledDataWriter = ReturnType<typeof admitInstalledClientDataWriter>;
+
+// @public (undocumented)
+export type InstalledDataWriterAdmission = {
+    readonly ok: true;
+    readonly writer: InstalledDataWriter;
+} | {
+    readonly ok: false;
+    readonly message: string;
+};
+
+// @public (undocumented)
 export function installFullScreenTerminalOutputGuard(options: FullScreenTerminalOutputGuardOptions): TerminalOutputGuard;
 
 // @public (undocumented)
@@ -915,6 +983,28 @@ export function installTerminalExitGuards(lifecycle: Pick<TerminalLifecycle, 're
 
 // @public (undocumented)
 export function installTerminalOutputGuard(options: TerminalOutputGuardOptions): TerminalOutputGuard;
+
+// @public (undocumented)
+export interface InteractiveSshAttachOptions {
+    // Warning: (ae-forgotten-export) The symbol "SshRemoteTarget" needs to be exported by the entry point index.d.ts
+    //
+    // (undocumented)
+    readonly afterOverride?: ((target: SshRemoteTarget, overridden: readonly string[]) => void) | undefined;
+    // (undocumented)
+    readonly checkPermission: (tool: string, params: Record<string, unknown>, signal?: AbortSignal) => Promise<boolean>;
+    // (undocumented)
+    readonly notify: (message: string) => void;
+    // (undocumented)
+    readonly onCleanup: (cleanup: () => void) => void;
+    // (undocumented)
+    readonly pingTimeoutMs?: number | undefined;
+    // (undocumented)
+    readonly spec: string;
+    // Warning: (ae-forgotten-export) The symbol "ToolRegistry" needs to be exported by the entry point index.d.ts
+    //
+    // (undocumented)
+    readonly toolRegistry: ToolRegistry;
+}
 
 // @public (undocumented)
 export function isClusterSubcommand(value: string | undefined): value is ClusterSubcommand;
@@ -972,6 +1062,19 @@ export interface LanguageServerInstallDeps {
 
 // @public
 export function languageServerInstallLines(outcome: LanguageServerInstallOutcome, nextAfterInstall: string): string[];
+
+// @public (undocumented)
+export interface LoginCommandContext {
+    // (undocumented)
+    readonly platform?: {
+        readonly secretsManager?: (Pick<SecretsManager, 'get' | 'set' | 'delete'> & Partial<Pick<SecretsManager, 'getStored' | 'deleteWithReceipt'>>) | undefined;
+        readonly subscriptionManager?: SubscriptionManager | undefined;
+    } | undefined;
+    // (undocumented)
+    readonly print: (text: string) => void;
+    // (undocumented)
+    readonly renderRequest?: (() => void) | undefined;
+}
 
 // @public
 export function makeFileEditorOpener(deps: FileEditorOpenerDeps): FileEditorOpener;
@@ -1547,6 +1650,26 @@ export interface SelectionPoint {
 }
 
 // @public (undocumented)
+export interface SessionCapabilitySlots<Context> {
+    // (undocumented)
+    helpOfSlot(ctx: Context): Help;
+    // Warning: (ae-forgotten-export) The symbol "Help" needs to be exported by the entry point index.d.ts
+    //
+    // (undocumented)
+    provideHelp(source: Of<Context, Help>): void;
+    // Warning: (ae-forgotten-export) The symbol "Of" needs to be exported by the entry point index.d.ts
+    // Warning: (ae-forgotten-export) The symbol "SessionCapabilityServices" needs to be exported by the entry point index.d.ts
+    // Warning: (ae-forgotten-export) The symbol "SystemSession" needs to be exported by the entry point index.d.ts
+    //
+    // (undocumented)
+    provideSessionCapabilities(services: Of<Context, SessionCapabilityServices>, system: Of<Context, SystemSession>): void;
+    // (undocumented)
+    sessionServicesOf(ctx: Context): SessionCapabilityServices;
+    // (undocumented)
+    systemSessionOfSlot(ctx: Context): SystemSession;
+}
+
+// @public (undocumented)
 export interface ShellLayout {
     // (undocumented)
     readonly body: Rect;
@@ -1820,6 +1943,8 @@ export function writeTreeStatusMarker(line: Line, glyph: string | null, fg: stri
 // platform/src/platform/runtime/fleet/registry.ts:147:5 - (ae-forgotten-export) The symbol "ScheduleManager" needs to be exported by the entry point index.d.ts
 // platform/src/platform/support/service-posture.ts:482:103 - (ae-forgotten-export) The symbol "GoodVibesConfig" needs to be exported by the entry point index.d.ts
 // terminal-shell/src/language-server-install.ts:18:30 - (ae-forgotten-export) The symbol "LanguageServerInstallOutcome" needs to be exported by the entry point index.d.ts
+// terminal-shell/src/login-command.ts:18:5 - (ae-forgotten-export) The symbol "SecretsManager" needs to be exported by the entry point index.d.ts
+// terminal-shell/src/login-command.ts:22:5 - (ae-forgotten-export) The symbol "SubscriptionManager" needs to be exported by the entry point index.d.ts
 // terminal-shell/src/terminal-output-guard.ts:74:3 - (ae-forgotten-export) The symbol "WritableStreamLike" needs to be exported by the entry point index.d.ts
 
 // (No @packageDocumentation comment for this package)

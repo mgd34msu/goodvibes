@@ -44,7 +44,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isValidJsonRpcId(value: unknown): boolean {
-  return value === undefined || value === null || typeof value === 'string'
+  return value === undefined || typeof value === 'string'
     || (typeof value === 'number' && Number.isFinite(value));
 }
 
@@ -138,19 +138,14 @@ export function createStreamableHttpMcpHandler(
     }
 
     const contentType = req.headers.get('content-type')?.toLowerCase() ?? '';
-    if (!contentType.includes('application/json')) {
+    const mediaTypeEssence = contentType.split(';', 1)[0]?.trim() ?? '';
+    if (mediaTypeEssence !== 'application/json') {
       return jsonRpcErrorResponse(415, -32600, 'Content-Type must be application/json.');
     }
 
     const declaredLength = req.headers.get('content-length');
-    if (declaredLength !== null) {
-      const trimmedLen = declaredLength.trim();
-      if (!STRICT_NON_NEGATIVE_INT.test(trimmedLen)) {
-        return jsonRpcErrorResponse(400, -32600, 'Invalid Content-Length header.');
-      }
-      if (Number(trimmedLen) > maxBodyBytes) {
-        return jsonRpcErrorResponse(413, -32600, `Request body exceeds ${maxBodyBytes} bytes.`);
-      }
+    if (declaredLength !== null && !STRICT_NON_NEGATIVE_INT.test(declaredLength.trim())) {
+      return jsonRpcErrorResponse(400, -32600, 'Invalid Content-Length header.');
     }
 
     let rawText: string;

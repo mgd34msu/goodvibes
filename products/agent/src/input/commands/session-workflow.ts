@@ -1,3 +1,4 @@
+import { exportToHTML } from '@goodvibes/engine/platform/platform/export';
 import { formatTranscript, resolveSessionExportRequest, type TranscriptFormat } from '@goodvibes/engine/terminal-shell/session-export-format';
 import { createSessionWorkflowCommands } from '@goodvibes/engine/terminal-shell/session-workflow-commands';
 
@@ -38,17 +39,21 @@ async function printSessionExport(
   const live = current ? ctx.session.conversationManager.revisionSource : undefined;
   const liveRevision = live?.revision();
   // The same renderer `/session save-file` uses, so both commands give one transcript of a session.
-  const formatted = formatTranscript(messages, format, {
-    markdown: (all) => [...all],
-    text: conversationMessageContentText,
-    role: (message) => message.role,
-  }, { sessionId, title: title || undefined });
   // A transcript is the one place a value the model was handed becomes a
   // durable document. The canonical redactor carries the platform's credential
   // patterns AND, in a process that has loaded the owner profile, that
   // profile's closed-tier values, the owner's address, their contact details, the People
   // section, so an exported session cannot become the copy of the dossier that
   // the file itself is careful not to be (docs/owner-profile.md §10, §11.3).
+  // HTML uses exportToHTML({ redact: true }) so structured tool-call arguments and binary attachments
+  // are redacted BEFORE HTML escaping, then passed through canonical redaction with cancellation signal.
+  const formatted = format === 'html'
+    ? await exportToHTML([...messages], { sessionId, title: title || undefined }, { redact: true })
+    : formatTranscript(messages, format, {
+        markdown: (all) => [...all],
+        text: conversationMessageContentText,
+        role: (message) => message.role,
+      }, { sessionId, title: title || undefined });
   const redacted = await redactSensitiveDataAsync(formatted, { ...(signal ? { signal } : {}), purpose: 'export' });
   const changed = live !== undefined && live.revision() !== liveRevision;
   const lag = 'The chat changed while exporting: this transcript is the saved session from before the change; write it out again for the newest messages.';

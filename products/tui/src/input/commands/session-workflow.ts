@@ -1,3 +1,4 @@
+import { exportToHTML } from '@goodvibes/engine/platform/platform/export';
 import { exportMessageFromRecord, formatTranscript, resolveSessionExportRequest, type TranscriptFormat } from '@goodvibes/engine/terminal-shell/session-export-format';
 import { createSessionWorkflowCommands } from '@goodvibes/engine/terminal-shell/session-workflow-commands';
 import { commandRefusal } from '@goodvibes/engine/terminal-shell/command-confirmation';
@@ -84,13 +85,21 @@ async function exportSessionTranscript(
   output: { readonly printOnly: boolean; readonly path: string | undefined },
 ): Promise<void> {
   // The same renderer `/session save-file` uses, so both commands give one transcript of a session.
-  const formatted = formatTranscript(messages, format, {
-    markdown: (all) => all.map(exportMessageFromRecord),
-    text: (message) => flattenMessageContent(message.content),
-    role: (message) => String(message.role ?? 'unknown'),
-  }, { sessionId, title: title || undefined });
-  // A failed redaction writes and prints nothing.
-  const redacted = await redactSensitiveDataAsync(formatted, { purpose: 'export' });
+  // HTML uses exportToHTML({ redact: true }) so structured tool-call arguments and binary attachments
+  // are redacted BEFORE HTML escaping, followed by text redaction.
+  const redacted = format === 'html'
+    ? await redactSensitiveDataAsync(
+        await exportToHTML(messages.map(exportMessageFromRecord), { sessionId, title: title || undefined }, { redact: true }),
+        { purpose: 'export' },
+      )
+    : await redactSensitiveDataAsync(
+        formatTranscript(messages, format, {
+          markdown: (all) => all.map(exportMessageFromRecord),
+          text: (message) => flattenMessageContent(message.content),
+          role: (message) => String(message.role ?? 'unknown'),
+        }, { sessionId, title: title || undefined }),
+        { purpose: 'export' },
+      );
   if (output.printOnly) {
     ctx.print(redacted);
     return;

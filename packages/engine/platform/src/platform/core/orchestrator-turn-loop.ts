@@ -435,6 +435,7 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
   const selectedModel = context.providerRegistry.getCurrentModel();
   const selectedProvider = context.providerRegistry.getForModel(selectedModel.registryKey, selectedModel.provider);
   let decisionRoute = await prepareDecisionRouterTurn(selectedProvider, {
+    modelId: selectedModel.id,
     messages: context.conversation.getMessagesForLLM(),
     context: { sessionId: context.sessionId, turnId: context.turnId, prompt: context.text,
       selectedFiles: selectedRoutingFiles(isNativeConversationTurn() ? readNativeConversationTurnSelectedDiffContext()?.unifiedDiff : undefined) },

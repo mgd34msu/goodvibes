@@ -279,7 +279,7 @@ function readServerEntry(entry: unknown): McpServerConfig | null {
 }
 
 /** Fields this module models; anything else in a file is the user's and is carried through a rewrite. */
-const MODELLED_SERVER_FIELDS = new Set(['name', 'command', 'url', 'args', 'env', 'headers', 'role', 'trustMode', 'allowedPaths', 'allowedHosts', 'toolTimeoutMs', 'deniedTools', 'allowedTools']);
+const MODELLED_SERVER_FIELDS = new Set(['name', 'command', 'url', 'args', 'env', 'headers', 'role', 'trustMode', 'allowedPaths', 'allowedHosts', 'toolTimeoutMs', 'deniedTools', 'allowedTools', 'disabled']);
 
 function readUnmodelledFields(path: string): Map<string, Record<string, unknown>> {
   const found = new Map<string, Record<string, unknown>>();
@@ -314,8 +314,9 @@ function readUnparsedEntries(path: string, replaced: ReadonlySet<string>): Recor
     }
   } else if (Array.isArray(raw.servers)) {
     for (const entry of raw.servers) {
-      if (!isRecord(entry) || readServerEntry(entry)) continue;
+      if (!isRecord(entry)) continue;
       if (typeof entry.name === 'string' && replaced.has(entry.name)) continue;
+      if (entry.disabled !== true && readServerEntry(entry)) continue;
       kept.push(entry);
     }
   }

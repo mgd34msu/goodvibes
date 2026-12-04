@@ -560,7 +560,9 @@ export class FirstRunModal implements SurfaceModal {
         void active.waitForCode().then(async (callback) => {
           if (this.step !== step) return;
           try {
-            await manager.completeOAuthLogin(providerId, config, callback.code);
+            await manager.completeOAuthLogin(providerId, config, callback.code, {
+              ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
+            });
             active.close();
             const failed = await this.finishWithProvider(providerId, 'signed in');
             if (failed) { step.error = failed; this.deps.renderRequest(); }
@@ -610,7 +612,9 @@ export class FirstRunModal implements SurfaceModal {
     try {
       const config = resolved?.oauth.manualRedirectUri ? { ...resolved.oauth, redirectUri: resolved.oauth.manualRedirectUri } : (step.config ?? resolved?.oauth);
       if (!config) throw new Error('the sign-in is not set up');
-      await manager.completeOAuthLogin(providerId, config, authorization.code);
+      await manager.completeOAuthLogin(providerId, config, authorization.code, {
+        ...(authorization.iss !== undefined ? { callbackIss: authorization.iss } : {}),
+      });
       step.close?.();
       const failed = await this.finishWithProvider(providerId, 'signed in');
       if (failed) step.error = failed;

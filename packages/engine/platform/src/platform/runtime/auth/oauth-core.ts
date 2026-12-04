@@ -156,7 +156,7 @@ function isLoopbackIssuerHost(hostname: string): boolean {
 
 function normalizeOAuthIssuer(raw: string): string | null {
   if (!raw || raw !== raw.trim()) return null;
-  if (raw.includes('?') || raw.includes('#')) return null;
+  if (raw.includes('?') || raw.includes('#') || raw.includes('\\')) return null;
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -167,11 +167,22 @@ function normalizeOAuthIssuer(raw: string): string | null {
     return null;
   }
   if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
-  // Reject dot-segments in the raw path portion before URL resolution collapses them.
+  // Reject dot-segments (literal or percent-encoded, e.g. %2e / %2e%2e) before URL resolution collapses them.
   const schemeEnd = raw.indexOf('://');
   const afterAuthority = schemeEnd >= 0 ? raw.indexOf('/', schemeEnd + 3) : -1;
   const rawPath = afterAuthority >= 0 ? raw.slice(afterAuthority) : '';
-  if (rawPath && /(?:^|\/)\.\.?(?:\/|$)/.test(rawPath)) return null;
+  if (rawPath) {
+    for (const seg of rawPath.split('/')) {
+      if (!seg) continue;
+      if (/^(?:\.|%2e){1,2}$/i.test(seg)) return null;
+      try {
+        const decoded = decodeURIComponent(seg);
+        if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) return null;
+      } catch {
+        return null;
+      }
+    }
+  }
   const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
   return `${parsed.origin}${pathname}`;
 }

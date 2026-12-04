@@ -94,7 +94,7 @@ export class VirtualModelProvider implements LLMProvider {
     return [...this.definitions.keys()];
   }
 
-  addDefinition(def: VirtualModelDefinition, hooks?: VirtualModelRouteStateHooks): () => void {
+  addDefinition(def: VirtualModelDefinition, hooks?: VirtualModelRouteStateHooks): () => boolean {
     const id = def.id.trim();
     if (!id) throw new Error('Virtual model definition requires a non-empty id.');
     this.definitions.set(id, def);
@@ -111,7 +111,9 @@ export class VirtualModelProvider implements LLMProvider {
         if (this.activeModelId === id) {
           this.activeModelId = this.definitions.keys().next().value;
         }
+        return true;
       }
+      return false;
     };
   }
 
@@ -166,7 +168,8 @@ export class VirtualModelProvider implements LLMProvider {
 
     const sessionId = input.context?.sessionId;
     const turnId = input.context?.turnId;
-    const modelHooks = this.routeStateHooks.get(def.id);
+    const canonicalId = def.id.trim();
+    const modelHooks = this.routeStateHooks.get(canonicalId);
     const readState = modelHooks?.readRouteState ?? this.host.readRouteState;
     const writeState = modelHooks?.writeRouteState ?? this.host.writeRouteState;
     let routeState: Record<string, unknown> = readState?.(sessionId) ?? {};
@@ -174,7 +177,7 @@ export class VirtualModelProvider implements LLMProvider {
 
     const userTurns = input.messages.filter((m) => m.role === 'user').length;
     const decision = await def.route({
-      virtualModelId: def.id,
+      virtualModelId: canonicalId,
       messages: input.messages,
       turnNumber: Math.max(1, userTurns),
       ...(sessionId !== undefined ? { sessionId } : {}),

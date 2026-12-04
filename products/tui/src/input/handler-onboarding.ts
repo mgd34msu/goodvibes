@@ -508,7 +508,9 @@ export async function completeOpenAiSubscriptionFromListenerForHandler(
       const pending = manager.getPending('openai');
       // A newer start or a manual finish replaced or released this listener: its code is not this attempt's to use.
       if (!pending || pending.verifier !== verifier || listener !== handler.onboardingOpenAiListener) return;
-      const record = await manager.completeOAuthLogin('openai', openAiSubscriptionOAuth(), callback.code);
+      const record = await manager.completeOAuthLogin('openai', openAiSubscriptionOAuth(), callback.code, {
+        ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
+      });
       printSignInCompleted(handler, record);
       await handler.refreshOnboardingHydration({ preserveValues: true, targetStepId: 'provider-access' });
     } catch (error) {
@@ -550,7 +552,9 @@ export async function handleOpenAiSubscriptionFinishForHandler(handler: InputHan
 
     handler.onboardingOperation = 'Finish OpenAI sign-in';
     try {
-      const record = await manager.completeOAuthLogin('openai', openAiSubscriptionOAuth(), authorization.code);
+      const record = await manager.completeOAuthLogin('openai', openAiSubscriptionOAuth(), authorization.code, {
+        ...(authorization.iss !== undefined ? { callbackIss: authorization.iss } : {}),
+      });
       // Finished by hand: the callback listener has nothing left to wait for, and its port is freed for a later start.
       const held = handler.onboardingOpenAiListener;
       handler.onboardingOpenAiListener = null;

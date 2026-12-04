@@ -369,6 +369,24 @@ export async function executeCodemodeScript(
     describeNsFn.dispose();
 
     // 5. Async host dispatcher for tools.<name>(args)
+    const rejectDeferredSafely = (
+      deferred: ReturnType<QuickJSContext['newPromise']>,
+      reason: unknown,
+    ): void => {
+      if (disposed || aborted) return;
+      const msg = reason instanceof Error ? reason.message : String(reason);
+      try {
+        const errHandle = ctx.newError(msg);
+        try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
+      } catch {
+        // Under QuickJS OOM even ctx.newError can fail; still reject the promise so
+        // awaited guest code settles immediately instead of hanging until timeout.
+        try { deferred.reject(ctx.undefined); } catch { /* context already torn down */ }
+      }
+      pendingDeferreds.delete(deferred);
+      try { drainPendingJobs(); } catch { /* handled on eval teardown */ }
+    };
+
     const callToolHostFn = ctx.newFunction('__invokeTool', (nameHandle, argsHandle) => {
       const toolName = nameHandle ? String(ctx.dump(nameHandle) ?? '') : '';
       const dumpedArgs = argsHandle ? ctx.dump(argsHandle) : {};
@@ -400,21 +418,12 @@ export async function executeCodemodeScript(
             }
             pendingDeferreds.delete(deferred);
             drainPendingJobs();
-          } catch {
-            // Leave deferred in pendingDeferreds for clean teardown in finally
+          } catch (marshalErr) {
+            rejectDeferredSafely(deferred, marshalErr);
           }
         })
         .catch((err) => {
-          if (disposed || aborted) return;
-          try {
-            const msg = err instanceof Error ? err.message : String(err);
-            const errHandle = ctx.newError(msg);
-            try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
-            pendingDeferreds.delete(deferred);
-            drainPendingJobs();
-          } catch {
-            // Leave deferred in pendingDeferreds for clean teardown in finally
-          }
+          rejectDeferredSafely(deferred, err);
         });
       return deferred.handle;
     });
@@ -444,20 +453,12 @@ export async function executeCodemodeScript(
             try { deferred.resolve(h); } finally { h.dispose(); }
             pendingDeferreds.delete(deferred);
             drainPendingJobs();
-          } catch {
-            // Leave deferred in pendingDeferreds for clean teardown in finally
+          } catch (marshalErr) {
+            rejectDeferredSafely(deferred, marshalErr);
           }
         })
         .catch((err) => {
-          if (disposed || aborted) return;
-          try {
-            const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
-            try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
-            pendingDeferreds.delete(deferred);
-            drainPendingJobs();
-          } catch {
-            // Leave deferred in pendingDeferreds for clean teardown in finally
-          }
+          rejectDeferredSafely(deferred, err);
         });
       return deferred.handle;
     });
@@ -488,20 +489,12 @@ export async function executeCodemodeScript(
             try { deferred.resolve(h); } finally { h.dispose(); }
             pendingDeferreds.delete(deferred);
             drainPendingJobs();
-          } catch {
-            // Leave deferred in pendingDeferreds for clean teardown in finally
+          } catch (marshalErr) {
+            rejectDeferredSafely(deferred, marshalErr);
           }
         })
         .catch((err) => {
-          if (disposed || aborted) return;
-          try {
-            const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
-            try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
-            pendingDeferreds.delete(deferred);
-            drainPendingJobs();
-          } catch {
-            // Leave deferred in pendingDeferreds for clean teardown in finally
-          }
+          rejectDeferredSafely(deferred, err);
         });
       return deferred.handle;
     });

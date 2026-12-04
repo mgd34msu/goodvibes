@@ -40,6 +40,7 @@ import { ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
 import type { Tool } from '@goodvibes/engine/platform/platform/types';
 import type { CommandRegistryLike, HostSlashCommand } from '@goodvibes/engine/platform/platform/runtime/ui';
 import type { PluginLoaderDeps } from '@goodvibes/engine/platform/platform/plugins';
+import { getHostedConversation } from './conversation-rewind-port.js';
 import type { RuntimeServices } from './runtime-services-types.js';
 
 const HOOK_MUTATION_METHODS: ReadonlySet<PropertyKey> = new Set([
@@ -178,5 +179,6 @@ export function createDaemonPluginLoaderDeps(services: RuntimeServices): PluginL
     toolRegistry: new UnservedToolRegistry(),
     getPluginConfig: (name: string) => services.pluginManager.getPluginConfig(name),
     isEnabled: (name: string) => services.pluginManager.isEnabled(name),
+    resolveConversation: (sessionId?: string) => getHostedConversation(sessionId),
   };
 }

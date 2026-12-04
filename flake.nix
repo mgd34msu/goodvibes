@@ -34,7 +34,7 @@
           nativeBuildInputs = [ pkgs.makeWrapper ];
           dontBuild = true;
           installPhase = ''
-            mkdir -p $out/share/goodvibes $out/bin
+            mkdir -p $out/share/goodvibes $out/libexec/goodvibes $out/bin
             cp -r package.json bun.lock tsconfig.json tsconfig.base.json packages products docs scripts $out/share/goodvibes/
             for optional_dir in patches vendor; do
               if [ -d "$optional_dir" ]; then
@@ -43,27 +43,55 @@
             done
             if [ -d node_modules ]; then
               cp -r node_modules $out/share/goodvibes/
-            else
-              echo "WARNING: node_modules not present in flake source; run inside 'nix develop' after 'bun install --frozen-lockfile' or pass a vendored checkout." >&2
             fi
 
-            makeWrapper ${pkgs.bun}/bin/bun $out/bin/goodvibes \
-              --prefix PATH : "${runtimePath}" \
-              --set GOODVIBES_NIX_PACKAGE "1" \
-              --add-flag run \
-              --add-flag "$out/share/goodvibes/products/tui/src/main.ts"
+            cat > $out/libexec/goodvibes/launch.sh <<'LAUNCHER'
+#!/usr/bin/env bash
+set -euo pipefail
+ENTRY="$1"
+shift
+SRC_ROOT="@OUT@/share/goodvibes"
+if [ -d "$SRC_ROOT/node_modules" ]; then
+  exec "@BUN@/bin/bun" run "$SRC_ROOT/$ENTRY" "$@"
+fi
+CACHE_ROOT="''${XDG_CACHE_HOME:-$HOME/.cache}/goodvibes-nix/3.8.0-$(basename "@OUT@")"
+READY_FILE="$CACHE_ROOT/.ready"
+if [ ! -f "$READY_FILE" ]; then
+  TMP_DIR="$(mktemp -d "''${TMPDIR:-/tmp}/goodvibes-nix-init.XXXXXX")"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  mkdir -p "$(dirname "$CACHE_ROOT")"
+  cp -a "$SRC_ROOT/." "$TMP_DIR/"
+  chmod -R u+w "$TMP_DIR"
+  (cd "$TMP_DIR" && "@BUN@/bin/bun" install --frozen-lockfile --ignore-scripts >/dev/null 2>&1 || "@BUN@/bin/bun" install --frozen-lockfile)
+  touch "$TMP_DIR/.ready"
+  if [ ! -e "$CACHE_ROOT" ]; then
+    mv "$TMP_DIR" "$CACHE_ROOT" 2>/dev/null || rm -rf "$TMP_DIR"
+  else
+    rm -rf "$TMP_DIR"
+  fi
+  trap - EXIT
+fi
+exec "@BUN@/bin/bun" run "$CACHE_ROOT/$ENTRY" "$@"
+LAUNCHER
+            substituteInPlace $out/libexec/goodvibes/launch.sh \
+              --replace-fail "@OUT@" "$out" \
+              --replace-fail "@BUN@" "${pkgs.bun}"
+            chmod 0755 $out/libexec/goodvibes/launch.sh
 
-            makeWrapper ${pkgs.bun}/bin/bun $out/bin/goodvibes-agent \
+            makeWrapper $out/libexec/goodvibes/launch.sh $out/bin/goodvibes \
               --prefix PATH : "${runtimePath}" \
               --set GOODVIBES_NIX_PACKAGE "1" \
-              --add-flag run \
-              --add-flag "$out/share/goodvibes/products/agent/src/main.ts"
+              --add-flag "products/tui/src/main.ts"
 
-            makeWrapper ${pkgs.bun}/bin/bun $out/bin/goodvibes-daemon \
+            makeWrapper $out/libexec/goodvibes/launch.sh $out/bin/goodvibes-agent \
               --prefix PATH : "${runtimePath}" \
               --set GOODVIBES_NIX_PACKAGE "1" \
-              --add-flag run \
-              --add-flag "$out/share/goodvibes/products/daemon/src/cli/entrypoint.ts"
+              --add-flag "products/agent/src/main.ts"
+
+            makeWrapper $out/libexec/goodvibes/launch.sh $out/bin/goodvibes-daemon \
+              --prefix PATH : "${runtimePath}" \
+              --set GOODVIBES_NIX_PACKAGE "1" \
+              --add-flag "products/daemon/src/cli/entrypoint.ts"
           '';
           meta = with pkgs.lib; {
             description = "GoodVibes multi-surface AI platform with Jev judgment";

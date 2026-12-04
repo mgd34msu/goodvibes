@@ -202,6 +202,12 @@ function rewindableHosted(sessionId: string, conversation: HostedConversation, s
   };
 }
 
+/** Resolve a live hosted session's ConversationManager by sessionId (for plugin virtual-model route_state). */
+export function getHostedConversation(sessionId?: string): HostedConversation | undefined {
+  if (!sessionId) return undefined;
+  return hostedConversations.get(sessionId);
+}
+
 /** The hosted-session engine's hook: register each hosted loop's conversation and record where its turns end. */
 export function hostedSessionConversations(storage: HostedRewindStorage): HostedSessionConversations {
   return {

@@ -46,7 +46,11 @@ export function readAuthorizationInput(input: string, pendingState?: string | un
   }
   const code = url.searchParams.get('code');
   if (!code) return { ok: false, reason: 'The pasted address has no code parameter. Paste the full redirect address or the code itself.' };
-  const iss = url.searchParams.get('iss');
+  const issValues = url.searchParams.getAll('iss');
+  if (issValues.length > 1) {
+    return { ok: false, reason: 'The pasted address includes multiple "iss" parameters (RFC 9207). Start the login again.' };
+  }
+  const iss = issValues.length === 1 ? issValues[0]! : null;
   return { ok: true, code, ...(iss !== null ? { iss } : {}) };
 }
 

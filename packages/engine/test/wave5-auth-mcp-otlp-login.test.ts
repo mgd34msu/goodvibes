@@ -46,6 +46,14 @@ describe('Wave 5 OAuth RFC 9207, Streamable HTTP MCP, OTLP meter export, and /lo
       callbackIss: 'https://auth.openai.com/other/../tenant',
     }).ok).toBe(false);
     expect(verifyOAuthCallbackIssuer({
+      expectedIssuer: 'https://auth.openai.com/tenant',
+      callbackIss: 'https://auth.openai.com/other/%2e%2e/tenant',
+    }).ok).toBe(false);
+    expect(verifyOAuthCallbackIssuer({
+      expectedIssuer: 'https://auth.openai.com/tenant',
+      callbackIss: 'https://auth.openai.com\\other\\..\\tenant',
+    }).ok).toBe(false);
+    expect(verifyOAuthCallbackIssuer({
       expectedIssuer: 'http://auth.openai.com',
       callbackIss: 'http://auth.openai.com',
     }).ok).toBe(false);
@@ -132,6 +140,16 @@ describe('Wave 5 OAuth RFC 9207, Streamable HTTP MCP, OTLP meter export, and /lo
       headers: { 'Content-Type': 'text/plain' },
       body: '{}',
     }))).status).toBe(415);
+    expect((await handler(new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain; x=application/json' },
+      body: '{}',
+    }))).status).toBe(415);
+    expect((await handler(new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: null, method: 'ping' }),
+    }))).status).toBe(400);
     expect((await handler(new Request('http://127.0.0.1/mcp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'MCP-Protocol-Version': '1999-01-01' },

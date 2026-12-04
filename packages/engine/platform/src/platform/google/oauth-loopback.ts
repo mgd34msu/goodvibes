@@ -235,9 +235,19 @@ export function classifyLoopbackRedirect(
   const errorParam = url.searchParams.get('error');
   const stateParam = url.searchParams.get('state');
   const codeParam = url.searchParams.get('code');
-  const issParam = url.searchParams.get('iss');
+  const issValues = url.searchParams.getAll('iss');
 
   const stateMatches = stateParam === expectedState;
+  if (issValues.length > 1) {
+    return {
+      kind: 'error',
+      error: new Error('OAuth callback included multiple "iss" parameters (RFC 9207).'),
+      body: renderLoopbackErrorPage('The sign-in response included duplicate issuer parameters. Please try again.'),
+      status: 400,
+      settlesWait: stateMatches,
+    };
+  }
+  const issParam = issValues.length === 1 ? issValues[0]! : null;
   if (issParam !== null) {
     const issVerdict = verifyOAuthCallbackIssuer({
       callbackIss: issParam,

@@ -1085,7 +1085,7 @@ export class DaemonHttpRouter {
         if (cloudflareResponse) return cloudflareResponse;
       }
 
-      if (url.pathname === '/mcp' && (req.method === 'POST' || req.method === 'DELETE')) {
+      if (url.pathname === '/mcp' && (req.method === 'POST' || req.method === 'DELETE' || req.method === 'GET')) {
         const authToken = context.extractAuthToken(req);
         const principal = this.principalOf(req);
         const { workingDirectory, homeDirectory } = context.mcpConfigRoots;

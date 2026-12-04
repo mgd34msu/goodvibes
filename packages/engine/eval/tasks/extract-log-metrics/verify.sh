@@ -7,7 +7,6 @@ trap 'rm -rf "$TMP"' EXIT
 cp events.jsonl summarize.mjs "$TMP/"
 (cd "$TMP" && node summarize.mjs)
 test -f "$TMP/summary.json"
-node summarize.mjs
 test -f summary.json
 SUMMARY_TMP="$TMP/summary.json" node --input-type=module <<'EOF'
 import assert from "node:assert/strict";

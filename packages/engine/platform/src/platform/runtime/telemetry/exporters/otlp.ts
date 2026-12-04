@@ -669,7 +669,9 @@ export function buildOtlpMetricsDocumentFromMeter(
   options: { readonly serviceName?: string | undefined; readonly timestampMs?: number | undefined } = {},
 ): OtlpMetricsDocument {
   const snap = meter.snapshotAll();
-  const endMs = options.timestampMs ?? Date.now();
+  const endMs = options.timestampMs !== undefined && Number.isFinite(options.timestampMs)
+    ? options.timestampMs
+    : Date.now();
   const startMs = Math.min(snap.startedAtMs, endMs);
   const startTimeUnixNano = msToUnixNanoString(startMs);
   const timeUnixNano = msToUnixNanoString(endMs);

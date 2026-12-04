@@ -299,8 +299,6 @@ export class RegistryRegistrationController {
           return { provider: targetProvider, model: targetModel };
         },
         listModels: () => this.deps.listModels(),
-        ...(options?.readRouteState ? { readRouteState: options.readRouteState } : {}),
-        ...(options?.writeRouteState ? { writeRouteState: options.writeRouteState } : {}),
       });
       ownedNewProvider = true;
     } else if (existing instanceof VirtualModelProvider) {
@@ -339,11 +337,14 @@ export class RegistryRegistrationController {
       : this.registerRuntimeProvider({ provider: virtualProvider, models: [modelDef], replace: true, appendModels: true });
 
     return () => {
-      removeDef();
+      const removed = removeDef();
+      if (!removed) return;
       if (virtualProvider.models.length === 0) {
         unregisterProvider();
       } else {
         this.runtimeModels = this.runtimeModels.filter((m) => m.registryKey !== modelDef.registryKey);
+        this.deps.removeProviderNativeModels(providerName);
+        this.deps.admit(virtualProvider, { nativeModels: true });
         this.deps.capabilityRegistry.invalidate();
         this.deps.invalidateModelRegistry();
       }

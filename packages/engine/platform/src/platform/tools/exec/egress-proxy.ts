@@ -662,8 +662,13 @@ export async function startSandboxEgressProxy(
   const lookup: HostDnsLookup = options.dnsLookup
     ?? ((hostname) => dnsLookup(hostname, { all: true, verbatim: true }));
 
+  let closed = false;
   const activeSockets = new Set<net.Socket>();
   const trackSocket = (sock: net.Socket): void => {
+    if (closed) {
+      try { sock.destroy(); } catch { /* best-effort */ }
+      return;
+    }
     activeSockets.add(sock);
     sock.setTimeout(IDLE_SOCKET_TIMEOUT_MS, () => {
       sock.destroy();
@@ -714,6 +719,7 @@ export async function startSandboxEgressProxy(
         lookup,
         allowLoopback,
       );
+      if (closed || res.destroyed || req.destroyed) return;
       if (!resolved.ok) {
         if (!res.headersSent) {
           res.writeHead(resolved.status, { 'Content-Type': 'text/plain' });
@@ -733,6 +739,7 @@ export async function startSandboxEgressProxy(
       }
 
       const injected = await buildInjectedHeaders(resolved.target.hostname, secretInjections, options.resolveSecret);
+      if (closed || res.destroyed || req.destroyed) return;
       if (!injected.ok) {
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'text/plain' });
@@ -750,6 +757,10 @@ export async function startSandboxEgressProxy(
       );
 
       const onUpstreamResponse = (upRes: http.IncomingMessage): void => {
+        if (closed || res.destroyed) {
+          upRes.destroy();
+          return;
+        }
         // Never follow redirects automatically on the host; strip hop-by-hop headers and forward verbatim.
         const respHeaders: http.OutgoingHttpHeaders = {};
         for (const [k, v] of Object.entries(upRes.headers)) {
@@ -758,6 +769,13 @@ export async function startSandboxEgressProxy(
           respHeaders[k] = v;
         }
         res.writeHead(upRes.statusCode ?? 502, respHeaders);
+        const failClientOnTruncatedUpstream = (): void => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+        };
+        upRes.on('aborted', failClientOnTruncatedUpstream);
+        upRes.on('error', failClientOnTruncatedUpstream);
         upRes.pipe(res);
       };
 
@@ -798,10 +816,10 @@ export async function startSandboxEgressProxy(
         upstreamReq.destroy(new Error('Upstream request timed out'));
       });
       upstreamReq.on('error', () => {
-        if (!res.headersSent) {
+        if (!res.headersSent && !res.destroyed) {
           res.writeHead(502, { 'Content-Type': 'text/plain' });
           res.end('Sandbox egress proxy upstream request failed.\n');
-        } else {
+        } else if (!res.destroyed) {
           res.destroy();
         }
       });
@@ -810,6 +828,11 @@ export async function startSandboxEgressProxy(
       });
       req.on('error', () => {
         upstreamReq.destroy();
+      });
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          upstreamReq.destroy();
+        }
       });
       req.pipe(upstreamReq);
     })().catch(() => {
@@ -848,6 +871,7 @@ export async function startSandboxEgressProxy(
         lookup,
         allowLoopback,
       );
+      if (closed || netClient.destroyed) return;
       if (!resolved.ok) {
         netClient.end(
           `HTTP/1.1 ${resolved.status} ${resolved.status === 403 ? 'Forbidden' : 'Bad Gateway'}\r\n`
@@ -862,6 +886,10 @@ export async function startSandboxEgressProxy(
         family: resolved.target.family,
       });
       trackSocket(upstream);
+      if (closed || netClient.destroyed) {
+        upstream.destroy();
+        return;
+      }
 
       const teardown = (): void => {
         if (!upstream.destroyed) upstream.destroy();
@@ -938,7 +966,6 @@ export async function startSandboxEgressProxy(
     port = addr.port;
   }
 
-  let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;

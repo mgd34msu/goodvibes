@@ -270,7 +270,9 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
             [`${policy.binary(runtime)} subscription login ${provider} start`]);
         }
         const code = authorization.code;
-        const record = await services.subscriptionManager.completeOAuthLogin(provider, oauthForSurface(resolved.oauth), code);
+        const record = await services.subscriptionManager.completeOAuthLogin(provider, oauthForSurface(resolved.oauth), code, {
+          ...(authorization.iss !== undefined ? { callbackIss: authorization.iss } : {}),
+        });
         return cliCommandDone(storedReceipt(provider, record));
       }
       if (sub === 'refresh') {

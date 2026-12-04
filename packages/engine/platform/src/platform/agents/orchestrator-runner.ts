@@ -558,15 +558,19 @@ async function runAgentTaskWithPolicy(context: AgentOrchestratorRunContext, reco
     const currentModel = lazyCurrentModel(providerRegistry);
     const primaryRoute = context.resolveProviderForRecord(providerRegistry, record, currentModel);
     const routingSignal = context.getCancellationSignal?.(record.id);
+    // Isolate subagent virtual-model route_state into a dedicated ConversationManager so
+    // initial routing never reads or mutates the parent user conversation's SessionTree.
+    const routingConversation = new ConversationManager();
     // The spawn's start-up readings (route, test framework, knowledge selection,
     // knowledge packet) depend on nothing but the record, so they run together.
     const [decisionRoute, projectFramework, , preparedPromptContext] = await Promise.all([
-      prepareDecisionRouterTurn(primaryRoute.provider, {
-        messages: [{ role: 'user', content: record.task }], context: { turnId: record.id, prompt: record.task },
+      subagentConversationStorage.run(routingConversation, () => prepareDecisionRouterTurn(primaryRoute.provider, {
+        modelId: primaryRoute.modelId,
+        messages: [{ role: 'user', content: record.task }], context: { sessionId: record.id, turnId: record.id, prompt: record.task },
         ...(routingSignal === undefined ? {} : { signal: routingSignal }),
         assertCurrent: () => terminal.assertCurrent(),
         ...(context.beforeProviderRequest === undefined ? {} : { beforeAttempt: () => context.beforeProviderRequest?.() }),
-      }),
+      })),
       prepareProjectFramework(context, record),
       resolveSpawnKnowledgeInjections(record, context),
       prepareOrchestratorPromptContext(record, context, routingSignal),
@@ -598,6 +602,11 @@ async function runAgentTaskWithPolicy(context: AgentOrchestratorRunContext, reco
       : 0;
 
     conversation = session.conversation;
+    for (const entry of routingConversation.getSessionTree().toState().entries) {
+      if (entry.type === 'route_state') {
+        conversation.recordRouteState(entry.routerId, entry.state);
+      }
+    }
     // The task, with the native request's files when it carried any (the chat attachment path: small text and images inline, the rest named as not read).
     const taskContent = context.taskAttachments
       ? await buildProviderUserContent(record.task, context.taskAttachments.attachments, context.taskAttachments.artifacts)

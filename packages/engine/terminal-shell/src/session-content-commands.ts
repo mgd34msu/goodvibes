@@ -63,22 +63,11 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
       let fileContent: string;
       if (format === 'html') {
         const exportMessages = policy.markdown(messages);
-        if (policy.redact) {
-          // Run custom policy redaction on message content BEFORE HTML escaping/rendering
-          // and let exportToHTML keep structured/attachment redaction enabled.
-          const preRedacted = await Promise.all(
-            exportMessages.map(async (m) => ({
-              ...m,
-              content: typeof m.content === 'string'
-                ? await policy.redact!(m.content, ctx)
-                : m.content,
-            })),
-          );
-          fileContent = await exportToHTML(preRedacted, metadata, { redact: true });
-        } else {
-          // Built-in exportToHTML redaction strips binary attachments and runs structured + text redaction before HTML escaping.
-          fileContent = await exportToHTML(exportMessages, metadata, { redact: true });
-        }
+        // Built-in exportToHTML redaction strips binary attachments and runs structured + text redaction before HTML escaping.
+        const rendered = await exportToHTML(exportMessages, metadata, { redact: true });
+        // Always run custom policy.redact (if provided) on the rendered output so custom redaction rules
+        // and any cancellation/source-lifetime checks apply across all content, tool calls, reasoning, and metadata.
+        fileContent = policy.redact ? await policy.redact(rendered, ctx) : rendered;
       } else {
         fileContent = formatTranscript(messages, format, policy, metadata);
         fileContent = await (policy.redact ? policy.redact(fileContent, ctx) : redactSensitiveDataAsync(fileContent, { purpose: 'export' }));

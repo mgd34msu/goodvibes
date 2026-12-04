@@ -2,8 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://goodvibes.sh/schemas/mcp.schema.json",
   "title": "GoodVibes MCP Server Configuration",
-  "description": "Configuration schema for .goodvibes/mcp.json and ~/.goodvibes/mcp.json.",
+  "description": "Configuration schema for .goodvibes/mcp.json and ~/.config/mcp/mcp.json.",
   "type": "object",
+  "anyOf": [
+    { "required": ["mcpServers"] },
+    { "required": ["servers"] }
+  ],
   "properties": {
     "$schema": {
       "type": "string",
@@ -121,8 +125,7 @@
       "oneOf": [
         { "required": ["command"] },
         { "required": ["url"] }
-      ],
-      "additionalProperties": false
+      ]
     }
   }
 }

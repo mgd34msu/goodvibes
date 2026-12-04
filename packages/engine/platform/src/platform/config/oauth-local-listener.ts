@@ -95,13 +95,22 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
       const state = url.searchParams.get('state');
       const code = url.searchParams.get('code');
       const error = url.searchParams.get('error');
-      const iss = url.searchParams.get('iss');
+      const issValues = url.searchParams.getAll('iss');
 
       if (state !== expectedState) {
         res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(errorHtml('State mismatch.'));
         return;
       }
+
+      if (issValues.length > 1) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(errorHtml('Duplicate issuer parameter (RFC 9207).'));
+        settleFailure(new Error('OAuth callback included multiple "iss" parameters (RFC 9207).'));
+        close();
+        return;
+      }
+      const iss = issValues.length === 1 ? issValues[0]! : null;
 
       if (error) {
         res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });

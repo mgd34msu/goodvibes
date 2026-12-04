@@ -67,7 +67,7 @@ const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 /** The last JSON object the run printed, when it printed one. */
 function lastJson(stdout: string): Record<string, unknown> | undefined {
   const text = stdout.trim();
-  for (let start = text.lastIndexOf('{'); start >= 0; start = text.lastIndexOf('{', start - 1)) {
+  for (let start = text.lastIndexOf('{'); start >= 0; start = start > 0 ? text.lastIndexOf('{', start - 1) : -1) {
     try {
       const value: unknown = JSON.parse(text.slice(start));
       if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;

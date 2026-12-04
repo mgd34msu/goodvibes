@@ -53,6 +53,13 @@ function extractStoredCopilotDomain(raw: string): string | undefined {
  * and signing out.
  */
 export function createLoginCommand<Ctx extends LoginCommandContext>(): DescribedCommand<Ctx> {
+  let activeOpenAiSignInClose: (() => void) | null = null;
+  const closeActiveOpenAiSignIn = (): void => {
+    const prev = activeOpenAiSignInClose;
+    activeOpenAiSignInClose = null;
+    try { prev?.(); } catch { /* best-effort listener close */ }
+  };
+
   return defineCommand<Ctx>({
     name: 'login',
     title: 'Sign in to model providers',
@@ -180,11 +187,15 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
             ctx.renderRequest?.();
             return;
           }
+          closeActiveOpenAiSignIn();
           const started = await beginSubscriptionSignIn(
             { manager: subs, service: () => undefined },
             'openai',
             true,
           );
+          if (started.completion) {
+            activeOpenAiSignInClose = started.close;
+          }
           const lines = [
             'OpenAI Codex OAuth sign-in started:',
             `  Open: ${started.authorizationUrl}`,
@@ -199,12 +210,16 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
           ctx.renderRequest?.();
           void openExternalUrl(started.authorizationUrl).catch(() => { /* headless / no browser */ });
           if (started.completion) {
+            const closeThis = started.close;
             void started.completion.then(
               () => {
+                if (activeOpenAiSignInClose === closeThis) activeOpenAiSignInClose = null;
                 ctx.print('OpenAI Codex OAuth sign-in completed and saved.');
                 ctx.renderRequest?.();
               },
               (err: unknown) => {
+                if (activeOpenAiSignInClose !== closeThis) return;
+                activeOpenAiSignInClose = null;
                 const detail = err instanceof Error ? err.message : String(err);
                 ctx.print(`OpenAI Codex OAuth callback did not complete (${detail}). Run \`goodvibes subscription login openai finish <code-or-url>\` if you copied the redirect URL.`);
                 ctx.renderRequest?.();
@@ -242,16 +257,25 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
         async run(values: ActionValues, ctx: Ctx) {
           const provider = String(values['provider'] ?? '').trim().toLowerCase();
           if (provider === 'openai-codex' || provider === 'openai') {
+            closeActiveOpenAiSignIn();
             const subs = ctx.platform?.subscriptionManager;
             const removed = subs ? await subs.logout('openai') : false;
             ctx.print(removed ? 'Signed out of OpenAI Codex OAuth.' : 'No OpenAI Codex OAuth login was stored.');
           } else if (provider === 'github-copilot' || provider === 'copilot') {
             const secrets = ctx.platform?.secretsManager;
-            if (secrets) {
-              await secrets.delete(COPILOT_SECRET_KEY).catch(() => {});
-              await secrets.delete(COPILOT_SECRET_KEY, { scope: 'user' }).catch(() => {});
+            if (!secrets) {
+              ctx.print('Cannot clear GitHub Copilot credentials: no secrets store is available in this session.');
+              ctx.renderRequest?.();
+              return;
             }
-            ctx.print('Cleared stored GitHub Copilot credentials.');
+            const existing = await secrets.get(COPILOT_SECRET_KEY);
+            await secrets.delete(COPILOT_SECRET_KEY);
+            await secrets.delete(COPILOT_SECRET_KEY, { scope: 'user' }).catch(() => {});
+            ctx.print(
+              existing && !existing.empty
+                ? 'Cleared stored GitHub Copilot credentials.'
+                : 'No stored GitHub Copilot credential was found.',
+            );
           } else {
             ctx.print(`Unknown provider "${provider}". Choose "openai-codex" or "github-copilot".`);
           }

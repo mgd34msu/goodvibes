@@ -331,10 +331,12 @@ export class HostedSessionStore {
       }
     }
     let nextTree = rawTree;
+    let retainedTreeIds: Set<string> | undefined;
     if (this.limits.maxMessagesPerSession > 0 && isRecordObject(rawTree) && Array.isArray(rawTree['entries'])) {
-      const maxTreeEntries = Math.max(this.limits.maxMessagesPerSession * 2, 64);
       const entries = rawTree['entries'] as ReadonlyArray<Record<string, unknown>>;
-      if (entries.length > maxTreeEntries) {
+      const messageEntryCount = entries.filter((e) => isRecordObject(e) && e['type'] === 'message').length;
+      const maxTreeEntries = Math.max(this.limits.maxMessagesPerSession * 2, 64);
+      if (messageEntryCount > this.limits.maxMessagesPerSession || entries.length > maxTreeEntries) {
         const byId = new Map<string, Record<string, unknown>>();
         for (const entry of entries) {
           if (isRecordObject(entry) && typeof entry['id'] === 'string') {
@@ -344,6 +346,7 @@ export class HostedSessionStore {
         const hasExplicitNullLeaf = rawTree['activeLeafId'] === null;
         const activeLeafId = typeof rawTree['activeLeafId'] === 'string' ? rawTree['activeLeafId'] : null;
         const retainedIds = new Set<string>();
+        let keptMessages = 0;
         const activeChain: string[] = [];
         let cursor = activeLeafId;
         const visited = new Set<string>();
@@ -351,31 +354,52 @@ export class HostedSessionStore {
           visited.add(cursor);
           const node = byId.get(cursor);
           if (!node) break;
+          if (node['type'] === 'message') {
+            if (keptMessages >= this.limits.maxMessagesPerSession) break;
+            keptMessages++;
+          }
           activeChain.push(cursor);
           retainedIds.add(cursor);
           cursor = typeof node['parentId'] === 'string' ? node['parentId'] : null;
         }
-        // Fill any remaining budget with the most recent other entries.
+        // Fill any remaining budget with the most recent non-label entries first, then labels.
         for (let i = entries.length - 1; i >= 0 && retainedIds.size < maxTreeEntries; i--) {
           const entry = entries[i];
-          if (isRecordObject(entry) && typeof entry['id'] === 'string') {
+          if (!isRecordObject(entry) || typeof entry['id'] !== 'string') continue;
+          if (retainedIds.has(entry['id']) || entry['type'] === 'label') continue;
+          if (entry['type'] === 'message') {
+            if (keptMessages >= this.limits.maxMessagesPerSession) continue;
+            keptMessages++;
+          }
+          retainedIds.add(entry['id']);
+        }
+        for (let i = entries.length - 1; i >= 0 && retainedIds.size < maxTreeEntries; i--) {
+          const entry = entries[i];
+          if (!isRecordObject(entry) || typeof entry['id'] !== 'string') continue;
+          if (entry['type'] === 'label' && !retainedIds.has(entry['id'])) {
             retainedIds.add(entry['id']);
           }
         }
-        // Drop label entries whose targetId was pruned so listLabels() never returns dangling targets.
-        for (const entry of entries) {
-          if (
-            isRecordObject(entry)
-            && entry['type'] === 'label'
-            && typeof entry['id'] === 'string'
-            && retainedIds.has(entry['id'])
-          ) {
-            const targetId = typeof entry['targetId'] === 'string' ? entry['targetId'] : null;
-            if (!targetId || !retainedIds.has(targetId)) {
-              retainedIds.delete(entry['id']);
+        // Iteratively drop label entries whose targetId was pruned (handles chained label -> label).
+        let droppedLabel = true;
+        while (droppedLabel) {
+          droppedLabel = false;
+          for (const entry of entries) {
+            if (
+              isRecordObject(entry)
+              && entry['type'] === 'label'
+              && typeof entry['id'] === 'string'
+              && retainedIds.has(entry['id'])
+            ) {
+              const targetId = typeof entry['targetId'] === 'string' ? entry['targetId'] : null;
+              if (!targetId || !retainedIds.has(targetId)) {
+                retainedIds.delete(entry['id']);
+                droppedLabel = true;
+              }
             }
           }
         }
+        retainedTreeIds = retainedIds;
         const pruned = entries
           .filter((entry) => isRecordObject(entry) && typeof entry['id'] === 'string' && retainedIds.has(entry['id']))
           .map((entry) => {
@@ -405,11 +429,40 @@ export class HostedSessionStore {
         changed = true;
       }
     }
+    let nextBranches = conversation['branches'];
+    if (this.limits.maxMessagesPerSession > 0 && isRecordObject(nextBranches)) {
+      const prunedBranches: Record<string, unknown> = {};
+      let branchChanged = false;
+      for (const [name, branchVal] of Object.entries(nextBranches)) {
+        if (Array.isArray(branchVal)) {
+          const boundedBranch = boundMessages(branchVal, this.limits.maxMessagesPerSession);
+          if (boundedBranch.length !== branchVal.length) branchChanged = true;
+          prunedBranches[name] = boundedBranch;
+        } else if (isRecordObject(branchVal) && Array.isArray(branchVal['messages'])) {
+          const boundedBranch = boundMessages(branchVal['messages'], this.limits.maxMessagesPerSession);
+          if (boundedBranch.length !== branchVal['messages'].length) {
+            branchChanged = true;
+            prunedBranches[name] = { ...branchVal, messages: boundedBranch };
+          } else {
+            prunedBranches[name] = branchVal;
+          }
+        } else if (retainedTreeIds && typeof branchVal === 'string' && !retainedTreeIds.has(branchVal)) {
+          branchChanged = true;
+        } else {
+          prunedBranches[name] = branchVal;
+        }
+      }
+      if (branchChanged) {
+        nextBranches = prunedBranches;
+        changed = true;
+      }
+    }
     if (!changed) return conversation;
     return {
       ...conversation,
       ...(nextMessages !== messages ? { messages: nextMessages } : {}),
       ...(nextTree !== rawTree ? { tree: nextTree } : {}),
+      ...(nextBranches !== conversation['branches'] ? { branches: nextBranches } : {}),
     };
   }
 
@@ -434,8 +487,9 @@ export class HostedSessionStore {
     return existsSync(this.fileFor(sessionId));
   }
 
-  /** Remove one session's file. Absent is success. */
+  /** Remove one session's file. Absent or invalid id is a no-op. */
   async delete(sessionId: string): Promise<void> {
+    if (!SAFE_ID.test(sessionId)) return;
     try {
       await fs.unlink(this.fileFor(sessionId));
     } catch (error) {

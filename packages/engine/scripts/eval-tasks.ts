@@ -23,24 +23,39 @@ import {
 } from '../platform/src/platform/runtime/eval/task-suite.ts';
 
 const args = process.argv.slice(2);
+const USAGE = 'Usage: eval-tasks.ts [suiteDir] [--command "<program and args>"] [--trials <k>] [--variant-a <label>=<prefix>] [--variant-b <label>=<prefix>]';
 const flagValue = (flag: string): string | undefined => {
   const idx = args.indexOf(flag);
-  return idx >= 0 ? args[idx + 1] : undefined;
+  if (idx < 0) return undefined;
+  const next = args[idx + 1];
+  return next !== undefined && !next.startsWith('--') ? next : undefined;
 };
 const commandRaw = flagValue('--command');
 const command = commandRaw ? commandRaw.split(/\s+/).filter(Boolean) : undefined;
 if (args.includes('--command') && (!command || command.length === 0)) {
-  console.error('Usage: eval-tasks.ts [suiteDir] [--command "<program and args>"] [--trials <k>] [--variant-a <label>=<prefix>] [--variant-b <label>=<prefix>]');
+  console.error(USAGE);
   process.exit(2);
 }
+const hasTrialsFlag = args.includes('--trials');
 const trialsRaw = flagValue('--trials');
-const trialsCount = trialsRaw ? Number.parseInt(trialsRaw, 10) : 1;
+if (hasTrialsFlag && (!trialsRaw || !/^[1-9]\d*$/.test(trialsRaw))) {
+  console.error('Invalid --trials value (expected an integer from 1 to 20).');
+  process.exit(2);
+}
+const trialsCount = trialsRaw ? Number(trialsRaw) : 1;
 if (!Number.isInteger(trialsCount) || trialsCount < 1 || trialsCount > 20) {
   console.error('Invalid --trials value (expected an integer from 1 to 20).');
   process.exit(2);
 }
+const hasVariantA = args.includes('--variant-a');
+const hasVariantB = args.includes('--variant-b');
 const variantARaw = flagValue('--variant-a');
 const variantBRaw = flagValue('--variant-b');
+if (hasVariantA !== hasVariantB || (hasVariantA && !variantARaw) || (hasVariantB && !variantBRaw)) {
+  console.error('Both --variant-a and --variant-b must be provided with non-empty values for A/B comparison.');
+  console.error(USAGE);
+  process.exit(2);
+}
 
 const consumedFlags = new Set(['--command', '--trials', '--variant-a', '--variant-b']);
 const positional: string[] = [];

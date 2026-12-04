@@ -258,11 +258,12 @@ export class OtlpLogExporter {
   /** Accept one redacted structured log record from `ActivityLogger.addSink`. */
   record(entry: StructuredLogRecord): void {
     if (this.closed || exportReentrancyScope.getStore() === true) return;
-    // Skip OTLP/ExportQueue self-diagnostics and OUTBOUND_HTTP records targeting the collector.
+    // Skip OTLP/ExportQueue/decision-otlp self-diagnostics and OUTBOUND_HTTP records targeting the collector.
     if (
       entry.message.startsWith('[Otlp')
       || entry.message.startsWith('[telemetry]')
       || entry.message.startsWith('[ExportQueue]')
+      || entry.message.startsWith('[decision-otlp]')
     ) {
       return;
     }

@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
+import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 import { buildBwrapArgv, buildSeatbeltArgv, hostSandboxAvailability, runResolverConfigPath } from '../../tools/exec/sandbox.js';
 import { ContainmentUnavailableError } from './contained-spawn.js';
 import type {
@@ -123,8 +124,25 @@ const BLOCKED_AUTO_BIND_EXACT = new Set([
   '/private',
 ]);
 
+/** Temp roots whose subtrees are isolated by `--tmpfs` and must not be auto-bound from untrusted args. */
+const ISOLATED_TEMP_ROOTS = ['/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp'];
+
 /** Dynamic-linker / libc hijack variables stripped whenever spawning a sandbox wrapper. */
-const DYNAMIC_LINKER_ENV_RE = /^(?:LD_|DYLD_|GCONV_PATH$|LOCPATH$|GETCONF_DIR$|HOSTALIASES$|RES_OPTIONS$|NLSPATH$)/i;
+const DYNAMIC_LINKER_ENV_RE = /^(?:LD_|DYLD_|GCONV_PATH$|LOCPATH$|GETCONF_DIR$|HOSTALIASES$|RES_OPTIONS$|NLSPATH$|GLIBC_TUNABLES$|RESOLV_HOST_CONF$|LOCALDOMAIN$|TZDIR$)/i;
+
+function directoryContainsSpecialNode(dir: string): boolean {
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSocket() || entry.isFIFO() || entry.isCharacterDevice() || entry.isBlockDevice()) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    // Fail closed if the directory cannot be inspected.
+    return true;
+  }
+}
 
 /**
  * Strip dynamic-linker and libc injection variables before invoking an
@@ -192,6 +210,18 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
     const inHome = within(candidate, resolvedHomeLexical) || within(candidate, realHome());
     const inWorkspace = within(candidate, resolvedWorkspaceLexical) || within(candidate, realWorkspace());
     if (inHome && !inWorkspace) return true;
+    // Never auto-bind host `/tmp` or `/var/tmp` subtrees (which would punch through
+    // bubblewrap's `--tmpfs /tmp` and expose tmux/X11/ssh-agent/egress sockets),
+    // except inside a dedicated synthetic home parent created by unit tests.
+    for (const tmpRoot of ISOLATED_TEMP_ROOTS) {
+      if (within(candidate, tmpRoot) && !inWorkspace) {
+        const homeParent = dirname(resolvedHomeLexical);
+        const allowSyntheticSibling = homeParent !== tmpRoot
+          && within(resolvedHomeLexical, tmpRoot)
+          && within(candidate, homeParent);
+        if (!allowSyntheticSibling) return true;
+      }
+    }
     return false;
   };
   const add = (rawPath: string): void => {
@@ -211,6 +241,8 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
     ) {
       return;
     }
+    // Never auto-bind a directory containing Unix sockets, FIFOs, or device nodes.
+    if (directoryContainsSpecialNode(canonical)) return;
     paths.add(canonical);
   };
   const executable = isAbsolute(command) ? command : Bun.which(command);
@@ -229,7 +261,10 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
         && !within(target, resolvedWorkspaceLexical) && !within(target, realWorkspace())) {
         continue;
       }
-      add(statSync(target).isDirectory() ? target : dirname(target));
+      const st = statSync(target);
+      // Never auto-bind Unix sockets, FIFOs, or device nodes.
+      if (!st.isDirectory() && !st.isFile()) continue;
+      add(st.isDirectory() ? target : dirname(target));
     } catch { /* unreadable: the program reports it */ }
   }
   return [...paths];
@@ -363,7 +398,7 @@ export function executeSandboxCommand(
     readonly input?: string | undefined;
   } = {},
 ): Promise<SandboxCommandResult> {
-  const baseEnv = options.inheritHostEnv === false ? {} : process.env;
+  const baseEnv = options.inheritHostEnv === false ? {} : inheritedEnvWithoutCredentials();
   const wrapper = sandboxCommandWrapper(launchPlan, command, args, options.cwd);
   const [program, ...programArgs] = wrapper.length > 0 ? [...wrapper, command, ...args] : [command, ...args];
   // Asynchronous so a slow command does not freeze the caller's event loop (the terminal UI).

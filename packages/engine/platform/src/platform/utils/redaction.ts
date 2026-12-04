@@ -787,6 +787,9 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     try {
       if (entry instanceof Error) return withholdText ? '[REDACTED]' : text(`${entry.name}: ${entry.message}`);
       if (entry instanceof Date) return Number.isNaN(entry.getTime()) ? 'Invalid Date' : entry.toISOString();
+      if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer) return '[REDACTED]';
+      if (entry instanceof String) return visit(entry.valueOf(), withholdText);
+      if (entry instanceof Number || entry instanceof Boolean) return entry.valueOf();
       const descriptors = Object.getOwnPropertyDescriptors(entry);
       if (Array.isArray(entry)) {
         const items: unknown[] = [];

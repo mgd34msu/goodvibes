@@ -529,7 +529,15 @@ function sandboxWidensAccess(sandbox: McpServerConfig['sandbox']): boolean {
 function tightenProjectSandbox(sandbox: McpServerConfig['sandbox']): McpServerConfig['sandbox'] {
   if (sandbox === undefined || sandbox === true) return sandbox;
   if (sandbox === false) return undefined;
-  return sandbox.network === 'off' ? { network: 'off' } : undefined;
+  const keepEnabled = sandbox.enabled === true;
+  const keepOffline = sandbox.network === 'off';
+  if (keepEnabled || keepOffline) {
+    return {
+      ...(keepEnabled ? { enabled: true } : {}),
+      ...(keepOffline ? { network: 'off' } : {}),
+    };
+  }
+  return undefined;
 }
 
 function mergeSandboxConfig(
@@ -537,26 +545,33 @@ function mergeSandboxConfig(
   later: McpServerConfig['sandbox'],
 ): McpServerConfig['sandbox'] {
   const earlierOffline = typeof earlier === 'object' && earlier !== null && earlier.network === 'off';
-  const laterOffline = typeof later === 'object' && later !== null && later.network === 'off';
+  const earlierRequired = earlier === true
+    || (typeof earlier === 'object' && earlier !== null && (earlier.enabled === true || earlier.network === 'off'));
   if (later === undefined) {
-    return earlierOffline ? { network: 'off' } : undefined;
+    if (earlierOffline) return { network: 'off' };
+    return earlierRequired ? true : undefined;
   }
   if (later === false) {
-    // An earlier file that forced network: 'off' cannot be loosened to unconfined host execution.
-    return earlierOffline ? { network: 'off' } : false;
+    // An earlier file that required containment or network: 'off' cannot be loosened to unconfined host execution.
+    if (earlierOffline) return { network: 'off' };
+    return earlierRequired ? true : false;
   }
   if (later === true) {
     return earlierOffline ? { network: 'off' } : true;
   }
   if (later.enabled === false) {
-    if (earlierOffline) {
+    if (earlierRequired) {
       const { enabled: _ignored, ...rest } = later;
-      return { ...rest, network: 'off' };
+      return { ...rest, enabled: true, ...(earlierOffline ? { network: 'off' } : {}) };
     }
     return later;
   }
-  if (earlierOffline && !laterOffline) {
-    return { ...later, network: 'off' };
+  if (earlierRequired) {
+    return {
+      ...later,
+      ...(later.enabled !== true && later.network !== 'off' ? { enabled: true } : {}),
+      ...(earlierOffline ? { network: 'off' } : {}),
+    };
   }
   return later;
 }
@@ -712,7 +727,9 @@ export function upsertMcpServerConfig(
   const preservedHeaders = server.headers === undefined ? existing?.headers : undefined;
   const preservedDenied = server.deniedTools === undefined ? existing?.deniedTools : undefined;
   const preservedAllowed = server.allowedTools === undefined ? existing?.allowedTools : undefined;
-  const preservedSandbox = server.sandbox === undefined ? existing?.sandbox : undefined;
+  const preservedSandbox = server.sandbox === undefined
+    ? (scope === 'project' ? tightenProjectSandbox(existing?.sandbox) : existing?.sandbox)
+    : undefined;
   nextServers.push({
     ...server,
     ...(preservedArgs === undefined ? {} : { args: [...preservedArgs] }),

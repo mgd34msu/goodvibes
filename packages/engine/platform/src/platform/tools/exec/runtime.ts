@@ -26,6 +26,7 @@ import { formatResult } from './result-format.js';
 import type { FeatureFlagManager } from '../../runtime/feature-flags/index.js';
 import { mapWithConcurrency, sleep } from '../../utils/concurrency.js';
 import { createSafeRegex } from '../../utils/safe-regex.js';
+import { stripDynamicLinkerEnv } from '../../runtime/sandbox/backend.js';
 import {
   resolveCredentialEnvScrub,
   scrubCredentialEnv,
@@ -512,12 +513,19 @@ async function runAdmittedCommand(
   // command did NOT re-provide, by name only, never values.
   const scrubbed = await scrubCredentialEnv(buildCleanEnv(), scrub);
   // Marked last, so the call's own environment cannot clear it: a GoodVibes program it starts knows a model ran it.
-  const mergedEnv = withModelCommandMark({
+  const rawMergedEnv = withModelCommandMark({
     ...scrubbed.env,
     ...(sandboxPlan?.privateTmpDir ? { TMPDIR: sandboxPlan.privateTmpDir, TEMP: sandboxPlan.privateTmpDir, TMP: sandboxPlan.privateTmpDir } : {}),
     ...cmdInput.env,
     ...egressEnv,
   });
+  // When spawning through a sandbox wrapper (`bwrap`/`sandbox-exec`), strip dynamic-linker
+  // hijack variables so model-supplied `env` (e.g. LD_PRELOAD) cannot hijack the wrapper itself.
+  const mergedEnv: Record<string, string> = sandboxArgv.length > 0
+    ? Object.fromEntries(
+        Object.entries(stripDynamicLinkerEnv(rawMergedEnv)).filter((pair): pair is [string, string] => pair[1] !== undefined),
+      )
+    : rawMergedEnv;
   if (sandboxPlan?.sandboxed && sandboxPlan.backend === 'bubblewrap' && cmdInput.env?.PATH === undefined)
     mergedEnv.PATH = `${SANDBOX_RUNTIME_BIN}:${mergedEnv.PATH ?? '/usr/bin:/bin'}`;
   const withheldEnv = scrubbed.withheld.filter((name) => !(cmdInput.env && name in cmdInput.env));

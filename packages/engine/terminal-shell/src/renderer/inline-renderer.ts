@@ -46,35 +46,109 @@ export function isFocusable(value: unknown): value is Focusable {
  *
  * Preserves normal text, SGR color escapes (`\x1b[...m`), and OSC 8 hyperlinks.
  */
-// Blocked 7-bit (\x1b]) and 8-bit C1 (\x9d) OSC sequences (0, 1, 2, 9, 52, 777),
-// tolerating leading zeros (e.g. 052) and terminating on BEL, 7-bit ST, 8-bit ST, or EOF.
-const BLOCKED_OSC_RE = /(?:\x1b\]|\x9d)0*(?:0|1|2|9|52|777);(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)/g;
+// VT500 C0 controls ignored/executed inside Escape and OscString states without leaving state (excludes BEL \x07 and ESC \x1b).
+const VT500_C0_IGN = '[\\x00-\\x06\\x08-\\x17\\x19\\x1c-\\x1f]*';
+// Blocked 7-bit (\x1b]) and 8-bit C1 (\x9d) OSC sequences: empty param (defaults to OSC 0),
+// 0, 1, 2, 9, 52, 777 with optional leading zeros and VT500 C0 smuggling, terminated by
+// BEL, 7-bit ST, 8-bit ST, or EOF (including unterminated prefix without ';' at EOL).
+const BLOCKED_OSC_RE = new RegExp(
+  `(?:\\x1b${VT500_C0_IGN}\\]|\\x9d)(?:${VT500_C0_IGN}(?:0${VT500_C0_IGN})*(?:0|1|2|9|5${VT500_C0_IGN}2|7${VT500_C0_IGN}7${VT500_C0_IGN}7))?${VT500_C0_IGN}(?:;(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_C0_IGN}\\\\))*(?:\\x07|\\x1b${VT500_C0_IGN}\\\\|\\x9c|$)|$)`,
+  'g',
+);
 // Blocked 7-bit (\x1b[_^XP]) and 8-bit C1 (DCS/SOS/PM/APC) control strings, terminated or unterminated.
-const BLOCKED_CTRL_STRING_RE = /(?:\x1b[_^XP]|[\x90\x98\x9e\x9f])(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)/g;
+const BLOCKED_CTRL_STRING_RE = new RegExp(
+  `(?:\\x1b${VT500_C0_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_C0_IGN}\\\\))*(?:\\x07|\\x1b${VT500_C0_IGN}\\\\|\\x9c|$)`,
+  'g',
+);
+// Dangling ESC at end of a line cannot carry VT500 Escape state across a newline join.
+const DANGLING_ESC_RE = new RegExp(`\\x1b${VT500_C0_IGN}$`, 'g');
 
-function sanitizeTerminalSegment(segment: string): string {
+function stripRegexWithOffsets(
+  text: string,
+  pattern: RegExp,
+  offsets: number[],
+): { readonly text: string; readonly offsets: number[] } {
+  pattern.lastIndex = 0;
+  let out = '';
+  let lastIndex = 0;
+  let removed = 0;
+  let nextOffsets = offsets;
+  let match: RegExpExecArray | null;
+  const spans: Array<{ readonly start: number; readonly end: number }> = [];
+  while ((match = pattern.exec(text)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (end === start) {
+      pattern.lastIndex += 1;
+      continue;
+    }
+    spans.push({ start, end });
+    out += text.slice(lastIndex, start);
+    lastIndex = end;
+    removed += end - start;
+  }
+  if (spans.length === 0) return { text, offsets };
+  out += text.slice(lastIndex);
+  if (nextOffsets.length > 0) {
+    const updated: number[] = [];
+    for (const pos of nextOffsets) {
+      let dropped = false;
+      let shift = 0;
+      for (const span of spans) {
+        if (pos > span.start && pos < span.end) {
+          dropped = true;
+          break;
+        }
+        if (pos >= span.end) {
+          shift += span.end - span.start;
+        }
+      }
+      if (!dropped) updated.push(pos - shift);
+    }
+    nextOffsets = updated;
+  }
+  void removed;
+  return { text: out, offsets: nextOffsets };
+}
+
+function sanitizeTerminalSegment(segment: string, initialOffsets: number[] = []): { readonly text: string; readonly offsets: number[] } {
   let text = segment;
+  let offsets = initialOffsets;
   // Iterate to a fixed point so nested sequences (e.g. \x1b]\x1b_x\x0752;...)
   // cannot reconstruct a blocked OSC/DCS/APC sequence after a single pass.
   let previous: string;
   do {
     previous = text;
-    text = text.replace(BLOCKED_OSC_RE, '');
-    text = text.replace(BLOCKED_CTRL_STRING_RE, '');
+    ({ text, offsets } = stripRegexWithOffsets(text, BLOCKED_OSC_RE, offsets));
+    ({ text, offsets } = stripRegexWithOffsets(text, BLOCKED_CTRL_STRING_RE, offsets));
+    ({ text, offsets } = stripRegexWithOffsets(text, DANGLING_ESC_RE, offsets));
   } while (text !== previous);
-  return text;
+  return { text, offsets };
 }
 
 export function sanitizeTerminalOutput(input: string, options: { readonly preserveCursorMarker?: boolean | undefined } = {}): string {
   if (options.preserveCursorMarker === true && input.includes(CURSOR_MARKER)) {
-    // Split on CURSOR_MARKER rather than using a sentinel string so untrusted input
-    // cannot inject a sentinel to spoof hardware IME cursor coordinates.
-    return input
-      .split(CURSOR_MARKER)
-      .map((segment) => sanitizeTerminalSegment(segment))
-      .join(CURSOR_MARKER);
+    // Strip CURSOR_MARKER while recording its character offsets, sanitize the
+    // concatenated marker-free string (so a marker spliced inside \x1b]52;...
+    // cannot smuggle a blocked sequence across stripCursorMarker), drop any
+    // marker embedded inside a removed blocked sequence, and re-insert survivors.
+    const parts = input.split(CURSOR_MARKER);
+    const offsets: number[] = [];
+    let cursorPos = 0;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cursorPos += parts[i]!.length;
+      offsets.push(cursorPos);
+    }
+    const sanitized = sanitizeTerminalSegment(parts.join(''), offsets);
+    if (sanitized.offsets.length === 0) return sanitized.text;
+    let rebuilt = sanitized.text;
+    for (let i = sanitized.offsets.length - 1; i >= 0; i--) {
+      const pos = sanitized.offsets[i]!;
+      rebuilt = `${rebuilt.slice(0, pos)}${CURSOR_MARKER}${rebuilt.slice(pos)}`;
+    }
+    return rebuilt;
   }
-  return sanitizeTerminalSegment(input);
+  return sanitizeTerminalSegment(input).text;
 }
 
 /** Remove all {@link CURSOR_MARKER} occurrences from a rendered line. */
@@ -201,7 +275,8 @@ export class InlineViewportRenderer {
   ): HardwareCursorPosition | null {
     const sanitizedRaw = rawLines.map((line) => sanitizeTerminalOutput(line, { preserveCursorMarker: true }));
     const extracted = extractCursorMarkerPosition(sanitizedRaw);
-    const lines = extracted.lines;
+    // Re-sanitize marker-free lines as defense-in-depth before writing to stdout.
+    const lines = extracted.lines.map((line) => sanitizeTerminalOutput(line));
     const cursor = normalizeCursorPosition(explicitCursor ?? extracted.cursor, lines.length);
 
     if (this.accessible) {

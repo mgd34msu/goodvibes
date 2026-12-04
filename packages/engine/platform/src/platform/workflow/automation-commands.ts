@@ -1,6 +1,7 @@
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { shellSplit } from '../utils/shell-split.js';
+import { stripDynamicLinkerEnv } from '../runtime/sandbox/backend.js';
 import {
   resolveCredentialEnvScrub,
   scrubCredentialEnv,
@@ -195,7 +196,12 @@ export class AutomationCommands {
       // stop() ran while the scrub was being read: nothing may start that stop() cannot kill.
       if (run.stopped || this.#closed) return { started: false, reason: 'stopped', message: 'Automation was stopped before the command started.' };
       const spawn = request.spawn ?? Bun.spawn;
-      const runEnv: Record<string, string> = { ...env, ...request.env };
+      const rawRunEnv: Record<string, string> = { ...env, ...request.env };
+      const runEnv: Record<string, string> = request.sandboxed
+        ? Object.fromEntries(
+            Object.entries(stripDynamicLinkerEnv(rawRunEnv)).filter((pair): pair is [string, string] => pair[1] !== undefined),
+          )
+        : rawRunEnv;
       if (request.sandboxed && request.env?.PATH === undefined) runEnv.PATH = `${SANDBOX_RUNTIME_BIN}:${runEnv.PATH ?? '/usr/bin:/bin'}`;
       const proc = spawn([...request.argv], {
         env: runEnv,

@@ -104,6 +104,13 @@ export function appendBounded<T>(target: T[], value: T, limit: number, evict?: (
   }
 }
 
+function isDenseArray(arr: readonly unknown[]): boolean {
+  for (let i = 0; i < arr.length; i++) {
+    if (!(i in arr)) return false;
+  }
+  return true;
+}
+
 export function toAttributeValue(value: unknown): AttributeValue | undefined {
   if (typeof value === 'string' || typeof value === 'boolean') {
     return value;
@@ -112,9 +119,11 @@ export function toAttributeValue(value: unknown): AttributeValue | undefined {
     return Number.isFinite(value) ? value : undefined;
   }
   if (Array.isArray(value)) {
-    if (value.every((item) => typeof item === 'string')) return value as string[];
-    if (value.every((item) => typeof item === 'number' && Number.isFinite(item))) return value as number[];
-    if (value.every((item) => typeof item === 'boolean')) return value as boolean[];
+    if (isDenseArray(value)) {
+      if (value.every((item) => typeof item === 'string')) return value as string[];
+      if (value.every((item) => typeof item === 'number' && Number.isFinite(item))) return value as number[];
+      if (value.every((item) => typeof item === 'boolean')) return value as boolean[];
+    }
     try {
       return JSON.stringify(value);
     } catch {

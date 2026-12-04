@@ -374,7 +374,7 @@ export function createTelemetryProvider(
     && (otlp.emitMetrics === true || Boolean(otlp.metricsEndpoint?.trim()));
   let metricsExporter: OtlpMetricsExporter | undefined;
   let metricsTimer: ReturnType<typeof setInterval> | undefined;
-  let inFlightMetricsExport: Promise<unknown> | null = null;
+  let inFlightMetricsExport: Promise<void> | null = null;
   let resolvedMetricsEndpoint: string | undefined;
   const triggerMetricsExport = (waitForInFlight: boolean): Promise<void> => {
     if (!metricsExporter) return Promise.resolve();
@@ -382,9 +382,9 @@ export function createTelemetryProvider(
     if (inFlightMetricsExport !== null) {
       if (!waitForInFlight) return Promise.resolve();
       const prior = inFlightMetricsExport;
-      return prior.catch(() => {}).then(() => triggerMetricsExport(false));
+      return prior.catch(() => {}).then(() => inFlightMetricsExport ?? triggerMetricsExport(false));
     }
-    const p = activeMetricsExporter.exportFromMeter(meter).then(() => undefined, () => undefined).finally(() => {
+    const p: Promise<void> = activeMetricsExporter.exportFromMeter(meter).then(() => undefined, () => undefined).finally(() => {
       if (inFlightMetricsExport === p) inFlightMetricsExport = null;
     });
     inFlightMetricsExport = p;
@@ -465,6 +465,7 @@ export function createTelemetryProvider(
         name: 'otlp-sidecar-lifecycle',
         export: async () => {},
         flush: async () => {
+          if (sidecarShutdownPromise !== null) return sidecarShutdownPromise;
           const tasks: Promise<unknown>[] = [];
           if (metricsExporter) {
             tasks.push(triggerMetricsExport(true));

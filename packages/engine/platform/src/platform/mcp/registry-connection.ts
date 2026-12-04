@@ -33,6 +33,12 @@ function isServerSandboxOptedOut(config: McpServerConfig): boolean {
     || (typeof config.sandbox === 'object' && config.sandbox !== null && config.sandbox.enabled === false);
 }
 
+function serverRequiresContainment(config: McpServerConfig): boolean {
+  return config.sandbox === true
+    || (typeof config.sandbox === 'object' && config.sandbox !== null
+      && (config.sandbox.enabled === true || config.sandbox.network === 'off'));
+}
+
 /**
  * Restart every running stdio server started under the other isolation: at
  * once when it has no call in progress, else as soon as its calls end.
@@ -47,11 +53,12 @@ export function applyMcpIsolation(state: McpRegistryState): void {
   for (const [name, config] of state.serverConfigs) {
     if (!config.command) continue;
     const optedOut = isServerSandboxOptedOut(config);
-    const wantsContained = !optedOut && (mode === 'contained' || (mode === 'auto' && hostHasBoundary));
+    const requiresContainment = serverRequiresContainment(config);
+    const wantsContained = !optedOut && (requiresContainment || mode === 'contained' || (mode === 'auto' && hostHasBoundary));
     const client = state.clients.get(name);
     const starting = state.pendingConnections.has(name);
     // A server that previously failed strict containment is restarted once disabled or auto (with host fallback) allows it.
-    const failedForIsolation = !client && !starting && mode !== 'contained' && state.failedForIsolation.has(name);
+    const failedForIsolation = !client && !starting && !requiresContainment && mode !== 'contained' && state.failedForIsolation.has(name);
     if (!starting && !failedForIsolation && (!client || state.startedIsolated.get(client) === wantsContained)) continue;
     if (!starting && (state.callsInFlight.get(name) ?? 0) > 0) {
       state.restartAfterCall.add(name);
@@ -276,13 +283,14 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
     let processSpec: McpProcessSpec | undefined;
     let assertExecutionCurrent: (() => void) | undefined;
     const serverSandboxOptOut = isServerSandboxOptedOut(serverConfig);
+    const requiresContainment = serverRequiresContainment(serverConfig);
     const mcpIsolationMode = state.sandboxConfigManager
       ? getSandboxConfigSnapshot(state.sandboxConfigManager).mcpIsolation
       : 'disabled';
     const hostHasBoundary = probeSandboxBackends().resolvedBackend !== 'host';
-    // Only mark as isolated when containment will actually apply (strict 'contained' or 'auto' on a sandbox-capable host).
+    // Only mark as isolated when containment will actually apply (per-server requirement, strict 'contained', or 'auto' on a sandbox-capable host).
     const isolated = !!serverConfig.command && !serverSandboxOptOut
-      && (mcpIsolationMode === 'contained' || (mcpIsolationMode === 'auto' && hostHasBoundary));
+      && (requiresContainment || mcpIsolationMode === 'contained' || (mcpIsolationMode === 'auto' && hostHasBoundary));
     // A server from the person's own files in their home folder (not contained) starts there, in their home context: it is
     // not the workspace's, so the workspace's trust does not decide whether it starts (a daemon serving a restricted
     // folder still starts a server added for all your projects). Its tool calls are gated as every call is.
@@ -496,11 +504,10 @@ async function resolveSandboxProcessSpec(
   // HTTP servers are remote endpoints, there is no local process to sandbox.
   if (!serverConfig.command) return null;
   const serverSandbox = serverConfig.sandbox;
-  if (serverSandbox === false || (typeof serverSandbox === 'object' && serverSandbox !== null && serverSandbox.enabled === false)) {
+  if (isServerSandboxOptedOut(serverConfig)) {
     return null;
   }
-  const requiresContainment = serverSandbox === true
-    || (typeof serverSandbox === 'object' && serverSandbox !== null && (serverSandbox.enabled === true || serverSandbox.network === 'off'));
+  const requiresContainment = serverRequiresContainment(serverConfig);
   const mode = getSandboxConfigSnapshot(configManager).mcpIsolation;
   if (mode === 'disabled' && !requiresContainment) return null;
 

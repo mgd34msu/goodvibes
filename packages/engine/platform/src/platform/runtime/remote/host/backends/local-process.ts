@@ -1,6 +1,6 @@
-import { realpathSync, statSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import type { PeerRecord } from '../peer-registry.js';
 import type { LocalProcessBackendConfig } from '../peer-registry.js';
 import {
@@ -9,6 +9,7 @@ import {
   type BackendDispatchResult,
   type DispatchPayload,
   BackendDispatchError,
+  isProgramChangingEnvName,
   resolveTimeout,
 } from './types.js';
 import { BackendLifetime } from './backend-lifetime.js';
@@ -73,6 +74,13 @@ const BLOCKED_REMOTE_CWD_SUBTREES: readonly string[] = [
   '/private/etc',
   '/var/run',
   '/private/var/run',
+  '/var/log',
+  '/private/var/log',
+  '/var/lib',
+  '/var/spool',
+  '/var/db',
+  '/private/var/db',
+  '/private/var/root',
   '/run',
   '/dev',
   '/proc',
@@ -99,9 +107,10 @@ const BLOCKED_REMOTE_CWD_EXACT: ReadonlySet<string> = new Set([
   '/private/var/tmp',
 ]);
 
+const ISOLATED_REMOTE_TEMP_ROOTS: readonly string[] = ['/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp'];
+
 const REMOTE_PROCESS_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
-const REMOTE_HIJACK_ENV_RE = /^(?:LD_|DYLD_|GCONV_PATH$|LOCPATH$|GETCONF_DIR$|HOSTALIASES$|RES_OPTIONS$|NLSPATH$)/i;
-const REMOTE_ALLOWLIST_HIJACK_ENV_RE = /^(?:PATH$|BASH_ENV$|ENV$|NODE_OPTIONS$|PYTHONSTARTUP$|PYTHONPATH$|PERL5OPT$|RUBYOPT$|GIT_SSH_COMMAND$|GIT_EXTERNAL_DIFF$|IFS$|SHELLOPTS$|PS4$|CDPATH$)/i;
+const REMOTE_HIJACK_ENV_RE = /^(?:LD_|DYLD_|GCONV_PATH$|LOCPATH$|GETCONF_DIR$|HOSTALIASES$|RES_OPTIONS$|NLSPATH$|GLIBC_TUNABLES$|RESOLV_HOST_CONF$|LOCALDOMAIN$|TZDIR$)/i;
 
 function isWithinDir(target: string, root: string): boolean {
   return target === root || target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
@@ -116,9 +125,35 @@ function canonicalExistingDir(rawPath: string): string | null {
   }
 }
 
+function dirHasSpecialNodes(dir: string): boolean {
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSocket() || entry.isFIFO() || entry.isCharacterDevice() || entry.isBlockDevice()) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function isDangerousRemoteCwd(canonicalPath: string, workspaceRoot: string): boolean {
   if (BLOCKED_REMOTE_CWD_EXACT.has(canonicalPath)) return true;
   if (BLOCKED_REMOTE_CWD_SUBTREES.some((root) => isWithinDir(canonicalPath, root))) return true;
+  const inWorkspace = isWithinDir(canonicalPath, workspaceRoot);
+  // Block host `/tmp` and `/var/tmp` subtrees outside the workspace (preventing tmux/X11/ssh-agent socket binds),
+  // permitting only clean sibling dirs inside a workspace that itself lives under a dedicated temp root.
+  for (const tmpRoot of ISOLATED_REMOTE_TEMP_ROOTS) {
+    if (isWithinDir(canonicalPath, tmpRoot) && !inWorkspace) {
+      const wsParent = dirname(workspaceRoot);
+      const allowSibling = wsParent !== tmpRoot
+        && isWithinDir(workspaceRoot, tmpRoot)
+        && isWithinDir(canonicalPath, wsParent)
+        && !dirHasSpecialNodes(canonicalPath);
+      if (!allowSibling) return true;
+    }
+  }
   const lexicalHome = resolve(homedir());
   const realHome = canonicalExistingDir(lexicalHome) ?? lexicalHome;
   // Never allow `$HOME` itself or any ancestor of `$HOME` (e.g. `/home`, `/Users`),
@@ -126,11 +161,18 @@ function isDangerousRemoteCwd(canonicalPath: string, workspaceRoot: string): boo
   if (isWithinDir(lexicalHome, canonicalPath) || isWithinDir(realHome, canonicalPath)) return true;
   // Any directory inside `$HOME` outside the registered workspace is protected.
   const insideHome = isWithinDir(canonicalPath, lexicalHome) || isWithinDir(canonicalPath, realHome);
-  if (insideHome && !isWithinDir(canonicalPath, workspaceRoot)) return true;
-  // Also reject symlinked targets of sensitive `$HOME` directories.
-  for (const sensitive of ['.goodvibes', '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.config', 'Documents', 'Desktop', 'Downloads', 'Library/Keychains']) {
+  if (insideHome && !inWorkspace) return true;
+  // Reject symlinked targets (and ancestors of targets) of strictly sensitive `$HOME` directories unconditionally.
+  for (const sensitive of ['.goodvibes', '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.config', 'Library/Keychains']) {
     const target = canonicalExistingDir(resolve(realHome, sensitive));
-    if (target && isWithinDir(canonicalPath, target)) return true;
+    if (target && (isWithinDir(canonicalPath, target) || isWithinDir(target, canonicalPath))) return true;
+  }
+  // Reject personal user folders unless the registered workspace itself lives inside them.
+  if (!inWorkspace) {
+    for (const userFolder of ['Documents', 'Desktop', 'Downloads']) {
+      const target = canonicalExistingDir(resolve(realHome, userFolder));
+      if (target && (isWithinDir(canonicalPath, target) || isWithinDir(target, canonicalPath))) return true;
+    }
   }
   return false;
 }
@@ -221,7 +263,7 @@ export function createLocalProcessBackend(ctx: BackendContext): Backend {
         if (payload?.env) {
           for (const [k, v] of Object.entries(payload.env)) {
             if (REMOTE_HIJACK_ENV_RE.test(k)) continue;
-            if (config.allowedCommands !== undefined && REMOTE_ALLOWLIST_HIJACK_ENV_RE.test(k)) continue;
+            if (config.allowedCommands !== undefined && isProgramChangingEnvName(k)) continue;
             env[k] = v;
           }
         }

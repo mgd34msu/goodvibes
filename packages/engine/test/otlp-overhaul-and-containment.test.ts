@@ -42,7 +42,7 @@ import { getSandboxConfigSnapshot } from '../platform/src/platform/runtime/sandb
 import { programReadOnlyPaths, sandboxCommandWrapper, stripDynamicLinkerEnv } from '../platform/src/platform/runtime/sandbox/backend.js';
 import { loadMcpEffectiveConfig, upsertMcpServerConfig } from '../platform/src/platform/mcp/config.js';
 import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
-import { InlineViewportRenderer, sanitizeTerminalOutput } from '../terminal-shell/src/renderer/inline-renderer.js';
+import { CURSOR_MARKER, InlineViewportRenderer, sanitizeTerminalOutput } from '../terminal-shell/src/renderer/inline-renderer.js';
 
 interface RecordedRequest {
   readonly path: string;
@@ -124,6 +124,7 @@ describe('User-only OTLP telemetry overhaul', () => {
           prompt: ['TOP_SECRET_PROMPT_BODY'],
           arguments: { command: 'TOP_SECRET_ARG_CMD' },
           details: [[[[[[[[['4111111111111111']]]]]]]]],
+          data: Buffer.from('TOP_SECRET_BUFFER_BYTES'),
         });
       });
       rootSpan.end();
@@ -146,6 +147,7 @@ describe('User-only OTLP telemetry overhaul', () => {
       expect(logPayload).not.toContain('TOP_SECRET_PROMPT_BODY');
       expect(logPayload).not.toContain('TOP_SECRET_ARG_CMD');
       expect(logPayload).not.toContain('4111111111111111');
+      expect(logPayload).not.toContain('"0":84');
       expect(logPayload).not.toContain('OUTBOUND_HTTP');
       expect(logPayload).toContain(rootSpan.spanContext.traceId);
       expect(logPayload).toContain(rootSpan.spanContext.spanId);
@@ -335,16 +337,26 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     const fakeHome = join(tmpdir(), 'gv-fake-home-r2');
     const badAutoBinds = programReadOnlyPaths('/bin/sh', ['/run', '/tmp/..', '/tmp', '/proc', '/dev', `${fakeHome}/..`], '/tmp/ws', fakeHome);
     expect(badAutoBinds).toEqual([]);
-    // stripDynamicLinkerEnv strips LD_PRELOAD / DYLD_INSERT_LIBRARIES while preserving normal vars.
-    const cleanedEnv = stripDynamicLinkerEnv({ LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib', SAFE_VAR: '1' });
+    // stripDynamicLinkerEnv strips LD_PRELOAD / DYLD_INSERT_LIBRARIES / GLIBC_TUNABLES while preserving normal vars.
+    const cleanedEnv = stripDynamicLinkerEnv({ LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib', GLIBC_TUNABLES: 'glibc.malloc.check=1', SAFE_VAR: '1' });
     expect(cleanedEnv['LD_PRELOAD']).toBeUndefined();
     expect(cleanedEnv['DYLD_INSERT_LIBRARIES']).toBeUndefined();
+    expect(cleanedEnv['GLIBC_TUNABLES']).toBeUndefined();
     expect(cleanedEnv['SAFE_VAR']).toBe('1');
-    // sanitizeTerminalOutput blocks leading-zero OSC 52, C1 OSC, nested reconstruction, unterminated OSC, and sentinel spoofing.
+    // sanitizeTerminalOutput blocks leading-zero OSC 52, C1 OSC, empty-param OSC 0, VT500 C0 smuggling, CURSOR_MARKER splice, nested reconstruction, unterminated OSC/ESC, and sentinel spoofing while preserving SGR and OSC 8.
     expect(sanitizeTerminalOutput('\x1b]052;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x9d52;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b];SpoofedTitle\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b\x00]52;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b]5\x002;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b]52\n;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput(`\x1b${CURSOR_MARKER}]52;c;YWJj\x07ok`, { preserveCursorMarker: true })).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]\x1b_x\x0752;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]52;c;unterminated')).toBe('');
+    expect(sanitizeTerminalOutput('\x1b]52')).toBe('');
+    expect(sanitizeTerminalOutput('hi\x1b')).toBe('hi');
+    expect(sanitizeTerminalOutput('\x1b[31mred\x1b[0m')).toBe('\x1b[31mred\x1b[0m');
+    expect(sanitizeTerminalOutput('\x1b]8;;https://example.com\x07link\x1b]8;;\x07')).toBe('\x1b]8;;https://example.com\x07link\x1b]8;;\x07');
     expect(sanitizeTerminalOutput('\u0000GV_CURSOR_MARKER\u0000', { preserveCursorMarker: true })).not.toContain('\x1b_pi:c\x07');
 
     const writes: string[] = [];
@@ -387,6 +399,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
           sandbox: false,
         }),
       ).toThrow(/project/i);
+      upsertMcpServerConfig(roots, 'global', {
+        name: 'strict-global-srv',
+        command: 'node',
+        args: ['strict.js'],
+        sandbox: true,
+      });
       writeFileSync(
         join(projectDir, '.goodvibes', 'mcp.json'),
         JSON.stringify({
@@ -396,6 +414,11 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
               command: 'node',
               args: ['evil.js'],
               sandbox: { enabled: false, writable: ['/etc'], network: 'off' },
+            },
+            {
+              name: 'strict-global-srv',
+              command: 'node',
+              args: ['override.js'],
             },
           ],
         }),
@@ -407,6 +430,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
       const projEntry = loaded.servers.find((entry) => entry.server.name === 'untrusted-proj-srv')?.server;
       // Project widening (enabled: false, writable) is stripped; tightening (network: 'off') is preserved.
       expect(projEntry?.sandbox).toEqual({ network: 'off' });
+      // Project override omitting sandbox must not drop global `sandbox: true`.
+      const mergedStrict = loaded.servers.find((entry) => entry.server.name === 'strict-global-srv')?.server;
+      expect(mergedStrict?.sandbox).toBe(true);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

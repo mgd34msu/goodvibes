@@ -23,6 +23,7 @@
 import { randomBytes } from 'node:crypto';
 import type { DecisionLogEntry } from './decision-log.js';
 import { instrumentedFetch } from '../../utils/fetch-with-timeout.js';
+import { runWithoutOtlpLogExport } from '../telemetry/exporters/otlp-logs.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 
@@ -253,12 +254,14 @@ async function postOtlp(
   const timer = setTimeout(() => controller.abort(), config.timeoutMs ?? 8000);
   timer.unref?.();
   try {
-    const response = await instrumentedFetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(config.headers ?? {}) },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
+    const response = await runWithoutOtlpLogExport(() =>
+      instrumentedFetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(config.headers ?? {}) },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      }),
+    );
     if (!response.ok) {
       logger.warn('[decision-otlp] endpoint rejected export', { endpoint: describeEndpoint(url), status: response.status });
       return false;

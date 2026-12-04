@@ -307,7 +307,7 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
       assertHostCurrent();
       assertExecutionCurrent();
     }
-    if (state.sandboxConfigManager) {
+    if (state.sandboxConfigManager || (serverConfig.command && !serverSandboxOptOut && requiresContainment)) {
       let resolved: { sessionId: string; processSpec: McpProcessSpec } | null;
       try { resolved = await resolveSandboxProcessSpec(state, serverConfig, assertExecutionCurrent); }
       catch (error) {
@@ -499,8 +499,6 @@ async function resolveSandboxProcessSpec(
   serverConfig: McpServerConfig,
   assertCurrent?: () => void,
 ): Promise<{ sessionId: string; processSpec: McpProcessSpec } | null> {
-  const configManager = state.sandboxConfigManager;
-  if (!configManager) return null;
   // HTTP servers are remote endpoints, there is no local process to sandbox.
   if (!serverConfig.command) return null;
   const serverSandbox = serverConfig.sandbox;
@@ -508,12 +506,15 @@ async function resolveSandboxProcessSpec(
     return null;
   }
   const requiresContainment = serverRequiresContainment(serverConfig);
-  const mode = getSandboxConfigSnapshot(configManager).mcpIsolation;
+  const configManager = state.sandboxConfigManager;
+  if (!configManager && !requiresContainment) return null;
+  const effectiveConfig = configManager ?? { get: () => undefined };
+  const mode = configManager ? getSandboxConfigSnapshot(configManager).mcpIsolation : 'contained';
   if (mode === 'disabled' && !requiresContainment) return null;
 
   assertCurrent?.();
   let session: Awaited<ReturnType<SandboxSessionRegistry['start']>>;
-  try { session = await state.sandboxSessions.start('mcp-server', `${serverConfig.name} MCP`, configManager); }
+  try { session = await state.sandboxSessions.start('mcp-server', `${serverConfig.name} MCP`, effectiveConfig); }
   catch (error) {
     if (mode === 'auto' && !requiresContainment) {
       logger.info('McpRegistry: OS sandbox unavailable in auto mode; starting stdio server on host', {

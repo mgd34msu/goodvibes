@@ -754,7 +754,11 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
   const text = (entry: string) => entry.length === 0 ? entry : redactClassicText(entry, secrets, anonymize);
   const field = (key: string, descriptor: PropertyDescriptor): unknown => {
     if (!('value' in descriptor)) return '[REDACTED]';
-    const child: unknown = descriptor.value;
+    const rawChild: unknown = descriptor.value;
+    let child: unknown = rawChild;
+    if (rawChild instanceof String) {
+      try { child = String.prototype.valueOf.call(rawChild); } catch { return '[REDACTED]'; }
+    }
     const kind = declaredFieldKind(key);
     if (kind === 'owner_profile') return '[REDACTED_PROFILE]';
     if (kind === 'secret') return child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : protectedFieldValue(child);
@@ -787,9 +791,16 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     try {
       if (entry instanceof Error) return withholdText ? '[REDACTED]' : text(`${entry.name}: ${entry.message}`);
       if (entry instanceof Date) return Number.isNaN(entry.getTime()) ? 'Invalid Date' : entry.toISOString();
-      if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer) return '[REDACTED]';
-      if (entry instanceof String) return visit(entry.valueOf(), withholdText);
-      if (entry instanceof Number || entry instanceof Boolean) return entry.valueOf();
+      if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && entry instanceof SharedArrayBuffer)) return '[REDACTED]';
+      if (entry instanceof String) {
+        try { return visit(String.prototype.valueOf.call(entry), withholdText); } catch { return '[REDACTED]'; }
+      }
+      if (entry instanceof Number) {
+        try { return Number.prototype.valueOf.call(entry); } catch { return '[REDACTED]'; }
+      }
+      if (entry instanceof Boolean) {
+        try { return Boolean.prototype.valueOf.call(entry); } catch { return '[REDACTED]'; }
+      }
       const descriptors = Object.getOwnPropertyDescriptors(entry);
       if (Array.isArray(entry)) {
         const items: unknown[] = [];

@@ -42,7 +42,8 @@ import { getSandboxConfigSnapshot } from '../platform/src/platform/runtime/sandb
 import { programReadOnlyPaths, sandboxCommandWrapper, stripDynamicLinkerEnv } from '../platform/src/platform/runtime/sandbox/backend.js';
 import { loadMcpEffectiveConfig, upsertMcpServerConfig } from '../platform/src/platform/mcp/config.js';
 import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
-import { CURSOR_MARKER, InlineViewportRenderer, sanitizeTerminalOutput } from '../terminal-shell/src/renderer/inline-renderer.js';
+import { CURSOR_MARKER, InlineViewportRenderer, sanitizeTerminalOutput, sanitizeTerminalPlainText } from '../terminal-shell/src/renderer/inline-renderer.js';
+import { projectSafeTelemetryValue } from '../platform/src/platform/runtime/telemetry/event-content.js';
 
 interface RecordedRequest {
   readonly path: string;
@@ -333,31 +334,43 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(customArgv).toContain('/var/run/docker.sock');
     expect(customArgv).toContain('--unshare-net');
 
-    // programReadOnlyPaths never auto-binds /, /tmp, /run, /proc, /dev, or ancestors of $HOME.
+    // programReadOnlyPaths never auto-binds /, /tmp, /run, /proc, /dev, /var/lib, or ancestors of $HOME.
     const fakeHome = join(tmpdir(), 'gv-fake-home-r2');
-    const badAutoBinds = programReadOnlyPaths('/bin/sh', ['/run', '/tmp/..', '/tmp', '/proc', '/dev', `${fakeHome}/..`], '/tmp/ws', fakeHome);
+    const badAutoBinds = programReadOnlyPaths('/bin/sh', ['/run', '/tmp/..', '/tmp', '/proc', '/dev', '/var/lib', `${fakeHome}/..`], '/tmp/ws', fakeHome);
     expect(badAutoBinds).toEqual([]);
+    // projectSafeTelemetryValue redacts Buffer/TypedArray and unboxes String/Number/Boolean safely.
+    const boxedSecret = syntheticCredential('sk-', 'telemetry-boxed-secret', 24);
+    const safeProj = projectSafeTelemetryValue({ metadata: Buffer.from('SECRET_BUF'), tag: new String(boxedSecret) }) as Record<string, unknown>;
+    expect(safeProj['metadata']).toBe('[REDACTED]');
+    expect(String(safeProj['tag'])).not.toContain(boxedSecret);
     // stripDynamicLinkerEnv strips LD_PRELOAD / DYLD_INSERT_LIBRARIES / GLIBC_TUNABLES while preserving normal vars.
     const cleanedEnv = stripDynamicLinkerEnv({ LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib', GLIBC_TUNABLES: 'glibc.malloc.check=1', SAFE_VAR: '1' });
     expect(cleanedEnv['LD_PRELOAD']).toBeUndefined();
     expect(cleanedEnv['DYLD_INSERT_LIBRARIES']).toBeUndefined();
     expect(cleanedEnv['GLIBC_TUNABLES']).toBeUndefined();
     expect(cleanedEnv['SAFE_VAR']).toBe('1');
-    // sanitizeTerminalOutput blocks leading-zero OSC 52, C1 OSC, empty-param OSC 0, VT500 C0 smuggling, CURSOR_MARKER splice, nested reconstruction, unterminated OSC/ESC, and sentinel spoofing while preserving SGR and OSC 8.
+    // sanitizeTerminalOutput blocks BEL/DEL Escape-state smuggling, partial multi-line OSC prefixes, Kitty/iTerm2 OSCs, leading-zero OSC 52, C1 OSC, empty-param OSC 0, VT500 C0 smuggling, CURSOR_MARKER splice, nested reconstruction, unterminated OSC/ESC, and sentinel spoofing while preserving SGR and OSC 8.
     expect(sanitizeTerminalOutput('\x1b]052;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x9d52;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b];SpoofedTitle\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b\x00]52;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b\x07]52;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b\x7f]52;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]5\x002;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]52\n;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b]99;i=1:d=0;Fake\x1b\\ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b]1337;CopyToClipboard=1\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b]5')).toBe('');
     expect(sanitizeTerminalOutput(`\x1b${CURSOR_MARKER}]52;c;YWJj\x07ok`, { preserveCursorMarker: true })).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]\x1b_x\x0752;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]52;c;unterminated')).toBe('');
     expect(sanitizeTerminalOutput('\x1b]52')).toBe('');
     expect(sanitizeTerminalOutput('hi\x1b')).toBe('hi');
+    expect(sanitizeTerminalOutput('hi\x1b\x7f')).toBe('hi');
     expect(sanitizeTerminalOutput('\x1b[31mred\x1b[0m')).toBe('\x1b[31mred\x1b[0m');
     expect(sanitizeTerminalOutput('\x1b]8;;https://example.com\x07link\x1b]8;;\x07')).toBe('\x1b]8;;https://example.com\x07link\x1b]8;;\x07');
     expect(sanitizeTerminalOutput('\u0000GV_CURSOR_MARKER\u0000', { preserveCursorMarker: true })).not.toContain('\x1b_pi:c\x07');
+    expect(sanitizeTerminalPlainText('\x1b\x1b[0m]52;c;YWJj\x07ok')).toBe('ok');
 
     const writes: string[] = [];
     const renderer = new InlineViewportRenderer(

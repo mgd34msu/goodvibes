@@ -110,7 +110,38 @@ const SYSTEM_ROOTS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc'];
  * untrusted command arguments or executable paths (doing so would overmount
  * bubblewrap's private --tmpfs /run, --proc /proc, --dev /dev, or host /sys).
  */
-const BLOCKED_AUTO_BIND_SUBTREES = ['/run', '/var/run', '/private/var/run', '/proc', '/dev', '/sys'];
+const BLOCKED_AUTO_BIND_SUBTREES = [
+  '/run',
+  '/var/run',
+  '/private/var/run',
+  '/var/log',
+  '/private/var/log',
+  '/var/lib',
+  '/var/spool',
+  '/var/db',
+  '/var/cache',
+  '/private/var/db',
+  '/private/var/root',
+  '/proc',
+  '/dev',
+  '/sys',
+  '/root',
+  '/boot',
+  '/System',
+  '/Library',
+];
+
+const SENSITIVE_HOME_SUBDIRS_FOR_AUTOBIND = [
+  '.goodvibes',
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.azure',
+  '.kube',
+  '.docker',
+  '.config',
+  'Library/Keychains',
+];
 
 /** Exact host roots that must never be auto-bound whole. */
 const BLOCKED_AUTO_BIND_EXACT = new Set([
@@ -130,18 +161,33 @@ const ISOLATED_TEMP_ROOTS = ['/tmp', '/var/tmp', '/private/tmp', '/private/var/t
 /** Dynamic-linker / libc hijack variables stripped whenever spawning a sandbox wrapper. */
 const DYNAMIC_LINKER_ENV_RE = /^(?:LD_|DYLD_|GCONV_PATH$|LOCPATH$|GETCONF_DIR$|HOSTALIASES$|RES_OPTIONS$|NLSPATH$|GLIBC_TUNABLES$|RESOLV_HOST_CONF$|LOCALDOMAIN$|TZDIR$)/i;
 
-function directoryContainsSpecialNode(dir: string): boolean {
-  try {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+const MAX_SPECIAL_NODE_SCAN_DEPTH = 4;
+const MAX_SPECIAL_NODE_SCAN_ENTRIES = 1024;
+
+function directoryContainsSpecialNode(dir: string, recursive = true): boolean {
+  let visited = 0;
+  const walk = (current: string, depth: number): boolean => {
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      // Fail closed if the directory cannot be inspected.
+      return true;
+    }
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > MAX_SPECIAL_NODE_SCAN_ENTRIES) return true;
       if (entry.isSocket() || entry.isFIFO() || entry.isCharacterDevice() || entry.isBlockDevice()) {
         return true;
       }
+      if (recursive && entry.isDirectory() && !entry.isSymbolicLink()) {
+        if (depth >= MAX_SPECIAL_NODE_SCAN_DEPTH) return true;
+        if (walk(resolve(current, entry.name), depth + 1)) return true;
+      }
     }
     return false;
-  } catch {
-    // Fail closed if the directory cannot be inspected.
-    return true;
-  }
+  };
+  return walk(dir, 0);
 }
 
 /**
@@ -222,9 +268,19 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
         if (!allowSyntheticSibling) return true;
       }
     }
+    // Reject symlinked targets (and ancestors of targets) of strictly sensitive `$HOME` directories.
+    const homeBase = realHome();
+    for (const sensitive of SENSITIVE_HOME_SUBDIRS_FOR_AUTOBIND) {
+      try {
+        const target = realpathSync(resolve(homeBase, sensitive));
+        if (within(candidate, target) || within(target, candidate)) return true;
+      } catch {
+        // Non-existent sensitive dir; nothing to block.
+      }
+    }
     return false;
   };
-  const add = (rawPath: string): void => {
+  const add = (rawPath: string, recursiveSpecialScan: boolean): void => {
     const lexical = resolve(rawPath);
     if (isBlockedCandidate(lexical)) return;
     let canonical: string;
@@ -242,13 +298,13 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
       return;
     }
     // Never auto-bind a directory containing Unix sockets, FIFOs, or device nodes.
-    if (directoryContainsSpecialNode(canonical)) return;
+    if (directoryContainsSpecialNode(canonical, recursiveSpecialScan)) return;
     paths.add(canonical);
   };
   const executable = isAbsolute(command) ? command : Bun.which(command);
   if (executable) {
-    add(installRoot(executable, resolvedHomeLexical));
-    try { add(installRoot(realpathSync(executable), realHome())); } catch { /* a dangling link starts nothing; the spawn reports it */ }
+    add(installRoot(executable, resolvedHomeLexical), false);
+    try { add(installRoot(realpathSync(executable), realHome()), false); } catch { /* a dangling link starts nothing; the spawn reports it */ }
   }
   for (const arg of args) {
     if (!isAbsolute(arg)) continue;
@@ -264,7 +320,7 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
       const st = statSync(target);
       // Never auto-bind Unix sockets, FIFOs, or device nodes.
       if (!st.isDirectory() && !st.isFile()) continue;
-      add(st.isDirectory() ? target : dirname(target));
+      add(st.isDirectory() ? target : dirname(target), true);
     } catch { /* unreadable: the program reports it */ }
   }
   return [...paths];

@@ -344,25 +344,54 @@ function withheldValue(child: unknown): unknown {
 function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly string[], eventType?: string): unknown {
   if (typeof value === 'string') return safeTelemetryText(value);
   if (value === null || typeof value !== 'object') return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)) {
+    return '[REDACTED]';
+  }
+  if (value instanceof String) {
+    try { return safeValue(String.prototype.valueOf.call(value), seen, withhold); } catch { return '[REDACTED]'; }
+  }
+  if (value instanceof Number) {
+    try { return Number.prototype.valueOf.call(value); } catch { return '[REDACTED]'; }
+  }
+  if (value instanceof Boolean) {
+    try { return Boolean.prototype.valueOf.call(value); } catch { return '[REDACTED]'; }
+  }
   if (seen.has(value)) return '[Circular]';
   seen.add(value);
   try {
     if (Array.isArray(value)) return value.map((item) => safeValue(item, seen, withhold));
     const result: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      const withheld = withheldFieldKind(fieldName(key));
-      const declared = eventType !== undefined ? eventFieldClass(eventType, key) : undefined;
-      if (withheld === 'secret') {
-        result[key] = child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : '[REDACTED]';
-      } else if (withheld === 'owner_profile') {
-        result[key] = '[REDACTED_PROFILE]';
-      } else if (withhold?.includes(key) || declared === 'content' || (declared === undefined && isTelemetryContentField(key))) {
-        result[key] = withheldValue(child);
-      } else if (declared !== undefined && declared !== 'shown') {
-        result[key] = safeValue(child, seen, declared.withhold);
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+      if (!descriptor.enumerable) continue;
+      let projected: unknown;
+      if (!('value' in descriptor)) {
+        projected = '[REDACTED]';
       } else {
-        result[key] = safeValue(child, seen);
+        const rawChild: unknown = descriptor.value;
+        let child: unknown = rawChild;
+        if (rawChild instanceof String) {
+          try { child = String.prototype.valueOf.call(rawChild); } catch { child = '[REDACTED]'; }
+        }
+        const withheld = withheldFieldKind(fieldName(key));
+        const declared = eventType !== undefined ? eventFieldClass(eventType, key) : undefined;
+        if (withheld === 'secret') {
+          projected = child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : '[REDACTED]';
+        } else if (withheld === 'owner_profile') {
+          projected = '[REDACTED_PROFILE]';
+        } else if (withhold?.includes(key) || declared === 'content' || (declared === undefined && isTelemetryContentField(key))) {
+          projected = withheldValue(child);
+        } else if (declared !== undefined && declared !== 'shown') {
+          projected = safeValue(child, seen, declared.withhold);
+        } else {
+          projected = safeValue(child, seen);
+        }
       }
+      Object.defineProperty(result, key, {
+        value: projected,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return result;
   } finally {

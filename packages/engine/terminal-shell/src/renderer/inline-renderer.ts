@@ -46,46 +46,51 @@ export function isFocusable(value: unknown): value is Focusable {
  *
  * Preserves normal text, SGR color escapes (`\x1b[...m`), and OSC 8 hyperlinks.
  */
-// VT500 C0 controls ignored/executed inside Escape and OscString states without leaving state (excludes BEL \x07 and ESC \x1b).
-const VT500_C0_IGN = '[\\x00-\\x06\\x08-\\x17\\x19\\x1c-\\x1f]*';
-// Blocked 7-bit (\x1b]) and 8-bit C1 (\x9d) OSC sequences: empty param (defaults to OSC 0),
-// 0, 1, 2, 9, 52, 777 with optional leading zeros and VT500 C0 smuggling, terminated by
-// BEL, 7-bit ST, 8-bit ST, or EOF (including unterminated prefix without ';' at EOL).
-const BLOCKED_OSC_RE = new RegExp(
-  `(?:\\x1b${VT500_C0_IGN}\\]|\\x9d)(?:${VT500_C0_IGN}(?:0${VT500_C0_IGN})*(?:0|1|2|9|5${VT500_C0_IGN}2|7${VT500_C0_IGN}7${VT500_C0_IGN}7))?${VT500_C0_IGN}(?:;(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_C0_IGN}\\\\))*(?:\\x07|\\x1b${VT500_C0_IGN}\\\\|\\x9c|$)|$)`,
+// VT500 Escape-state ignored/executed bytes that remain in Escape state (0x00–0x17 including BEL \x07, 0x19, 0x1c–0x1f, and DEL \x7f).
+const VT500_ESC_IGN = '[\\x00-\\x17\\x19\\x1c-\\x1f\\x7f]*';
+// All 7-bit (\x1b]) and 8-bit C1 (\x9d) OSC sequences (terminated or unterminated);
+// allowlisted strictly to well-formed terminated OSC 8 hyperlinks below.
+const ALL_OSC_RE = new RegExp(
+  `(?:\\x1b${VT500_ESC_IGN}\\]|\\x9d)(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`,
   'g',
 );
+const SAFE_OSC8_RE = /^\x1b\]8;[^\x00-\x1f\x7f\x9c]*;[^\x00-\x1f\x7f\x9c]*(?:\x07|\x1b\\)$/;
 // Blocked 7-bit (\x1b[_^XP]) and 8-bit C1 (DCS/SOS/PM/APC) control strings, terminated or unterminated.
 const BLOCKED_CTRL_STRING_RE = new RegExp(
-  `(?:\\x1b${VT500_C0_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_C0_IGN}\\\\))*(?:\\x07|\\x1b${VT500_C0_IGN}\\\\|\\x9c|$)`,
+  `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`,
   'g',
 );
-// Dangling ESC at end of a line cannot carry VT500 Escape state across a newline join.
-const DANGLING_ESC_RE = new RegExp(`\\x1b${VT500_C0_IGN}$`, 'g');
+// Dangling ESC (with optional Escape-state ignored bytes) at end of a line cannot carry VT500 Escape state across a newline join.
+const DANGLING_ESC_RE = new RegExp(`\\x1b${VT500_ESC_IGN}$`, 'g');
+// 7-bit and 8-bit CSI sequences for plain-text stripping.
+const ANY_CSI_RE = new RegExp(`(?:\\x1b${VT500_ESC_IGN}\\[|\\x9b)[0-?]*[ -/]*[@-~]`, 'g');
 
 function stripRegexWithOffsets(
   text: string,
   pattern: RegExp,
   offsets: number[],
+  allowMatch?: (matched: string) => boolean,
 ): { readonly text: string; readonly offsets: number[] } {
   pattern.lastIndex = 0;
   let out = '';
   let lastIndex = 0;
-  let removed = 0;
   let nextOffsets = offsets;
   let match: RegExpExecArray | null;
   const spans: Array<{ readonly start: number; readonly end: number }> = [];
   while ((match = pattern.exec(text)) !== null) {
+    const matched = match[0];
     const start = match.index;
-    const end = start + match[0].length;
+    const end = start + matched.length;
     if (end === start) {
       pattern.lastIndex += 1;
+      continue;
+    }
+    if (allowMatch && allowMatch(matched)) {
       continue;
     }
     spans.push({ start, end });
     out += text.slice(lastIndex, start);
     lastIndex = end;
-    removed += end - start;
   }
   if (spans.length === 0) return { text, offsets };
   out += text.slice(lastIndex);
@@ -107,7 +112,6 @@ function stripRegexWithOffsets(
     }
     nextOffsets = updated;
   }
-  void removed;
   return { text: out, offsets: nextOffsets };
 }
 
@@ -116,14 +120,32 @@ function sanitizeTerminalSegment(segment: string, initialOffsets: number[] = [])
   let offsets = initialOffsets;
   // Iterate to a fixed point so nested sequences (e.g. \x1b]\x1b_x\x0752;...)
   // cannot reconstruct a blocked OSC/DCS/APC sequence after a single pass.
+  // Run BLOCKED_CTRL_STRING_RE before ALL_OSC_RE so nested APC/DCS inside an
+  // OSC prefix is stripped first and the reconstructed outer OSC is caught next.
   let previous: string;
   do {
     previous = text;
-    ({ text, offsets } = stripRegexWithOffsets(text, BLOCKED_OSC_RE, offsets));
     ({ text, offsets } = stripRegexWithOffsets(text, BLOCKED_CTRL_STRING_RE, offsets));
+    ({ text, offsets } = stripRegexWithOffsets(text, ALL_OSC_RE, offsets, (m) => SAFE_OSC8_RE.test(m)));
     ({ text, offsets } = stripRegexWithOffsets(text, DANGLING_ESC_RE, offsets));
   } while (text !== previous);
   return { text, offsets };
+}
+
+/**
+ * Strip all blocked terminal control strings/OSCs and all 7-bit/8-bit CSI
+ * sequences to a fixed point so splicing CSI inside a blocked OSC/APC
+ * (e.g. `\x1b\x1b[0m]52;...`) can never reconstruct an escape sequence.
+ */
+export function sanitizeTerminalPlainText(input: string): string {
+  let text = stripCursorMarker(input);
+  let previous: string;
+  do {
+    previous = text;
+    text = sanitizeTerminalSegment(text).text;
+    text = text.replace(ANY_CSI_RE, '');
+  } while (text !== previous);
+  return text;
 }
 
 export function sanitizeTerminalOutput(input: string, options: { readonly preserveCursorMarker?: boolean | undefined } = {}): string {
@@ -245,13 +267,13 @@ export class InlineViewportRenderer {
   /** Commit completed transcript lines permanently into native terminal scrollback. */
   commitLines(lines: readonly string[]): void {
     if (lines.length === 0) return;
-    const sanitized = lines.map((line) => sanitizeTerminalOutput(stripCursorMarker(line)));
     if (this.accessible) {
-      const plain = sanitized.map((line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''));
+      const plain = lines.map((line) => sanitizeTerminalPlainText(line));
       allowTerminalWrite(() => this.stdout.write(`${plain.join('\n')}\n`));
       this.committedCount += plain.length;
       return;
     }
+    const sanitized = lines.map((line) => sanitizeTerminalOutput(stripCursorMarker(line)));
     let out = this.clearPreviousInlineSequence();
     out += `${sanitized.join('\n')}\n`;
     if (this.previousLines.length > 0) {
@@ -282,7 +304,7 @@ export class InlineViewportRenderer {
     if (this.accessible) {
       // Linear, append-only output for screen readers when content actually changes.
       const prevJoined = this.previousLines.join('\n');
-      const nextPlain = lines.map((line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''));
+      const nextPlain = lines.map((line) => sanitizeTerminalPlainText(line));
       const nextJoined = nextPlain.join('\n');
       if (nextJoined !== prevJoined && nextJoined.trim().length > 0) {
         allowTerminalWrite(() => this.stdout.write(`${nextJoined}\n`));

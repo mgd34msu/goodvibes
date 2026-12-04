@@ -125,17 +125,32 @@ function canonicalExistingDir(rawPath: string): string | null {
   }
 }
 
+const MAX_REMOTE_DIR_SCAN_DEPTH = 4;
+const MAX_REMOTE_DIR_SCAN_ENTRIES = 1024;
+
 function dirHasSpecialNodes(dir: string): boolean {
-  try {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  let visited = 0;
+  const walk = (current: string, depth: number): boolean => {
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > MAX_REMOTE_DIR_SCAN_ENTRIES) return true;
       if (entry.isSocket() || entry.isFIFO() || entry.isCharacterDevice() || entry.isBlockDevice()) {
         return true;
       }
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        if (depth >= MAX_REMOTE_DIR_SCAN_DEPTH) return true;
+        if (walk(resolve(current, entry.name), depth + 1)) return true;
+      }
     }
     return false;
-  } catch {
-    return true;
-  }
+  };
+  return walk(dir, 0);
 }
 
 function isDangerousRemoteCwd(canonicalPath: string, workspaceRoot: string): boolean {
@@ -149,8 +164,7 @@ function isDangerousRemoteCwd(canonicalPath: string, workspaceRoot: string): boo
       const wsParent = dirname(workspaceRoot);
       const allowSibling = wsParent !== tmpRoot
         && isWithinDir(workspaceRoot, tmpRoot)
-        && isWithinDir(canonicalPath, wsParent)
-        && !dirHasSpecialNodes(canonicalPath);
+        && isWithinDir(canonicalPath, wsParent);
       if (!allowSibling) return true;
     }
   }
@@ -173,6 +187,8 @@ function isDangerousRemoteCwd(canonicalPath: string, workspaceRoot: string): boo
       const target = canonicalExistingDir(resolve(realHome, userFolder));
       if (target && (isWithinDir(canonicalPath, target) || isWithinDir(target, canonicalPath))) return true;
     }
+    // Reject any outside-workspace directory containing Unix sockets, FIFOs, or device nodes (recursively).
+    if (dirHasSpecialNodes(canonicalPath)) return true;
   }
   return false;
 }

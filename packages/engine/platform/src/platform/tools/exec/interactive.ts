@@ -2,6 +2,7 @@ import { commitExecPromptAnswer, discardExecPromptAnswer } from '../../runtime/p
 import { snapshotJudgmentInput } from '../../gate/judgment-input.js';
 import { executePolicyCheck } from '../../gate/execute-policy-check.js';
 import { decisionOrClassic } from '../../runtime/decision-policy.js';
+import { stripDynamicLinkerEnv } from '../../runtime/sandbox/backend.js';
 /**
  * interactive.ts, PTY-backed prompt-answer path for the exec tool.
  *
@@ -330,9 +331,14 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
 
   signal?.throwIfAborted();
   input.beforeSpawn?.();
+  const spawnEnv: Record<string, string> = input.sandboxArgv.length > 0
+    ? Object.fromEntries(
+        Object.entries(stripDynamicLinkerEnv(env)).filter((pair): pair is [string, string] => pair[1] !== undefined),
+      )
+    : env;
   const proc = Bun.spawn([...input.sandboxArgv, ...ptyArgv], {
     ...(cwd !== undefined ? { cwd } : {}),
-    env,
+    env: spawnEnv,
     stdio: ['pipe', 'pipe', 'pipe', ...(input.extraStdio ?? [])],
   } as Parameters<typeof Bun.spawn>[1]);
 

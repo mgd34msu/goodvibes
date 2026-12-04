@@ -21,7 +21,7 @@ import type { PlainLineInputRequest } from './plain-line-input.js';
 import type { SurfaceModal, SurfaceModalHost } from './surface-modal-host.js';
 import { activeTokens } from './renderer/theme.js';
 import { beginModal, finishModal, modalInnerWidth, standardModalWidth, wrapLines, type SurfaceLayer } from './renderer/surface-kit.js';
-import { sanitizeTerminalOutput } from './renderer/inline-renderer.js';
+import { sanitizeTerminalPlainText } from './renderer/inline-renderer.js';
 import { defineCommand, type DescribedCommand } from './command-actions/index.js';
 import type { ActionValues } from './command-actions/types.js';
 
@@ -221,7 +221,7 @@ export function renderPluginPanelLines(
   try {
     const rendered = panel.render(Math.max(10, width), Math.max(1, height));
     const rawLines = typeof rendered === 'string' ? rendered.split('\n') : [...rendered];
-    return rawLines.map((line) => sanitizeTerminalOutput(String(line)).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''));
+    return rawLines.map((line) => sanitizeTerminalPlainText(String(line)));
   } catch (error) {
     return [`[Panel "${panel.title}" render error: ${error instanceof Error ? error.message : String(error)}]`];
   }

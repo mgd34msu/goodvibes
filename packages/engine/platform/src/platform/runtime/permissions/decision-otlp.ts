@@ -23,7 +23,7 @@
 import { randomBytes } from 'node:crypto';
 import type { DecisionLogEntry } from './decision-log.js';
 import { instrumentedFetch } from '../../utils/fetch-with-timeout.js';
-import { runWithoutOtlpLogExport } from '../telemetry/exporters/otlp-logs.js';
+import { deriveOtlpSignalEndpoint, runWithoutOtlpLogExport } from '../telemetry/exporters/otlp-logs.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 
@@ -230,11 +230,6 @@ export interface DecisionExportResult {
   readonly failedSignals?: readonly ('span' | 'log')[] | undefined;
 }
 
-/** Join an endpoint base with a signal path, tolerating a trailing slash. */
-function endpointFor(base: string, path: string): string {
-  return base.endsWith('/') ? `${base}${path}` : `${base}/${path}`;
-}
-
 /** The collector address for logs: origin and path only, never userinfo or a query that may carry a key. */
 export function describeEndpoint(url: string): string {
   try {
@@ -250,6 +245,7 @@ async function postOtlp(
   payload: OtlpTracePayload | OtlpLogsPayload,
   config: DecisionOtlpConfig,
 ): Promise<boolean> {
+  if (!url) return false;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs ?? 8000);
   timer.unref?.();
@@ -262,11 +258,17 @@ async function postOtlp(
         signal: controller.signal,
       }),
     );
-    if (!response.ok) {
-      logger.warn('[decision-otlp] endpoint rejected export', { endpoint: describeEndpoint(url), status: response.status });
-      return false;
+    try {
+      if (!response.ok) {
+        logger.warn('[decision-otlp] endpoint rejected export', { endpoint: describeEndpoint(url), status: response.status });
+        return false;
+      }
+      return true;
+    } finally {
+      if (response.body !== null) {
+        try { await response.body.cancel(); } catch { /* ignore body cancel errors */ }
+      }
     }
-    return true;
   } catch (err) {
     logger.warn('[decision-otlp] export failed', { endpoint: describeEndpoint(url), error: summarizeError(err) });
     return false;
@@ -296,7 +298,7 @@ export async function exportDecisions(
 
   if (config.signal === 'span' || config.signal === 'both') {
     const ok = await postOtlp(
-      endpointFor(config.endpoint, 'v1/traces'),
+      deriveOtlpSignalEndpoint(config.endpoint, 'traces'),
       buildTracePayload(entries, serviceName, ctx),
       config,
     );
@@ -304,7 +306,7 @@ export async function exportDecisions(
   }
   if (config.signal === 'log' || config.signal === 'both') {
     const ok = await postOtlp(
-      endpointFor(config.endpoint, 'v1/logs'),
+      deriveOtlpSignalEndpoint(config.endpoint, 'logs'),
       buildLogsPayload(entries, serviceName, ctx),
       config,
     );

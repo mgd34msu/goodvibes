@@ -548,6 +548,13 @@ function mergeSandboxConfig(
   if (later === true) {
     return earlierOffline ? { network: 'off' } : true;
   }
+  if (later.enabled === false) {
+    if (earlierOffline) {
+      const { enabled: _ignored, ...rest } = later;
+      return { ...rest, network: 'off' };
+    }
+    return later;
+  }
   if (earlierOffline && !laterOffline) {
     return { ...later, network: 'off' };
   }

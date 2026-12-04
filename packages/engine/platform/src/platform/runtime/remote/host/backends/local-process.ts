@@ -68,11 +68,11 @@ export function tokenizeCommand(command: string): string[] {
   return tokens;
 }
 
-const BLOCKED_REMOTE_CWD_ROOTS: ReadonlySet<string> = new Set([
-  '/',
+const BLOCKED_REMOTE_CWD_SUBTREES: readonly string[] = [
   '/etc',
-  '/var',
+  '/private/etc',
   '/var/run',
+  '/private/var/run',
   '/run',
   '/dev',
   '/proc',
@@ -81,9 +81,27 @@ const BLOCKED_REMOTE_CWD_ROOTS: ReadonlySet<string> = new Set([
   '/usr',
   '/bin',
   '/sbin',
+  '/boot',
+  '/lib',
+  '/lib64',
+  '/System',
+  '/Library',
+];
+
+const BLOCKED_REMOTE_CWD_EXACT: ReadonlySet<string> = new Set([
+  '/',
+  '/var',
+  '/private/var',
+  '/private',
+  '/tmp',
+  '/var/tmp',
+  '/private/tmp',
+  '/private/var/tmp',
 ]);
 
 const REMOTE_PROCESS_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const REMOTE_HIJACK_ENV_RE = /^(?:LD_|DYLD_|GCONV_PATH$|LOCPATH$|GETCONF_DIR$|HOSTALIASES$|RES_OPTIONS$|NLSPATH$)/i;
+const REMOTE_ALLOWLIST_HIJACK_ENV_RE = /^(?:PATH$|BASH_ENV$|ENV$|NODE_OPTIONS$|PYTHONSTARTUP$|PYTHONPATH$|PERL5OPT$|RUBYOPT$|GIT_SSH_COMMAND$|GIT_EXTERNAL_DIFF$|IFS$|SHELLOPTS$|PS4$|CDPATH$)/i;
 
 function isWithinDir(target: string, root: string): boolean {
   return target === root || target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
@@ -98,16 +116,21 @@ function canonicalExistingDir(rawPath: string): string | null {
   }
 }
 
-function isDangerousRemoteCwd(canonicalPath: string): boolean {
-  if (BLOCKED_REMOTE_CWD_ROOTS.has(canonicalPath)) return true;
-  if (canonicalPath.startsWith('/etc/') || canonicalPath.startsWith('/var/run/') || canonicalPath.startsWith('/run/')) {
-    return true;
-  }
-  const home = canonicalExistingDir(homedir()) ?? resolve(homedir());
-  if (canonicalPath === home) return true;
-  for (const sensitive of ['.goodvibes', '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', 'Documents', 'Desktop', 'Downloads', 'Library/Keychains']) {
-    const blocked = resolve(home, sensitive);
-    if (isWithinDir(canonicalPath, blocked)) return true;
+function isDangerousRemoteCwd(canonicalPath: string, workspaceRoot: string): boolean {
+  if (BLOCKED_REMOTE_CWD_EXACT.has(canonicalPath)) return true;
+  if (BLOCKED_REMOTE_CWD_SUBTREES.some((root) => isWithinDir(canonicalPath, root))) return true;
+  const lexicalHome = resolve(homedir());
+  const realHome = canonicalExistingDir(lexicalHome) ?? lexicalHome;
+  // Never allow `$HOME` itself or any ancestor of `$HOME` (e.g. `/home`, `/Users`),
+  // which would overmount bubblewrap's `--tmpfs $HOME` or Seatbelt's home deny rule.
+  if (isWithinDir(lexicalHome, canonicalPath) || isWithinDir(realHome, canonicalPath)) return true;
+  // Any directory inside `$HOME` outside the registered workspace is protected.
+  const insideHome = isWithinDir(canonicalPath, lexicalHome) || isWithinDir(canonicalPath, realHome);
+  if (insideHome && !isWithinDir(canonicalPath, workspaceRoot)) return true;
+  // Also reject symlinked targets of sensitive `$HOME` directories.
+  for (const sensitive of ['.goodvibes', '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.config', 'Documents', 'Desktop', 'Downloads', 'Library/Keychains']) {
+    const target = canonicalExistingDir(resolve(realHome, sensitive));
+    if (target && isWithinDir(canonicalPath, target)) return true;
   }
   return false;
 }
@@ -173,7 +196,7 @@ export function createLocalProcessBackend(ctx: BackendContext): Backend {
           if (canonical === null) {
             throw new BackendDispatchError('Payload working directory does not exist.', 'REMOTE_BACKEND_BAD_PAYLOAD', 400);
           }
-          if (isDangerousRemoteCwd(canonical)) {
+          if (isDangerousRemoteCwd(canonical, workspaceRoot)) {
             throw new BackendDispatchError(
               'Payload working directory targets a protected host path.',
               'REMOTE_BACKEND_CWD_OUTSIDE_WORKSPACE',
@@ -197,6 +220,8 @@ export function createLocalProcessBackend(ctx: BackendContext): Backend {
         }
         if (payload?.env) {
           for (const [k, v] of Object.entries(payload.env)) {
+            if (REMOTE_HIJACK_ENV_RE.test(k)) continue;
+            if (config.allowedCommands !== undefined && REMOTE_ALLOWLIST_HIJACK_ENV_RE.test(k)) continue;
             env[k] = v;
           }
         }

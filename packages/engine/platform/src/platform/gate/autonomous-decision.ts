@@ -10,7 +10,7 @@
  * port's `beforeAttempt`) and after every answer, and once more when the act
  * is claimed. Nothing in between can change it: there is no other await.
  */
-import { JudgmentError, type EntryType, type JsonValue, type JudgmentPort, type JudgmentRetryProgress } from '@goodvibes/judgment';
+import { JudgmentError, type EntryType, type JsonValue, type JudgmentPort, type JudgmentRetryProgress, type Outcome } from '@goodvibes/judgment';
 import { captureJevDecisionContext, JEV_DECISION_BINDING_KEYS, validateJevDecision, type JevContinuation, type JevDecision, type JevDecisionBinding, type JevDecisionContext, type JevVersionRef } from '@goodvibes/judgment/decisions';
 import { snapshotJudgmentEntry, snapshotJudgmentInput } from './judgment-input.js';
 import { autonomousCriteria, autonomousDisposition, autonomousDispositionState, autonomousRefusal, autonomousRefusalState } from './batteries/autonomous.js';
@@ -83,6 +83,19 @@ export function captureAutonomousCatalogContext(continuations: readonly JevConti
   return context;
 }
 
+export interface PrimaryAutonomousJudgment {
+  readonly decisionId: string;
+  readonly confidence: number;
+  readonly bandOutcome: Outcome;
+}
+
+const primaryJudgmentByReceipt = new WeakMap<JevDecision, PrimaryAutonomousJudgment>();
+
+/** Read the primary `autonomousDisposition` judgment metadata recorded for a live `JevDecision` receipt. */
+export function readPrimaryAutonomousJudgment(decision: JevDecision): PrimaryAutonomousJudgment | undefined {
+  return primaryJudgmentByReceipt.get(decision);
+}
+
 /** One semantic reading, with at most one non-executing resolution of an uncertain act candidate. */
 export async function decideAutonomous(input: AutonomousDecisionInput): Promise<AutonomousDecision> {
   const { port, signal, onRetry, assertCurrent, allowAct } = input;
@@ -108,6 +121,7 @@ export async function decideAutonomous(input: AutonomousDecisionInput): Promise<
   const active = () => { signal?.throwIfAborted(); assertCurrent(); };
   const recorder = port.recorder;
   if (!recorder) throw new JudgmentError('unrecorded', 'autonomous decisions require the recorded judgment port');
+  let primaryJudgment: PrimaryAutonomousJudgment | undefined;
   // `beforeAttempt` checks currentness before each attempt, the first included.
   const ask = async (criteria: Record<string, string>, resolving = false) => {
     if (Object.keys(criteria).length === 1) {
@@ -119,6 +133,9 @@ export async function decideAutonomous(input: AutonomousDecisionInput): Promise<
       ids.push(result.decisionId);
       const reading = autonomousRefusal.read(result);
       recorder.recordReadings(result.decisionId, { refusal: reading.verdict, probability: reading.probability, bandOutcome: reading.outcome });
+      if (primaryJudgment === undefined) {
+        primaryJudgment = Object.freeze({ decisionId: result.decisionId, confidence: reading.probability, bandOutcome: reading.outcome });
+      }
       // `act` was already ruled out and no continuation or defer condition exists;
       // fail closed to `reject` rather than throwing `JudgmentError('invalid-response')`,
       // which would falsely trip operation-wide Hybrid `unavailable` fallback.
@@ -134,6 +151,9 @@ export async function decideAutonomous(input: AutonomousDecisionInput): Promise<
     ids.push(result.decisionId);
     const reading = autonomousDisposition.read(result, criteria, input.stakes ?? 'high');
     recorder.recordReadings(result.decisionId, { choice: reading.choice, confidence: reading.confidence, bandOutcome: reading.outcome });
+    if (primaryJudgment === undefined) {
+      primaryJudgment = Object.freeze({ decisionId: result.decisionId, confidence: reading.confidence, bandOutcome: reading.outcome });
+    }
     return reading;
   };
   let selected = await ask(options);
@@ -151,6 +171,9 @@ export async function decideAutonomous(input: AutonomousDecisionInput): Promise<
   const decision = validateJevDecision({ schemaVersion: 1, decisionId: context.decisionId, binding: context.binding, judgmentDecisionIds: ids,
     evidence: context.evidence, summary: `Jev selected ${outcome} for the bound action.`, outcome,
     ...(continuation ? { next: continuation.ref } : {}), ...(condition ? { until: condition.ref } : {}) }, context);
+  if (primaryJudgment !== undefined) {
+    primaryJudgmentByReceipt.set(decision, primaryJudgment);
+  }
   const recordedDecision = decisionRecord(decision);
   for (const id of ids) {
     recorder.recordReadings(id, recordedDecision);

@@ -46,6 +46,8 @@ export interface OtlpLogsDocument {
 export interface OtlpLogExporterOptions {
   /** User-configured OTLP collector URL (base URL or full `/v1/logs` URL). */
   readonly endpoint: string;
+  /** When true, treat `endpoint` as the exact target URL verbatim without appending `/v1/logs`. */
+  readonly exactEndpoint?: boolean | undefined;
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly serviceName?: string | undefined;
   readonly batchSize?: number | undefined;
@@ -111,18 +113,36 @@ function msToUnixNano(ms: number): string {
   return (BigInt(Math.max(0, Math.round(ms))) * 1_000_000n).toString();
 }
 
-function scrubCardShapesRecursive(value: unknown, depth = 0): unknown {
-  if (depth > 8) return value;
+/**
+ * Run `fn` inside the OTLP log export suppression scope so collector self-traffic
+ * (such as `OUTBOUND_HTTP` logs from `OtlpExporter` / `OtlpMetricsExporter`) never
+ * echoes back into `OtlpLogExporter`.
+ */
+export function runWithoutOtlpLogExport<T>(fn: () => T): T {
+  return exportReentrancyScope.run(true, fn);
+}
+
+function scrubCardShapesRecursive(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (depth > 8) return '[REDACTED]';
   if (typeof value === 'string') return redactCardShapes(value);
-  if (Array.isArray(value)) return value.map((item) => scrubCardShapesRecursive(item, depth + 1));
-  if (value !== null && typeof value === 'object') {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((item) => scrubCardShapesRecursive(item, depth + 1, seen));
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[redactCardShapes(k)] = scrubCardShapesRecursive(v, depth + 1);
+      Object.defineProperty(out, redactCardShapes(k), {
+        value: scrubCardShapesRecursive(v, depth + 1, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
+  } finally {
+    seen.delete(value);
   }
-  return value;
 }
 
 function normalizedOriginPath(rawUrl: string): string | null {
@@ -146,9 +166,13 @@ export function buildOtlpLogsDocument(
 ): OtlpLogsDocument {
   const logRecords: OtlpLogRecordEntry[] = records.map((rec) => {
     const timeUnixNano = msToUnixNano(rec.timestampMs);
-    const safeBody = redactDiagnosticText(redactCardShapes(rec.message));
-    const safeData = rec.data
-      ? (scrubCardShapesRecursive(redactStructuredData(rec.data)) as Record<string, unknown>)
+    const rawMessage = typeof rec.message === 'string' ? rec.message : String(rec.message ?? '');
+    const safeBody = redactDiagnosticText(redactCardShapes(rawMessage));
+    const redactedData = rec.data
+      ? scrubCardShapesRecursive(redactStructuredData(rec.data))
+      : undefined;
+    const safeData = redactedData !== null && typeof redactedData === 'object' && !Array.isArray(redactedData)
+      ? (redactedData as Record<string, unknown>)
       : {};
     return {
       timeUnixNano,
@@ -210,7 +234,9 @@ export class OtlpLogExporter {
   private closed = false;
 
   constructor(options: OtlpLogExporterOptions) {
-    this.endpoint = deriveOtlpLogsEndpoint(options.endpoint);
+    this.endpoint = options.exactEndpoint === true
+      ? options.endpoint.trim()
+      : deriveOtlpLogsEndpoint(options.endpoint);
     this.headers = options.headers ?? {};
     this.serviceName = options.serviceName ?? 'goodvibes';
     this.batchSize = Math.max(1, options.batchSize ?? DEFAULT_LOG_BATCH_SIZE);
@@ -329,12 +355,12 @@ export class OtlpLogExporter {
 
   private async postBatch(batch: readonly BufferedLogRecord[]): Promise<void> {
     if (batch.length === 0 || this.endpoint.length === 0) return;
-    const doc = buildOtlpLogsDocument(batch, this.serviceName);
     const controller = new AbortController();
     this.activeController = controller;
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
     try {
+      const doc = buildOtlpLogsDocument(batch, this.serviceName);
       const res = await exportReentrancyScope.run(true, () =>
         this.fetchImpl(this.endpoint, {
           method: 'POST',

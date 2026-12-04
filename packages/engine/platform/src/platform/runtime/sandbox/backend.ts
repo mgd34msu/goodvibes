@@ -104,6 +104,44 @@ export function buildSandboxLaunchPlan(
 /** Paths the boundary already binds read-only from the host. */
 const SYSTEM_ROOTS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc'];
 
+/**
+ * Isolated runtime/virtual host subtrees that must NEVER be auto-bound from
+ * untrusted command arguments or executable paths (doing so would overmount
+ * bubblewrap's private --tmpfs /run, --proc /proc, --dev /dev, or host /sys).
+ */
+const BLOCKED_AUTO_BIND_SUBTREES = ['/run', '/var/run', '/private/var/run', '/proc', '/dev', '/sys'];
+
+/** Exact host roots that must never be auto-bound whole. */
+const BLOCKED_AUTO_BIND_EXACT = new Set([
+  '/',
+  '/tmp',
+  '/var/tmp',
+  '/private/tmp',
+  '/private/var/tmp',
+  '/var',
+  '/private/var',
+  '/private',
+]);
+
+/** Dynamic-linker / libc hijack variables stripped whenever spawning a sandbox wrapper. */
+const DYNAMIC_LINKER_ENV_RE = /^(?:LD_|DYLD_|GCONV_PATH$|LOCPATH$|GETCONF_DIR$|HOSTALIASES$|RES_OPTIONS$|NLSPATH$)/i;
+
+/**
+ * Strip dynamic-linker and libc injection variables before invoking an
+ * unprivileged sandbox wrapper (`bwrap` or `sandbox-exec`) so untrusted
+ * child environment variables cannot hijack the wrapper process itself.
+ */
+export function stripDynamicLinkerEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): Record<string, string | undefined> {
+  const clean: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (DYNAMIC_LINKER_ENV_RE.test(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
 function within(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
@@ -122,38 +160,76 @@ function installRoot(executable: string, home: string): string {
  * of its link target), and every absolute path argument (a script or a data
  * directory). Bound read-only. A program on the system paths needs none.
  *
- * A path argument inside the home directory the boundary hides is never bound:
- * an argument such as ~/.ssh/id_rsa would otherwise expose its directory to a
- * boundary that promises $HOME private. Such a path is seen only when it lies
- * in the workspace or in sandbox.workspaceWritable, which the boundary binds
- * itself.
+ * Paths inside `$HOME` (or symlinks leading into `$HOME`), ancestors of `$HOME`
+ * (such as `/home` or `/Users`), isolated runtime/virtual roots (`/run`, `/proc`,
+ * `/dev`, `/sys`), and exact root/temp roots (`/`, `/tmp`, `/var/tmp`) are
+ * never auto-bound.
  */
 export function programReadOnlyPaths(command: string, args: readonly string[], workspaceRoot: string, home: string = homedir()): string[] {
   const paths = new Set<string>();
-  const add = (path: string): void => {
-    if (path === '/' || within(home, path)) return;
-    if (SYSTEM_ROOTS.some((root) => within(path, root)) || within(path, workspaceRoot)) return;
-    paths.add(path);
-  };
-  let resolvedHome: string | undefined;
+  const resolvedHomeLexical = resolve(home);
+  const resolvedWorkspaceLexical = resolve(workspaceRoot);
+  let resolvedHomeReal: string | undefined;
   const realHome = (): string => {
-    if (resolvedHome === undefined) {
-      try { resolvedHome = realpathSync(home); } catch { resolvedHome = home; }
+    if (resolvedHomeReal === undefined) {
+      try { resolvedHomeReal = realpathSync(resolvedHomeLexical); } catch { resolvedHomeReal = resolvedHomeLexical; }
     }
-    return resolvedHome;
+    return resolvedHomeReal;
+  };
+  let resolvedWorkspaceReal: string | undefined;
+  const realWorkspace = (): string => {
+    if (resolvedWorkspaceReal === undefined) {
+      try { resolvedWorkspaceReal = realpathSync(resolvedWorkspaceLexical); } catch { resolvedWorkspaceReal = resolvedWorkspaceLexical; }
+    }
+    return resolvedWorkspaceReal;
+  };
+  const isBlockedCandidate = (candidate: string): boolean => {
+    if (BLOCKED_AUTO_BIND_EXACT.has(candidate)) return true;
+    if (BLOCKED_AUTO_BIND_SUBTREES.some((root) => within(candidate, root))) return true;
+    // Never bind `$HOME` itself or any ancestor of `$HOME` (e.g. `/home`, `/Users`).
+    if (within(resolvedHomeLexical, candidate) || within(realHome(), candidate)) return true;
+    // Never auto-bind inside `$HOME` unless inside the workspace.
+    const inHome = within(candidate, resolvedHomeLexical) || within(candidate, realHome());
+    const inWorkspace = within(candidate, resolvedWorkspaceLexical) || within(candidate, realWorkspace());
+    if (inHome && !inWorkspace) return true;
+    return false;
+  };
+  const add = (rawPath: string): void => {
+    const lexical = resolve(rawPath);
+    if (isBlockedCandidate(lexical)) return;
+    let canonical: string;
+    try {
+      canonical = realpathSync(lexical);
+    } catch {
+      return;
+    }
+    if (isBlockedCandidate(canonical)) return;
+    if (
+      SYSTEM_ROOTS.some((root) => within(canonical, root))
+      || within(canonical, resolvedWorkspaceLexical)
+      || within(canonical, realWorkspace())
+    ) {
+      return;
+    }
+    paths.add(canonical);
   };
   const executable = isAbsolute(command) ? command : Bun.which(command);
   if (executable) {
-    add(installRoot(executable, home));
-    try { add(installRoot(realpathSync(executable), home)); } catch { /* a dangling link starts nothing; the spawn reports it */ }
+    add(installRoot(executable, resolvedHomeLexical));
+    try { add(installRoot(realpathSync(executable), realHome())); } catch { /* a dangling link starts nothing; the spawn reports it */ }
   }
   for (const arg of args) {
-    if (!isAbsolute(arg) || within(resolve(arg), home) || !existsSync(arg)) continue;
+    if (!isAbsolute(arg)) continue;
+    const lexicalArg = resolve(arg);
+    if (within(lexicalArg, resolvedHomeLexical) || !existsSync(lexicalArg)) continue;
     try {
       // A link outside home that leads into it would bind its target.
-      const target = realpathSync(arg);
-      if ((within(target, home) || within(target, realHome())) && !within(target, workspaceRoot)) continue;
-      add(statSync(arg).isDirectory() ? arg : dirname(arg));
+      const target = realpathSync(lexicalArg);
+      if ((within(target, resolvedHomeLexical) || within(target, realHome()))
+        && !within(target, resolvedWorkspaceLexical) && !within(target, realWorkspace())) {
+        continue;
+      }
+      add(statSync(target).isDirectory() ? target : dirname(target));
     } catch { /* unreadable: the program reports it */ }
   }
   return [...paths];
@@ -301,10 +377,13 @@ export function executeSandboxCommand(
       clearTimeout(timer);
       resolveResult(Object.freeze({ status, stdout, stderr }));
     };
+    const mergedEnv = { ...baseEnv, ...options.env };
     const child = spawn(program!, programArgs, {
-      // Inside a boundary the working directory is set by the wrapper (--chdir).
-      cwd: wrapper.length > 0 ? launchPlan.workspaceRoot : options.cwd ?? launchPlan.workspaceRoot,
-      env: { ...baseEnv, ...options.env },
+      // Bubblewrap sets the working directory via --chdir; Seatbelt and host inherit spawn cwd.
+      cwd: launchPlan.backend === 'bubblewrap' && wrapper.length > 0
+        ? launchPlan.workspaceRoot
+        : (options.cwd ? resolve(launchPlan.workspaceRoot, options.cwd) : launchPlan.workspaceRoot),
+      env: wrapper.length > 0 ? stripDynamicLinkerEnv(mergedEnv) : mergedEnv,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });

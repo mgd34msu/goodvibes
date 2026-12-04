@@ -127,6 +127,8 @@ const MAX_STORE_KEY_CHARS = 256;
 const MAX_STORE_KEYS = 256;
 const MAX_STORE_VALUE_BYTES = 512 * 1024;
 const MAX_STORE_TOTAL_BYTES = 4 * 1024 * 1024;
+const MAX_STORE_WRITES_PER_RUN = 1_000;
+const MAX_STORE_WRITTEN_BYTES_PER_RUN = 8 * 1024 * 1024;
 
 function capErrorText(text: string): string {
   if (text.length <= MAX_ERROR_CHARS) return text;
@@ -157,7 +159,8 @@ function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle 
   if (typeof value === 'boolean') return value ? ctx.true : ctx.false;
   if (typeof value === 'number') return ctx.newNumber(value);
   if (typeof value === 'bigint') {
-    const parsedBig = ctx.evalCode(`BigInt(${JSON.stringify(value.toString())})`);
+    // Use a native BigInt literal rather than `BigInt(...)` so guest mutations to `globalThis.BigInt` cannot hijack marshaling.
+    const parsedBig = ctx.evalCode(`(${value.toString()}n)`);
     if (parsedBig.error) {
       const errVal = safeDumpQuickJS(ctx, parsedBig.error);
       if (parsedBig.error.alive) parsedBig.error.dispose();
@@ -165,6 +168,7 @@ function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle 
     }
     return parsedBig.value;
   }
+  if (typeof value === 'symbol') return ctx.undefined;
   // Marshal strings via evalCode(JSON.stringify(...)) too so QuickJS OOM sets
   // `parsed.error` and throws cleanly instead of silently returning a JS_EXCEPTION
   // handle from `ctx.newString` (which would resolve a guest promise with an exception).
@@ -260,16 +264,24 @@ function applyOutputBudget(
   if (fullOutput.length <= maxChars) {
     return { text: fullOutput };
   }
-  const spillPath = join(tmpdir(), `goodvibes-codemode-${randomUUID().slice(0, 8)}.txt`);
-  writeFileSync(spillPath, fullOutput, { encoding: 'utf-8', mode: 0o600 });
   const headChars = Math.floor(maxChars * 0.75);
   const tailChars = Math.floor(maxChars * 0.15);
   const omitted = fullOutput.length - headChars - tailChars;
-  const preview =
-    `${fullOutput.slice(0, headChars)}\n\n`
-    + `... [codemode output truncated (${omitted} chars omitted; full ${fullOutput.length} chars written to ${spillPath})] ...\n\n`
-    + `${fullOutput.slice(-tailChars)}`;
-  return { text: preview, spilledToFile: spillPath };
+  const spillPath = join(tmpdir(), `goodvibes-codemode-${randomUUID()}.txt`);
+  try {
+    writeFileSync(spillPath, fullOutput, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+    const preview =
+      `${fullOutput.slice(0, headChars)}\n\n`
+      + `... [codemode output truncated (${omitted} chars omitted; full ${fullOutput.length} chars written to ${spillPath})] ...\n\n`
+      + `${fullOutput.slice(-tailChars)}`;
+    return { text: preview, spilledToFile: spillPath };
+  } catch {
+    const preview =
+      `${fullOutput.slice(0, headChars)}\n\n`
+      + `... [codemode output truncated (${omitted} chars omitted; unable to spill full output to disk)] ...\n\n`
+      + `${fullOutput.slice(-tailChars)}`;
+    return { text: preview };
+  }
 }
 
 /**
@@ -515,10 +527,12 @@ async function executeCodemodeScriptInner(
     ctx.setProp(ctx.global, 'image', imageFn);
     imageFn.dispose();
 
-    // 3. Branch-scoped store/load/listStoreKeys (bounded in key length, count, value size, and total bytes)
+    // 3. Branch-scoped store/load/listStoreKeys (bounded in key length, count, value size, total bytes, and per-run write budget)
     const storeSizes = new Map<string, number>();
     let storeBytesInitialized = false;
     let totalStoreBytes = 0;
+    let storeWritesThisRun = 0;
+    let storeWrittenBytesThisRun = 0;
     const ensureStoreSizes = (): void => {
       if (storeBytesInitialized) return;
       storeBytesInitialized = true;
@@ -534,15 +548,39 @@ async function executeCodemodeScriptInner(
       if (key.length > MAX_STORE_KEY_CHARS) {
         throw new Error(`store(key, value) key exceeds ${MAX_STORE_KEY_CHARS} characters`);
       }
+      if (storeWritesThisRun >= MAX_STORE_WRITES_PER_RUN) {
+        throw new Error(`store(key, value) per-run write limit of ${MAX_STORE_WRITES_PER_RUN} reached`);
+      }
       ensureStoreSizes();
       const isNewKey = !storeSizes.has(key);
       if (isNewKey && storeSizes.size >= MAX_STORE_KEYS) {
         throw new Error(`store(key, value) limit of ${MAX_STORE_KEYS} keys reached`);
       }
-      const val = valHandle ? safeDumpQuickJS(ctx, valHandle) : undefined;
-      const valBytes = Buffer.byteLength(safeJsonStringify(val), 'utf8');
+      const rawVal = valHandle ? safeDumpQuickJS(ctx, valHandle) : undefined;
+      if (typeof rawVal === 'symbol') {
+        throw new Error('store(key, value) cannot store Symbol values');
+      }
+      // Normalize to JSON-safe data so SessionTree persistence (structuredClone + JSON.stringify)
+      // can never crash on BigInt or non-cloneable values.
+      let val: unknown;
+      let serializedVal: string;
+      if (rawVal === undefined) {
+        val = undefined;
+        serializedVal = 'null';
+      } else {
+        serializedVal = safeJsonStringify(rawVal);
+        try {
+          val = JSON.parse(serializedVal);
+        } catch {
+          val = serializedVal;
+        }
+      }
+      const valBytes = Buffer.byteLength(serializedVal, 'utf8');
       if (valBytes > MAX_STORE_VALUE_BYTES) {
         throw new Error(`store(key, value) value exceeds ${MAX_STORE_VALUE_BYTES} bytes`);
+      }
+      if (storeWrittenBytesThisRun + valBytes > MAX_STORE_WRITTEN_BYTES_PER_RUN) {
+        throw new Error(`store(key, value) per-run written byte limit of ${MAX_STORE_WRITTEN_BYTES_PER_RUN} bytes reached`);
       }
       const prevBytes = storeSizes.get(key) ?? 0;
       const nextTotal = totalStoreBytes - prevBytes + valBytes;
@@ -552,6 +590,8 @@ async function executeCodemodeScriptInner(
       host.storeValue(key, val);
       storeSizes.set(key, valBytes);
       totalStoreBytes = nextTotal;
+      storeWritesThisRun += 1;
+      storeWrittenBytesThisRun += valBytes;
       return ctx.undefined;
     });
     ctx.setProp(ctx.global, 'store', storeFn);

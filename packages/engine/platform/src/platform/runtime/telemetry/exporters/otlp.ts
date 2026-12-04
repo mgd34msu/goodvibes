@@ -16,7 +16,7 @@ import { logger } from '../../../utils/logger.js';
 import { instrumentedFetch } from '../../../utils/fetch-with-timeout.js';
 import { summarizeError } from '../../../utils/error-display.js';
 import { buildOtlpTraceDocumentFromSpans, sanitizeSpan } from '../api-helpers.js';
-import { deriveOtlpSignalEndpoint } from './otlp-logs.js';
+import { deriveOtlpSignalEndpoint, runWithoutOtlpLogExport } from './otlp-logs.js';
 
 /**
  * The same OTLP/JSON document the telemetry API serves, in the API's safe view
@@ -518,15 +518,17 @@ export class OtlpExporter implements SpanExporter {
 
       try {
         const body = serialiseSpans(batch, this._config.serviceName);
-        const response = await instrumentedFetch(this._config.endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...this._config.headers,
-          },
-          body,
-          signal: controller.signal,
-        });
+        const response = await runWithoutOtlpLogExport(() =>
+          instrumentedFetch(this._config.endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...this._config.headers,
+            },
+            body,
+            signal: controller.signal,
+          }),
+        );
 
         try {
           if (!response.ok) {
@@ -564,15 +566,17 @@ export class OtlpExporter implements SpanExporter {
     metricsTimer.unref?.();
 
     try {
-      const metricsRes = await instrumentedFetch(metricsEndpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...this._config.metricsHeaders,
-        },
-        body: JSON.stringify(metricsDoc),
-        signal: metricsController.signal,
-      });
+      const metricsRes = await runWithoutOtlpLogExport(() =>
+        instrumentedFetch(metricsEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...this._config.metricsHeaders,
+          },
+          body: JSON.stringify(metricsDoc),
+          signal: metricsController.signal,
+        }),
+      );
       try {
         if (!metricsRes.ok) {
           if (throwOnError) {
@@ -613,11 +617,14 @@ export class OtlpMetricsExporter {
 
   constructor(options: {
     readonly endpoint: string;
+    readonly exactEndpoint?: boolean | undefined;
     readonly headers?: Record<string, string> | undefined;
     readonly timeoutMs?: number | undefined;
     readonly serviceName?: string | undefined;
   }) {
-    this.endpoint = deriveOtlpMetricsEndpoint(options.endpoint);
+    this.endpoint = options.exactEndpoint === true
+      ? options.endpoint.trim()
+      : deriveOtlpMetricsEndpoint(options.endpoint);
     this.headers = options.headers ?? {};
     this.timeoutMs = options.timeoutMs ?? DEFAULT_OTLP_CONFIG.timeoutMs;
     this.serviceName = options.serviceName ?? 'goodvibes';
@@ -640,12 +647,14 @@ export class OtlpMetricsExporter {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
     try {
-      const response = await instrumentedFetch(this.endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...this.headers },
-        body: JSON.stringify(doc),
-        signal: controller.signal,
-      });
+      const response = await runWithoutOtlpLogExport(() =>
+        instrumentedFetch(this.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...this.headers },
+          body: JSON.stringify(doc),
+          signal: controller.signal,
+        }),
+      );
       try {
         return response.ok;
       } finally {

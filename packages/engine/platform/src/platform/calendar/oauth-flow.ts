@@ -250,11 +250,11 @@ export function readPastedAuthorization(pasted: string, expectedState: string, e
   if (issValues.length > 1) {
     throw new OAuthFlowError('token-request-rejected', 'OAuth callback included multiple "iss" parameters (RFC 9207).');
   }
-  if (expectedIssuer) {
+  if (expectedIssuer || issValues.length === 1) {
     const verdict = verifyOAuthCallbackIssuer({
       callbackIss: issValues[0] ?? null,
       expectedIssuer,
-      requireIssuer: true,
+      requireIssuer: Boolean(expectedIssuer),
     });
     if (!verdict.ok) {
       throw new OAuthFlowError('token-request-rejected', verdict.reason);
@@ -272,11 +272,12 @@ export async function completeAuthCodeFlow(
   input: { readonly code: string; readonly verifier: string; readonly redirectUri: string; readonly iss?: string | undefined; readonly requireIssuer?: boolean | undefined },
   now: number,
 ): Promise<StoredTokenSet> {
-  if (config.issuer && (input.iss !== undefined || input.requireIssuer === true)) {
+  const requireIssuer = input.requireIssuer === true || (config.issuer !== undefined && input.requireIssuer !== false);
+  if (input.iss !== undefined || requireIssuer) {
     const verdict = verifyOAuthCallbackIssuer({
-      callbackIss: input.iss,
+      callbackIss: input.iss ?? null,
       expectedIssuer: config.issuer,
-      requireIssuer: input.requireIssuer === true,
+      requireIssuer,
     });
     if (!verdict.ok) {
       throw new OAuthFlowError('token-request-rejected', verdict.reason);

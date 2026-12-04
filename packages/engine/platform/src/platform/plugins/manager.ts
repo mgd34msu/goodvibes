@@ -317,7 +317,8 @@ export class PluginManager {
   list(): PluginStatus[] {
     const discovered = this.discoverPlugins();
     const trust = this.currentTrust();
-    return discovered.map((d) => {
+    return discovered.map((entry) => {
+      const d = this.copyOf(entry.manifest.name) ?? entry;
       const loaded = this.plugins.get(d.manifest.name);
       const startFailure = this.startFailures.get(d.manifest.name);
       const copy = copyIdentity(d);
@@ -368,7 +369,7 @@ export class PluginManager {
   ): PluginTrustChangeResult {
     if (this.closed) return { ok: false, error: 'Plugin manager is closed' };
     // The tier is given to one copy: the one enabled (or, when none is, the one found first).
-    const discovered = this.copyOf(name);
+    const discovered = this.copyOf(name) ?? this.findDiscoveredPlugin(name);
     if (!discovered) {
       return { ok: false, error: this.notFoundError(name) };
     }
@@ -410,7 +411,7 @@ export class PluginManager {
     signatureRejected?: true | undefined;
   } {
     if (this.closed) return { ok: false, error: 'Plugin manager is closed' };
-    const discovered = this.copyOf(name);
+    const discovered = this.copyOf(name) ?? this.findDiscoveredPlugin(name);
     if (!discovered) {
       return { ok: false, error: this.notFoundError(name) };
     }

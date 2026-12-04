@@ -10,7 +10,7 @@ import { registerNativeTraceContextProvider } from '@goodvibes/engine/transport-
 import type { Span } from './types.js';
 
 const TRACEPARENT_V00_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
-const TRACEPARENT_FUTURE_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-[^\s]+)?$/;
+const TRACEPARENT_FUTURE_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-[\x21-\x2b\x2d-\x7e]+)?$/;
 const ZERO_TRACE_ID = '00000000000000000000000000000000';
 const ZERO_SPAN_ID = '0000000000000000';
 const MAX_TRACESTATE_LEN = 512;
@@ -191,8 +191,9 @@ export function withActiveSpan<T>(
   const spanId = normalizeHexSpanId(span.spanContext.spanId);
   if (!traceId || !spanId) return fn();
   const outer = activeTraceStorage.getStore();
-  const inheritedState = sanitizeTracestate(options.tracestate ?? outer?.tracestate);
-  const sampled = options.sampled ?? outer?.sampled ?? true;
+  const sameTrace = outer !== undefined && normalizeHexTraceId(outer.traceId) === traceId;
+  const inheritedState = sanitizeTracestate(options.tracestate ?? (sameTrace ? outer?.tracestate : undefined));
+  const sampled = options.sampled ?? (sameTrace ? outer?.sampled : undefined) ?? true;
   return activeTraceStorage.run(
     {
       traceId,

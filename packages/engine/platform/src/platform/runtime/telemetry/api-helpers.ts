@@ -105,12 +105,15 @@ export function appendBounded<T>(target: T[], value: T, limit: number, evict?: (
 }
 
 export function toAttributeValue(value: unknown): AttributeValue | undefined {
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+  if (typeof value === 'string' || typeof value === 'boolean') {
     return value;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : undefined;
   }
   if (Array.isArray(value)) {
     if (value.every((item) => typeof item === 'string')) return value as string[];
-    if (value.every((item) => typeof item === 'number')) return value as number[];
+    if (value.every((item) => typeof item === 'number' && Number.isFinite(item))) return value as number[];
     if (value.every((item) => typeof item === 'boolean')) return value as boolean[];
     try {
       return JSON.stringify(value);
@@ -128,7 +131,7 @@ export function toAttributeValue(value: unknown): AttributeValue | undefined {
 
 function toOtlpAnyValue(value: AttributeValue): Record<string, unknown> {
   if (typeof value === 'string') return { stringValue: value };
-  if (typeof value === 'number') return { doubleValue: value };
+  if (typeof value === 'number') return Number.isFinite(value) ? { doubleValue: value } : { stringValue: String(value) };
   if (typeof value === 'boolean') return { boolValue: value };
   if (Array.isArray(value)) {
     return {

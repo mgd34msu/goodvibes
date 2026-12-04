@@ -30,14 +30,15 @@ import { getActiveTraceContext } from './trace-context.js';
 
 /** Check if a hex string is non-zero. */
 function isNonZeroHex(hex: string): boolean {
-  return /[1-9a-f]/.test(hex);
+  return /[1-9a-f]/i.test(hex);
 }
 
-/** An event trace id in UUID form is the 32-hex trace id OTLP expects, written with dashes. */
+/** Normalize a UUID or 32-hex trace id to lowercase 32-hex for OTLP/W3C. */
 function otlpTraceId(traceId: string): string {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(traceId)
-    ? traceId.replace(/-/g, '').toLowerCase()
-    : traceId;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(traceId)) {
+    return traceId.replace(/-/g, '').toLowerCase();
+  }
+  return /^[0-9a-f]{32}$/i.test(traceId) ? traceId.toLowerCase() : traceId;
 }
 
 // ── In-process span readers ───────────────────────────────────────────────────
@@ -234,6 +235,7 @@ export class RuntimeTracer {
 
     // An empty id (an envelope with no trace) is absent, not a valid trace id.
     const explicitTraceId = opts?.traceId?.trim() || undefined;
+    const explicitParentSpanId = opts?.parentSpanId?.trim() || undefined;
     // Inherit ambient W3C / AsyncLocalStorage trace context unless caller forces a root span.
     const ambient = opts?.root ? undefined : getActiveTraceContext();
     const traceId = explicitTraceId
@@ -242,7 +244,11 @@ export class RuntimeTracer {
         ? otlpTraceId(ambient.traceId)
         : generateTraceId();
     const sameAmbientTrace = ambient?.traceId !== undefined && otlpTraceId(ambient.traceId) === traceId;
-    const parentSpanId = opts?.parentSpanId
+    // Respect unsampled W3C traces (`sampled: false`) when joining the ambient trace.
+    if (ambient?.sampled === false && (explicitTraceId === undefined || sameAmbientTrace)) {
+      return new NoopSpan();
+    }
+    const parentSpanId = explicitParentSpanId
       ?? (explicitTraceId === undefined || sameAmbientTrace ? ambient?.spanId : undefined);
     const span = new SpanImpl({
       name,

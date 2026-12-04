@@ -25,6 +25,7 @@
  * Cost: one inbox row per Jev decision (already one model request each) and
  * nothing per ordinary call.
  */
+import type { Outcome } from '@goodvibes/judgment';
 import type { PolicyRule } from '../runtime/permissions/types.js';
 import { recordDecisionTruth } from '../runtime/judge.js';
 
@@ -44,6 +45,10 @@ export interface JevDecisionRecord {
   readonly decisionId: string;
   /** The underlying logged Jev judgment decision row id (for post-hoc truth recording). */
   readonly judgmentDecisionId?: string | undefined;
+  /** The primary disposition reading confidence [0, 1] when recorded by Jev. */
+  readonly judgmentConfidence?: number | undefined;
+  /** The primary disposition band outcome when recorded by Jev. */
+  readonly judgmentBandOutcome?: Outcome | undefined;
   readonly decidedAt: number;
   /** What a standing rule made from this call covers, in words; absent when none can be made. */
   readonly scope?: string | undefined;
@@ -104,6 +109,8 @@ function viewOf(entry: Entry): JevDecisionRecord {
     id: entry.id, toolName: entry.toolName, summary: entry.summary, approved: entry.approved, reason: entry.reason,
     decisionId: entry.decisionId, decidedAt: entry.decidedAt,
     ...(entry.judgmentDecisionId !== undefined ? { judgmentDecisionId: entry.judgmentDecisionId } : {}),
+    ...(entry.judgmentConfidence !== undefined ? { judgmentConfidence: entry.judgmentConfidence } : {}),
+    ...(entry.judgmentBandOutcome !== undefined ? { judgmentBandOutcome: entry.judgmentBandOutcome } : {}),
     ...(entry.act !== undefined ? { act: entry.act } : {}),
     ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
   };
@@ -170,9 +177,15 @@ export function bridgeJevDecisionsToInbox(
     const id = item.key?.slice(prefix.length) ?? '';
     const decision = ledger.get(id);
     if (!decision) throw new Error('This decision is older than the ones this session keeps; add a standing rule in Permissions and safety, Rules ("add a rule") instead.');
-    const recordOwnerChoice = (expected: 'allow' | 'deny' | 'ask'): void => {
+    const recordOwnerChoice = (expected: 'allow' | 'deny'): void => {
+      // Only attach truth notes to a real SqliteDecisionLog judgment row (never a synthetic receipt UUID).
+      if (!decision.judgmentDecisionId) return;
       const got = decision.approved ? 'allow' : 'deny';
-      recordDecisionTruth(decision.judgmentDecisionId ?? decision.decisionId, {
+      const rawSignal = decision.judgmentConfidence;
+      const signal = typeof rawSignal === 'number' && Number.isFinite(rawSignal)
+        ? Math.max(0, Math.min(1, rawSignal))
+        : 0.5;
+      recordDecisionTruth(decision.judgmentDecisionId, {
         source: 'owner',
         checks: [{
           fixture: 'live:jev-decision-override',
@@ -180,9 +193,9 @@ export function bridgeJevDecisionsToInbox(
           expected,
           got,
           correct: got === expected,
-          signal: 1,
-          outcome: 'act',
-          answers: ['allow', 'deny', 'ask'],
+          signal,
+          outcome: decision.judgmentBandOutcome ?? 'act',
+          answers: ['allow', 'deny'],
         }],
       }, { site: 'engine.gate.jev-decision' });
     };
@@ -201,8 +214,8 @@ export function bridgeJevDecisionsToInbox(
         return `Always: ${remembered}.`;
       }
       case JEV_DECISION_CHOICES.ask: {
+        // Autonomous Jev cannot output 'ask', so switching to future prompts is a standing preference rather than a binary wrong-answer grade.
         const remembered = await ledger.remember(id, 'ask');
-        recordOwnerChoice('ask');
         return `Always ask you: ${remembered}.`;
       }
       default:

@@ -18,7 +18,7 @@
 import { homedir } from 'node:os';
 import { hostSandboxAvailability } from '../../tools/exec/sandbox.js';
 import { hiddenHomePathHint, sandboxHomeView } from '../../tools/exec/sandbox-home.js';
-import { containedArgv } from './backend.js';
+import { containedArgv, stripDynamicLinkerEnv } from './backend.js';
 import { platformTracer, sandboxExecutionsTotal } from '../metrics.js';
 import { SpanStatusCode } from '../telemetry/types.js';
 
@@ -212,10 +212,15 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
     : null;
   const ownGroup = process.platform !== 'win32';
   let stop: (() => void) | undefined;
+  let metricRecorded = false;
   try {
+    const rawEnv = spawn.env === 'scrubbed' ? scrubbedEnv() : { ...spawn.env };
+    const spawnEnv = applied.backend === 'bubblewrap' || applied.backend === 'seatbelt'
+      ? stripDynamicLinkerEnv(rawEnv)
+      : rawEnv;
     const child = Bun.spawn([...argv], {
       cwd: spawn.cwd,
-      env: spawn.env === 'scrubbed' ? scrubbedEnv() : { ...spawn.env },
+      env: spawnEnv,
       stdin: spawn.stdin === undefined ? 'ignore' : new TextEncoder().encode(spawn.stdin),
       stdout: 'pipe',
       stderr: 'pipe',
@@ -244,18 +249,26 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
     }
     const code = stopped || child.signalCode !== null ? null : exitCode;
     const outcome = code === 0 ? 'ok' : code === null ? 'aborted' : 'nonzero';
+    let hint: string | undefined;
+    try {
+      const home = homedir();
+      hint = applied.backend === 'bubblewrap' && code !== 0
+        ? hiddenHomePathHint(`${err}\n${out}`, home, sandboxHomeView(home), spawn.containment.writable, spawn.containment.honorsExtraPaths === true)
+        : undefined;
+    } catch {
+      hint = undefined;
+    }
     sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome });
+    metricRecorded = true;
     if (span) {
       if (code !== null) span.setAttribute('process.exit_code', code);
       span.setStatus({ code: code === 0 ? SpanStatusCode.OK : SpanStatusCode.ERROR });
     }
-    const home = homedir();
-    const hint = applied.backend === 'bubblewrap' && code !== 0
-      ? hiddenHomePathHint(`${err}\n${out}`, home, sandboxHomeView(home), spawn.containment.writable, spawn.containment.honorsExtraPaths === true)
-      : undefined;
     return Object.freeze({ exitCode: code, stdout: out, stderr: err, applied: Object.freeze(applied), ...(hint === undefined ? {} : { hint }) });
   } catch (error: unknown) {
-    sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome: 'error' });
+    if (!metricRecorded) {
+      sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome: 'error' });
+    }
     if (span) {
       if (error instanceof Error) span.recordException(error);
       else span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });

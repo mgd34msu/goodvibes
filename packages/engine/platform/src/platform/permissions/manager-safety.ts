@@ -16,6 +16,7 @@ import { buildDurableRuleForDecision, buildRememberOptions } from './approval-ru
 import { undoFactOf } from './ask-consequence.js';
 import { callActWords } from './ask-presentation.js';
 import { autonomousSourceEvidence, decideAutonomousTool, type AutonomousToolRevision } from './autonomous.js';
+import { readPrimaryAutonomousJudgment } from '../gate/autonomous-decision.js';
 import { projectOfDecision } from './call-project.js';
 import { assertPermissionActive, awaitPermission } from './cancellation.js';
 import { processHeldForOwner, type HeldForOwnerLedger } from './held-for-owner.js';
@@ -176,7 +177,8 @@ export function noteJevDecision(
       remember = (effect) => saveStandingRule(deps, chosen[effect], tier, toolName, directory);
     }
   }
-  const judgmentDecisionId = receipt.judgmentDecisionIds.at(-1);
+  const primaryJudgment = readPrimaryAutonomousJudgment(receipt);
+  const judgmentDecisionId = primaryJudgment?.decisionId ?? receipt.judgmentDecisionIds.at(-1);
   jevDecisionsLedger(deps.gate).record({
     // Jev's reason in words (jevDecisionDetail: what the safety reading found), never the receipt's own summary.
     toolName,
@@ -185,6 +187,10 @@ export function noteJevDecision(
     reason: result.detail ?? receipt.summary,
     decisionId: receipt.decisionId,
     ...(judgmentDecisionId !== undefined ? { judgmentDecisionId } : {}),
+    ...(primaryJudgment !== undefined ? {
+      judgmentConfidence: primaryJudgment.confidence,
+      judgmentBandOutcome: primaryJudgment.bandOutcome,
+    } : {}),
     // What the call does, in the words its ask would have used ("Change notes.md"): the decision is said in them.
     act: callActWords({ tool: toolName, args, category, workingDirectory: directory ?? undefined }),
     ...(scope !== undefined ? { scope } : {}),

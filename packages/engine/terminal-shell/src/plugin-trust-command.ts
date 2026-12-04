@@ -108,15 +108,26 @@ async function restartLine(
 export async function trustPlugin(manager: PluginTrustControls, name: string, tier: PluginTrustTierName, userNote: string | undefined, start?: PluginStart): Promise<string> {
   let note = userNote || undefined;
   const effect = PLUGIN_TIER_EFFECT[tier];
+  const disclosureSuffix = (): string => {
+    if (tier === 'untrusted') return '';
+    const caps = manager.capabilities(name);
+    if (!caps) return '';
+    const disclosure = inspectPluginCapabilityDisclosure({
+      capabilities: caps.requested,
+      ...(caps.hasLegacyHooksField ? { hooks: [true] } : {}),
+    });
+    if (disclosure.warnings.length === 0) return '';
+    return `\nSecurity & hook notices:\n${disclosure.warnings.map((w) => `  - ${w}`).join('\n')}`;
+  };
   if (tier === 'trusted') {
     const signed = manager.trustSigned(name);
-    if (signed.ok) return `Plugin '${name}' elevated to 'trusted' via signed manifest${signed.fingerprint ? ` (fingerprint: ${signed.fingerprint})` : ''}: ${effect}\n${await restartLine(manager, name, signed.restarting, start)}`;
+    if (signed.ok) return `Plugin '${name}' elevated to 'trusted' via signed manifest${signed.fingerprint ? ` (fingerprint: ${signed.fingerprint})` : ''}: ${effect}\n${await restartLine(manager, name, signed.restarting, start)}${disclosureSuffix()}`;
     if (signed.signatureRejected !== true) throw commandRefusal(signed.error ?? `the trust tier of '${name}' was not saved`, 'Nothing changed; fix the reason and run the line again.');
     note = `owner override after failed signature check (${signed.error ?? 'unknown reason'})${userNote ? `; ${userNote}` : ''}`;
   }
   const result = manager.trust(name, tier, note);
   if (!result.ok) throw commandRefusal(result.error ?? `the trust tier of '${name}' was not saved`, 'Nothing changed; fix the reason and run the line again.');
-  return `Plugin '${name}' trust tier set to '${tier}'${note && tier === 'trusted' ? ' (signature not verified; recorded in the trust note)' : ''}: ${effect}\n${await restartLine(manager, name, result.restarting, start)}`;
+  return `Plugin '${name}' trust tier set to '${tier}'${note && tier === 'trusted' ? ' (signature not verified; recorded in the trust note)' : ''}: ${effect}\n${await restartLine(manager, name, result.restarting, start)}${disclosureSuffix()}`;
 }
 
 export function savePluginPublisherKey(manager: PluginTrustControls, name: string, keyPath: string, command = 'plugin'): string {

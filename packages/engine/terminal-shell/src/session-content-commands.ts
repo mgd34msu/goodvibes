@@ -135,12 +135,16 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
       }
       const dir = dirname(resolvedPath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      const tmpPath = `${resolvedPath}.${randomUUID().slice(0, 8)}.tmp`;
+      const tmpPath = `${resolvedPath}.${randomUUID()}.tmp`;
+      let tmpCreated = false;
       try {
         await writeFile(tmpPath, fileContent, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+        tmpCreated = true;
         await rename(tmpPath, resolvedPath);
       } catch (writeErr) {
-        await unlink(tmpPath).catch(() => {});
+        if (tmpCreated) {
+          await unlink(tmpPath).catch(() => {});
+        }
         throw writeErr;
       }
       return policy.exported(messages.length, resolvedPath);

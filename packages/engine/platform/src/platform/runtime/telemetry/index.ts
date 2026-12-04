@@ -376,23 +376,33 @@ export function createTelemetryProvider(
   let metricsTimer: ReturnType<typeof setInterval> | undefined;
   let inFlightMetricsExport: Promise<unknown> | null = null;
   let resolvedMetricsEndpoint: string | undefined;
+  const triggerMetricsExport = (waitForInFlight: boolean): Promise<void> => {
+    if (!metricsExporter) return Promise.resolve();
+    const activeMetricsExporter = metricsExporter;
+    if (inFlightMetricsExport !== null) {
+      if (!waitForInFlight) return Promise.resolve();
+      const prior = inFlightMetricsExport;
+      return prior.catch(() => {}).then(() => triggerMetricsExport(false));
+    }
+    const p = activeMetricsExporter.exportFromMeter(meter).then(() => undefined, () => undefined).finally(() => {
+      if (inFlightMetricsExport === p) inFlightMetricsExport = null;
+    });
+    inFlightMetricsExport = p;
+    return p;
+  };
   if (metricsEnabled && otlp) {
     resolvedMetricsEndpoint = otlp.metricsEndpoint?.trim() || deriveOtlpMetricsEndpoint(otlp.endpoint);
     if (resolvedMetricsEndpoint.length > 0) {
       metricsExporter = new OtlpMetricsExporter({
         endpoint: resolvedMetricsEndpoint,
+        exactEndpoint: true,
         headers: otlp.metricsHeaders ?? otlp.headers,
         timeoutMs: otlp.timeoutMs,
         serviceName: otlp.serviceName ?? 'goodvibes',
       });
       const intervalMs = Math.max(MIN_METRICS_INTERVAL_MS, otlp.metricsIntervalMs ?? DEFAULT_METRICS_INTERVAL_MS);
-      const activeMetricsExporter = metricsExporter;
       metricsTimer = setInterval(() => {
-        if (inFlightMetricsExport !== null) return;
-        const p = activeMetricsExporter.exportFromMeter(meter).finally(() => {
-          if (inFlightMetricsExport === p) inFlightMetricsExport = null;
-        });
-        inFlightMetricsExport = p;
+        void triggerMetricsExport(false);
       }, intervalMs);
       metricsTimer.unref?.();
     }
@@ -414,6 +424,7 @@ export function createTelemetryProvider(
       ].filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
       logExporter = new OtlpLogExporter({
         endpoint: resolvedLogsEndpoint,
+        exactEndpoint: true,
         headers: otlp.logsHeaders ?? otlp.headers,
         timeoutMs: otlp.timeoutMs,
         serviceName: otlp.serviceName ?? 'goodvibes',
@@ -424,32 +435,28 @@ export function createTelemetryProvider(
     }
   }
 
-  let sidecarsStopped = false;
-  const shutdownSidecars = async (): Promise<void> => {
-    if (sidecarsStopped) return;
-    sidecarsStopped = true;
-    if (metricsTimer !== undefined) {
-      clearInterval(metricsTimer);
-      metricsTimer = undefined;
-    }
-    if (detachLogSink) {
-      detachLogSink();
-      detachLogSink = undefined;
-    }
-    const tasks: Promise<unknown>[] = [];
-    if (metricsExporter) {
-      const activeMetricsExporter = metricsExporter;
-      tasks.push((async () => {
-        if (inFlightMetricsExport !== null) {
-          await inFlightMetricsExport.catch(() => {});
-        }
-        await activeMetricsExporter.exportFromMeter(meter);
-      })());
-    }
-    if (logExporter) {
-      tasks.push(logExporter.shutdown());
-    }
-    await Promise.allSettled(tasks);
+  let sidecarShutdownPromise: Promise<void> | null = null;
+  const shutdownSidecars = (): Promise<void> => {
+    if (sidecarShutdownPromise !== null) return sidecarShutdownPromise;
+    sidecarShutdownPromise = (async () => {
+      if (metricsTimer !== undefined) {
+        clearInterval(metricsTimer);
+        metricsTimer = undefined;
+      }
+      if (detachLogSink) {
+        detachLogSink();
+        detachLogSink = undefined;
+      }
+      const tasks: Promise<unknown>[] = [];
+      if (metricsExporter) {
+        tasks.push(triggerMetricsExport(true));
+      }
+      if (logExporter) {
+        tasks.push(logExporter.shutdown());
+      }
+      await Promise.allSettled(tasks);
+    })();
+    return sidecarShutdownPromise;
   };
 
   const shouldAttachSpanExporter = otlp !== undefined && (otlp.endpoint.trim().length > 0 || metricsEnabled);
@@ -459,8 +466,8 @@ export function createTelemetryProvider(
         export: async () => {},
         flush: async () => {
           const tasks: Promise<unknown>[] = [];
-          if (metricsExporter && inFlightMetricsExport === null) {
-            tasks.push(metricsExporter.exportFromMeter(meter));
+          if (metricsExporter) {
+            tasks.push(triggerMetricsExport(true));
           }
           if (logExporter) tasks.push(logExporter.flush());
           await Promise.allSettled(tasks);
@@ -480,11 +487,11 @@ export function createTelemetryProvider(
     },
   );
 
-  let shutDown = false;
-  const shutdown = async (): Promise<void> => {
-    if (shutDown) return;
-    shutDown = true;
-    await Promise.allSettled([tracer.shutdown(), shutdownSidecars()]);
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise !== null) return shutdownPromise;
+    shutdownPromise = Promise.allSettled([tracer.shutdown(), shutdownSidecars()]).then(() => undefined);
+    return shutdownPromise;
   };
 
   return {
@@ -501,6 +508,20 @@ export function installComposedTelemetry(
   configReader?: TelemetryConfigReader | null,
 ): TelemetryProviderHandle {
   if (composedTelemetryProvider !== null) {
+    // If an earlier client composition installed a disabled provider and an embedded
+    // daemon composition later enables tracing, upgrade the shared provider in place.
+    if (!composedTelemetryProvider.tracer.enabled && featureFlags.isEnabled('otel-foundation')) {
+      const upgraded = createTelemetryProvider(undefined, {
+        featureFlags,
+        ...(configReader ? { configReader } : {}),
+      });
+      const previous = composedTelemetryProvider;
+      installPlatformTracer(upgraded.tracer);
+      composedTelemetryProvider = upgraded;
+      composedTelemetryHolders += 1;
+      void previous.shutdown();
+      return upgraded;
+    }
     composedTelemetryHolders += 1;
     return composedTelemetryProvider;
   }

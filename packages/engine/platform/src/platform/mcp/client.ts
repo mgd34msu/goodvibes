@@ -58,6 +58,7 @@ import {
 } from './jsonrpc.js';
 import { buildParamHeaders, hasValidHeaderAnnotations } from './http-headers.js';
 import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
+import { stripDynamicLinkerEnv } from '../runtime/sandbox/backend.js';
 import {
   buildModernMeta,
   isInputRequiredResult,
@@ -636,12 +637,14 @@ export class McpClient {
     const args = processSpec?.args ?? this.config.args ?? [];
     // What the server inherits carries no credential of this process (the operator token, the person's exported keys):
     // only what its own configuration gives it (tools/exec/credential-env.ts).
-    const env = { ...inheritedEnvWithoutCredentials(), ...(this.config.env ?? {}), ...(processSpec?.env ?? {}) };
+    const rawEnv = { ...inheritedEnvWithoutCredentials(), ...(this.config.env ?? {}), ...(processSpec?.env ?? {}) };
+    const wrapper = processSpec?.wrapper ?? [];
+    const env = wrapper.length > 0 ? stripDynamicLinkerEnv(rawEnv) : rawEnv;
     const cwd = processSpec?.cwd;
 
     try {
       this.options?.beforeProcessStart?.();
-      const proc = Bun.spawn([...(processSpec?.wrapper ?? []), cmd, ...args], {
+      const proc = Bun.spawn([...wrapper, cmd, ...args], {
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',

@@ -46,17 +46,35 @@ export function isFocusable(value: unknown): value is Focusable {
  *
  * Preserves normal text, SGR color escapes (`\x1b[...m`), and OSC 8 hyperlinks.
  */
-export function sanitizeTerminalOutput(input: string, options: { readonly preserveCursorMarker?: boolean | undefined } = {}): string {
-  const placeholder = '\u0000GV_CURSOR_MARKER\u0000';
-  let text = options.preserveCursorMarker === true ? input.replaceAll(CURSOR_MARKER, placeholder) : input;
-  // Strip blocked OSC sequences (0, 1, 2, 9, 52, 777) terminated by BEL (\x07) or ST (\x1b\\).
-  text = text.replace(/\x1b\](?:0|1|2|9|52|777);[^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
-  // Strip APC (\x1b_...\x1b\\ or \x07), PM (\x1b^...), SOS (\x1bX...), and DCS (\x1bP...) strings.
-  text = text.replace(/\x1b[_^XP][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
-  if (options.preserveCursorMarker === true) {
-    text = text.replaceAll(placeholder, CURSOR_MARKER);
-  }
+// Blocked 7-bit (\x1b]) and 8-bit C1 (\x9d) OSC sequences (0, 1, 2, 9, 52, 777),
+// tolerating leading zeros (e.g. 052) and terminating on BEL, 7-bit ST, 8-bit ST, or EOF.
+const BLOCKED_OSC_RE = /(?:\x1b\]|\x9d)0*(?:0|1|2|9|52|777);(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)/g;
+// Blocked 7-bit (\x1b[_^XP]) and 8-bit C1 (DCS/SOS/PM/APC) control strings, terminated or unterminated.
+const BLOCKED_CTRL_STRING_RE = /(?:\x1b[_^XP]|[\x90\x98\x9e\x9f])(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)/g;
+
+function sanitizeTerminalSegment(segment: string): string {
+  let text = segment;
+  // Iterate to a fixed point so nested sequences (e.g. \x1b]\x1b_x\x0752;...)
+  // cannot reconstruct a blocked OSC/DCS/APC sequence after a single pass.
+  let previous: string;
+  do {
+    previous = text;
+    text = text.replace(BLOCKED_OSC_RE, '');
+    text = text.replace(BLOCKED_CTRL_STRING_RE, '');
+  } while (text !== previous);
   return text;
+}
+
+export function sanitizeTerminalOutput(input: string, options: { readonly preserveCursorMarker?: boolean | undefined } = {}): string {
+  if (options.preserveCursorMarker === true && input.includes(CURSOR_MARKER)) {
+    // Split on CURSOR_MARKER rather than using a sentinel string so untrusted input
+    // cannot inject a sentinel to spoof hardware IME cursor coordinates.
+    return input
+      .split(CURSOR_MARKER)
+      .map((segment) => sanitizeTerminalSegment(segment))
+      .join(CURSOR_MARKER);
+  }
+  return sanitizeTerminalSegment(input);
 }
 
 /** Remove all {@link CURSOR_MARKER} occurrences from a rendered line. */
@@ -121,10 +139,10 @@ function normalizeCursorPosition(
   cursor: HardwareCursorPosition | null | undefined,
   lineCount: number,
 ): HardwareCursorPosition | null {
-  if (!cursor) return null;
+  if (!cursor || lineCount <= 0) return null;
   if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return null;
   const x = Math.max(0, Math.floor(cursor.x));
-  const y = lineCount > 0 ? Math.max(0, Math.min(lineCount - 1, Math.floor(cursor.y))) : 0;
+  const y = Math.max(0, Math.min(lineCount - 1, Math.floor(cursor.y)));
   return { x, y };
 }
 

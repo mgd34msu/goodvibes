@@ -316,9 +316,9 @@ export const SECURITY_RUN_IN_SANDBOX: CapabilityDefinition<SandboxSessionService
     // Unasked only inside a real boundary: a host session (started without a sandbox, because the person asked for
     // one or none was there) is no sandbox, so this never runs a command on the host.
     const session = sandboxSessions(services).registry.get(values.session!);
-    if (session && session.backend !== 'bubblewrap') {
+    if (session && session.backend !== 'bubblewrap' && session.backend !== 'seatbelt') {
       throw new CapabilityRefusal(`Not run: sandbox session ${values.session} has no sandbox around it (it runs on this machine as you), and this action runs a command only inside one.`,
-        'Start a sandbox session on a machine where the sandbox works (bubblewrap), or run the command yourself.');
+        'Start a sandbox session on a machine where the sandbox works (bubblewrap on Linux or Seatbelt on macOS), or run the command yourself.');
     }
     try {
       const result = await sandboxSessions(services).registry.execute(values.session!, program, args, { timeoutMs: 10000 });

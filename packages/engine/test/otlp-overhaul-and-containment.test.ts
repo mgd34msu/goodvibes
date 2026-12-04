@@ -39,10 +39,10 @@ import { formatTranscript } from '../terminal-shell/src/session-export-format.js
 import { inspectPluginCapabilityDisclosure } from '../platform/src/platform/runtime/plugins/manifest.js';
 import { pluginTrustConfirmation } from '../terminal-shell/src/plugin-trust-command.js';
 import { getSandboxConfigSnapshot } from '../platform/src/platform/runtime/sandbox/manager.js';
-import { sandboxCommandWrapper } from '../platform/src/platform/runtime/sandbox/backend.js';
+import { programReadOnlyPaths, sandboxCommandWrapper, stripDynamicLinkerEnv } from '../platform/src/platform/runtime/sandbox/backend.js';
 import { loadMcpEffectiveConfig, upsertMcpServerConfig } from '../platform/src/platform/mcp/config.js';
 import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
-import { InlineViewportRenderer } from '../terminal-shell/src/renderer/inline-renderer.js';
+import { InlineViewportRenderer, sanitizeTerminalOutput } from '../terminal-shell/src/renderer/inline-renderer.js';
 
 interface RecordedRequest {
   readonly path: string;
@@ -119,7 +119,12 @@ describe('User-only OTLP telemetry overhaul', () => {
 
       const rootSpan = provider.tracer.startSpan('user.turn');
       withActiveSpan(rootSpan, () => {
-        logger.info(`Operator debug line containing ${secret}`, { token: secret, prompt: 'TOP_SECRET_PROMPT_BODY' });
+        logger.info(`Operator debug line containing ${secret}`, {
+          token: secret,
+          prompt: ['TOP_SECRET_PROMPT_BODY'],
+          arguments: { command: 'TOP_SECRET_ARG_CMD' },
+          details: [[[[[[[[['4111111111111111']]]]]]]]],
+        });
       });
       rootSpan.end();
 
@@ -139,6 +144,9 @@ describe('User-only OTLP telemetry overhaul', () => {
       expect(logPayload).toContain('Operator debug line');
       expect(logPayload).not.toContain(secret);
       expect(logPayload).not.toContain('TOP_SECRET_PROMPT_BODY');
+      expect(logPayload).not.toContain('TOP_SECRET_ARG_CMD');
+      expect(logPayload).not.toContain('4111111111111111');
+      expect(logPayload).not.toContain('OUTBOUND_HTTP');
       expect(logPayload).toContain(rootSpan.spanContext.traceId);
       expect(logPayload).toContain(rootSpan.spanContext.spanId);
 
@@ -212,6 +220,24 @@ describe('User-only OTLP telemetry overhaul', () => {
     expect(child.spanContext.traceId).toBe(parent.spanContext.traceId);
     expect(child.parentSpanId).toBe(parent.spanContext.spanId);
     child.end();
+
+    // Unsampled ambient trace produces a NoopSpan and a fresh root trace does not inherit outer tracestate/sampled=false.
+    withActiveTraceContext(
+      { traceId: extracted!.traceId, spanId: extracted!.parentSpanId, sampled: false, tracestate: 'outer=secret' },
+      () => {
+        const unsampledChild = tracer.startSpan('unsampled.child');
+        expect(unsampledChild.spanContext.isValid).toBe(false);
+        const freshRoot = tracer.startSpan('fresh.root', { root: true });
+        expect(freshRoot.spanContext.isValid).toBe(true);
+        const freshHeaders: Record<string, string> = {};
+        withActiveSpan(freshRoot, () => {
+          injectTraceparent(freshHeaders);
+        });
+        expect(freshHeaders['traceparent']).toEndWith('-01');
+        expect(freshHeaders['tracestate']).toBeUndefined();
+        freshRoot.end();
+      },
+    );
     parent.end();
   });
 });
@@ -305,6 +331,22 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(customArgv).toContain('/var/run/docker.sock');
     expect(customArgv).toContain('--unshare-net');
 
+    // programReadOnlyPaths never auto-binds /, /tmp, /run, /proc, /dev, or ancestors of $HOME.
+    const fakeHome = join(tmpdir(), 'gv-fake-home-r2');
+    const badAutoBinds = programReadOnlyPaths('/bin/sh', ['/run', '/tmp/..', '/tmp', '/proc', '/dev', `${fakeHome}/..`], '/tmp/ws', fakeHome);
+    expect(badAutoBinds).toEqual([]);
+    // stripDynamicLinkerEnv strips LD_PRELOAD / DYLD_INSERT_LIBRARIES while preserving normal vars.
+    const cleanedEnv = stripDynamicLinkerEnv({ LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib', SAFE_VAR: '1' });
+    expect(cleanedEnv['LD_PRELOAD']).toBeUndefined();
+    expect(cleanedEnv['DYLD_INSERT_LIBRARIES']).toBeUndefined();
+    expect(cleanedEnv['SAFE_VAR']).toBe('1');
+    // sanitizeTerminalOutput blocks leading-zero OSC 52, C1 OSC, nested reconstruction, unterminated OSC, and sentinel spoofing.
+    expect(sanitizeTerminalOutput('\x1b]052;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x9d52;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b]\x1b_x\x0752;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b]52;c;unterminated')).toBe('');
+    expect(sanitizeTerminalOutput('\u0000GV_CURSOR_MARKER\u0000', { preserveCursorMarker: true })).not.toContain('\x1b_pi:c\x07');
+
     const writes: string[] = [];
     const renderer = new InlineViewportRenderer(
       { write: (chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; } },
@@ -385,6 +427,21 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(bigRes.success).toBe(true);
     expect(bigRes.output).toContain('42n');
     expect(bigRes.output).toContain('9007199254740993n');
+    // Stored BigInt is normalized to JSON-safe form so SessionTree JSON.stringify never crashes.
+    expect(() => JSON.stringify([...kv.entries()])).not.toThrow();
+    const symbolStoreRes = await executeCodemodeScript(
+      'store("sym", Symbol("x"));',
+      {
+        catalog: [],
+        invokeTool: async () => ({ callId: 'c3', success: true, output: '' }),
+        storeValue: (k, v) => { kv.set(k, v); },
+        loadValue: (k) => kv.get(k),
+        listStoreKeys: () => [...kv.keys()],
+      },
+      { timeoutMs: 5_000, maxMemoryMb: 32, maxOutputTokens: 1_000 },
+    );
+    expect(symbolStoreRes.success).toBe(false);
+    expect(symbolStoreRes.error).toContain('Symbol');
     const storeLimitRes = await executeCodemodeScript(
       'store("k".repeat(300), "x");',
       {

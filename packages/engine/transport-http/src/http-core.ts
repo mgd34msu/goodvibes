@@ -527,10 +527,14 @@ export function createHttpJsonTransport(options: HttpJsonTransportOptions): Http
         setHeader(mergedHeaders, 'Content-Type', 'application/json');
       }
 
-      // merge pre-pinned traceparent headers (captured once before the retry loop)
-      // so all retry attempts share a single logical trace span.
-      for (const [k, v] of Object.entries(pinnedTraceHeaders)) {
-        mergedHeaders[k] = v;
+      // Merge pre-pinned traceparent headers (captured once before the retry loop)
+      // so all retry attempts share a single logical trace span, without overwriting
+      // a caller-supplied traceparent or pairing ambient tracestate with another trace.
+      if (headerValue(mergedHeaders, 'traceparent') === undefined && pinnedTraceHeaders['traceparent'] !== undefined) {
+        setHeader(mergedHeaders, 'traceparent', pinnedTraceHeaders['traceparent']);
+        if (headerValue(mergedHeaders, 'tracestate') === undefined && pinnedTraceHeaders['tracestate'] !== undefined) {
+          setHeader(mergedHeaders, 'tracestate', pinnedTraceHeaders['tracestate']);
+        }
       }
 
       // The same key on every attempt of this call (pinned above, or on the first attempt here).

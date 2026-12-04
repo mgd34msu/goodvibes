@@ -742,6 +742,13 @@ export function redactDiagnosticText(text: string, options: { readonly anonymize
  * `[REDACTED]`. An object under such a name is still shown, each of its own
  * fields judged by its own name.
  */
+/** Declared content keys that are structural containers rather than leaf free-text payloads. */
+const STRICT_CONTENT_CONTAINER_KEYS: ReadonlySet<string> = new Set([
+  'data', 'details', 'payload', 'attributes', 'result', 'results', 'records', 'items',
+  'nested', 'self', 'metadata', 'judgment', 'config', 'extension', 'surfaces', 'diagnostics',
+  'servers', 'endpoints', 'baseurl', 'modelsurl',
+]);
+
 function maskStructuredValue(value: unknown, secrets: readonly string[], anonymize: boolean, strictNames = false, unknownText = false): unknown {
   const seen = new WeakSet<object>();
   const text = (entry: string) => entry.length === 0 ? entry : redactClassicText(entry, secrets, anonymize);
@@ -751,13 +758,24 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     const kind = declaredFieldKind(key);
     if (kind === 'owner_profile') return '[REDACTED_PROFILE]';
     if (kind === 'secret') return child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : protectedFieldValue(child);
+    let strictWithholdText = false;
     if (strictNames) {
-      if (kind === 'content' && typeof child === 'string' && child.length > 0) return '[REDACTED_TEXT]';
+      if (kind === 'content') {
+        const normalizedKey = key.replace(/[_-]/g, '').toLowerCase();
+        if (!STRICT_CONTENT_CONTAINER_KEYS.has(normalizedKey)) {
+          if (child !== null && child !== undefined && typeof child !== 'number' && typeof child !== 'boolean' && child !== '') {
+            return '[REDACTED_TEXT]';
+          }
+        } else {
+          if (typeof child === 'string' && child.length > 0) return '[REDACTED_TEXT]';
+          strictWithholdText = true;
+        }
+      }
       if (kind === undefined && child !== null && child !== undefined && typeof child !== 'number' && typeof child !== 'boolean') return '[REDACTED]';
     }
     // The input screen's own credential and card field rules, for a name this table does not declare.
     if (typeof child === 'string' && child.length > 0 && judgmentInputProblem({ [key]: child }) !== undefined) return '[REDACTED]';
-    return visit(child, unknownText && kind === undefined);
+    return visit(child, strictWithholdText || (unknownText && kind === undefined));
   };
   const visit = (entry: unknown, withholdText = false): unknown => {
     if (typeof entry === 'string') return withholdText && entry.length > 0 ? '[REDACTED]' : text(entry);
@@ -767,7 +785,7 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     if (seen.has(entry)) return '[Circular]';
     seen.add(entry);
     try {
-      if (entry instanceof Error) return text(`${entry.name}: ${entry.message}`);
+      if (entry instanceof Error) return withholdText ? '[REDACTED]' : text(`${entry.name}: ${entry.message}`);
       if (entry instanceof Date) return Number.isNaN(entry.getTime()) ? 'Invalid Date' : entry.toISOString();
       const descriptors = Object.getOwnPropertyDescriptors(entry);
       if (Array.isArray(entry)) {

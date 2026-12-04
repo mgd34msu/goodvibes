@@ -99,18 +99,27 @@ function installExitHook(): void {
   process.on('exit', flushAllLoggers);
 }
 
-function scrubCardShapesDeep(value: unknown, depth = 0): unknown {
-  if (depth > 8) return value;
+function scrubCardShapesDeep(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (depth > 8) return '[REDACTED]';
   if (typeof value === 'string') return redactCardShapes(value);
-  if (Array.isArray(value)) return value.map((item) => scrubCardShapesDeep(item, depth + 1));
-  if (value !== null && typeof value === 'object') {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((item) => scrubCardShapesDeep(item, depth + 1, seen));
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[redactCardShapes(k)] = scrubCardShapesDeep(v, depth + 1);
+      Object.defineProperty(out, redactCardShapes(k), {
+        value: scrubCardShapesDeep(v, depth + 1, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
+  } finally {
+    seen.delete(value);
   }
-  return value;
 }
 
 function errorCode(error: unknown): string {

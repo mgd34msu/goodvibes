@@ -499,14 +499,16 @@ async function resolveSandboxProcessSpec(
   if (serverSandbox === false || (typeof serverSandbox === 'object' && serverSandbox !== null && serverSandbox.enabled === false)) {
     return null;
   }
+  const requiresContainment = serverSandbox === true
+    || (typeof serverSandbox === 'object' && serverSandbox !== null && (serverSandbox.enabled === true || serverSandbox.network === 'off'));
   const mode = getSandboxConfigSnapshot(configManager).mcpIsolation;
-  if (mode === 'disabled') return null;
+  if (mode === 'disabled' && !requiresContainment) return null;
 
   assertCurrent?.();
   let session: Awaited<ReturnType<SandboxSessionRegistry['start']>>;
   try { session = await state.sandboxSessions.start('mcp-server', `${serverConfig.name} MCP`, configManager); }
   catch (error) {
-    if (mode === 'auto') {
+    if (mode === 'auto' && !requiresContainment) {
       logger.info('McpRegistry: OS sandbox unavailable in auto mode; starting stdio server on host', {
         server: serverConfig.name,
         reason: summarizeError(error),
@@ -514,23 +516,23 @@ async function resolveSandboxProcessSpec(
       return null;
     }
     throw new Error(
-      `MCP server '${serverConfig.name}' was not started: sandbox.mcpIsolation is 'contained' but this host cannot contain it `
-      + `(${summarizeError(error)}). Install bubblewrap (Linux) or use macOS Seatbelt, or set sandbox.mcpIsolation to auto/disabled.`,
+      `MCP server '${serverConfig.name}' was not started: containment is required (${requiresContainment ? 'per-server sandbox policy' : "sandbox.mcpIsolation is 'contained'"}) `
+      + `but this host cannot contain it (${summarizeError(error)}). Install bubblewrap (Linux) or use macOS Seatbelt, or relax the sandbox setting.`,
       { cause: error },
     );
   }
   const plan = session.launchPlan;
   if (!plan || (plan.backend !== 'bubblewrap' && plan.backend !== 'seatbelt')) {
     state.sandboxSessions.stop(session.id);
-    if (mode === 'auto') {
+    if (mode === 'auto' && !requiresContainment) {
       logger.info('McpRegistry: no OS sandbox backend in auto mode; starting stdio server on host', {
         server: serverConfig.name,
       });
       return null;
     }
     throw new Error(
-      `MCP server '${serverConfig.name}' was not started: sandbox.mcpIsolation is 'contained' but this host has no boundary `
-      + `(${plan?.summary ?? 'no launch plan'}). Install bubblewrap (Linux) or use macOS Seatbelt, or set sandbox.mcpIsolation to auto/disabled.`,
+      `MCP server '${serverConfig.name}' was not started: containment is required (${requiresContainment ? 'per-server sandbox policy' : "sandbox.mcpIsolation is 'contained'"}) `
+      + `but this host has no boundary (${plan?.summary ?? 'no launch plan'}). Install bubblewrap (Linux) or use macOS Seatbelt, or relax the sandbox setting.`,
     );
   }
   const args = [...(serverConfig.args ?? [])];

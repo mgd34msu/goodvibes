@@ -239,7 +239,9 @@ export class CalendarConnector {
     pasted: string,
   ): Promise<ConnectedAccount> {
     const code = readPastedAuthorization(pasted, start.state, config.issuer);
-    return this.completeConnectAuthCode(config, { code, verifier: start.verifier, redirectUri: start.redirectUri });
+    // `readPastedAuthorization` already verified RFC 9207 `iss` when a callback URL was pasted
+    // (and bare codes carry no query parameters).
+    return this.completeConnectAuthCode(config, { code, verifier: start.verifier, redirectUri: start.redirectUri, requireIssuer: false });
   }
 
   /** Poll until the device code is approved, then save tokens. */

@@ -464,10 +464,11 @@ export class DaemonHttpRouter {
     const method = httpMethodLabel(req.method);
     let pathname = '/';
     try { pathname = new URL(req.url).pathname; } catch { /* fallback to root */ }
+    const authenticated = this.principalOf(req) !== null;
     const shouldStartServerSpan = tracer.enabled
       && inboundTrace?.sampled !== false
       && req.method !== 'OPTIONS'
-      && this.principalOf(req) !== null;
+      && authenticated;
     const serverSpan = shouldStartServerSpan
       ? tracer.startSpan('http.server', {
           kind: SpanKind.SERVER,
@@ -540,7 +541,7 @@ export class DaemonHttpRouter {
           runRequest,
         );
       }
-      if (inboundTrace) {
+      if (inboundTrace && authenticated && req.method !== 'OPTIONS') {
         return withActiveTraceContext(
           {
             traceId: inboundTrace.traceId,

@@ -148,7 +148,7 @@ export function center(text: string, width: number): string {
 }
 
 export function truncateDisplay(text: string, width: number, ellipsis = '…'): string {
-  if (width <= 0) return '';
+  if (!(width > 0)) return '';
   if (getDisplayWidth(text) <= width) return text;
   const ellipsisWidth = getDisplayWidth(ellipsis);
   if (ellipsisWidth >= width) return truncateDisplay(ellipsis, width, '');

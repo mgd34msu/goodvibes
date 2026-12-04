@@ -1,6 +1,6 @@
 import { redactSensitiveData } from '../../utils/redaction.js';
 import { withheldFieldKind } from '../../utils/field-kind-reading.js';
-import { judgmentInputProblem } from '../../gate/judgment-input.js';
+import { isProtectedJudgmentKey } from '../../gate/judgment-input.js';
 import type { AnyRuntimeEvent } from '../events/index.js';
 
 /**
@@ -450,24 +450,48 @@ function readOwnOrInheritedStringData(obj: object, prop: string): string | null 
   return cur !== null ? null : undefined;
 }
 
-function isProtectedTelemetryKey(key: string, pathSuffixes: readonly string[] = []): boolean {
-  const candidateKeys = [...pathSuffixes.map((suffix) => `${suffix}.${key}`), key];
-  for (const candidateKey of candidateKeys) {
-    const probe = Object.create(null) as Record<string, string>;
-    probe[candidateKey] = '0';
-    const problem = judgmentInputProblem(probe);
-    if (problem === 'credential-material' || problem === 'card-material') return true;
+const CARD_PARENT_NAMES = new Set([
+  'card', 'cards', 'paymentcard', 'paymentcards', 'creditcard', 'creditcards', 'debitcard', 'debitcards',
+]);
+const CARD_MATERIAL_LEAF_NAMES = new Set([
+  'number', 'expiry', 'expirymonth', 'expiryyear', 'cvv', 'cvc', 'csc', 'cardholdername', 'ccname',
+]);
+const SIBLING_KEY_FIELDS = ['key', 'configKey', 'secretKey', 'name'] as const;
+
+function isProtectedTelemetryKey(key: string, pathSegments: readonly string[] = []): boolean {
+  const segs = [...pathSegments, ...key.split('.').filter(Boolean)].slice(-8);
+  if (segs.length === 0) return isProtectedJudgmentKey(key);
+  for (let i = 0; i < segs.length; i++) {
+    if (isProtectedJudgmentKey(segs.slice(i).join('.'))) return true;
   }
-  const parentKey = pathSuffixes[pathSuffixes.length - 1];
-  if (parentKey === 'card' || parentKey === 'cardMaterial') {
-    const inner = Object.create(null) as Record<string, string>;
-    inner[key] = '0';
-    const outer = Object.create(null) as Record<string, Record<string, string>>;
-    outer[parentKey] = inner;
-    const problem = judgmentInputProblem(outer);
-    if (problem === 'credential-material' || problem === 'card-material') return true;
+  const normLeaf = segs[segs.length - 1]!.replace(/[_-]/g, '').toLowerCase();
+  if (normLeaf === 'cardholdername' || normLeaf === 'ccname') return true;
+  if (segs.length >= 2) {
+    const normParent = segs[segs.length - 2]!.replace(/[_-]/g, '').toLowerCase();
+    if (CARD_PARENT_NAMES.has(normParent) && (normLeaf === 'number' || normLeaf === 'expiry')) return true;
+    if (normParent === 'cardmaterial' && CARD_MATERIAL_LEAF_NAMES.has(normLeaf)) return true;
   }
   return false;
+}
+
+function trailingErrorKeyToken(rawName: string): string | undefined {
+  const stripped = rawName.replace(/[\s:="'`]+$/, '');
+  const match = /(?:^|[\s{[,;:=("'\\])([A-Za-z_][A-Za-z0-9_.-]*)$/.exec(stripped);
+  return match?.[1];
+}
+
+function classifyErrorNameSensitivity(rawName: string): 'secret' | 'owner_profile' | undefined {
+  const trimmed = rawName.trim();
+  const trailing = trailingErrorKeyToken(rawName);
+  const candidates = trailing && trailing !== trimmed ? [trimmed, trailing] : trimmed.length > 0 ? [trimmed] : [];
+  let profileMatch = false;
+  for (const candidate of candidates) {
+    if (candidate.length === 0) continue;
+    const kind = withheldFieldKind(fieldName(candidate));
+    if (kind === 'secret' || isProtectedTelemetryKey(candidate)) return 'secret';
+    if (kind === 'owner_profile') profileMatch = true;
+  }
+  return profileMatch ? 'owner_profile' : undefined;
 }
 
 /**
@@ -480,7 +504,7 @@ function safeValue(
   seen: WeakSet<object>,
   withhold?: readonly string[],
   eventType?: string,
-  pathSuffixes: readonly string[] = [],
+  pathSegments: readonly string[] = [],
 ): unknown {
   try {
     if (typeof value === 'string') return safeTelemetryText(value);
@@ -492,7 +516,7 @@ function safeValue(
     }
     const unboxedStr = tryUnboxTelemetryString(value);
     if (unboxedStr.kind === 'fake') return '[REDACTED]';
-    if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold, undefined, pathSuffixes);
+    if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold, undefined, pathSegments);
     const unboxedPrim = tryUnboxTelemetryPrimitive(value);
     if (unboxedPrim.kind === 'fake') return '[REDACTED]';
     if (unboxedPrim.kind === 'primitive') return unboxedPrim.value;
@@ -505,18 +529,14 @@ function safeValue(
       if (name === null || message === null) return '[REDACTED]';
       const rawName = name ?? 'Error';
       const rawMessage = message ?? '';
-      const trimmedName = rawName.trim();
-      const nameWithheld = trimmedName.length > 0 ? withheldFieldKind(fieldName(trimmedName)) : undefined;
+      const nameSensitivity = classifyErrorNameSensitivity(rawName);
       const safeName = withhold?.includes('name') && rawName.length > 0 ? WITHHELD_TEXT : safeTelemetryText(rawName);
       let safeMessage: string;
       if (withhold?.includes('message') && rawMessage.length > 0) {
         safeMessage = WITHHELD_TEXT;
-      } else if (rawMessage.length > 0 && nameWithheld === 'owner_profile') {
+      } else if (rawMessage.length > 0 && nameSensitivity === 'owner_profile') {
         safeMessage = '[REDACTED_PROFILE]';
-      } else if (
-        rawMessage.length > 0
-        && (nameWithheld === 'secret' || (trimmedName.length > 0 && isProtectedTelemetryKey(trimmedName)))
-      ) {
+      } else if (rawMessage.length > 0 && nameSensitivity === 'secret') {
         safeMessage = '[REDACTED]';
       } else {
         safeMessage = safeTelemetryText(rawMessage);
@@ -538,13 +558,37 @@ function safeValue(
           const index = Number(key);
           if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
           Object.defineProperty(items, index, {
-            value: !('value' in descriptor) ? '[REDACTED]' : safeValue(descriptor.value, seen, withhold, undefined, pathSuffixes),
+            value: !('value' in descriptor) ? '[REDACTED]' : safeValue(descriptor.value, seen, withhold, undefined, pathSegments),
             enumerable: true,
             writable: true,
             configurable: true,
           });
         }
         return items;
+      }
+      // Inspect sibling `secret: true` and `key`/`configKey`/`secretKey`/`name` data descriptors (zero getter invocation)
+      // so structured key/value records like `{ key: 'password', value: '...' }` or `CONFIG_KEY_CHANGED` redact `value`.
+      const secretDesc = Object.hasOwn(descriptors, 'secret') ? descriptors['secret'] : undefined;
+      let siblingValueSensitivity: 'secret' | 'owner_profile' | undefined =
+        secretDesc?.enumerable === true && 'value' in secretDesc && secretDesc.value === true
+          ? 'secret'
+          : undefined;
+      if (siblingValueSensitivity !== 'secret') {
+        for (const sibField of SIBLING_KEY_FIELDS) {
+          if (!Object.hasOwn(descriptors, sibField)) continue;
+          const sibDesc = descriptors[sibField];
+          if (!sibDesc?.enumerable || !('value' in sibDesc) || typeof sibDesc.value !== 'string') continue;
+          const sibName = sibDesc.value.trim();
+          if (sibName.length === 0) continue;
+          const sibKind = withheldFieldKind(fieldName(sibName));
+          if (sibKind === 'secret' || isProtectedTelemetryKey(sibName)) {
+            siblingValueSensitivity = 'secret';
+            break;
+          }
+          if (sibKind === 'owner_profile') {
+            siblingValueSensitivity = 'owner_profile';
+          }
+        }
       }
       const result: Record<string, unknown> = {};
       for (const [key, descriptor] of Object.entries(descriptors)) {
@@ -574,17 +618,21 @@ function safeValue(
           }
           const withheld = withheldFieldKind(fieldName(key));
           const declared = eventType !== undefined ? eventFieldClass(eventType, key) : undefined;
-          const nextSuffixes = [...pathSuffixes.slice(-7).map((s) => `${s}.${key}`), key];
-          if (withheld === 'secret' || isProtectedTelemetryKey(key, pathSuffixes)) {
+          const nextSegments = [...pathSegments, ...key.split('.').filter(Boolean)].slice(-8);
+          if (
+            withheld === 'secret'
+            || isProtectedTelemetryKey(key, pathSegments)
+            || (key === 'value' && siblingValueSensitivity === 'secret')
+          ) {
             projected = child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : '[REDACTED]';
-          } else if (withheld === 'owner_profile') {
+          } else if (withheld === 'owner_profile' || (key === 'value' && siblingValueSensitivity === 'owner_profile')) {
             projected = '[REDACTED_PROFILE]';
           } else if (withhold?.includes(key) || declared === 'content' || (declared === undefined && isTelemetryContentField(key))) {
             projected = withheldValue(child);
           } else if (declared !== undefined && declared !== 'shown') {
-            projected = safeValue(child, seen, declared.withhold, undefined, nextSuffixes);
+            projected = safeValue(child, seen, declared.withhold, undefined, nextSegments);
           } else {
-            projected = safeValue(child, seen, undefined, undefined, nextSuffixes);
+            projected = safeValue(child, seen, undefined, undefined, nextSegments);
           }
         }
         Object.defineProperty(result, outputKey, {

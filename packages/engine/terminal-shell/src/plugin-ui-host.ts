@@ -21,7 +21,7 @@ import type { ConcealedInputRequest } from './concealed-input.js';
 import type { PlainLineInputRequest } from './plain-line-input.js';
 import type { SurfaceModal, SurfaceModalHost } from './surface-modal-host.js';
 import { activeTokens } from './renderer/theme.js';
-import { beginModal, finishModal, modalInnerWidth, standardModalWidth, wrapLines, type SurfaceLayer } from './renderer/surface-kit.js';
+import { beginModal, clipText, finishModal, modalInnerWidth, standardModalWidth, wrapLines, type SurfaceLayer } from './renderer/surface-kit.js';
 import { sanitizeTerminalPlainText } from './renderer/inline-renderer.js';
 import { defineCommand, type DescribedCommand } from './command-actions/index.js';
 import type { ActionValues } from './command-actions/types.js';
@@ -117,7 +117,12 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       if (!panel || typeof panel !== 'object') return () => {};
       const safeId = sanitizeInlineLabel(panel.id);
       const safeTitle = sanitizeInlineLabel(panel.title);
-      const stored: PluginPanelDefinition = { ...panel, id: safeId, title: safeTitle };
+      const stored: PluginPanelDefinition = {
+        ...panel,
+        id: safeId,
+        title: safeTitle,
+        render: (width, height) => panel.render(width, height),
+      };
       panels.set(safeId, stored);
       deps.requestRender();
       return () => {
@@ -209,7 +214,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
     },
 
     getStatusSummary(maxLength = 64) {
-      if (statuses.size === 0) return '';
+      if (statuses.size === 0 || !(maxLength > 0)) return '';
       const joined = [...statuses.values()].join(' · ');
       return truncateDisplay(joined, maxLength);
     },
@@ -250,6 +255,14 @@ function sanitizeInlineLabel(value: unknown): string {
   return sanitizeTerminalPlainText(coerceText(value).replace(/\r\n?/g, '\n')).replace(/[\t\r\n]+/g, ' ');
 }
 
+function safePanelTitle(panel: PluginPanelDefinition | undefined): string {
+  try {
+    return sanitizeInlineLabel(panel?.title);
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Safely invoke a plugin panel's `render(width, height)` callback and normalize
  * the output into sanitized plain lines suitable for modal or text display.
@@ -271,12 +284,7 @@ export function renderPluginPanelLines(
     } catch {
       errMsg = 'unknown error';
     }
-    let safeTitle = '';
-    try {
-      safeTitle = sanitizeInlineLabel(panel?.title);
-    } catch {
-      safeTitle = '';
-    }
+    const safeTitle = safePanelTitle(panel);
     const msg = `[Panel "${safeTitle}" render error: ${errMsg}]`;
     return msg.split(/\r\n|\r|\n/).map((line) => sanitizeTerminalPlainText(line));
   }
@@ -347,10 +355,10 @@ export function createPluginPanelsModal(
       const t = activeTokens();
       const { panels, index } = resolveActive();
       const width = Math.min(84, standardModalWidth(screenWidth));
-      const innerWidth = Math.max(20, modalInnerWidth(width));
+      const innerWidth = modalInnerWidth(width);
       const maxBodyHeight = Math.max(4, screenHeight - 8);
       const activePanel = panels[index];
-      const safeActiveTitle = activePanel ? sanitizeInlineLabel(activePanel.title) : '';
+      const safeActiveTitle = activePanel ? safePanelTitle(activePanel) : '';
       const title = activePanel
         ? (panels.length > 1 ? `${safeActiveTitle} (${index + 1}/${panels.length})` : safeActiveTitle)
         : 'Plugin panels';
@@ -370,7 +378,9 @@ export function createPluginPanelsModal(
       for (const line of wrapped.slice(scroll, scroll + capacity)) {
         f.canvas.put(f.l, y++, line, { fg: t.text });
       }
-      f.canvas.put(f.l, f.bottom, footerHint, { fg: t.textMuted });
+      if (f.bottom > f.top) {
+        f.canvas.put(f.l, f.bottom, clipText(footerHint, innerWidth), { fg: t.textMuted });
+      }
       return finishModal(f);
     },
   };

@@ -273,6 +273,11 @@ function protectedKey(key: string): JudgmentInputProblem | undefined {
   return undefined;
 }
 
+/** Fast O(1) check whether a single key or dotted path is a declared secret, credential, or card field. */
+export function isProtectedJudgmentKey(key: string): boolean {
+  return protectedKey(key) !== undefined;
+}
+
 /**
  * A secret reference that may go to the decision model in place of the
  * credential: the shared prefix test, and a plain path with no whitespace,

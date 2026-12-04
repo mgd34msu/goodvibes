@@ -394,20 +394,59 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('KUBECTL_EXTERNAL_DIFF')).toBe(true);
     expect(isProgramChangingEnvName('NODE_COMPILE_CACHE')).toBe(true);
     expect(isProgramChangingEnvName('BUNDLE_PATH')).toBe(true);
+    expect(isProgramChangingEnvName('JAVACMD')).toBe(true);
+    expect(isProgramChangingEnvName('JAVA_OPTS')).toBe(true);
+    expect(isProgramChangingEnvName('MAVEN_ARGS')).toBe(true);
+    expect(isProgramChangingEnvName('NUGET_PLUGIN_PATHS')).toBe(true);
+    expect(isProgramChangingEnvName('MSBuildSDKsPath')).toBe(true);
+    expect(isProgramChangingEnvName('CFLAGS')).toBe(true);
+    expect(isProgramChangingEnvName('LDFLAGS')).toBe(true);
+    expect(isProgramChangingEnvName('CPATH')).toBe(true);
+    expect(isProgramChangingEnvName('CMAKE_PREFIX_PATH')).toBe(true);
+    expect(isProgramChangingEnvName('XDG_CACHE_HOME')).toBe(true);
+    expect(isProgramChangingEnvName('GOPRIVATE')).toBe(true);
+    expect(isProgramChangingEnvName('GOCACHE')).toBe(true);
+    expect(isProgramChangingEnvName('KUBE_EDITOR')).toBe(true);
+    expect(isProgramChangingEnvName('PGSSLMODE')).toBe(true);
+    expect(isProgramChangingEnvName('COMPOSE_FILE')).toBe(true);
     expect(isProgramChangingEnvName('CGO_CFLAGS')).toBe(true);
-    // Error.name + Error.message credential/profile assignments (including =/;/\n) and declared secret/card keys are redacted in telemetry.
+    // Error.name + Error.message credential/profile assignments (including quotes/prefixes/=/;/\n), dotted/variant card & config keys, and { key, value } / CONFIG_KEY_CHANGED sibling values are redacted.
     const crossBoundaryErr = new Error('dG9wc2VjcmV0=\nsecond-secret');
     crossBoundaryErr.name = 'password';
     expect(String(projectSafeTelemetryValue(crossBoundaryErr))).toBe('password: [REDACTED]');
-    const profileErr = new Error('alice@example.com');
-    profileErr.name = 'emailAddress';
-    expect(String(projectSafeTelemetryValue(profileErr))).toBe('emailAddress: [REDACTED_PROFILE]');
+    const quotedProfileErr = new Error('alice@example.com');
+    quotedProfileErr.name = '"emailAddress"';
+    expect(String(projectSafeTelemetryValue(quotedProfileErr))).toBe('"emailAddress": [REDACTED_PROFILE]');
+    const prefixedCvvErr = new Error('123\n456');
+    prefixedCvvErr.name = 'Error; cvv';
+    expect(String(projectSafeTelemetryValue(prefixedCvvErr))).toBe('Error; cvv: [REDACTED]');
     const cardAndConfigProj = projectSafeTelemetryValue({
       cardholderName: 'Alice Smith',
+      cardholder_name: 'Alice Smith',
+      'app.surfaces.ntfy.topic': 'secret-ntfy-topic',
+      'card.expiry': '07/29',
+      payment_card: { number: '1234-5678', expiry: '07/29' },
+      cards: [{ number: '1234-5678', expiry: '07/29' }],
       surfaces: { ntfy: { topic: 'secret-ntfy-topic' } },
+      pair: { key: 'password', value: 'my-secret-pair-val' },
     }) as Record<string, unknown>;
     expect(cardAndConfigProj['cardholderName']).toBe('[REDACTED]');
+    expect(cardAndConfigProj['cardholder_name']).toBe('[REDACTED]');
+    expect(cardAndConfigProj['app.surfaces.ntfy.topic']).toBe('[REDACTED]');
+    expect(cardAndConfigProj['card.expiry']).toBe('[REDACTED]');
+    expect((cardAndConfigProj['payment_card'] as Record<string, unknown>)['number']).toBe('[REDACTED]');
+    expect(((cardAndConfigProj['cards'] as Array<Record<string, unknown>>)[0])?.['expiry']).toBe('[REDACTED]');
     expect((cardAndConfigProj['surfaces'] as Record<string, Record<string, unknown>>)['ntfy']?.['topic']).toBe('[REDACTED]');
+    expect((cardAndConfigProj['pair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
+    const cfgChangedProj = projectSafeTelemetryEventPayload('CONFIG_KEY_CHANGED', {
+      type: 'CONFIG_KEY_CHANGED',
+      key: 'surfaces.ntfy.topic',
+      scope: 'daemon',
+      secret: true,
+      value: 'my-secret-ntfy-topic',
+      changedAt: 123456,
+    }) as Record<string, unknown>;
+    expect(cfgChangedProj['value']).toBe('[REDACTED]');
     expect(isProgramChangingEnvName('NODE_TLS_REJECT_UNAUTHORIZED')).toBe(true);
     // Cyclic Proxy prototype fails closed without hanging or invoking Proxy traps.
     let protoTrapHits = 0;
@@ -489,6 +528,16 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     uiHost.setStatus?.('emoji', '🚀'.repeat(40));
     expect(uiHost.getStatusSummary(20).isWellFormed()).toBe(true);
     expect(getDisplayWidth(uiHost.getStatusSummary(20))).toBeLessThanOrEqual(20);
+    expect(uiHost.getStatusSummary(Number.NaN)).toBe('');
+    class ProtoPanel {
+      readonly id = 'proto-p';
+      readonly title = 'Proto Panel';
+      render(): readonly string[] { return ['from-proto']; }
+    }
+    const disposeProto = uiHost.registerPanel?.(new ProtoPanel());
+    const storedProto = uiHost.listPanels().find((p) => p.id === 'proto-p');
+    expect(storedProto ? renderPluginPanelLines(storedProto, 40, 10) : []).toEqual(['from-proto']);
+    disposeProto?.();
     uiHost.setWidget?.('w', { placement: 'footer', lines: ['\x9d52;c;ZGF0YQ==\x9cf1\rf2'] });
     expect(uiHost.getWidgetLines('footer')).toEqual(['f1', 'f2']);
     await uiHost.input?.('Prompt', { defaultValue: '\x9d52;c;YQ==\x9cdef\r\nline2' });

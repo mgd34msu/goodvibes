@@ -144,13 +144,17 @@ export function encodeEmbeddingBlob(vector: Float32Array | readonly number[]): U
   return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength).slice();
 }
 
-/** Decode a packed little-endian Float32 BLOB back into a Float32Array. */
+/** Decode a packed little-endian Float32 BLOB back into a Float32Array, zeroing non-finite entries. */
 export function decodeEmbeddingBlob(blob: Uint8Array | ArrayBuffer): Float32Array {
   const bytes = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
   if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) return new Float32Array(0);
   const aligned = new Uint8Array(bytes.byteLength);
   aligned.set(bytes);
-  return new Float32Array(aligned.buffer);
+  const vector = new Float32Array(aligned.buffer);
+  for (let i = 0; i < vector.length; i++) {
+    if (!Number.isFinite(vector[i]!)) vector[i] = 0;
+  }
+  return vector;
 }
 
 /** Pure-TypeScript cosine similarity in [-1, 1] between two equal-length embedding vectors. */
@@ -161,19 +165,25 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   let normA = 0;
   let normB = 0;
   for (let i = 0; i < len; i++) {
-    const va = a[i]!;
-    const vb = b[i]!;
+    const rawA = a[i]!;
+    const rawB = b[i]!;
+    const va = Number.isFinite(rawA) ? rawA : 0;
+    const vb = Number.isFinite(rawB) ? rawB : 0;
     dot += va * vb;
     normA += va * va;
     normB += vb * vb;
   }
+  if (!Number.isFinite(dot) || !Number.isFinite(normA) || !Number.isFinite(normB)) return 0;
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 0 ? dot / denom : 0;
+  if (!(denom > 0) || !Number.isFinite(denom)) return 0;
+  const sim = dot / denom;
+  return Number.isFinite(sim) ? Math.max(-1, Math.min(1, sim)) : 0;
 }
 
 /** L2-equivalent cosine distance in [0, 2] compatible with sqlite-vec's distance ordering (`1 - cos`). */
 export function cosineDistance(a: Float32Array, b: Float32Array): number {
-  return Math.max(0, 1 - cosineSimilarity(a, b));
+  const sim = cosineSimilarity(a, b);
+  return Number.isFinite(sim) ? Math.max(0, 1 - sim) : 1;
 }
 
 /**
@@ -185,10 +195,11 @@ export function topKCosineSearch<T>(
   candidates: readonly { readonly item: T; readonly embedding: Float32Array }[],
   limit: number,
 ): Array<{ readonly item: T; readonly distance: number; readonly similarity: number }> {
-  const k = Math.max(1, Math.floor(limit));
+  const k = Math.max(1, Math.floor(Number.isFinite(limit) ? limit : 1));
   const scored: Array<{ readonly item: T; readonly distance: number; readonly similarity: number }> = [];
   for (const candidate of candidates) {
-    const sim = cosineSimilarity(query, candidate.embedding);
+    const rawSim = cosineSimilarity(query, candidate.embedding);
+    const sim = Number.isFinite(rawSim) ? Math.max(-1, Math.min(1, rawSim)) : 0;
     const clampedSim = Math.max(0, Math.min(1, sim));
     // L2-consistent distance on unit vectors (||a - b||_2 = sqrt(2 - 2*cos)), matching vec0 L2 ordering and scale.
     const distance = Math.sqrt(Math.max(0, 2 - 2 * sim));

@@ -5,7 +5,7 @@ import { summarizeError } from '../../utils/error-display.js';
 import { classifyHostTrustTier, emitSsrfDeny } from '../../tools/fetch/trust-tiers.js';
 import { assertHttpScheme, resolveCheckedAddresses } from '../../tools/fetch/pinned-request.js';
 import { pinnedFetch, type ResolvedAddress } from '../../runtime/network/destination.js';
-import { instrumentedFetch, fetchWithTimeout } from '../../utils/fetch-with-timeout.js';
+import { instrumentedFetch, fetchWithTimeout, sanitizeUrlForLog } from '../../utils/fetch-with-timeout.js';
 import { createHookExecution, hookTimeoutSeconds, type HookExecutionOptions } from '../execution.js';
 import { parseHookJsonResponse } from './command.js';
 
@@ -87,27 +87,27 @@ export async function run(
       ? await fetchImpl(url, { ...init, signal: execution.signal })
       : await fetchWithTimeout(url, init, timeoutMs, fetchImpl);
 
-    // Keep cancellation and the deadline alive through body consumption. This
-    // also settles error responses instead of leaving an unread owned body.
-    const bodyText = retainHookWork(response.text());
-    const ownedText = execution ? await bodyText : undefined;
     execution?.signal.throwIfAborted();
 
     if (response.status >= 300 && response.status < 400) {
+      void response.body?.cancel().catch(() => {});
       return { ok: false, error: `http hook received a ${response.status} redirect, which is not followed; set the hook url to the final address` };
     }
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       return {
         ok: false,
         error: `http hook received ${response.status} ${response.statusText}`,
       };
     }
 
-    const text = ownedText ?? await bodyText;
+    // Keep cancellation and the deadline alive through body consumption.
+    const text = await retainHookWork(response.text());
+    execution?.signal.throwIfAborted();
     return parseHookJsonResponse(text, strict);
   } catch (err) {
     const message = summarizeError(err);
-    logger.error('http hook error', { url, error: message });
+    logger.error('http hook error', { url: sanitizeUrlForLog(url), error: message });
     return { ok: false, error: message };
   } finally {
     execution?.dispose();

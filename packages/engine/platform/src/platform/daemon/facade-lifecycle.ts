@@ -44,7 +44,7 @@ import { crashLoopRollbackReceipt, decideCrashLoopRollback } from './boot-rollba
 import { noteListChanged } from '../runtime/list-changes.js';
 import { inspectDaemonUpdateInstallation, resolveDaemonUpdateTargets } from '../runtime/daemon-update-installation.js';
 import { configuredSuiteWebuiDirectory, rollbackSuiteUpdate, SuiteUpdatePreparationError, SuiteUpdateRecoveryError } from '../runtime/suite-update.js';
-import { rollbackKeptPrevious, realUpdateFileIo, captureUpdateFileIo, retainDaemonNativeFiles, UpdateTransactionError, UpdateTransactionContendedError, compareVersions, normalizeVersion, describeTransactionRecovery, type UpdateFileIo, type UpdateTransactionReceipt, type DaemonCurrentReader } from '../runtime/self-update.js';
+import { rollbackKeptPrevious, realUpdateFileIo, captureUpdateFileIo, retainDaemonNativeFiles, resolveCustomSelfUpdateCommand, UpdateTransactionError, UpdateTransactionContendedError, compareVersions, normalizeVersion, describeTransactionRecovery, type UpdateFileIo, type UpdateTransactionReceipt, type DaemonCurrentReader } from '../runtime/self-update.js';
 import { currentProcessSignals, isCompiledBinaryInvocation } from './daemon-exec-invocation.js';
 import { deliverOwnerAlert, type OwnerAlertDelivery } from './owner-alert.js';
 import type { DaemonUpdateCheckStatus, DaemonUpdateStatus } from './update-status.js';
@@ -146,6 +146,10 @@ export interface DaemonUpdateArtifact {
   /** Original healthy program's compiled readers. Its guard retains that
    * cohort while the canonical updater separately owns transaction slots. */
   readonly currentReader?: DaemonCurrentReader;
+  /** True on non-binary installs opting into `GOODVIBES_SELF_UPDATE_COMMAND` (no binary rollback or boot service promotion). */
+  readonly customUpdateCommandOnly?: true | undefined;
+  /** Optional environment checked for `GOODVIBES_SELF_UPDATE_COMMAND` when starting the auto-updater. */
+  readonly env?: NodeJS.ProcessEnv | undefined;
 }
 
 export interface DaemonLifecycleRuntimeOptions {
@@ -433,7 +437,7 @@ export class DaemonLifecycleRuntime {
     if (this.rollbackPreparation) return this.rollbackPreparation;
     if (this.rollbackRecovery) return true;
     const artifact = this.options.updateArtifact;
-    if (!artifact) return false;
+    if (!artifact || artifact.customUpdateCommandOnly) return false;
     if (this.rollbackApplied || this.appliedUpdater) return true;
     // An in-process restart cycle (a control-plane binding change re-enters
     // start()) is not a boot. See `reachedFullyStarted`.
@@ -1144,6 +1148,20 @@ export class DaemonLifecycleRuntime {
       logger.info('DaemonServer: auto-update loop off, no update artifact identity provided (host-managed updates)');
       return;
     }
+    if (artifact.customUpdateCommandOnly) {
+      const updaterEnv = artifact.env ?? process.env;
+      let hasCustomCommand = false;
+      try {
+        hasCustomCommand = resolveCustomSelfUpdateCommand(updaterEnv) !== null;
+      } catch {
+        hasCustomCommand = true;
+      }
+      if (!hasCustomCommand) {
+        this.updateLoopOffReason = 'GOODVIBES_SELF_UPDATE_COMMAND is not set on this non-binary installation, so automatic updates are off';
+        logger.info('DaemonServer: auto-update loop off, GOODVIBES_SELF_UPDATE_COMMAND is not set on non-binary installation');
+        return;
+      }
+    }
     const releasesUrl = String(configManager.get('update.releasesUrl') ?? '').trim();
     if (!releasesUrl) {
       this.updateLoopOffReason = 'update.releasesUrl is empty, so there is nowhere to resolve release tags from';
@@ -1157,6 +1175,7 @@ export class DaemonLifecycleRuntime {
       currentVersion: artifact.version,
       ...(artifact.suite ? { suite: { configManager } } : {}),
       ...(this.currentReader ? { currentReader: this.currentReader } : {}),
+      ...(artifact.env ? { env: artifact.env } : {}),
       execPath: artifact.execPath ?? process.execPath,
       platform: process.platform,
       arch: process.arch,
@@ -1453,7 +1472,7 @@ export class DaemonLifecycleRuntime {
    */
   private promoteToServiceAtBoot(): void {
     if (this.hasTransactionRecovery() || this.appliedUpdater || this.rollbackApplied) return;
-    if (!this.options.updateArtifact) return;
+    if (!this.options.updateArtifact || this.options.updateArtifact.customUpdateCommandOnly) return;
     // Adoption currently has an acknowledged enqueue path only on systemd.
     // Check before creating a handover or stopping the live runtime: discovering
     // an unsupported platform after cleanup leaves a running process offline.

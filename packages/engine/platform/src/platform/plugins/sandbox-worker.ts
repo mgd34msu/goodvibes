@@ -9,10 +9,15 @@
  * - Only the capability-checked `PluginAPI` host bridge methods exposed.
  */
 
-import { realpathSync } from 'node:fs';
-import { isBuiltin } from 'node:module';
-import { dirname, resolve, sep } from 'node:path';
-import { getQuickJS, type QuickJSContext, type QuickJSRuntime, type QuickJSHandle } from 'quickjs-emscripten';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, extname, resolve, sep } from 'node:path';
+import {
+  getQuickJS,
+  type QuickJSContext,
+  type QuickJSDeferredPromise,
+  type QuickJSHandle,
+  type QuickJSRuntime,
+} from 'quickjs-emscripten';
 import { PluginTierRefusalError, type PluginAPI, type PluginPanelDefinition } from './api.js';
 import type { HookDefinition, HookEvent, HookResult } from '../hooks/types.js';
 import type { PluginEntryPoint } from './loader.js';
@@ -20,7 +25,34 @@ import type { PluginEntryPoint } from './loader.js';
 const LIMITED_PLUGIN_MEMORY_BYTES = 64 * 1024 * 1024;
 const LIMITED_PLUGIN_TIMEOUT_MS = 10_000;
 const MAX_MARSHAL_DEPTH = 64;
-const RESOLVE_EXTENSIONS = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '/index.ts', '/index.tsx', '/index.js', '/index.mjs'] as const;
+const MAX_LIMITED_PLUGIN_FILE_BYTES = 2 * 1024 * 1024;
+const ALLOWED_PLUGIN_EXTENSIONS = new Set<string>(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json']);
+const RESOLVE_EXTENSIONS = [
+  '',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.json',
+  '/index.ts',
+  '/index.tsx',
+  '/index.js',
+  '/index.mjs',
+  '/index.cjs',
+] as const;
+
+type StrictTranspilerOptions = Omit<Bun.TranspilerOptions, 'macro'> & {
+  readonly macro?: Bun.TranspilerOptions['macro'] | false;
+};
+
+interface CachedPluginSource {
+  readonly contents: string;
+  readonly loader: 'js' | 'jsx' | 'json';
+}
+
+const TIER_REFUSAL_TOKEN_RE = /\[gv-tier-refusal:\d+\]/;
 
 let cachedQuickJs: Awaited<ReturnType<typeof getQuickJS>> | undefined;
 
@@ -63,7 +95,8 @@ function formatVmErrorMessage(dumped: unknown): string {
 
 /**
  * Recursively convert a host value into QuickJS handles without calling `evalCode`.
- * Uses `defineProp` for object keys so `__proto__` is defined as an own data property
+ * Uses `setProp` for normal keys (keeping properties writable in strict mode) and
+ * `defineProp` exclusively for `__proto__` so it is defined as an own data property
  * rather than mutating the object's prototype chain.
  */
 function toQuickJsValue(
@@ -103,6 +136,55 @@ function toQuickJsValue(
       }
     }
 
+    if (ArrayBuffer.isView(value)) {
+      const arr = ctx.newArray();
+      try {
+        if (
+          value instanceof Int8Array
+          || value instanceof Uint8Array
+          || value instanceof Uint8ClampedArray
+          || value instanceof Int16Array
+          || value instanceof Uint16Array
+          || value instanceof Int32Array
+          || value instanceof Uint32Array
+          || value instanceof Float32Array
+          || value instanceof Float64Array
+        ) {
+          for (let i = 0; i < value.length; i++) {
+            const itemHandle = ctx.newNumber(value[i]!);
+            try {
+              ctx.setProp(arr, i, itemHandle);
+            } finally {
+              itemHandle.dispose();
+            }
+          }
+        } else if (value instanceof BigInt64Array || value instanceof BigUint64Array) {
+          for (let i = 0; i < value.length; i++) {
+            const itemHandle = ctx.newString(value[i]!.toString());
+            try {
+              ctx.setProp(arr, i, itemHandle);
+            } finally {
+              itemHandle.dispose();
+            }
+          }
+        } else {
+          const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          for (let i = 0; i < bytes.length; i++) {
+            const itemHandle = ctx.newNumber(bytes[i]!);
+            try {
+              ctx.setProp(arr, i, itemHandle);
+            } finally {
+              itemHandle.dispose();
+            }
+          }
+        }
+        return arr;
+      } catch (err) {
+        arr.dispose();
+        throw err;
+      }
+    }
+
     const obj = ctx.newObject();
     try {
       for (const [key, entryValue] of Object.entries(value)) {
@@ -111,11 +193,15 @@ function toQuickJsValue(
         }
         const propHandle = toQuickJsValue(ctx, entryValue, seen, depth + 1);
         try {
-          ctx.defineProp(obj, key, {
-            value: propHandle,
-            enumerable: true,
-            configurable: true,
-          });
+          if (key === '__proto__') {
+            ctx.defineProp(obj, key, {
+              value: propHandle,
+              enumerable: true,
+              configurable: true,
+            });
+          } else {
+            ctx.setProp(obj, key, propHandle);
+          }
         } finally {
           propHandle.dispose();
         }
@@ -130,20 +216,138 @@ function toQuickJsValue(
   }
 }
 
+function transpilerLoaderForExtension(ext: string): 'ts' | 'tsx' | 'js' | 'jsx' {
+  if (ext === '.ts') return 'ts';
+  if (ext === '.tsx') return 'tsx';
+  if (ext === '.jsx') return 'jsx';
+  return 'js';
+}
+
+function resolveRelativePluginModule(baseDir: string, specifier: string, realRoot: string): string {
+  if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
+    throw new Error(`Limited plugins cannot import host or external module '${specifier}'`);
+  }
+  if (specifier.includes('\0') || specifier.includes('?') || specifier.includes('#')) {
+    throw new Error(`Limited plugin import '${specifier}' contains disallowed specifier characters`);
+  }
+  const candidate = resolve(baseDir, specifier);
+  let escapedRoot = false;
+  let disallowedExt: string | undefined;
+  for (const ext of RESOLVE_EXTENSIONS) {
+    const real = tryRealpath(`${candidate}${ext}`);
+    if (real === null) continue;
+    let st: ReturnType<typeof statSync>;
+    try {
+      st = statSync(real);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+    if (!isWithinRoot(real, realRoot)) {
+      escapedRoot = true;
+      continue;
+    }
+    const resolvedExt = extname(real).toLowerCase();
+    if (!ALLOWED_PLUGIN_EXTENSIONS.has(resolvedExt)) {
+      disallowedExt = resolvedExt || '(none)';
+      continue;
+    }
+    return real;
+  }
+  const candidateReal = tryRealpath(candidate);
+  if (escapedRoot || (candidateReal !== null && !isWithinRoot(candidateReal, realRoot)) || !isWithinRoot(candidate, realRoot)) {
+    throw new Error(`Limited plugin import '${specifier}' resolves outside the plugin directory`);
+  }
+  if (disallowedExt !== undefined) {
+    throw new Error(`Limited plugin import '${specifier}' targets disallowed file extension '${disallowedExt}'`);
+  }
+  throw new Error(`Limited plugin import '${specifier}' could not be resolved inside the plugin directory`);
+}
+
 /**
  * Compile and bundle a `limited` plugin entry (TS/TSX/ESM/CJS + local relative imports)
- * into a self-contained CommonJS string via `Bun.build`, while rejecting host Node/Bun
- * built-ins and any module resolution escaping the plugin directory.
+ * into a self-contained CommonJS string via pre-flight AST validation (`Bun.Transpiler`
+ * with `macro: false` and `allowBunRuntime: false`) followed by an in-memory `Bun.build`
+ * served strictly from the validated source cache.
  */
 async function bundleLimitedPluginSource(entryPath: string, pluginDir?: string): Promise<string> {
-  const realEntry = tryRealpath(entryPath) ?? resolve(entryPath);
-  const rootDir = tryRealpath(pluginDir ?? dirname(realEntry)) ?? resolve(pluginDir ?? dirname(realEntry));
-  if (!isWithinRoot(realEntry, rootDir)) {
+  const realEntry = tryRealpath(entryPath);
+  if (realEntry === null) {
+    throw new Error(`Isolated plugin entry '${entryPath}' does not exist`);
+  }
+  const realRoot = tryRealpath(pluginDir ?? dirname(realEntry)) ?? resolve(pluginDir ?? dirname(realEntry));
+  if (!isWithinRoot(realEntry, realRoot)) {
     throw new Error(`Isolated plugin entry '${entryPath}' resolves outside the plugin directory`);
   }
 
+  const visited = new Set<string>();
+  const sourceCache = new Map<string, CachedPluginSource>();
+  const resolvedImports = new Map<string, Map<string, string>>();
+
+  const validateAndCacheFile = (realPath: string): void => {
+    if (visited.has(realPath)) return;
+    if (!isWithinRoot(realPath, realRoot)) {
+      throw new Error(`Limited plugin module '${realPath}' resolves outside the plugin directory`);
+    }
+    let st: ReturnType<typeof statSync>;
+    try {
+      st = statSync(realPath);
+    } catch {
+      throw new Error(`Isolated plugin module '${realPath}' cannot be read`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`Isolated plugin module '${realPath}' is not a regular file`);
+    }
+    if (st.size > MAX_LIMITED_PLUGIN_FILE_BYTES) {
+      throw new Error(`Isolated plugin module '${realPath}' exceeds maximum allowed size (${MAX_LIMITED_PLUGIN_FILE_BYTES} bytes)`);
+    }
+    const ext = extname(realPath).toLowerCase();
+    if (!ALLOWED_PLUGIN_EXTENSIONS.has(ext)) {
+      throw new Error(`Isolated plugin module '${realPath}' has disallowed extension '${ext || '(none)'}'`);
+    }
+
+    visited.add(realPath);
+    const raw = readFileSync(realPath, 'utf-8');
+
+    if (ext === '.json') {
+      try {
+        JSON.parse(raw);
+      } catch (err) {
+        throw new Error(`Isolated plugin JSON module '${realPath}' is invalid: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      sourceCache.set(realPath, { contents: raw, loader: 'json' });
+      return;
+    }
+
+    const loader = transpilerLoaderForExtension(ext);
+    const transpilerOptions: StrictTranspilerOptions = {
+      loader,
+      allowBunRuntime: false,
+      macro: false,
+    };
+    const transpiler = new Bun.Transpiler(transpilerOptions as Bun.TranspilerOptions);
+    const imports = transpiler.scanImports(raw);
+    const transpiled = transpiler.transformSync(raw);
+
+    sourceCache.set(realPath, {
+      contents: transpiled,
+      loader: loader === 'tsx' || loader === 'jsx' ? 'jsx' : 'js',
+    });
+
+    const importMap = new Map<string, string>();
+    resolvedImports.set(realPath, importMap);
+    const baseDir = dirname(realPath);
+    for (const imp of imports) {
+      const targetPath = resolveRelativePluginModule(baseDir, imp.path, realRoot);
+      importMap.set(imp.path, targetPath);
+      validateAndCacheFile(targetPath);
+    }
+  };
+
+  validateAndCacheFile(realEntry);
+
   let rejection: Error | undefined;
-  const reject = (message: string): never => {
+  const reject: (message: string) => never = (message) => {
     const err = new Error(message);
     rejection ??= err;
     throw err;
@@ -155,45 +359,44 @@ async function bundleLimitedPluginSource(entryPath: string, pluginDir?: string):
       entrypoints: [realEntry],
       format: 'cjs',
       target: 'browser',
+      env: 'disable',
+      throw: false,
       plugins: [
         {
           name: 'limited-plugin-isolation',
           setup(build) {
             build.onResolve({ filter: /.*/ }, (args) => {
-              if (args.kind === 'entry-point-build' || args.kind === 'entry-point-run') return undefined;
-              const specifier = args.path;
               if (
-                specifier === 'bun'
-                || specifier.startsWith('bun:')
-                || specifier.startsWith('node:')
-                || isBuiltin(specifier)
+                (args.kind === 'entry-point-build' || args.kind === 'entry-point-run')
+                && args.path === realEntry
+                && sourceCache.has(realEntry)
               ) {
-                reject(`Limited plugins cannot import host module '${specifier}'`);
+                return { path: realEntry };
               }
-              if (specifier.startsWith('.') || specifier.startsWith('/')) {
-                const baseDir = args.resolveDir || dirname(realEntry);
-                const candidate = resolve(baseDir, specifier);
-                let resolvedTarget = candidate;
+              const importerMap = args.importer ? resolvedImports.get(args.importer) : undefined;
+              const mapped = importerMap?.get(args.path);
+              if (mapped !== undefined && sourceCache.has(mapped)) {
+                return { path: mapped };
+              }
+              if (args.path.startsWith('./') || args.path.startsWith('../')) {
+                const baseDir = args.resolveDir || dirname(args.importer || realEntry);
+                const candidate = resolve(baseDir, args.path);
                 for (const ext of RESOLVE_EXTENSIONS) {
-                  const real = tryRealpath(`${candidate}${ext}`);
-                  if (real !== null) {
-                    resolvedTarget = real;
-                    break;
+                  const direct = `${candidate}${ext}`;
+                  if (sourceCache.has(direct)) {
+                    return { path: direct };
                   }
                 }
-                if (!isWithinRoot(resolvedTarget, rootDir)) {
-                  reject(`Limited plugin import '${specifier}' resolves outside the plugin directory`);
-                }
               }
-              return undefined;
+              reject(`Limited plugins cannot import module '${args.path}'`);
             });
 
             build.onLoad({ filter: /.*/ }, (args) => {
-              const realFile = tryRealpath(args.path) ?? resolve(args.path);
-              if (!isWithinRoot(realFile, rootDir)) {
-                reject(`Limited plugin module '${args.path}' resolves outside the plugin directory`);
+              const cached = sourceCache.get(args.path);
+              if (!cached) {
+                reject(`Limited plugin module '${args.path}' was not pre-validated`);
               }
-              return undefined;
+              return { contents: cached.contents, loader: cached.loader };
             });
           },
         },
@@ -233,50 +436,66 @@ async function awaitQuickJsResult(
   runtime: QuickJSRuntime,
   handle: QuickJSHandle,
   runUnderActiveDeadline: <T>(fn: () => T) => T,
-  consumeCapturedRefusal: () => PluginTierRefusalError | undefined,
+  getRemainingDeadlineMs: () => number,
+  isDisposed: () => boolean,
+  pendingHostPromises: ReadonlySet<Promise<void>>,
+  resolveVmError: (dumped: unknown) => Error,
 ): Promise<unknown> {
-  const rethrow = (dumped: unknown, captured?: PluginTierRefusalError): never => {
-    const refusal = captured ?? consumeCapturedRefusal();
-    if (refusal !== undefined) throw refusal;
-    throw new Error(formatVmErrorMessage(dumped));
-  };
+  while (true) {
+    drainPendingJobs(ctx, runtime, runUnderActiveDeadline, (dumped) => {
+      throw resolveVmError(dumped);
+    });
 
-  drainPendingJobs(ctx, runtime, runUnderActiveDeadline, (dumped) => rethrow(dumped));
+    const state = ctx.getPromiseState(handle);
+    if (state.type === 'fulfilled' && state.notAPromise) {
+      return ctx.dump(handle);
+    }
+    if (state.type === 'fulfilled') {
+      try {
+        return ctx.dump(state.value);
+      } finally {
+        state.value.dispose();
+      }
+    }
+    if (state.type === 'rejected') {
+      let dumped: unknown;
+      try {
+        dumped = ctx.dump(state.error);
+      } finally {
+        state.error.dispose();
+      }
+      throw resolveVmError(dumped);
+    }
 
-  const state = ctx.getPromiseState(handle);
-  if (state.type === 'fulfilled' && state.notAPromise) {
-    return ctx.dump(handle);
-  }
-  if (state.type === 'fulfilled') {
-    state.value.dispose();
-  } else if (state.type === 'rejected') {
-    state.error.dispose();
-  }
+    if (pendingHostPromises.size === 0) {
+      throw new Error('Isolated plugin returned an unsettled Promise');
+    }
+    if (isDisposed()) {
+      throw new Error('Isolated plugin runtime has been disposed.');
+    }
+    const remainingMs = getRemainingDeadlineMs();
+    if (remainingMs <= 0) {
+      throw new Error('Isolated plugin execution timed out.');
+    }
 
-  const resolvedPromise = runUnderActiveDeadline(() => ctx.resolvePromise(handle));
-  drainPendingJobs(ctx, runtime, runUnderActiveDeadline, (dumped) => rethrow(dumped));
-
-  const postState = ctx.getPromiseState(handle);
-  if (postState.type === 'pending') {
-    throw new Error('Isolated plugin returned an unsettled Promise');
+    const timedOut = Symbol('timeout');
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    const deadlineTimeoutPromise = new Promise<typeof timedOut>((resolveTimeout) => {
+      timerId = setTimeout(() => resolveTimeout(timedOut), remainingMs);
+      timerId.unref?.();
+    });
+    try {
+      const winner = await Promise.race([...pendingHostPromises, deadlineTimeoutPromise]);
+      if (winner === timedOut) {
+        throw new Error('Isolated plugin execution timed out.');
+      }
+    } finally {
+      if (timerId !== undefined) clearTimeout(timerId);
+    }
+    if (isDisposed()) {
+      throw new Error('Isolated plugin runtime has been disposed.');
+    }
   }
-  if (postState.type === 'fulfilled' && !postState.notAPromise) {
-    postState.value.dispose();
-  } else if (postState.type === 'rejected') {
-    postState.error.dispose();
-  }
-
-  // Snapshot any host tier refusal raised synchronously during execution before awaiting the host promise.
-  const capturedBeforeAwait = consumeCapturedRefusal();
-  const resolved = await resolvedPromise;
-  if (resolved.error !== undefined) {
-    const dumped = ctx.dump(resolved.error);
-    resolved.error.dispose();
-    throw capturedBeforeAwait ?? consumeCapturedRefusal() ?? new Error(formatVmErrorMessage(dumped));
-  }
-  const out = ctx.dump(resolved.value);
-  resolved.value.dispose();
-  return out;
 }
 
 /**
@@ -296,8 +515,12 @@ export async function loadLimitedPluginInSandbox(
 
   let disposed = false;
   let deadlineMs = Date.now() + LIMITED_PLUGIN_TIMEOUT_MS;
-  let capturedTierRefusal: PluginTierRefusalError | undefined;
   let hookSeq = 0;
+  let tierRefusalSeq = 0;
+  let activeInvocations = 0;
+  const tierRefusals = new Map<string, PluginTierRefusalError>();
+  const pendingHostPromises = new Set<Promise<void>>();
+  const activeDeferreds = new Set<QuickJSDeferredPromise>();
 
   runtime.setInterruptHandler(() => disposed || Date.now() > deadlineMs);
 
@@ -312,6 +535,8 @@ export async function loadLimitedPluginInSandbox(
     deadlineMs = Date.now() + LIMITED_PLUGIN_TIMEOUT_MS;
   };
 
+  const getRemainingDeadlineMs = (): number => deadlineMs - Date.now();
+
   const runUnderActiveDeadline = <T>(fn: () => T): T => {
     assertNotDisposed();
     if (Date.now() > deadlineMs) {
@@ -322,26 +547,55 @@ export async function loadLimitedPluginInSandbox(
 
   const withDeadline = <T>(fn: () => T): T => {
     refreshDeadline();
-    capturedTierRefusal = undefined;
-    return fn();
+    activeInvocations += 1;
+    try {
+      return fn();
+    } finally {
+      activeInvocations -= 1;
+      if (activeInvocations === 0 && pendingHostPromises.size === 0) {
+        tierRefusals.clear();
+      }
+    }
   };
 
   const withAsyncDeadline = async <T>(fn: () => Promise<T>): Promise<T> => {
     refreshDeadline();
-    capturedTierRefusal = undefined;
-    return fn();
+    activeInvocations += 1;
+    try {
+      return await fn();
+    } finally {
+      activeInvocations -= 1;
+      if (activeInvocations === 0 && pendingHostPromises.size === 0) {
+        tierRefusals.clear();
+      }
+    }
   };
 
-  const consumeCapturedRefusal = (): PluginTierRefusalError | undefined => {
-    const refusal = capturedTierRefusal;
-    capturedTierRefusal = undefined;
-    return refusal;
+  const stampTierRefusal = (refusal: PluginTierRefusalError): Error => {
+    const token = `[gv-tier-refusal:${++tierRefusalSeq}]`;
+    tierRefusals.set(token, refusal);
+    return new Error(`${token} ${refusal.message}`);
   };
 
-  const createCapturedOrVmError = (dumped: unknown): Error => {
-    const refusal = consumeCapturedRefusal();
-    if (refusal !== undefined) return refusal;
-    return new Error(formatVmErrorMessage(dumped));
+  const formatHostErrorForVm = (err: unknown): string => {
+    if (err instanceof PluginTierRefusalError) {
+      return stampTierRefusal(err).message;
+    }
+    return err instanceof Error ? err.message : String(err);
+  };
+
+  const resolveVmError = (dumped: unknown): Error => {
+    const msg = formatVmErrorMessage(dumped);
+    const match = TIER_REFUSAL_TOKEN_RE.exec(msg);
+    if (match) {
+      const token = match[0];
+      const refusal = tierRefusals.get(token);
+      if (refusal !== undefined) {
+        tierRefusals.delete(token);
+        return refusal;
+      }
+    }
+    return new Error(msg);
   };
 
   const callHost = <T>(fn: () => T): T => {
@@ -349,15 +603,74 @@ export async function loadLimitedPluginInSandbox(
       return fn();
     } catch (err) {
       if (err instanceof PluginTierRefusalError) {
-        capturedTierRefusal = err;
+        throw stampTierRefusal(err);
       }
       throw err;
     }
   };
 
+  const bridgeHostPromise = <T>(hostCall: () => Promise<T>): QuickJSHandle => {
+    const hostPromise = callHost(hostCall);
+    const deferred = ctx.newPromise();
+    activeDeferreds.add(deferred);
+    const tracked: Promise<void> = Promise.resolve(hostPromise)
+      .then(
+        (value) => {
+          activeDeferreds.delete(deferred);
+          if (disposed || !deferred.alive) return;
+          let valueHandle: QuickJSHandle | undefined;
+          try {
+            valueHandle = toQuickJsValue(ctx, value);
+            deferred.resolve(valueHandle);
+          } catch (marshalErr) {
+            const errHandle = ctx.newError(formatHostErrorForVm(marshalErr));
+            try {
+              deferred.reject(errHandle);
+            } finally {
+              errHandle.dispose();
+            }
+          } finally {
+            valueHandle?.dispose();
+          }
+        },
+        (err: unknown) => {
+          activeDeferreds.delete(deferred);
+          if (disposed || !deferred.alive) return;
+          const errHandle = ctx.newError(formatHostErrorForVm(err));
+          try {
+            deferred.reject(errHandle);
+          } finally {
+            errHandle.dispose();
+          }
+        },
+      )
+      .finally(() => {
+        pendingHostPromises.delete(tracked);
+      });
+    pendingHostPromises.add(tracked);
+    return deferred.handle;
+  };
+
+  const awaitResult = (handle: QuickJSHandle): Promise<unknown> =>
+    awaitQuickJsResult(
+      ctx,
+      runtime,
+      handle,
+      runUnderActiveDeadline,
+      getRemainingDeadlineMs,
+      () => disposed,
+      pendingHostPromises,
+      resolveVmError,
+    );
+
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    tierRefusals.clear();
+    for (const deferred of [...activeDeferreds]) {
+      activeDeferreds.delete(deferred);
+      try { deferred.dispose(); } catch { /* ignore */ }
+    }
     for (const handle of [...retainedHandles]) {
       retainedHandles.delete(handle);
       try { handle.dispose(); } catch { /* ignore */ }
@@ -444,27 +757,31 @@ export async function loadLimitedPluginInSandbox(
           callHost(() => api.registerCommand(name, description, async (args, commandContext): Promise<void> => {
             await withAsyncDeadline(async () => {
               const argHandle = toQuickJsValue(ctx, args);
-              const cmdCtxObj = ctx.newObject();
-              const printFn = ctx.newFunction('print', (textH) => {
-                commandContext.print(textH ? String(ctx.dump(textH)) : '');
-                return ctx.undefined;
-              });
-              ctx.setProp(cmdCtxObj, 'print', printFn);
-              printFn.dispose();
+              let cmdCtxObj: QuickJSHandle | undefined;
               try {
+                cmdCtxObj = ctx.newObject();
+                const printFn = ctx.newFunction('print', (textH) => {
+                  commandContext.print(textH ? String(ctx.dump(textH)) : '');
+                  return ctx.undefined;
+                });
+                try {
+                  ctx.setProp(cmdCtxObj, 'print', printFn);
+                } finally {
+                  printFn.dispose();
+                }
                 const call = ctx.callFunction(pinned, ctx.undefined, argHandle, cmdCtxObj);
                 if (call.error) {
                   const dumped = ctx.dump(call.error);
                   call.error.dispose();
-                  throw createCapturedOrVmError(dumped);
+                  throw resolveVmError(dumped);
                 }
                 try {
-                  await awaitQuickJsResult(ctx, runtime, call.value, runUnderActiveDeadline, consumeCapturedRefusal);
+                  await awaitResult(call.value);
                 } finally {
                   call.value.dispose();
                 }
               } finally {
-                cmdCtxObj.dispose();
+                cmdCtxObj?.dispose();
                 argHandle.dispose();
               }
             });
@@ -496,11 +813,10 @@ export async function loadLimitedPluginInSandbox(
                 if (call.error) {
                   const dumped = ctx.dump(call.error);
                   call.error.dispose();
-                  const refusal = consumeCapturedRefusal();
-                  return { success: false, error: refusal ? refusal.message : formatVmErrorMessage(dumped) };
+                  return { success: false, error: resolveVmError(dumped).message };
                 }
                 try {
-                  const out = await awaitQuickJsResult(ctx, runtime, call.value, runUnderActiveDeadline, consumeCapturedRefusal);
+                  const out = await awaitResult(call.value);
                   if (out && typeof out === 'object' && 'success' in (out as Record<string, unknown>)) {
                     return out as Awaited<ReturnType<Parameters<PluginAPI['registerTool']>[2]>>;
                   }
@@ -542,21 +858,21 @@ export async function loadLimitedPluginInSandbox(
         if (!hasCallback) {
           cbHandle.dispose();
           if (rawType !== undefined && rawType !== 'callback') {
-            const refusal = new PluginTierRefusalError(
-              'Limited plugins may only register callback hooks (command/http hooks require trusted tier).',
+            throw stampTierRefusal(
+              new PluginTierRefusalError(
+                'Limited plugins may only register callback hooks (command/http hooks require trusted tier).',
+              ),
             );
-            capturedTierRefusal = refusal;
-            throw refusal;
           }
           throw new Error('registerHook requires a callback handler function');
         }
         if (rawType !== undefined && rawType !== 'callback') {
           cbHandle.dispose();
-          const refusal = new PluginTierRefusalError(
-            'Limited plugins may only register callback hooks (command/http hooks require trusted tier).',
+          throw stampTierRefusal(
+            new PluginTierRefusalError(
+              'Limited plugins may only register callback hooks (command/http hooks require trusted tier).',
+            ),
           );
-          capturedTierRefusal = refusal;
-          throw refusal;
         }
 
         const hookName = typeof rawDef['name'] === 'string' && rawDef['name'].trim().length > 0
@@ -578,11 +894,10 @@ export async function loadLimitedPluginInSandbox(
                 if (call.error) {
                   const dumped = ctx.dump(call.error);
                   call.error.dispose();
-                  const refusal = consumeCapturedRefusal();
-                  return { ok: false, error: refusal ? refusal.message : formatVmErrorMessage(dumped) };
+                  return { ok: false, error: resolveVmError(dumped).message };
                 }
                 try {
-                  const out = await awaitQuickJsResult(ctx, runtime, call.value, runUnderActiveDeadline, consumeCapturedRefusal);
+                  const out = await awaitResult(call.value);
                   return out && typeof out === 'object' ? (out as HookResult) : { ok: true };
                 } catch (err) {
                   return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -638,10 +953,10 @@ export async function loadLimitedPluginInSandbox(
                 if (call.error) {
                   const dumped = ctx.dump(call.error);
                   call.error.dispose();
-                  throw createCapturedOrVmError(dumped);
+                  throw resolveVmError(dumped);
                 }
                 try {
-                  drainPendingJobs(ctx, runtime, runUnderActiveDeadline, (dumped) => { throw createCapturedOrVmError(dumped); });
+                  drainPendingJobs(ctx, runtime, runUnderActiveDeadline, (dumped) => { throw resolveVmError(dumped); });
                   const out = ctx.dump(call.value);
                   if (Array.isArray(out)) return out.map((line) => String(line));
                   if (typeof out === 'string') return out;
@@ -692,10 +1007,10 @@ export async function loadLimitedPluginInSandbox(
                   if (call.error) {
                     const dumped = ctx.dump(call.error);
                     call.error.dispose();
-                    throw createCapturedOrVmError(dumped);
+                    throw resolveVmError(dumped);
                   }
                   try {
-                    await awaitQuickJsResult(ctx, runtime, call.value, runUnderActiveDeadline, consumeCapturedRefusal);
+                    await awaitResult(call.value);
                   } finally {
                     call.value.dispose();
                   }
@@ -718,7 +1033,7 @@ export async function loadLimitedPluginInSandbox(
       ctx.setProp(apiObj, 'onEvent', onEventFn);
       onEventFn.dispose();
 
-      // ui.{notify, setStatus, setWidget}
+      // ui.{notify, setStatus, setWidget, select, confirm, input}
       const uiObj = ctx.newObject();
       const notifyFn = ctx.newFunction('notify', (msgH, lvlH) => {
         const msg = msgH ? String(ctx.dump(msgH)) : '';
@@ -752,6 +1067,47 @@ export async function loadLimitedPluginInSandbox(
       ctx.setProp(uiObj, 'setWidget', setWidgetFn);
       setWidgetFn.dispose();
 
+      const selectFn = ctx.newFunction('select', (promptH, choicesH) => {
+        const prompt = promptH ? String(ctx.dump(promptH)) : '';
+        const rawChoices = choicesH ? ctx.dump(choicesH) : [];
+        const choices: Array<{ readonly value: string; readonly label: string }> = Array.isArray(rawChoices)
+          ? rawChoices
+              .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object')
+              .map((item) => ({
+                value: typeof item['value'] === 'string' ? item['value'] : String(item['value'] ?? ''),
+                label: typeof item['label'] === 'string' ? item['label'] : String(item['label'] ?? item['value'] ?? ''),
+              }))
+          : [];
+        return bridgeHostPromise(() => api.ui.select(prompt, choices));
+      });
+      ctx.setProp(uiObj, 'select', selectFn);
+      selectFn.dispose();
+
+      const confirmFn = ctx.newFunction('confirm', (promptH) => {
+        const prompt = promptH ? String(ctx.dump(promptH)) : '';
+        return bridgeHostPromise(() => api.ui.confirm(prompt));
+      });
+      ctx.setProp(uiObj, 'confirm', confirmFn);
+      confirmFn.dispose();
+
+      const inputFn = ctx.newFunction('input', (promptH, optsH) => {
+        const prompt = promptH ? String(ctx.dump(promptH)) : '';
+        const rawOpts = optsH ? ctx.dump(optsH) : undefined;
+        const opts = rawOpts && typeof rawOpts === 'object'
+          ? {
+              ...(typeof (rawOpts as Record<string, unknown>)['placeholder'] === 'string'
+                ? { placeholder: (rawOpts as Record<string, unknown>)['placeholder'] as string }
+                : {}),
+              ...(typeof (rawOpts as Record<string, unknown>)['secret'] === 'boolean'
+                ? { secret: (rawOpts as Record<string, unknown>)['secret'] as boolean }
+                : {}),
+            }
+          : undefined;
+        return bridgeHostPromise(() => api.ui.input(prompt, opts));
+      });
+      ctx.setProp(uiObj, 'input', inputFn);
+      inputFn.dispose();
+
       ctx.setProp(apiObj, 'ui', uiObj);
       uiObj.dispose();
 
@@ -767,10 +1123,10 @@ export async function loadLimitedPluginInSandbox(
             if (res.error) {
               const dumped = ctx.dump(res.error);
               res.error.dispose();
-              throw createCapturedOrVmError(dumped);
+              throw resolveVmError(dumped);
             }
             try {
-              await awaitQuickJsResult(ctx, runtime, res.value, runUnderActiveDeadline, consumeCapturedRefusal);
+              await awaitResult(res.value);
             } finally {
               res.value.dispose();
             }
@@ -787,10 +1143,10 @@ export async function loadLimitedPluginInSandbox(
                 if (res.error) {
                   const dumped = ctx.dump(res.error);
                   res.error.dispose();
-                  throw createCapturedOrVmError(dumped);
+                  throw resolveVmError(dumped);
                 }
                 try {
-                  await awaitQuickJsResult(ctx, runtime, res.value, runUnderActiveDeadline, consumeCapturedRefusal);
+                  await awaitResult(res.value);
                 } finally {
                   res.value.dispose();
                 }
@@ -807,10 +1163,10 @@ export async function loadLimitedPluginInSandbox(
                 if (res.error) {
                   const dumped = ctx.dump(res.error);
                   res.error.dispose();
-                  throw createCapturedOrVmError(dumped);
+                  throw resolveVmError(dumped);
                 }
                 try {
-                  await awaitQuickJsResult(ctx, runtime, res.value, runUnderActiveDeadline, consumeCapturedRefusal);
+                  await awaitResult(res.value);
                 } finally {
                   res.value.dispose();
                 }

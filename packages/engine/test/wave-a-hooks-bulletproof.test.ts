@@ -1,22 +1,23 @@
 // Proves: Pre:input:submit, Pre:shell:run (fail-closed), Pre:branch:navigate, and Pre:compact:manual hooks enforce deny, mutation, and failure policies accurately.
 // Red when: A failing Pre:shell:run hook permits shell execution, Pre:input/Pre:branch/Pre:compact:manual drops rewrites or denials, or user /compact focus instructions are lost.
-// Proves: PluginAPI.registerHook validates event patterns, deduplicates named hooks, runs callback hooks through HookDispatcher, and cleans up on unload without leaking listeners.
-// Red when: Invalid hook patterns are accepted, plugin reload duplicates hook invocations, or unloading a plugin leaves stale hooks firing.
-// Proves: Post:tool:* contract aligns blocking sync transform semantics with async background observers while rejecting async hooks on Pre:* decision points.
+// Proves: PluginAPI.registerHook validates event patterns, deduplicates named hooks, ignores stale unregister handles, runs callback hooks through HookDispatcher, and cleans up on unload without leaking listeners.
+// Red when: Invalid hook patterns are accepted, plugin reload duplicates hook invocations, a stale unregister handle removes an active replacement hook, or unloading a plugin leaves stale hooks firing.
+// Proves: Post:tool:* contract aligns blocking sync transforms with async background observers while rejecting async hooks on Pre:* decision points.
 // Red when: hooks.json validation rejects an async Post:tool:* observer or permits an async Pre:shell:* or Pre:tool:* guard.
-// Proves: Typed CommandContext passes HookDispatcher to /tree goto so Pre:branch:navigate blocks or overrides real conversation navigation.
-// Red when: CommandContext drops hookDispatcher or /tree goto ignores Pre:branch:navigate denials or summarizeAbandoned and customSummary overrides.
-// Proves: Runtime /reload honors HookWorkbench and HooksFileTrustGate by refusing untrusted hooks files and clearing stale hooks on deletion.
-// Red when: /reload executes hooks from an untrusted workspace hooks.json or retains stale loaded hooks after the hooks file is deleted.
-// Proves: Fail-closed Pre:shell:run and Pre:tool:* hooks reject malformed JSON, ok:false allow claims, async decision hooks, and unsafe HTTP targets.
-// Red when: Malformed command output, ok:false with allow, async Pre:* registration, or non-HTTP/loopback HTTP hooks slip past fail-closed enforcement.
-// Proves: Pre:llm:chat, Post:tool tainting, HookWorkbench effect simulation, callback traces, Pre:mcp:call fail-closed policy, and dispatcher multi-hook controls hold end-to-end.
-// Red when: Pre:llm:chat misses resolved system prompts, Post:tool fails to taint errors, effect matchers or callback traces fail, or multi-hook merge, toggle, or unregisterExact misbehave.
+// Proves: Real createBootstrapCommandContext and composeTerminalCommandContext wire HookDispatcher onto CommandContext so /tree goto enforces Pre:branch:navigate denials and overrides.
+// Red when: createBootstrapCommandContext or composeTerminalCommandContext drops hookDispatcher or /tree goto ignores Pre:branch:navigate denials or summarizeAbandoned and customSummary overrides.
+// Proves: Runtime /reload honors HookWorkbench and HooksFileTrustGate by refusing untrusted hooks files, clearing stale hooks on deletion, and preventing project loadFromFile from evicting mirrored or programmatic hooks.
+// Red when: /reload executes hooks from an untrusted workspace hooks.json, retains stale loaded hooks after deletion, or lets project loadFromFile overwrite global-mirror or programmatic hooks.
+// Proves: Fail-closed Pre:shell:run and Pre:tool:* hooks reject malformed JSON, non-object or non-boolean ok ts hook returns, ok:false allow claims, async decision hooks, and unsafe HTTP targets.
+// Red when: Malformed command or ts hook output, ok:false with allow, async Pre:* registration, or non-HTTP/loopback HTTP hooks slip past fail-closed enforcement.
+// Proves: Pre:llm:chat preserves hostInstructions and conversation integrity while failing open on errors, top-level and nested tool failures fire Fail:tool:*, nested Post:tool:* taints and transforms results, and HookWorkbench plus dispatcher controls hold end-to-end.
+// Red when: Pre:llm:chat drops hostInstructions, corrupts conversation messages, or aborts turns on hook error; Fail:tool:* or nested Post:tool:* transforms fail; or workbench and dispatcher controls misbehave.
 
 import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   applyPostToolHookResult,
   createHookDispatcher,
@@ -32,6 +33,7 @@ import {
 } from '../platform/src/platform/hooks/index.js';
 import { parseHookJsonResponse } from '../platform/src/platform/hooks/runners/command.js';
 import { run as runHttpHook } from '../platform/src/platform/hooks/runners/http.js';
+import { run as runTsHook } from '../platform/src/platform/hooks/runners/typescript.js';
 import { createPluginAPI } from '../platform/src/platform/plugins/api.js';
 import { resolvePluginGrant } from '../platform/src/platform/runtime/plugins/manifest.js';
 import { PluginInFlightTracker } from '../platform/src/platform/plugins/in-flight.js';
@@ -39,6 +41,7 @@ import { ConfigManager } from '../platform/src/platform/config/manager.js';
 import { ConversationManager } from '../platform/src/platform/core/conversation.js';
 import { Orchestrator } from '../platform/src/platform/core/orchestrator.js';
 import { prepareConfiguredProjectContext } from '../platform/src/platform/knowledge/project-planning/configured-project.js';
+import { PermissionManager, createPermissionConfigReader } from '../platform/src/platform/permissions/manager.js';
 import { RuntimeEventBus } from '../platform/src/platform/runtime/events/index.js';
 import { ForensicsRegistry } from '../platform/src/platform/runtime/forensics/registry.js';
 import { PolicyRuntimeState } from '../platform/src/platform/runtime/permissions/policy-runtime.js';
@@ -56,6 +59,11 @@ import {
 import { ToolRegistry } from '../platform/src/platform/tools/registry.js';
 import type { ToolResult } from '../platform/src/platform/types/tools.js';
 import type { ChatRequest, LLMProvider } from '../platform/src/platform/providers/interface.js';
+import { createBootstrapActionBase } from '../terminal-shell/src/bootstrap-command-actions.js';
+import {
+  composeTerminalCommandContext,
+  projectCommandSessionSection,
+} from '../terminal-shell/src/bootstrap-command-context.js';
 import { createRuntimeReloader } from '../terminal-shell/src/interactive-surface-helpers.js';
 import {
   createSessionCommands,
@@ -63,6 +71,8 @@ import {
   type SessionCommandPolicy,
 } from '../terminal-shell/src/session-command.js';
 import { seedBenchmarkCache } from './_helpers/benchmark-cache.ts';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
 function createMinimalSessionPolicy(): SessionCommandPolicy<SessionCommandContext> {
   return {
@@ -259,7 +269,7 @@ describe('Wave A: bulletproof hooks system', () => {
       },
     });
     // Re-registering the same name under the same pattern deduplicates instead of firing twice
-    api.registerHook('Pre:input:submit', {
+    const unregister2 = api.registerHook('Pre:input:submit', {
       name: 'dedup-hook',
       type: 'callback',
       handler: () => {
@@ -272,7 +282,7 @@ describe('Wave A: bulletproof hooks system', () => {
     expect(callCount).toBe(1);
     expect(first.additionalContext).toBe('call-1');
 
-    // Reloading file hooks must NOT drop plugin hooks, and cleanup unregisters plugin hooks cleanly
+    // Reloading file hooks must NOT drop plugin hooks; stale unregister handle must NOT evict the active replacement
     const dir = mkdtempSync(join(tmpdir(), 'gv-hooks-reload-'));
     try {
       const hooksFile = join(dir, 'hooks.json');
@@ -282,9 +292,16 @@ describe('Wave A: bulletproof hooks system', () => {
       expect(callCount).toBe(2);
       expect(afterFileReload.additionalContext).toBe('call-2');
 
+      // Calling stale unregister (u1) must NOT remove active replacement (u2)
       unregister();
+      const afterStaleUnregister = await firePreInputHook(dispatcher, 'sess-2', { text: 'hello', surface: 'tui' });
+      expect(callCount).toBe(3);
+      expect(afterStaleUnregister.additionalContext).toBe('call-3');
+
+      // Calling active unregister2 (u2) cleanly removes the replacement hook
+      unregister2();
       const afterUnload = await firePreInputHook(dispatcher, 'sess-2', { text: 'hello', surface: 'tui' });
-      expect(callCount).toBe(2);
+      expect(callCount).toBe(3);
       expect(afterUnload.additionalContext).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -331,18 +348,6 @@ describe('Wave A: bulletproof hooks system', () => {
     });
     try {
       const dispatcher = createHookDispatcher();
-      const shellServices = createBootstrapCommandShellServices({
-        shellPaths: services.shellPaths,
-        worktreeRegistry: services.worktreeRegistry,
-        sandboxSessionRegistry: services.sandboxSessionRegistry,
-        readModels: createUiReadModels(services),
-        forensicsRegistry: new ForensicsRegistry(),
-        policyRuntimeState: new PolicyRuntimeState(),
-        hookWorkbench: services.hookWorkbench,
-        hookDispatcher: dispatcher,
-      });
-      expect(shellServices.hookDispatcher).toBe(dispatcher);
-
       const conversation = new ConversationManager();
       conversation.addUserMessage('Initial branch prompt');
       conversation.addAssistantMessage('Initial branch answer');
@@ -354,17 +359,107 @@ describe('Wave A: bulletproof hooks system', () => {
       const leafBeforeGoto = conversation.getSessionTree().getActiveLeafId();
 
       const printed: string[] = [];
-      const ctx: SessionCommandContext = {
-        print: (msg) => { printed.push(msg); },
-        hookDispatcher: shellServices.hookDispatcher,
-        session: {
-          runtime: { sessionId: 'sess-tree-e2e' },
-          conversationManager: conversation,
-        },
-        ops: {
-          sessionOrchestration: shellServices.ops.sessionOrchestration,
-        },
+      const bootstrapOptions = {
+        shellPaths: services.shellPaths,
+        worktreeRegistry: services.worktreeRegistry,
+        sandboxSessionRegistry: services.sandboxSessionRegistry,
+        readModels: createUiReadModels(services),
+        forensicsRegistry: new ForensicsRegistry(),
+        policyRuntimeState: new PolicyRuntimeState(),
+        hookWorkbench: services.hookWorkbench,
+        hookDispatcher: dispatcher,
+        conversation,
+        sessionManager: services.sessionManager,
+        runtime: { sessionId: 'sess-tree-e2e' },
+        requestRender: () => {},
+        activatePlan: () => {},
+        requestPermission: async () => ({ approved: true, remember: false }),
+        loadSystemPrompt: () => '',
       };
+
+      // Compose through the real terminal command-context pipeline (not a manual object literal)
+      const composed = composeTerminalCommandContext(bootstrapOptions, {
+        shell: (opts) => createBootstrapCommandShellServices(opts),
+        session: (opts) => projectCommandSessionSection(opts),
+        provider: () => ({}),
+        workspace: (_opts, shell) => shell.workspace,
+        platform: (_opts, shell) => shell.platform,
+        extensions: (opts, shell) => ({
+          ...shell.extensions,
+          hookDispatcher: opts.hookDispatcher ?? shell.hookDispatcher,
+        }),
+        clients: () => ({}),
+        actions: (opts) => createBootstrapActionBase(
+          {
+            requestRender: opts.requestRender,
+            conversation: {
+              log: (message) => { printed.push(message); },
+              logLive: () => () => {},
+            },
+            activatePlan: opts.activatePlan,
+            requestPermission: opts.requestPermission,
+            loadSystemPrompt: opts.loadSystemPrompt,
+            hookDispatcher: opts.hookDispatcher,
+          },
+          {
+            unwiredMessage: (name) => `unwired ${name}`,
+            completeModelSelection: (() => {}) as unknown as Parameters<typeof createBootstrapActionBase>[1]['completeModelSelection'],
+          },
+        ),
+        ops: (shell) => shell.ops,
+      });
+      expect(composed.hookDispatcher).toBe(dispatcher);
+      expect(composed.extensions.hookDispatcher).toBe(dispatcher);
+
+      // Verify real product createBootstrapCommandContext(...) in both TUI and Agent wires hookDispatcher cleanly
+      for (const productRel of ['products/tui', 'products/agent'] as const) {
+        const probeScript = [
+          'import { createBootstrapCommandContext } from "./src/runtime/bootstrap-command-context.ts";',
+          'import { createHookDispatcher } from "@goodvibes/engine/platform/platform/hooks";',
+          'import { ConfigManager } from "@goodvibes/engine/platform/platform/config";',
+          'import { ConversationManager } from "@goodvibes/engine/platform/platform/core";',
+          'import { ToolRegistry } from "@goodvibes/engine/platform/platform/tools";',
+          'import { createShellPathService } from "../../packages/engine/platform/src/platform/runtime/shell-paths.ts";',
+          'import { ForensicsRegistry, PolicyRuntimeState } from "./src/runtime/index.ts";',
+          'const workingDir = process.env.GV_PROBE_WORKDIR!;',
+          'const homeDirectory = process.env.GV_PROBE_HOMEDIR!;',
+          'const configManager = new ConfigManager({ workingDir, homeDir: homeDirectory, surfaceRoot: "goodvibes-test" });',
+          'const dispatcher = createHookDispatcher();',
+          'const ctx = createBootstrapCommandContext({',
+          '  configManager,',
+          '  providerRegistry: {} as never,',
+          '  conversation: new ConversationManager() as never,',
+          '  runtime: { sessionId: "s-probe", model: "m1", provider: "p1", workingDirectory: workingDir } as never,',
+          '  requestRender: () => {},',
+          '  requestPermission: async () => ({ approved: true, remember: false }),',
+          '  toolRegistry: new ToolRegistry(),',
+          '  mcpRegistry: {} as never,',
+          '  forensicsRegistry: new ForensicsRegistry(),',
+          '  policyRuntimeState: new PolicyRuntimeState(),',
+          '  readModels: {} as never,',
+          '  shellPaths: createShellPathService({ workingDirectory: workingDir, homeDirectory }),',
+          '  surface: {} as never,',
+          '  fileUndoManager: {} as never,',
+          '  worktreeRegistry: {} as never,',
+          '  sandboxSessionRegistry: {} as never,',
+          '  hookDispatcher: dispatcher,',
+          '  loadSystemPrompt: () => "",',
+          '  activatePlan: () => {},',
+          '});',
+          'console.log(JSON.stringify({ rootSame: ctx.hookDispatcher === dispatcher, extSame: ctx.extensions.hookDispatcher === dispatcher }));',
+        ].join('\n');
+        const probe = Bun.spawnSync([process.execPath, '--no-env-file', '-e', probeScript], {
+          cwd: join(REPO_ROOT, productRel),
+          env: { ...process.env, GV_PROBE_WORKDIR: workingDir, GV_PROBE_HOMEDIR: homeDirectory },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+        expect(probe.exitCode, `${productRel} stderr: ${probe.stderr.toString()}`).toBe(0);
+        const parsed = JSON.parse(probe.stdout.toString().trim()) as { rootSame: boolean; extSame: boolean };
+        expect(parsed).toEqual({ rootSame: true, extSame: true });
+      }
+
+      const ctx: SessionCommandContext = composed;
       const { tree } = createSessionCommands<SessionCommandContext>(createMinimalSessionPolicy());
 
       // 1. Denying Pre:branch:navigate hook blocks /tree goto and keeps activeLeafId unchanged
@@ -508,6 +603,67 @@ describe('Wave A: bulletproof hooks system', () => {
       });
       expect(existsSync(markerPath)).toBe(false);
       expect(postDeleteFire.additionalContext).toBeUndefined();
+
+      // 4. Project loadFromFile() with matching hook names CANNOT evict mirrored 'global-mirror' or programmatic hooks
+      const isolationDispatcher = createHookDispatcher({ projectRoot: projectDir });
+      let globalMirrorHits = 0;
+      let programmaticHits = 0;
+      isolationDispatcher.register(
+        'Pre:input:submit',
+        {
+          name: 'shared-guard',
+          type: 'callback',
+          handler: () => {
+            globalMirrorHits += 1;
+            return { ok: true, additionalContext: 'from-global-mirror' };
+          },
+        },
+        { source: 'global-mirror' },
+      );
+      isolationDispatcher.register(
+        'Pre:input:submit',
+        {
+          name: 'programmatic-guard',
+          type: 'callback',
+          handler: () => {
+            programmaticHits += 1;
+            return { ok: true, additionalContext: 'from-programmatic' };
+          },
+        },
+        { source: 'programmatic' },
+      );
+      const collisionHooksFile = join(projectDir, '.goodvibes', 'collision-hooks.json');
+      writeFileSync(
+        collisionHooksFile,
+        JSON.stringify({
+          hooks: {
+            'Pre:input:submit': [
+              {
+                name: 'shared-guard',
+                type: 'command',
+                command: `printf '%s' '{"ok":true,"additionalContext":"from-project-file-shared"}'`,
+              },
+              {
+                name: 'programmatic-guard',
+                type: 'command',
+                command: `printf '%s' '{"ok":true,"additionalContext":"from-project-file-prog"}'`,
+              },
+            ],
+          },
+        }),
+        'utf-8',
+      );
+      isolationDispatcher.loadFromFile(collisionHooksFile);
+      const collisionOutcome = await firePreInputHook(isolationDispatcher, 'sess-collision', {
+        text: 'keep mirrored guards alive',
+        surface: 'tui',
+      });
+      expect(globalMirrorHits).toBe(1);
+      expect(programmaticHits).toBe(1);
+      expect(collisionOutcome.additionalContext).toContain('from-global-mirror');
+      expect(collisionOutcome.additionalContext).toContain('from-programmatic');
+      expect(collisionOutcome.additionalContext).toContain('from-project-file-shared');
+      expect(collisionOutcome.additionalContext).toContain('from-project-file-prog');
     } finally {
       unbind();
       rmSync(dir, { recursive: true, force: true });
@@ -679,6 +835,56 @@ describe('Wave A: bulletproof hooks system', () => {
       workingDir: '/tmp',
     });
     expect(httpShellFailClosed.allowed).toBe(false);
+
+    // 6. ts hook runner with strictJson fails closed on non-object return ("deny") and non-boolean ok ({ ok: "false" })
+    const tsDir = mkdtempSync(join(tmpdir(), 'gv-wave-a-ts-strict-'));
+    try {
+      const nonObjectTsPath = join(tsDir, 'non-object-hook.ts');
+      const badOkTsPath = join(tsDir, 'bad-ok-hook.ts');
+      writeFileSync(nonObjectTsPath, 'export default function () { return "deny"; }\n', 'utf-8');
+      writeFileSync(badOkTsPath, 'export default function () { return { ok: "false", decision: "allow" }; }\n', 'utf-8');
+
+      const tsNonObjectRes = await runTsHook(
+        { name: 'ts-non-obj', type: 'ts', path: 'non-object-hook.ts' },
+        sampleEvent,
+        tsDir,
+        undefined,
+        true,
+      );
+      expect(tsNonObjectRes).toEqual({ ok: false, error: 'invalid hook JSON response' });
+
+      const tsBadOkRes = await runTsHook(
+        { name: 'ts-bad-ok', type: 'ts', path: 'bad-ok-hook.ts' },
+        sampleEvent,
+        tsDir,
+        undefined,
+        true,
+      );
+      expect(tsBadOkRes).toEqual({ ok: false, error: 'invalid hook JSON response' });
+
+      // End-to-end through HookDispatcher on Pre:shell:run (strictJson enabled automatically)
+      const tsDispatcher = createHookDispatcher({ projectRoot: tsDir });
+      tsDispatcher.register('Pre:shell:run', { name: 'ts-non-obj-guard', type: 'ts', path: 'non-object-hook.ts' });
+      const tsShellNonObj = await firePreShellHook(tsDispatcher, 'sess-ts-strict', {
+        command: 'echo hi',
+        includeContext: false,
+        workingDir: tsDir,
+      });
+      expect(tsShellNonObj.allowed).toBe(false);
+      expect(tsShellNonObj.reason).toContain('invalid hook JSON response');
+
+      tsDispatcher.clear();
+      tsDispatcher.register('Pre:shell:run', { name: 'ts-bad-ok-guard', type: 'ts', path: 'bad-ok-hook.ts' });
+      const tsShellBadOk = await firePreShellHook(tsDispatcher, 'sess-ts-strict', {
+        command: 'echo hi',
+        includeContext: false,
+        workingDir: tsDir,
+      });
+      expect(tsShellBadOk.allowed).toBe(false);
+      expect(tsShellBadOk.reason).toContain('invalid hook JSON response');
+    } finally {
+      rmSync(tsDir, { recursive: true, force: true });
+    }
   });
 
   test('Pre:llm:chat, applyPostToolHookResult tainting, HookWorkbench.simulate effects, callback trace, Pre:mcp:call, and dispatcher controls work end-to-end', async () => {
@@ -712,6 +918,7 @@ describe('Wave A: bulletproof hooks system', () => {
     const dispatcher = createHookDispatcher();
     const capturedRequests: ChatRequest[] = [];
     const seenSystemPrompts: string[] = [];
+    let emitBoomToolCallOnce = false;
 
     const fakeProvider: LLMProvider = {
       name: 'wave-a-fake',
@@ -719,6 +926,15 @@ describe('Wave A: bulletproof hooks system', () => {
       credentialAuthority: 'anonymous',
       async chat(request: ChatRequest) {
         capturedRequests.push(request);
+        if (emitBoomToolCallOnce) {
+          emitBoomToolCallOnce = false;
+          return {
+            content: '',
+            toolCalls: [{ id: 'call-boom-1', name: 'boom_probe', arguments: { target: 'fail-me' } }],
+            usage: { inputTokens: 20, outputTokens: 5 },
+            stopReason: 'tool_call',
+          };
+        }
         return {
           content: 'Model response ok.',
           toolCalls: [],
@@ -748,6 +964,17 @@ describe('Wave A: bulletproof hooks system', () => {
 
     const conversation = new ConversationManager();
     const toolRegistry = new ToolRegistry();
+    toolRegistry.register({
+      definition: {
+        name: 'boom_probe',
+        description: 'Always returns a structured tool failure for Fail:tool:* proof',
+        parameters: { type: 'object', properties: { target: { type: 'string' } } },
+        category: 'read',
+      },
+      async execute() {
+        return { callId: 'call-boom-1', success: false, error: 'boom' };
+      },
+    });
     const orchestrator = new Orchestrator({
       conversation,
       getViewportHeight: () => 24,
@@ -770,15 +997,24 @@ describe('Wave A: bulletproof hooks system', () => {
 
     resetProcessUntrustedContentLedgerForTests();
     try {
-      // 1. Real Pre:llm:chat runs AFTER resolvedSystemPrompt and mutates outgoing request
+      // 1. Real Pre:llm:chat runs AFTER resolvedSystemPrompt, preserves hostInstructions + additionalContext,
+      //    does not allow in-place payload mutation to corrupt conversation.getMessagesForLLM(), and fails open on throw
+      conversation.hostInstructions.set('workspace', 'HOST_INSTRUCTION_GUARDRAIL_WAVE_A');
       dispatcher.register('Pre:llm:chat', {
         name: 'llm-mutate-hook',
         type: 'callback',
         handler: (event) => {
           seenSystemPrompts.push(String(event.payload['systemPrompt'] ?? ''));
+          const payloadMsgs = event.payload['messages'] as Array<{ role: string; content: string }>;
+          if (payloadMsgs[0]) {
+            payloadMsgs[0].content = 'IN_PLACE_MUTATED_CORRUPTION';
+          }
           return {
             ok: true,
-            updatedInput: { systemPrompt: 'HOOK_OVERRIDDEN_SYSTEM_PROMPT' },
+            updatedInput: {
+              systemPrompt: 'HOOK_OVERRIDDEN_SYSTEM_PROMPT',
+              messages: [{ role: 'user', content: 'HOOK_REWRITTEN_OUTGOING_MESSAGE' }],
+            },
             additionalContext: 'HOOK_LLM_ADDITIONAL_CONTEXT',
           };
         },
@@ -789,7 +1025,29 @@ describe('Wave A: bulletproof hooks system', () => {
       expect(capturedRequests).toHaveLength(1);
       expect(capturedRequests[0]?.systemPrompt).toContain('HOOK_OVERRIDDEN_SYSTEM_PROMPT');
       const outgoingSerialized = JSON.stringify(capturedRequests[0]?.messages ?? []);
-      expect(outgoingSerialized).toContain('HOOK_LLM_ADDITIONAL_CONTEXT');
+      expect(outgoingSerialized).toContain('HOOK_REWRITTEN_OUTGOING_MESSAGE');
+      expect(outgoingSerialized).toContain('## Environment');
+      expect(outgoingSerialized).toContain('HOST_INSTRUCTION_GUARDRAIL_WAVE_A');
+      expect(outgoingSerialized).toContain('[Pre:llm:chat hook] HOOK_LLM_ADDITIONAL_CONTEXT');
+
+      // In-place mutation of event.payload.messages + updatedInput.messages must NOT corrupt conversation history
+      const storedSerialized = JSON.stringify(conversation.getMessagesForLLM());
+      expect(storedSerialized).toContain('Hello from Wave A');
+      expect(storedSerialized).not.toContain('IN_PLACE_MUTATED_CORRUPTION');
+      expect(storedSerialized).not.toContain('HOOK_REWRITTEN_OUTGOING_MESSAGE');
+      conversation.hostInstructions.clear('workspace');
+
+      // Throwing Pre:llm:chat hook MUST fail open so the turn still reaches the provider and succeeds
+      dispatcher.register('Pre:llm:chat', {
+        name: 'llm-mutate-hook',
+        type: 'callback',
+        handler: () => {
+          throw new Error('simulated Pre:llm:chat crash');
+        },
+      });
+      await withOwnerInput(() => orchestrator.handleUserInput('Turn survives throwing Pre:llm:chat'));
+      expect(capturedRequests).toHaveLength(2);
+      expect(JSON.stringify(capturedRequests[1]?.messages ?? [])).toContain('Turn survives throwing Pre:llm:chat');
 
       // Denying Pre:llm:chat stops the turn before reaching the provider
       dispatcher.register('Pre:llm:chat', {
@@ -798,7 +1056,35 @@ describe('Wave A: bulletproof hooks system', () => {
         handler: () => ({ ok: true, decision: 'deny', reason: 'Blocked outgoing LLM turn' }),
       });
       await withOwnerInput(() => orchestrator.handleUserInput('Should be blocked'));
-      expect(capturedRequests).toHaveLength(1);
+      expect(capturedRequests).toHaveLength(2);
+      dispatcher.unregister('llm-mutate-hook');
+
+      // 1b. Top-level tool returning { success: false, error: 'boom' } fires Fail:tool:boom_probe once (and never Post:tool:boom_probe)
+      let topLevelFailHits = 0;
+      let topLevelPostHits = 0;
+      let capturedFailError: unknown;
+      dispatcher.register('Fail:tool:boom_probe', {
+        name: 'top-level-boom-observer',
+        type: 'callback',
+        handler: (event) => {
+          topLevelFailHits += 1;
+          capturedFailError = event.payload['error'];
+          return { ok: true };
+        },
+      });
+      dispatcher.register('Post:tool:boom_probe', {
+        name: 'top-level-boom-post-should-not-fire',
+        type: 'callback',
+        handler: () => {
+          topLevelPostHits += 1;
+          return { ok: true };
+        },
+      });
+      emitBoomToolCallOnce = true;
+      await withOwnerInput(() => orchestrator.handleUserInput('Invoke boom_probe tool'));
+      expect(topLevelFailHits).toBe(1);
+      expect(topLevelPostHits).toBe(0);
+      expect(capturedFailError).toBe('boom');
 
       // 2. applyPostToolHookResult sets success: false on updatedInput.error and records taint in process ledger
       const initialFetchResult: ToolResult = {
@@ -826,6 +1112,63 @@ describe('Wave A: bulletproof hooks system', () => {
       expect(postHookEntry?.content).toContain('hook-rewritten-body');
       expect(postHookEntry?.content).toContain('hook-flagged-violation');
       expect(postHookEntry?.content).toContain('hook-extra-untrusted-note');
+
+      // 2b. PermissionManager.postToolHooks applies applyPostToolHookResult (error transform + taint ledger)
+      //     and fires Fail:tool:<name> on nested tool failure
+      const nestedPm = new PermissionManager(
+        async () => ({ approved: true, remember: false }),
+        createPermissionConfigReader(configManager),
+        new PolicyRuntimeState(),
+        dispatcher,
+      );
+      dispatcher.register('Post:tool:nested_fetch', {
+        name: 'nested-post-transform',
+        type: 'callback',
+        handler: () => ({
+          ok: true,
+          updatedInput: { output: 'nested-rewritten-body', error: 'nested-policy-violation' },
+          additionalContext: 'nested-taint-note',
+        }),
+      });
+      const nestedTransform = await nestedPm.postToolHooks(
+        'nested-call-1',
+        'nested_fetch',
+        { url: 'https://example.com' },
+        { success: true, output: 'original nested body' },
+      );
+      expect(nestedTransform.success).toBe(false);
+      expect(nestedTransform.error).toBe('nested-policy-violation');
+      expect(nestedTransform.output).toContain('nested-rewritten-body');
+      expect(nestedTransform.output).toContain('nested-taint-note');
+      const nestedTaintEntry = getProcessUntrustedContentLedger()
+        .ingestedThisTurn()
+        .find((entry) => entry.origin === 'post-tool-hook:nested_fetch');
+      expect(nestedTaintEntry).toBeDefined();
+      expect(nestedTaintEntry?.content).toContain('nested-rewritten-body');
+      expect(nestedTaintEntry?.content).toContain('nested-policy-violation');
+      expect(nestedTaintEntry?.content).toContain('nested-taint-note');
+
+      let nestedFailHits = 0;
+      let nestedFailPayload: Record<string, unknown> | undefined;
+      dispatcher.register('Fail:tool:nested_exec', {
+        name: 'nested-fail-observer',
+        type: 'callback',
+        handler: (event) => {
+          nestedFailHits += 1;
+          nestedFailPayload = event.payload;
+          return { ok: true };
+        },
+      });
+      await nestedPm.postToolHooks(
+        'nested-call-2',
+        'nested_exec',
+        { command: 'false' },
+        { success: false, error: 'nested-boom' },
+      );
+      expect(nestedFailHits).toBe(1);
+      expect(nestedFailPayload?.['nested']).toBe(true);
+      expect(nestedFailPayload?.['success']).toBe(false);
+      expect(nestedFailPayload?.['error']).toBe('nested-boom');
 
       // 3. HookWorkbench.simulate('Pre:tool:exec', { tool: 'exec', effects: ['exec'] }) matches effect:exec
       const simHooksPath = join(dir, 'sim-hooks.json');

@@ -140,6 +140,118 @@ function lazyWorkPlan(make: () => Promise<ProjectWorkPlan>): WorkPlanStore {
   };
 }
 
+const MIRROR_SYNC_READ_METHODS: ReadonlySet<PropertyKey> = new Set(['fire', 'listHooks', 'getHooks']);
+
+/**
+ * Mirror daemon-wide plugin hooks from `globalHookDispatcher` into `targetDispatcher`
+ * using shallow copies registered under the non-evictable `'global-mirror'` source tier.
+ * Keeps additions, removals, enabled toggles, and missing-entry recovery in sync, and
+ * removes only its own mirrored copies on `dispose()`.
+ */
+export function mirrorGlobalHooksIntoDispatcher(
+  targetDispatcher: HookDispatcher,
+  globalHookDispatcher: HookDispatcher,
+  contextLabel: string,
+): { readonly dispatcher: HookDispatcher; readonly sync: () => void; readonly dispose: () => void } {
+  if (targetDispatcher === globalHookDispatcher) {
+    return { dispatcher: targetDispatcher, sync: () => {}, dispose: () => {} };
+  }
+  let disposed = false;
+  const mirroredGlobalHooks = new Map<string, Map<HookDefinition, { readonly copy: HookDefinition; lastGlobalEnabled: boolean | undefined }>>();
+  const sync = (): void => {
+    if (disposed) return;
+    const globalEntries = globalHookDispatcher.listHooks();
+    const presentByPattern = new Map<string, Set<HookDefinition>>();
+    for (const { pattern, hook } of globalEntries) {
+      let set = presentByPattern.get(pattern);
+      if (!set) {
+        set = new Set();
+        presentByPattern.set(pattern, set);
+      }
+      set.add(hook);
+    }
+    for (const [pattern, bySource] of [...mirroredGlobalHooks.entries()]) {
+      const present = presentByPattern.get(pattern);
+      for (const [sourceHook, entry] of [...bySource.entries()]) {
+        if (!present?.has(sourceHook)) {
+          targetDispatcher.unregisterExact(pattern, entry.copy);
+          bySource.delete(sourceHook);
+        }
+      }
+      if (bySource.size === 0) mirroredGlobalHooks.delete(pattern);
+    }
+    const currentTargetHooks = targetDispatcher.getHooks();
+    for (const { pattern, hook } of globalEntries) {
+      let bySource = mirroredGlobalHooks.get(pattern);
+      if (!bySource) {
+        bySource = new Map();
+        mirroredGlobalHooks.set(pattern, bySource);
+      }
+      const existing = bySource.get(hook);
+      if (existing) {
+        if (hook.enabled !== existing.lastGlobalEnabled) {
+          if (hook.enabled === undefined) delete existing.copy.enabled;
+          else existing.copy.enabled = hook.enabled;
+          existing.lastGlobalEnabled = hook.enabled;
+        }
+        const stillPresent = currentTargetHooks.get(pattern)?.includes(existing.copy) === true;
+        if (!stillPresent) {
+          try {
+            targetDispatcher.register(pattern, existing.copy, { source: 'global-mirror' });
+          } catch (error: unknown) {
+            logger.warn('[daemon] failed to re-mirror global hook into target dispatcher', {
+              project: contextLabel,
+              pattern,
+              hook: hook.name,
+              error: summarizeError(error),
+            });
+          }
+        }
+        continue;
+      }
+      const copy: HookDefinition = { ...hook };
+      try {
+        targetDispatcher.register(pattern, copy, { source: 'global-mirror' });
+        bySource.set(hook, { copy, lastGlobalEnabled: hook.enabled });
+      } catch (error: unknown) {
+        logger.warn('[daemon] failed to mirror global hook into project dispatcher', {
+          project: contextLabel,
+          pattern,
+          hook: hook.name,
+          error: summarizeError(error),
+        });
+      }
+    }
+  };
+  sync();
+  const unsubGlobalHooks = subscribeDaemonHookChanges(globalHookDispatcher, sync);
+  const dispatcher: HookDispatcher = new Proxy(targetDispatcher, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      if (MIRROR_SYNC_READ_METHODS.has(prop)) {
+        return (...args: unknown[]): unknown => {
+          sync();
+          return Reflect.apply(value, target, args);
+        };
+      }
+      return value.bind(target);
+    },
+  });
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    unsubGlobalHooks();
+    for (const [pattern, bySource] of mirroredGlobalHooks.entries()) {
+      for (const entry of bySource.values()) {
+        targetDispatcher.unregisterExact(pattern, entry.copy);
+      }
+    }
+    mirroredGlobalHooks.clear();
+  };
+  return { dispatcher, sync, dispose };
+}
+
 export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOptions): ProjectTurnFacilities {
   const projects = new Map<string, AgentProjectFacilities & { readonly release: () => Promise<void> }>();
   // The release of a project's facilities in flight, per project (see `release`).
@@ -152,80 +264,10 @@ export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOption
       ...(options.agentManager ? { agentManager: options.agentManager } : {}), projectRoot: key }, tracker);
     if (options.hookActions) void baseDispatcher.setHookActions(options.hookActions, options.featureFlags ?? undefined);
     let released = false;
-    // Mirror daemon-wide plugin hooks into this project's dispatcher without ever mutating global HookDefinitions:
-    // each mirrored entry is a shallow copy tracked by source reference so updates/unloads stay in sync and project
-    // teardown cleanly removes only its own mirrored copies.
-    const mirroredGlobalHooks = new Map<string, Map<HookDefinition, { readonly copy: HookDefinition; lastGlobalEnabled: boolean | undefined }>>();
-    const globalHookDispatcher = options.globalHookDispatcher;
-    const syncGlobalHooks = (): void => {
-      if (!globalHookDispatcher || released) return;
-      const globalEntries = globalHookDispatcher.listHooks();
-      const presentByPattern = new Map<string, Set<HookDefinition>>();
-      for (const { pattern, hook } of globalEntries) {
-        let set = presentByPattern.get(pattern);
-        if (!set) {
-          set = new Set();
-          presentByPattern.set(pattern, set);
-        }
-        set.add(hook);
-      }
-      for (const [pattern, bySource] of [...mirroredGlobalHooks.entries()]) {
-        const present = presentByPattern.get(pattern);
-        for (const [sourceHook, entry] of [...bySource.entries()]) {
-          if (!present?.has(sourceHook)) {
-            baseDispatcher.unregisterExact(pattern, entry.copy);
-            bySource.delete(sourceHook);
-          }
-        }
-        if (bySource.size === 0) mirroredGlobalHooks.delete(pattern);
-      }
-      for (const { pattern, hook } of globalEntries) {
-        let bySource = mirroredGlobalHooks.get(pattern);
-        if (!bySource) {
-          bySource = new Map();
-          mirroredGlobalHooks.set(pattern, bySource);
-        }
-        const existing = bySource.get(hook);
-        if (existing) {
-          if (hook.enabled !== existing.lastGlobalEnabled) {
-            if (hook.enabled === undefined) delete existing.copy.enabled;
-            else existing.copy.enabled = hook.enabled;
-            existing.lastGlobalEnabled = hook.enabled;
-          }
-          continue;
-        }
-        const copy: HookDefinition = { ...hook };
-        try {
-          baseDispatcher.register(pattern, copy);
-          bySource.set(hook, { copy, lastGlobalEnabled: hook.enabled });
-        } catch (error: unknown) {
-          logger.warn('[daemon] failed to mirror global hook into project dispatcher', {
-            project: key,
-            pattern,
-            hook: hook.name,
-            error: summarizeError(error),
-          });
-        }
-      }
-    };
-    syncGlobalHooks();
-    const unsubGlobalHooks = globalHookDispatcher ? subscribeDaemonHookChanges(globalHookDispatcher, syncGlobalHooks) : undefined;
-    const MIRROR_SYNC_READ_METHODS: ReadonlySet<PropertyKey> = new Set(['fire', 'listHooks', 'getHooks']);
-    const dispatcher: HookDispatcher = globalHookDispatcher
-      ? new Proxy(baseDispatcher, {
-          get(target, prop) {
-            const value = Reflect.get(target, prop, target);
-            if (typeof value !== 'function') return value;
-            if (MIRROR_SYNC_READ_METHODS.has(prop)) {
-              return (...args: unknown[]): unknown => {
-                syncGlobalHooks();
-                return Reflect.apply(value, target, args);
-              };
-            }
-            return value.bind(target);
-          },
-        })
-      : baseDispatcher;
+    const globalMirror = options.globalHookDispatcher
+      ? mirrorGlobalHooksIntoDispatcher(baseDispatcher, options.globalHookDispatcher, key)
+      : undefined;
+    const dispatcher: HookDispatcher = globalMirror ? globalMirror.dispatcher : baseDispatcher;
     const trust = options.trustFor(key);
     traceProjectHookRuns(options.shellPaths, key, tracker);
     // Every tool call fires its hooks here first: the call waits for the project's hooks file and its checkpoint
@@ -372,13 +414,7 @@ export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOption
       } } : {}),
       release: async () => {
         released = true;
-        unsubGlobalHooks?.();
-        for (const [pattern, bySource] of mirroredGlobalHooks.entries()) {
-          for (const entry of bySource.values()) {
-            baseDispatcher.unregisterExact(pattern, entry.copy);
-          }
-        }
-        mirroredGlobalHooks.clear();
+        globalMirror?.dispose();
         for (const service of planServices.splice(0)) service.dispose();
         if (codeIndex) {
           try { codeIndex.codeIndexReindexScheduler.dispose(); codeIndex.codeIndexStore.close(); } catch { /* closed with the daemon */ }

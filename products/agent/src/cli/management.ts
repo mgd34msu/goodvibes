@@ -352,7 +352,7 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
               });
             })()
           : sub === 'bundles'
-          ? await handlePluginBundlesCommand(runtime, rest, { binary: runtime.cli.binary, confirmed: rest.includes('--yes') })
+          ? await handlePluginBundlesCommand(runtime, rest, { binary: runtime.cli.binary, confirmed: rest.includes('--yes') || rest.includes('-y') })
           : { output: `Usage: ${runtime.cli.binary} plugin install git:<url>[@ref] [--yes] | bundles browse <index-url-or-file>|install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]|uninstall <id>|list`, exitCode: 2 };
         console.log(result.output);
         return { handled: true, exitCode: result.exitCode };

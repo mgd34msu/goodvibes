@@ -5,6 +5,7 @@ import type { HookDefinition, HookResult, HookEvent } from '../types.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { createHookExecution, hookTimeoutSeconds, type HookExecutionOptions } from '../execution.js';
+import { VALID_HOOK_DECISIONS } from '../validation.js';
 
 /** Expected shape of a TypeScript hook module's default export */
 type TsHookHandler = (event: HookEvent, execution?: HookExecutionOptions) => Promise<HookResult | void | undefined> | HookResult | void | undefined;
@@ -13,11 +14,18 @@ type TsHookHandler = (event: HookEvent, execution?: HookExecutionOptions) => Pro
  * TypeScript hook runner.
  * Dynamically imports the module at hook.path and calls its default export with the event.
  */
-export async function run(hook: HookDefinition, event: HookEvent, projectRoot: string, options?: HookExecutionOptions): Promise<HookResult> {
+export async function run(
+  hook: HookDefinition,
+  event: HookEvent,
+  projectRoot: string,
+  options?: HookExecutionOptions & { readonly strictJson?: boolean | undefined },
+  strictJson?: boolean,
+): Promise<HookResult> {
   const path = hook.path;
   if (!path) {
     return { ok: false, error: 'ts hook missing "path" field' };
   }
+  const strict = strictJson ?? options?.strictJson ?? false;
 
   // The module must live inside the project directory. Compared on real paths,
   // so a symlink inside the project that points outside it is refused too.
@@ -58,11 +66,27 @@ export async function run(hook: HookDefinition, event: HookEvent, projectRoot: s
     // signal, and the dispatcher's join stops waiting after the stop grace.
     const result: unknown = await handler(event, { signal: execution.signal });
     execution.signal.throwIfAborted();
-    // A handler with no return value, or a bare decision, is a normal outcome:
-    // read it the way the other runners read their output.
-    if (typeof result !== 'object' || result === null || Array.isArray(result)) return { ok: true };
-    const handled = result as HookResult;
-    return { ...handled, ok: handled.ok ?? true };
+    // A handler with no return value succeeds; otherwise enforce the same JSON
+    // shape, decision, and ok-boolean validation as the callback/command runners.
+    if (result === undefined) return { ok: true };
+    if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+      return strict ? { ok: false, error: 'invalid hook JSON response' } : { ok: true };
+    }
+    const rec = result as Record<string, unknown>;
+    const decisionInvalid = rec['decision'] !== undefined
+      && (typeof rec['decision'] !== 'string' || !VALID_HOOK_DECISIONS.has(rec['decision']));
+    if (decisionInvalid && strict) {
+      return { ok: false, error: 'invalid hook JSON response' };
+    }
+    if (rec['ok'] !== undefined && typeof rec['ok'] !== 'boolean' && strict) {
+      return { ok: false, error: 'invalid hook JSON response' };
+    }
+    const normalized: HookResult = {
+      ...(result as HookResult),
+      ok: typeof rec['ok'] === 'boolean' ? rec['ok'] : true,
+    };
+    if (decisionInvalid) delete normalized.decision;
+    return normalized;
   } catch (err) {
     const message = summarizeError(err);
     logger.error('ts hook error', { path, error: message });

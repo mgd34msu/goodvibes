@@ -6,7 +6,8 @@ import { shownPath } from '../capabilities/held-paths.js';
 import { logger } from '../utils/logger.js';
 import { getHookPointContract } from './contracts.js';
 import { matchesEventPath, matchesMatcher } from './matcher.js';
-import { chainProblem, hookDefinitionProblem, hooksFileRefusal, type HookDispatcher } from './dispatcher.js';
+import { hooksFileRefusal, type HookDispatcher } from './dispatcher.js';
+import { chainProblem, hookDefinitionProblem } from './validation.js';
 import type { HookChain, HookDefinition, HookEvent, HookResult, HookType, HooksConfig } from './types.js';
 import type { ConfigManager } from '../config/manager.js';
 import type { RepositoryFileGate } from '../runtime/workspace-trust.js';
@@ -155,12 +156,18 @@ export class HookWorkbench {
     this.trustGate = gate;
     const unsubscribe = gate.onLevelChanged((level) => {
       const path = this.getHooksFilePath();
+      const appliedPath = this.applied?.path;
+      const heldPath = (existsSync(path) && gate.holds(path))
+        ? path
+        : (appliedPath !== undefined && appliedPath !== path && gate.holds(appliedPath))
+          ? appliedPath
+          : null;
       if (this.awaitingTrust === null) {
         // Restricted: nothing from a file the decision now holds back runs from here on.
-        if (!existsSync(path) || !gate.holds(path)) return;
+        if (heldPath === null) return;
         this.hookDispatcher.clearLoaded();
-        this.awaitingTrust = path;
-        this.recordAction({ kind: 'reload', target: path, timestamp: Date.now(), detail: 'workspace restricted; its hooks were stopped' });
+        this.awaitingTrust = heldPath;
+        this.recordAction({ kind: 'reload', target: heldPath, timestamp: Date.now(), detail: 'workspace restricted; its hooks were stopped' });
         return;
       }
       void this.loadAndApplyManagedHooks().catch((error: unknown) => {
@@ -176,11 +183,17 @@ export class HookWorkbench {
     this.hookDispatcher.setLoadedHooksCheck?.(async () => {
       const enforceHeld = (): boolean => {
         const path = this.getHooksFilePath();
-        if (!gate.holds(path)) return false;
+        const appliedPath = this.applied?.path;
+        const heldPath = gate.holds(path)
+          ? path
+          : (appliedPath !== undefined && appliedPath !== path && gate.holds(appliedPath))
+            ? appliedPath
+            : null;
+        if (heldPath === null) return false;
         this.hookDispatcher.clearLoaded();
-        if (this.awaitingTrust !== path) {
-          this.awaitingTrust = path;
-          this.recordAction({ kind: 'reload', target: path, timestamp: Date.now(), detail: 'workspace untrusted; its hooks were stopped' });
+        if (this.awaitingTrust !== heldPath) {
+          this.awaitingTrust = heldPath;
+          this.recordAction({ kind: 'reload', target: heldPath, timestamp: Date.now(), detail: 'workspace untrusted; its hooks were stopped' });
         }
         return true;
       };

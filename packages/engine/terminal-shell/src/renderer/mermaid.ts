@@ -19,7 +19,7 @@ import {
   padDisplayEnd,
   truncateDisplay,
 } from '@goodvibes/engine/platform/platform/utils/terminal-width';
-import { safeTerminalLink } from '../ansi-sanitize.js';
+import { safeTerminalLink, stripDangerousAnsi } from '../ansi-sanitize.js';
 import { activeTokens } from './theme.js';
 
 export interface MermaidTextSpan {
@@ -46,12 +46,29 @@ export interface MermaidRenderResult {
 
 const MIN_RENDER_WIDTH = 20;
 const CLICK_DIRECTIVE_RE = /^click\s+([A-Za-z0-9_.-]+)\s+"([^"]+)"(?:\s+"([^"]*)")?$/i;
-const STANDARD_ARROW_RE = /^(-->|==>|-\.->|---)(?:\s*\|([^|]+)\|)?/;
-const INLINE_SOLID_ARROW_RE = /^--\s*([^->\r\n][^|\r\n]*?)\s*-->/;
-const INLINE_THICK_ARROW_RE = /^==\s*([^=>\r\n][^|\r\n]*?)\s*==>/;
-const INLINE_DOTTED_ARROW_RE = /^-\.\s*([^.>\r\n][^|\r\n]*?)\s*\.->/;
-const INLINE_UNDIRECTED_ARROW_RE = /^--\s*([^->\r\n][^|\r\n]*?)\s*---/;
-const EMBEDDED_ARROW_RE = /-->|==>|-\.->|---/;
+const ARROW_PRECEDING_DELIM_RE = /[\s\]\)\}"']/;
+
+type ArrowScanToken = '-->' | '==>' | '.->' | '-.->' | '---' | '|';
+
+/**
+ * Monotonic `indexOf` cache for a single flowchart line. Because `parseFlowchartChain`
+ * advances `from` left-to-right, every token scan touches each character of the line
+ * at most once, keeping arrow matching strictly O(N) even on pathological inputs.
+ */
+class LineTokenScanner {
+  private readonly cache = new Map<ArrowScanToken, number>();
+
+  constructor(private readonly line: string) {}
+
+  next(token: ArrowScanToken, from: number): number {
+    const cached = this.cache.get(token);
+    if (cached === -1) return -1;
+    if (cached !== undefined && cached >= from) return cached;
+    const found = this.line.indexOf(token, from);
+    this.cache.set(token, found);
+    return found;
+  }
+}
 
 function parseClickDirectives(rawLines: readonly string[]): Map<string, string> {
   const links = new Map<string, string>();
@@ -117,43 +134,108 @@ interface MatchedArrow {
   readonly dashed: boolean;
 }
 
-function matchArrowAt(line: string, pos: number): MatchedArrow | null {
-  const rest = line.slice(pos);
-  const std = STANDARD_ARROW_RE.exec(rest);
-  if (std) {
-    const rawLabel = std[2]?.trim();
-    const label = rawLabel ? stripSurroundingQuotes(rawLabel) : undefined;
+function isHorizontalSpace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t';
+}
+
+function hasEmbeddedArrowOrPipe(scanner: LineTokenScanner, start: number, end: number): boolean {
+  for (const token of ['-->', '==>', '-.->', '---', '|'] as const) {
+    const idx = scanner.next(token, start);
+    if (idx !== -1 && idx < end) return true;
+  }
+  return false;
+}
+
+function matchInlineArrow(
+  line: string,
+  pos: number,
+  openLen: number,
+  closer: '-->' | '==>' | '.->' | '---',
+  forbiddenFirstA: string,
+  forbiddenFirstB: string,
+  dashed: boolean,
+  scanner: LineTokenScanner,
+): MatchedArrow | null {
+  let start = pos + openLen;
+  while (start < line.length && isHorizontalSpace(line[start])) start++;
+  if (start >= line.length) return null;
+  const first = line[start]!;
+  if (first === '\r' || first === '\n' || first === '|' || first === forbiddenFirstA || first === forbiddenFirstB) {
+    return null;
+  }
+  const closeIdx = scanner.next(closer, start);
+  if (closeIdx === -1) return null;
+  if (hasEmbeddedArrowOrPipe(scanner, start, closeIdx)) return null;
+  const rawLabel = line.slice(start, closeIdx).trim();
+  if (!rawLabel) return null;
+  const label = stripSurroundingQuotes(rawLabel);
+  return {
+    length: closeIdx + closer.length - pos,
+    ...(label ? { label } : {}),
+    dashed,
+  };
+}
+
+function matchArrowAt(line: string, pos: number, scanner: LineTokenScanner): MatchedArrow | null {
+  const c0 = line[pos];
+  if (c0 !== '-' && c0 !== '=') return null;
+
+  let stdLen = 0;
+  let stdDashed = false;
+  if (c0 === '-') {
+    if (line.startsWith('-.->', pos)) {
+      stdLen = 4;
+      stdDashed = true;
+    } else if (line.startsWith('-->', pos) || line.startsWith('---', pos)) {
+      stdLen = 3;
+    }
+  } else if (line.startsWith('==>', pos)) {
+    stdLen = 3;
+  }
+
+  if (stdLen > 0) {
+    let idx = pos + stdLen;
+    while (idx < line.length && isHorizontalSpace(line[idx])) idx++;
+    if (line[idx] === '|') {
+      const closePipe = scanner.next('|', idx + 1);
+      if (closePipe > idx + 1) {
+        const rawLabel = line.slice(idx + 1, closePipe).trim();
+        const label = rawLabel ? stripSurroundingQuotes(rawLabel) : undefined;
+        return {
+          length: closePipe + 1 - pos,
+          ...(label ? { label } : {}),
+          dashed: stdDashed,
+        };
+      }
+    }
     return {
-      length: std[0].length,
-      ...(label ? { label } : {}),
-      dashed: std[1] === '-.->',
+      length: stdLen,
+      dashed: stdDashed,
     };
   }
 
   // Inline labeled arrows require a delimiter before `--` / `==` / `-.` so hyphenated
   // node identifiers like `my--node` are never split mid-identifier.
   const prev = pos > 0 ? line[pos - 1]! : '';
-  if (prev !== '' && !/[\s\]\)\}"']/.test(prev)) return null;
+  if (prev !== '' && !ARROW_PRECEDING_DELIM_RE.test(prev)) return null;
 
-  const tryInline = (re: RegExp, dashed: boolean): MatchedArrow | null => {
-    const m = re.exec(rest);
-    if (!m) return null;
-    const rawLabel = m[1]?.trim() ?? '';
-    if (!rawLabel || EMBEDDED_ARROW_RE.test(rawLabel)) return null;
-    const label = stripSurroundingQuotes(rawLabel);
-    return {
-      length: m[0].length,
-      ...(label ? { label } : {}),
-      dashed,
-    };
-  };
+  if (c0 === '-') {
+    if (line.startsWith('-.', pos)) {
+      return matchInlineArrow(line, pos, 2, '.->', '.', '>', true, scanner);
+    }
+    if (line.startsWith('--', pos)) {
+      return (
+        matchInlineArrow(line, pos, 2, '-->', '-', '>', false, scanner)
+        ?? matchInlineArrow(line, pos, 2, '---', '-', '>', false, scanner)
+      );
+    }
+    return null;
+  }
 
-  return (
-    tryInline(INLINE_DOTTED_ARROW_RE, true)
-    ?? tryInline(INLINE_SOLID_ARROW_RE, false)
-    ?? tryInline(INLINE_THICK_ARROW_RE, false)
-    ?? tryInline(INLINE_UNDIRECTED_ARROW_RE, false)
-  );
+  if (line.startsWith('==', pos)) {
+    return matchInlineArrow(line, pos, 2, '==>', '=', '>', false, scanner);
+  }
+  return null;
 }
 
 interface ParsedFlowEdge {
@@ -171,6 +253,7 @@ interface ParsedFlowEdge {
 function parseFlowchartChain(line: string): ParsedFlowEdge[] {
   const nodes: string[] = [];
   const arrows: Array<{ readonly label?: string | undefined; readonly dashed: boolean }> = [];
+  const scanner = new LineTokenScanner(line);
 
   let segmentStart = 0;
   let depth = 0;
@@ -206,7 +289,7 @@ function parseFlowchartChain(line: string): ParsedFlowEdge[] {
     }
 
     if (depth === 0) {
-      const matched = matchArrowAt(line, i);
+      const matched = matchArrowAt(line, i, scanner);
       if (matched) {
         nodes.push(line.slice(segmentStart, i).trim());
         arrows.push({
@@ -557,14 +640,21 @@ function renderPieChart(rawLines: readonly string[], width: number, links: Reado
  */
 export function renderMermaidAscii(source: string, width: number): MermaidRenderResult | null {
   if (width < MIN_RENDER_WIDTH) return null;
-  const nonEmpty = source
+  const rawNonEmpty = source
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0 && !line.trim().startsWith('%%'));
+  if (rawNonEmpty.length === 0) return null;
+
+  // Parse click directives on raw lines before ANSI stripping so URLs carrying
+  // embedded escape/control bytes are rejected by safeTerminalLink rather than rewritten.
+  const links = parseClickDirectives(rawNonEmpty);
+  const nonEmpty = rawNonEmpty
+    .map((line) => stripDangerousAnsi(line).trimEnd())
     .filter((line) => line.trim().length > 0 && !line.trim().startsWith('%%'));
   if (nonEmpty.length === 0) return null;
 
   const first = nonEmpty[0]!.trim();
-  const links = parseClickDirectives(nonEmpty);
 
   if (/^(?:flowchart|graph)\b/i.test(first)) {
     return renderFlowchart(nonEmpty, width, links);
@@ -606,13 +696,15 @@ export function renderMermaidBlock(codeLines: readonly string[], width: number):
 
     outer: for (const segment of segments) {
       const linkUrl = segment.linkUrl;
-      for (const ch of segment.text) {
+      const sanitizedText = stripDangerousAnsi(segment.text);
+      for (const ch of sanitizedText) {
+        const cp = ch.codePointAt(0) ?? 0;
+        if (cp < 32 || (cp >= 0x7f && cp <= 0x9f)) continue;
         const w = getDisplayWidth(ch);
         if (w === 0) {
           // Attach printable zero-width combining marks and variation selectors to the
           // preceding cell rather than allocating a phantom width-1 cell.
-          const cp = ch.codePointAt(0) ?? 0;
-          if (cp >= 32 && cp !== 127 && lastContentCellIndex >= 0) {
+          if (lastContentCellIndex >= 0) {
             cells[lastContentCellIndex]!.char += ch;
           }
           continue;

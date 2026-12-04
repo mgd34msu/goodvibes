@@ -194,7 +194,9 @@ export async function prepareAuthorizedCodeSnapshots(
         const chunk = getChunkByRowId(db, Number(row.rowid));
         if (!chunk) continue;
         const distance = Number(row.distance);
-        const similarity = row.similarity !== undefined ? row.similarity : Math.max(0, Math.min(1, 1 - distance / 2));
+        const similarity = row.similarity !== undefined
+          ? row.similarity
+          : (Number.isFinite(distance) ? Math.max(0, Math.min(1, 1 - (distance * distance) / 2)) : 0);
         results.push({ chunk, distance, similarity, label: 'semantic' });
       }
       await check('result');

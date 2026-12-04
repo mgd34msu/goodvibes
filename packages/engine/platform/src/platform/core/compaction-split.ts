@@ -148,10 +148,11 @@ export function trimKeptTailToBudget(
   estimateMessageListTokens: (messages: ProviderMessage[]) => number,
 ): ProviderMessage[] {
   const tail = [...keptTail];
+  const lastSummaryRole = summaryMessages[summaryMessages.length - 1]?.role;
   const withBridge = (candidate: readonly ProviderMessage[]): ProviderMessage[] => {
     if (candidate.length === 0) return [...summaryMessages];
     const first = candidate[0];
-    const bridge: ProviderMessage[] = first && first.role === 'user'
+    const bridge: ProviderMessage[] = first && first.role === 'user' && lastSummaryRole === 'user'
       ? [{ role: 'assistant', content: 'Understood. Continuing with the active turn context.' }]
       : [];
     return [...summaryMessages, ...bridge, ...candidate];

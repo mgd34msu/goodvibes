@@ -93,6 +93,9 @@ export function attachModelRequestDomain(
             cacheReadTokens: env.payload.cacheReadTokens,
             cacheWriteTokens: env.payload.cacheWriteTokens,
           },
+          ...(typeof env.payload.costUsdCents === 'number' && Number.isFinite(env.payload.costUsdCents)
+            ? { costUsd: env.payload.costUsdCents / 100 }
+            : {}),
         }));
       });
     }),

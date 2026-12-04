@@ -1,10 +1,108 @@
-import { readModeCategory } from '@goodvibes/engine/platform/platform/types';
-import type { ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
+import { posix } from 'node:path';
+import { readModeCategory, type Tool } from '@goodvibes/engine/platform/platform/types';
+import {
+  assertProjectionExecution,
+  ToolInputProjectionError,
+  type ToolInputProjector,
+  type ToolRegistry,
+} from '@goodvibes/engine/platform/platform/tools';
 import { wrapAgentContextToolForAgentPolicy } from './agent-context-policy.ts';
-import { validateAgentSettingsMechanics, type SettingsToolArgs } from '@goodvibes/engine/platform/platform/gate/policy';
+import {
+  AGENT_READ_ADMISSION_DENIAL_MESSAGE,
+  validateAgentSettingsMechanics,
+  type SettingsToolArgs,
+} from '@goodvibes/engine/platform/platform/gate/policy';
 import type { AgentToolPolicyInvocationExplanation } from './agent-tool-policy-guard-types.ts';
-import { agentReadModesFor, installAgentToolPolicy } from '@goodvibes/engine/terminal-shell/agent-turn/read-modes';
+import {
+  agentReadModesFor,
+  declareAgentReadModes,
+  installAgentToolPolicy,
+} from '@goodvibes/engine/terminal-shell/agent-turn/read-modes';
 export type { AgentToolPolicyInvocationExplanation } from './agent-tool-policy-guard-types.ts';
+
+interface SshReadCapture {
+  readonly paths: readonly string[];
+  released: boolean;
+}
+
+const sshReadCaptures = new WeakMap<object, SshReadCapture>();
+let sshReadProjectionSequence = 0;
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SSH_PRODUCT_SECRET_PATH_RE = /(?:^|\/)\.goodvibes\/(?:secrets|credentials(?:\.json)?|auth-users\.json|auth-bootstrap\.txt|operator-token|companion-token)/i;
+
+function extractSshReadPaths(args: Record<string, unknown>): readonly string[] {
+  if (!Array.isArray(args.files) || args.files.length === 0) {
+    throw new ToolInputProjectionError('invalid');
+  }
+  return args.files.map((file) => {
+    if (!file || typeof file !== 'object' || typeof (file as { path?: unknown }).path !== 'string') {
+      throw new ToolInputProjectionError('invalid');
+    }
+    const rawPath = (file as { path: string }).path;
+    if (!rawPath || CONTROL_CHAR_RE.test(rawPath)) {
+      throw new ToolInputProjectionError('invalid');
+    }
+    return rawPath;
+  });
+}
+
+function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
+  const root = remoteRoot && !CONTROL_CHAR_RE.test(remoteRoot) ? posix.resolve('/', remoteRoot) : '/';
+  return {
+    async project(request) {
+      request.assertCurrent();
+      request.signal?.throwIfAborted();
+      const rawPaths = extractSshReadPaths(request.args);
+      const resolvedPaths = rawPaths.map((inputPath) => {
+        const normalized = posix.resolve(root, inputPath);
+        if (SSH_PRODUCT_SECRET_PATH_RE.test(normalized)) {
+          throw new ToolInputProjectionError('held', 'Paths inside GoodVibes credential directories cannot be read via SSH.');
+        }
+        return normalized;
+      });
+      sshReadProjectionSequence += 1;
+      if (!Number.isSafeInteger(sshReadProjectionSequence)) {
+        throw new ToolInputProjectionError('held');
+      }
+      const capture: SshReadCapture = { paths: Object.freeze([...resolvedPaths]), released: false };
+      const context = Object.freeze({});
+      sshReadCaptures.set(context, capture);
+      return {
+        status: 'projected',
+        args: request.args,
+        executionContext: context,
+        admissionEvidence: Object.freeze({
+          kind: 'agent-read',
+          root,
+          paths: Object.freeze([...new Set(resolvedPaths)]),
+          revision: `ssh-read-projection-${sshReadProjectionSequence}`,
+        }),
+        assertCurrent: () => {
+          if (capture.released) throw new ToolInputProjectionError('stale');
+        },
+        assertRepairedArgs: (repairedArgs) => {
+          const next = extractSshReadPaths(repairedArgs);
+          if (next.length !== rawPaths.length || next.some((path, index) => path !== rawPaths[index])) {
+            throw new ToolInputProjectionError('binding-changed');
+          }
+          if (capture.released) throw new ToolInputProjectionError('stale');
+        },
+        release: async () => {
+          capture.released = true;
+          sshReadCaptures.delete(context);
+        },
+      };
+    },
+  };
+}
+
+export interface AgentToolPolicyGuardOptions {
+  /** Tools replaced by the `--ssh` remote tool shim; SSH `read` uses remote path admission rather than local `baseDir`. */
+  readonly sshOverriddenTools?: ReadonlySet<string> | undefined;
+  /** Optional remote working directory root for SSH read path normalization (defaults to `/`). */
+  readonly sshRemoteRoot?: string | undefined;
+}
 
 /**
  * The Agent's tool policy, installed on the main registry and on every
@@ -13,8 +111,35 @@ export type { AgentToolPolicyInvocationExplanation } from './agent-tool-policy-g
  * this process's view over agent_harness. A call is decided by the permission
  * gate alone.
  */
-export function installAgentToolPolicyGuard(registry: ToolRegistry): void {
-  installAgentToolPolicy(registry, wrapAgentContextToolForAgentPolicy);
+export function installAgentToolPolicyGuard(
+  registry: ToolRegistry,
+  options?: AgentToolPolicyGuardOptions,
+): void {
+  if (!options?.sshOverriddenTools) {
+    installAgentToolPolicy(registry, wrapAgentContextToolForAgentPolicy);
+    return;
+  }
+  declareAgentReadModes(registry);
+  if (!options.sshOverriddenTools.has('read')) return;
+  const sshReadTool = registry.list().find((tool) => tool.definition.name === 'read');
+  if (!sshReadTool) return;
+  const innerExecute = sshReadTool.execute.bind(sshReadTool);
+  const guardedRead: Tool = {
+    ...sshReadTool,
+    async execute(args, execOptions) {
+      const context = execOptions?.inputProjectionContext;
+      const capture = context ? sshReadCaptures.get(context) : undefined;
+      if (!context || !capture || capture.released) {
+        return { success: false, error: AGENT_READ_ADMISSION_DENIAL_MESSAGE };
+      }
+      assertProjectionExecution(context, args);
+      return innerExecute(args, execOptions);
+    },
+  };
+  registry.unregister('read');
+  registry.register(guardedRead, {
+    inputProjection: createSshReadInputProjector(options.sshRemoteRoot ?? '/'),
+  });
 }
 
 export function explainAgentToolPolicyInvocation(

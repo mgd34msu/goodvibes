@@ -1,8 +1,10 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { captureCliStatusFacts, describeCliPermissionMode, describeCliSignIns, secretPolicyLabel, type CliModelInUse, type CliProviderSignInFacts } from '@goodvibes/engine/terminal-shell/cli-status-facts';
 import type { PermissionModeInForce } from '@goodvibes/engine/platform/platform/permissions';
 import { yesNo } from '@goodvibes/engine/terminal-shell/cli-output';
 import type { ConnectedHostReadiness } from '../runtime/connected-host-readiness.ts';
-import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
+import { resolveGoodVibesDaemonHome, type ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import type { OnboardingCheckMarkerState } from '../runtime/onboarding/index.ts';
 import { resolveRuntimeEndpointBinding } from './endpoints.ts';
 import type { GoodVibesCliOutputFormat } from './types.ts';
@@ -27,8 +29,15 @@ function effectiveMarker(marker: OnboardingCheckMarkerState | undefined): Onboar
   return marker?.payload ? marker : null;
 }
 
+export interface CliJudgmentDriftStatus {
+  readonly state: 'active' | 'clear' | 'none';
+  readonly fingerprint: string | null;
+  readonly updatedAt: number | null;
+  readonly path: string | null;
+}
+
 export interface CliStatusOptions {
-  readonly configManager: Pick<ConfigManager, 'get'>;
+  readonly configManager: Pick<ConfigManager, 'get'> & Partial<Pick<ConfigManager, 'getControlPlaneConfigDir'>>;
   readonly workingDirectory: string;
   readonly homeDirectory: string;
   /** How the configured model's provider is signed in and where its model list came from (read from files by the caller). */
@@ -47,6 +56,8 @@ export interface CliStatusOptions {
   /** Secret-free credential status from the connected host (credentials.get); absent when the host was not reachable. */
   readonly connectedHostCredentials?: CredentialAvailability;
   readonly checkpoints?: CliCheckpointsStatus;
+  /** Persisted Jev statistical drift state, computed read-only from control-plane/judgment-drift-state.json when omitted. */
+  readonly judgmentDrift?: CliJudgmentDriftStatus;
   readonly doctor?: boolean;
   readonly outputFormat?: GoodVibesCliOutputFormat;
 }
@@ -73,7 +84,7 @@ export interface CliAuthStatus {
 
 export interface CliDoctorFinding {
   readonly id: string;
-  readonly area: 'auth' | 'onboarding' | 'runtime' | 'security' | 'secrets';
+  readonly area: 'auth' | 'onboarding' | 'runtime' | 'security' | 'secrets' | 'judgment';
   /**
    * `risk` must be fixed and fails `doctor`; `warning` is a note on a usable
    * install; `note` states how the installation is arranged and asks for nothing.
@@ -145,6 +156,7 @@ export interface CliStatusSnapshot {
     readonly set: boolean;
     readonly inUse: boolean;
     readonly line: string;
+    readonly drift: CliJudgmentDriftStatus;
   };
   readonly checkpoints: {
     readonly automaticCheckpointsActive: boolean;
@@ -231,6 +243,53 @@ function readApprovalPosture(config: Pick<ConfigManager, 'get'>): ApprovalPostur
 /** A finding id from its own text, so the same finding keeps its id whatever else is reported before it. */
 function findingSlug(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64).replace(/-+$/g, '');
+}
+
+/** Read the daemon's persisted Jev statistical drift alert state without modifying disk. */
+export function readPersistedJudgmentDriftStatus(
+  configManager: Partial<Pick<ConfigManager, 'getControlPlaneConfigDir'>>,
+  homeDirectory: string,
+): CliJudgmentDriftStatus {
+  const candidates = new Set<string>();
+  const configDir = configManager.getControlPlaneConfigDir?.();
+  if (configDir) candidates.add(join(configDir, 'control-plane', 'judgment-drift-state.json'));
+  candidates.add(join(resolveGoodVibesDaemonHome(homeDirectory), 'control-plane', 'judgment-drift-state.json'));
+  candidates.add(join(homeDirectory, '.goodvibes', 'daemon', 'control-plane', 'judgment-drift-state.json'));
+  candidates.add(join(homeDirectory, '.goodvibes', 'control-plane', 'judgment-drift-state.json'));
+
+  let clearRecord: CliJudgmentDriftStatus | null = null;
+  for (const path of candidates) {
+    try {
+      if (!existsSync(path)) continue;
+      const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+      if (typeof parsed !== 'object' || parsed === null || !('lastAlertedFingerprint' in parsed)) continue;
+      const record = parsed as { lastAlertedFingerprint?: unknown; updatedAt?: unknown };
+      const fingerprint = typeof record.lastAlertedFingerprint === 'string' && record.lastAlertedFingerprint.trim().length > 0
+        ? record.lastAlertedFingerprint.trim()
+        : null;
+      const updatedAt = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt)
+        ? record.updatedAt
+        : null;
+      if (fingerprint !== null) {
+        return { state: 'active', fingerprint, updatedAt, path };
+      }
+      clearRecord ??= { state: 'clear', fingerprint: null, updatedAt, path };
+    } catch {
+      // Unreadable or malformed file; try remaining candidates without failing status/doctor.
+    }
+  }
+  return clearRecord ?? { state: 'none', fingerprint: null, updatedAt: null, path: null };
+}
+
+function describeJudgmentDriftStatus(drift: CliJudgmentDriftStatus): string {
+  const at = drift.updatedAt !== null ? new Date(drift.updatedAt).toISOString() : 'unknown time';
+  if (drift.state === 'active') {
+    return `active alert recorded (${at}; fingerprint: ${drift.fingerprint}) — run "bun run observe:report" to inspect full calibration metrics`;
+  }
+  if (drift.state === 'clear') {
+    return `clear (last updated ${at})`;
+  }
+  return 'none recorded (run "bun run observe:report" for calibration metrics)';
 }
 
 export function buildCliDoctorFindings(options: CliStatusOptions): readonly CliDoctorFinding[] {
@@ -375,14 +434,29 @@ export function buildCliDoctorFindings(options: CliStatusOptions): readonly CliD
     });
   }
 
+  const judgmentDrift = options.judgmentDrift ?? readPersistedJudgmentDriftStatus(config, options.homeDirectory);
+  if (judgmentDrift.state === 'active') {
+    const recordedAt = judgmentDrift.updatedAt !== null ? new Date(judgmentDrift.updatedAt).toISOString() : 'unknown time';
+    findings.push({
+      id: 'judgment-statistical-drift',
+      area: 'judgment',
+      severity: 'warning',
+      summary: 'Active decision-model statistical calibration drift alert recorded.',
+      cause: `Persisted drift alert (${recordedAt}) in ${judgmentDrift.path ?? 'control-plane/judgment-drift-state.json'}: ${judgmentDrift.fingerprint ?? 'unknown fingerprint'}.`,
+      impact: 'Jev decision-model calibration (ECE, Brier score, rolling accuracy floor, or model-alias stability) has degraded from expected baselines.',
+      action: 'Run "bun run observe:report" to inspect per-battery drift metrics and verify the configured decision model and fallbacks.',
+    });
+  }
+
   return findings;
 }
 
 export function buildCliStatusSnapshot(options: CliStatusOptions): CliStatusSnapshot {
   const config = options.configManager;
   const common = captureCliStatusFacts(config, effectiveMarker(options.onboardingMarker), options.service, getProviderIdFromModel, options.modelInUse);
+  const judgmentDrift = options.judgmentDrift ?? readPersistedJudgmentDriftStatus(config, options.homeDirectory);
 
-  const findings = buildCliDoctorFindings(options);
+  const findings = buildCliDoctorFindings({ ...options, judgmentDrift });
   const posture = readApprovalPosture(config);
   return {
     title: options.doctor ? 'GoodVibes Agent doctor' : 'GoodVibes Agent status',
@@ -411,7 +485,7 @@ export function buildCliStatusSnapshot(options: CliStatusOptions): CliStatusSnap
     },
     runtimeEndpoints: common.endpoints,
     onboarding: common.onboarding,
-    decisionModel: common.decisionModel,
+    decisionModel: { ...common.decisionModel, drift: judgmentDrift },
     checkpoints: options.checkpoints
       ? {
           automaticCheckpointsActive: checkpointsStatusLine(options.checkpoints).active,
@@ -450,6 +524,7 @@ export function renderCliStatus(options: CliStatusOptions, snapshot: CliStatusSn
     'Decision model',
     `  when the decision model is missing or fails: ${snapshot.decisionModel.policyLabel}`,
     `  ${snapshot.decisionModel.line}`,
+    `  statistical drift: ${describeJudgmentDriftStatus(snapshot.decisionModel.drift)}`,
     '',
     'Auth',
     ...describeCliPermissionMode(snapshot.auth.permissionModeInForce),

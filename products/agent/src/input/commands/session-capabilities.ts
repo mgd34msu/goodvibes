@@ -18,7 +18,7 @@ import { toolRegistryServices } from '@goodvibes/engine/terminal-shell/tools-cap
 import { mcpLiveServices } from '@goodvibes/engine/terminal-shell/mcp-runtime-commands';
 import type { CommandContext } from '../command-registry.ts';
 import { startFreshConversation } from './fresh-conversation.ts';
-import { compactConversation } from './runtime-services.ts';
+import { CompactBusyError, compactConversation } from './runtime-services.ts';
 import { publishNotice } from '../../core/notices.ts';
 import { getSharedNotificationFeed } from '../../core/notifications-feed.ts';
 import { liveSessions } from './session.ts';
@@ -66,13 +66,23 @@ export function conversationOf(ctx: CommandContext): SessionCapabilityServices['
     compact: async (instructions?: string) => {
       refuseWhileTurnRuns(ctx, '/compact');
       ctx.print('Compacting conversation...');
-      const receipt = await compactConversation(ctx, instructions);
-      if (receipt && 'denied' in receipt) {
+      let receipt: Awaited<ReturnType<typeof compactConversation>>;
+      try {
+        receipt = await compactConversation(ctx, instructions);
+      } catch (error) {
+        if (!(error instanceof CompactBusyError)) throw error;
+        ctx.renderRequest();
+        return error.message;
+      }
+      if (receipt && ('denied' in receipt || 'unchanged' in receipt)) {
         ctx.renderRequest();
         return `[Context] Nothing was compacted: ${receipt.reason}.`;
       }
       if (!receipt) throw new NothingToCompactError(NOTHING_TO_COMPACT_YET);
       ctx.renderRequest();
+      if ('dropped' in receipt) {
+        return `[Context] Dropped the ${receipt.dropped} oldest message(s) without a summary and kept ${receipt.kept}: this model's context window is too small to summarise them. Their tool results are gone; re-read any file you still need.`;
+      }
       return `Conversation compacted (${receipt.messagesBefore} to ${receipt.messagesAfter} messages).`;
     },
     undoTurn: () => {

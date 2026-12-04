@@ -4,7 +4,16 @@ import { existsSync, readFileSync, statSync } from 'fs';
 import { dirname } from 'path';
 import type { HookDefinition, HookChain, HookEvent, HookEventPath, HookResult, HookType } from './types.js';
 import { matchesEventPath, matchesMatcher } from './matcher.js';
-import { getHookPointContract, hookPatternProblem, patternReachesDecisionPoint } from './contracts.js';
+import { getHookPointContract } from './contracts.js';
+import {
+  VALID_HOOK_DECISIONS,
+  VALID_HOOK_TYPES,
+  chainProblem,
+  hookDefinitionProblem,
+  hookPatternProblem,
+  patternReachesDecisionPoint,
+} from './validation.js';
+export { chainProblem, hookDefinitionProblem, hookPatternProblem, patternReachesDecisionPoint };
 import { withHookWorkObserver } from './live-work.js';
 import { HookActivityTracker } from './activity.js';
 import { logger } from '../utils/logger.js';
@@ -31,8 +40,6 @@ export type HookRunnerDeps = {
   readonly projectRoot?: string | undefined;
 };
 
-const VALID_HOOK_DECISIONS: ReadonlySet<string> = new Set(['allow', 'deny', 'ask']);
-
 function runHook(
   hook: HookDefinition,
   event: HookEvent,
@@ -56,7 +63,7 @@ function runHook(
       if (!projectRoot) {
         return Promise.resolve({ ok: false, error: 'ts hook runner requires an explicit project root' });
       }
-      return tsRunner.run(hook, event, projectRoot, execution);
+      return tsRunner.run(hook, event, projectRoot, execution, strictJson);
     }
     case 'callback': {
       if (typeof hook.handler !== 'function') {
@@ -126,96 +133,10 @@ export function hooksFileRefusal(filePath: string): string | null {
   return null;
 }
 
-const VALID_HOOK_TYPES = new Set(['command', 'prompt', 'agent', 'http', 'ts']);
-
-/**
- * What is wrong with a hook definition, or null when it is accepted.
- * With `pattern`, the key it is listed under, the key must be able
- * to fire (see hookPatternProblem) and an optional `match` must equal it: the
- * key is the only thing that decides which events the hook runs on.
- * Programmatic callers (such as PluginAPI.registerHook) may pass
- * `{ allowCallback: true }` to also allow `'callback'` hooks with a `handler` function.
- */
-export function hookDefinitionProblem(
-  def: unknown,
-  pattern?: string,
-  options?: { readonly allowCallback?: boolean | undefined },
-): string | null {
-  if (pattern !== undefined) {
-    const keyProblem = hookPatternProblem(pattern);
-    if (keyProblem !== null) return keyProblem;
-  }
-  if (typeof def !== 'object' || def === null || Array.isArray(def)) return 'hook definition must be an object';
-  const d = def as Record<string, unknown>;
-  const allowCallback = options?.allowCallback === true;
-  const validType = typeof d.type === 'string' && (VALID_HOOK_TYPES.has(d.type) || (allowCallback && d.type === 'callback'));
-  if (!validType) return 'hook is missing a valid "type" field';
-  switch (d.type) {
-    case 'command':
-      if (typeof d.command !== 'string' || d.command.trim().length === 0) return 'command hook is missing a non-empty "command" field';
-      break;
-    case 'http':
-      if (typeof d.url !== 'string' || d.url.trim().length === 0) return 'http hook is missing a non-empty "url" field';
-      break;
-    case 'ts':
-      if (typeof d.path !== 'string' || d.path.trim().length === 0) return 'ts hook is missing a non-empty "path" field';
-      break;
-    case 'prompt':
-    case 'agent':
-      if (typeof d.prompt !== 'string' || d.prompt.trim().length === 0) return `${d.type} hook is missing a non-empty "prompt" field`;
-      break;
-    case 'callback':
-      if (typeof d.handler !== 'function') return 'callback hook is missing a "handler" function';
-      break;
-  }
-  if (d.match !== undefined && typeof d.match !== 'string') return 'hook "match" must be a string when present';
-  if (pattern !== undefined && typeof d.match === 'string' && d.match !== pattern) {
-    return `hook "match" is "${d.match}" but it is listed under "${pattern}", which decides when it fires; move it under "${d.match}" or remove "match"`;
-  }
-  if (d.timeout !== undefined && (typeof d.timeout !== 'number' || !Number.isFinite(d.timeout) || d.timeout < 0)) {
-    return 'hook "timeout" must be a number of seconds, 0 or more';
-  }
-  if (d.timeout === 0 && d.async !== true) {
-    return 'hook "timeout" is 0 (no deadline), which only a background hook may have; give it a timeout in seconds or, at a point that does not wait for its hooks, set "async": true';
-  }
-  if (d.async === true && pattern !== undefined && patternReachesDecisionPoint(pattern)) {
-    return `hook is "async" but "${pattern}" is a point that waits for its hooks to deny, ask or rewrite the call; a background hook's answer would be discarded, so remove "async" (an observer belongs under a Post or Fail point)`;
-  }
-  return null;
-}
-
 /** An entry of a hooks file that a load left out: a stable key (file, entry and reason) and the sentence for the owner. */
 export interface HookLoadRefusal {
   readonly key: string;
   readonly text: string;
-}
-
-/** What is wrong with a chain read from a file, or null when it is accepted. */
-export function chainProblem(chain: unknown): string | null {
-  if (typeof chain !== 'object' || chain === null || Array.isArray(chain)) return 'chain entry must be an object';
-  const c = chain as Record<string, unknown>;
-  if (typeof c.name !== 'string' || c.name.trim().length === 0) return 'chain is missing its "name" field';
-  if (!Array.isArray(c.steps) || c.steps.length === 0) return `chain "${c.name}" is missing a non-empty "steps" array`;
-  for (let i = 0; i < c.steps.length; i++) {
-    const step = c.steps[i];
-    if (typeof step !== 'object' || step === null || Array.isArray(step)) {
-      return `chain "${c.name}" step ${i + 1} must be an object`;
-    }
-    const stepMatch = (step as Record<string, unknown>).match;
-    if (typeof stepMatch !== 'string' || stepMatch.trim().length === 0) {
-      return `chain "${c.name}" step ${i + 1} is missing its "match" field`;
-    }
-    const stepPatternError = hookPatternProblem(stepMatch);
-    if (stepPatternError !== null) {
-      return `chain "${c.name}" step ${i + 1}: ${stepPatternError}`;
-    }
-  }
-  if (typeof c.action !== 'object' || c.action === null || Array.isArray(c.action)) return `chain "${c.name}" is missing its "action" object`;
-  const action = c.action as Record<string, unknown>;
-  if (typeof action.match !== 'string' || action.match.trim().length === 0) return `chain "${c.name}" action is missing its "match" field`;
-  const actionError = hookDefinitionProblem(action, action.match);
-  if (actionError !== null) return `chain "${c.name}" action: ${actionError}`;
-  return null;
 }
 
 export class HookDispatcher {
@@ -224,6 +145,8 @@ export class HookDispatcher {
   /** Hooks and chains that came from a hooks file, so a reload replaces only those. */
   private readonly loadedHooks = new WeakSet<HookDefinition>();
   private readonly loadedChains = new WeakSet<HookChain>();
+  /** Registration source tier per hook so file loads never evict programmatic or mirrored global hooks. */
+  private readonly hookSources = new WeakMap<HookDefinition, 'file' | 'programmatic' | 'global-mirror'>();
   /**
    * Once hooks from a hooks file that have run, keyed by their key in the file
    * and the entry's text, so a reload does not arm them again while an edited
@@ -284,6 +207,12 @@ export class HookDispatcher {
       // A run left behind past its deadline and grace still counts as active until it really ends.
       retain(work);
       const result = await joinHookWithin(work, { name: hook.name ?? hook.type, timeoutSeconds: hookTimeoutSeconds(hook, hook.type), signal: execution?.signal });
+      if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+        return strictJson ? { ok: false, error: 'invalid hook JSON response' } : { ok: true };
+      }
+      if (typeof result.ok !== 'boolean') {
+        return { ok: false, error: 'invalid hook JSON response' };
+      }
       if (strictJson && result.decision !== undefined && !(result.decision in DECISION_RANK)) {
         return { ok: false, error: 'invalid hook JSON response' };
       }
@@ -400,7 +329,7 @@ export class HookDispatcher {
                 }
                 this.onceKeys.set(loaded, onceKey);
               }
-              this.register(pattern, loaded);
+              this.registerWithSource(pattern, loaded, 'file');
               this.loadedHooks.add(loaded);
               this.holdsFileHooks = true;
             }
@@ -470,19 +399,43 @@ export class HookDispatcher {
     });
   }
 
-  /** Register a hook programmatically. Deduplicates by (eventPattern, name) when named so reloads never leave duplicate listeners. */
-  register(eventPattern: string, hook: HookDefinition): void {
+  /**
+   * Register a hook programmatically. Deduplicates by (eventPattern, name) within
+   * the same registration source tier so reloads never leave duplicate listeners
+   * while project files can never evict programmatic or mirrored global hooks.
+   */
+  register(
+    eventPattern: string,
+    hook: HookDefinition,
+    options?: { readonly source?: 'programmatic' | 'global-mirror' | undefined },
+  ): void {
+    this.registerWithSource(eventPattern, hook, options?.source ?? 'programmatic');
+  }
+
+  private registerWithSource(
+    eventPattern: string,
+    hook: HookDefinition,
+    source: 'file' | 'programmatic' | 'global-mirror',
+  ): void {
     if (hook.async === true && patternReachesDecisionPoint(eventPattern)) {
       throw new Error(`hook is "async" but "${eventPattern}" is a point that waits for its hooks to deny, ask or rewrite the call; a background hook's answer would be discarded, so remove "async" (an observer belongs under a Post or Fail point)`);
     }
+    this.hookSources.set(hook, source);
     const existing = this.hooks.get(eventPattern);
     if (existing) {
-      if (hook.name) {
-        for (let i = existing.length - 1; i >= 0; i--) {
-          if (existing[i]?.name === hook.name) existing.splice(i, 1);
+      if (source === 'global-mirror') {
+        if (!existing.includes(hook)) existing.push(hook);
+      } else {
+        if (hook.name) {
+          for (let i = existing.length - 1; i >= 0; i--) {
+            const candidate = existing[i];
+            if (candidate?.name === hook.name && (this.hookSources.get(candidate) ?? 'programmatic') === source) {
+              existing.splice(i, 1);
+            }
+          }
         }
+        existing.push(hook);
       }
-      existing.push(hook);
     } else {
       this.hooks.set(eventPattern, [hook]);
     }
@@ -725,14 +678,18 @@ export class HookDispatcher {
     // Chains advance on every event, including one no hook matched.
     if (!owner?.signal.aborted) {
       try {
-        const chainResult = await this.chainEngine.evaluate(event, (chain, chainEvent) => (
-          skipFileHooksForDispatch && this.loadedChains.has(chain)
-            ? Promise.resolve({ ok: true })
-            : this.runChainAction(chain, chainEvent, owner, admitHook)
-        ));
-        if (chainResult) absorb(chainResult);
+        await this.chainEngine.evaluate(event, async (chain, chainEvent) => {
+          if (skipFileHooksForDispatch && this.loadedChains.has(chain)) {
+            return { ok: true };
+          }
+          const chainResult = await this.runChainAction(chain, chainEvent, owner, admitHook, strictJson);
+          absorb(chainResult, chain.action.name ?? chain.name);
+          return chainResult;
+        });
       } catch (err) {
-        logger.error('HookDispatcher: chain evaluation failed', { path: event.path, error: summarizeError(err) });
+        const message = summarizeError(err);
+        logger.error('HookDispatcher: chain evaluation failed', { path: event.path, error: message });
+        absorb({ ok: false, error: message });
       }
     }
 
@@ -774,12 +731,14 @@ export class HookDispatcher {
     event: HookEvent,
     owner?: TurnHookOwner,
     admitHook?: HookWorkAdmission,
+    triggerStrictJson = false,
   ): Promise<HookResult> {
     const hook = chain.action;
     if (hook.enabled === false) return { ok: true };
     const contract = getHookPointContract(event.path);
     const canDeny = contract?.canDeny ?? event.phase === 'Pre';
-    const strictJson = canDeny || contract?.failurePolicy === 'fail_closed';
+    const actionStrictJson = canDeny || contract?.failurePolicy === 'fail_closed';
+    const strictJson = triggerStrictJson || actionStrictJson;
     const start = Date.now();
     let result: HookResult;
     try {

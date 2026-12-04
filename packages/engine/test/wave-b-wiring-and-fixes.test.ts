@@ -1,15 +1,15 @@
-// Proves: Session compaction preserves split-turn tail messages verbatim and records compaction and model_change entries onto SessionTree without losing inactive branches.
-// Red when: Compaction drops keptTailMessages, diverges SessionTree from active messages, or loses non-active branches across SessionManager saves.
+// Proves: Session compaction preserves split-turn tail messages verbatim, multi-branch crash recovery preserves inactive branches and labels, and SessionTree keeps activeLeafId null and batched branch file summaries coherent.
+// Red when: Compaction drops keptTailMessages, crash recovery loses inactive branches or labels, SessionTree drops explicit activeLeafId null or batched files/edits paths, or SessionManager saves lose branches.
 // Proves: Terminal PluginUIHost, inline viewport cursor tracking, template autocomplete, and SSH tool overrides enforce live wiring and local permission gating.
 // Red when: PluginUIHost drops status or widgets, inline cursor resets drift, autocomplete hijacks exact template names, or denied SSH calls transmit remote frames.
-// Proves: SSH target parsing, remote command quoting, and the live Python3 batched tool shim enforce security and non-zero exit propagation.
-// Red when: Leading-dash SSH targets or shell-expanded remoteCwd pass validation, batched file/find/exec schemas fail, or non-zero exit codes report success.
+// Proves: SSH target parsing, remote command quoting, and the live Python3 batched tool shim enforce security, ranged/empty reads, path-normalized/replace_all/UTF-8 edits, single-file/recursive globs, and non-zero exit propagation.
+// Red when: Leading-dash SSH targets, @ in remoteCwd, or shell-expanded remoteCwd misparse; >2 MiB ranged or empty reads fail; ./a.ts vs a.ts edits, replace_all, or non-UTF-8 refusal break; find misses single files or ** globs; or non-zero exits report success.
 // Proves: Oversized turn splitting prevents orphan tool results, compaction records real pre-compaction tokens, and undo/redo/branch operations keep SessionTree synchronized.
 // Red when: splitOversizedTurn emits orphaned tool results or exceeds budget, replaceMessagesForLLM records wrong tokensBefore, or undo/redo/branch desyncs activeLeafId.
-// Proves: Inline streaming holds mutable lines out of scrollback until finalized, Compositor hides hardwareCursor on clear, and custom theme hot-reload invalidates caches.
-// Red when: Inline streaming permanently commits partial frames, Compositor leaves cursor visible after blur, or edited custom theme JSON serves stale cached colors.
-// Proves: Pre-aborted codemode scripts exit immediately, OpenRouter discovery caches per API key, GitHub domain validation blocks SSRF hosts, and plugin changelogs strip ANSI escapes.
-// Red when: Pre-aborted codemode executes script code, OpenRouter leaks cache across API keys, Copilot accepts localhost/IPs/ports, or ANSI escapes survive changelog formatting.
+// Proves: Inline streaming renders mutable tail lines out of scrollback without duplicating committed scrollback on narrow-wrap resize or leaving output after reset, Compositor hides hardwareCursor on clear, and custom theme hot-reload auto-invalidates caches.
+// Red when: Inline streaming omits mutable lines, duplicates scrollback on resize, or fails to clear on reset; Compositor leaves cursor visible after blur; or edited custom theme JSON serves stale colors before manual cache invalidation.
+// Proves: Pre-aborted codemode scripts exit immediately, OpenRouter discovery caches per API key, GitHub domain validation blocks SSRF hosts, parseGitPluginSpec preserves URL userinfo, and plugin changelogs strip ANSI escapes.
+// Red when: Pre-aborted codemode executes script code, OpenRouter leaks cache across API keys, Copilot accepts localhost/IPs/ports, parseGitPluginSpec splits on userinfo @, or ANSI escapes survive changelog formatting.
 
 import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -27,21 +27,31 @@ import type { LLMProvider, ProviderMessage } from '../platform/src/platform/prov
 import { fetchOpenRouterUserModelIds } from '../platform/src/platform/providers/openrouter-user-models.js';
 import { RuntimeEventBus } from '../platform/src/platform/runtime/events/index.js';
 import {
+  applyRecoverySnapshot,
+  confirmRecoveryRestore,
+} from '../platform/src/platform/runtime/recovery-snapshot-apply.js';
+import {
   buildSshToolShimRemoteCommand,
   createSshRemoteToolClient,
   installSshToolOverrides,
   parseSshTarget,
 } from '../platform/src/platform/runtime/remote/ssh-tool-shim.js';
 import { composeRuntimeServices } from '../platform/src/platform/runtime/services.js';
+import {
+  loadRecoveryConversation,
+  writeRecoveryFile,
+} from '../platform/src/platform/runtime/session-recovery.js';
+import { createSessionSurface } from '../platform/src/platform/runtime/session-surface.js';
 import { createRuntimeStore } from '../platform/src/platform/runtime/store/index.js';
 import { SessionManager } from '../platform/src/platform/sessions/manager.js';
+import { SessionTree, collectBranchFiles } from '../platform/src/platform/sessions/session-tree.js';
 import { TemplateManager } from '../platform/src/platform/templates/manager.js';
 import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
 import { ToolRegistry } from '../platform/src/platform/tools/registry.js';
 import { createEmptyLine, createStyledCell, type Line } from '../platform/src/platform/types/grid.js';
 import { AutocompleteEngine } from '../terminal-shell/src/autocomplete.js';
 import { createInlineFrameController } from '../terminal-shell/src/interactive-surface-helpers.js';
-import { formatPluginUpdateChangelog } from '../terminal-shell/src/plugin-git-install.js';
+import { formatPluginUpdateChangelog, parseGitPluginSpec } from '../terminal-shell/src/plugin-git-install.js';
 import { createTerminalPluginUIHost } from '../terminal-shell/src/plugin-ui-host.js';
 import { Compositor } from '../terminal-shell/src/renderer/compositor.js';
 import { CURSOR_MARKER, InlineViewportRenderer } from '../terminal-shell/src/renderer/inline-renderer.js';
@@ -197,6 +207,126 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
       const loaded = sm.load('dag-session');
       expect(loaded.tree.entries.some((e) => e.type === 'compaction')).toBe(true);
       expect(loaded.tree.entries.some((e) => e.type === 'label' && e.label === 'checkpoint-a')).toBe(true);
+
+      // Multi-branch crash recovery (publishRecoverySnapshot -> parseRecoveryFile -> applyRecoverySnapshot)
+      // preserves inactive /tree branches and labels
+      const recoverySurface = createSessionSurface({
+        surfaceRoot: 'goodvibes',
+        workingDirectory: workingDir,
+        homeDirectory,
+      });
+      const multiBranchConv = new ConversationManager();
+      multiBranchConv.addUserMessage('Shared root prompt');
+      multiBranchConv.addAssistantMessage('Shared root answer');
+      const rootAssistant = multiBranchConv.getTreeView().find((n) => n.role === 'assistant')!;
+      multiBranchConv.setNodeLabel(rootAssistant.id, 'root-checkpoint');
+
+      multiBranchConv.addUserMessage('Inactive branch A prompt');
+      multiBranchConv.addAssistantMessage('Inactive branch A reply');
+      const branchALeaf = multiBranchConv.getSessionTree().getActiveLeafId()!;
+      multiBranchConv.setNodeLabel(branchALeaf, 'abandoned-branch-a');
+
+      multiBranchConv.navigateToTreeNode(rootAssistant.id, { editUserMessage: false });
+      multiBranchConv.addUserMessage('Active branch B prompt');
+      multiBranchConv.addAssistantMessage('Active branch B reply');
+      const branchBLeaf = multiBranchConv.getSessionTree().getActiveLeafId()!;
+      multiBranchConv.setNodeLabel(branchBLeaf, 'active-branch-b');
+
+      const crashSnapshot = multiBranchConv.toJSON() as {
+        messages: Array<Record<string, unknown>>;
+        tree: ReturnType<ReturnType<ConversationManager['getSessionTree']>['toState']>;
+      };
+      expect(
+        writeRecoveryFile(
+          { messages: crashSnapshot.messages, tree: crashSnapshot.tree },
+          'sess-dag-recovery',
+          'Multi-branch crash',
+          { surface: recoverySurface },
+        ),
+      ).toBe(true);
+
+      const parsedRecovery = loadRecoveryConversation({ surface: recoverySurface }, 'sess-dag-recovery');
+      expect(parsedRecovery?.tree?.entries.length).toBeGreaterThanOrEqual(6);
+      expect(parsedRecovery?.tree?.activeLeafId).toBe(branchBLeaf);
+
+      const restoredConv = new ConversationManager();
+      const applyResult = applyRecoverySnapshot({
+        surface: recoverySurface,
+        sessionId: 'sess-dag-recovery',
+        conversation: restoredConv,
+        persistSnapshot: () => {},
+        confirmation: confirmRecoveryRestore(true)!,
+      });
+      expect(applyResult.applied).toBe(true);
+      expect(restoredConv.getSessionTree().getActiveLeafId()).toBe(branchBLeaf);
+      const restoredLabels = restoredConv.listNodeLabels().map((item) => item.label);
+      expect(restoredLabels).toContain('root-checkpoint');
+      expect(restoredLabels).toContain('abandoned-branch-a');
+      expect(restoredLabels).toContain('active-branch-b');
+      const restoredTreePreviews = restoredConv.getTreeView().map((n) => n.preview).join('\n');
+      expect(restoredTreePreviews).toContain('Inactive branch A prompt');
+      expect(restoredTreePreviews).toContain('Active branch B prompt');
+
+      // SessionTree preserves explicit activeLeafId: null across state reload, ConversationManager JSON, and recovery file round-trip
+      const nullLeafTree = new SessionTree();
+      nullLeafTree.appendMessage({ role: 'user', content: 'Archived branch node' });
+      nullLeafTree.navigateTo(null);
+      expect(nullLeafTree.getActiveLeafId()).toBeNull();
+      expect(nullLeafTree.getMessages()).toHaveLength(0);
+
+      const reloadedNullTree = new SessionTree(nullLeafTree.toState());
+      expect(reloadedNullTree.getActiveLeafId()).toBeNull();
+      expect(reloadedNullTree.getMessages()).toHaveLength(0);
+      expect(reloadedNullTree.toState().entries).toHaveLength(1);
+
+      const nullLeafConv = new ConversationManager();
+      nullLeafConv.fromJSON({ messages: [], tree: nullLeafTree.toState() });
+      expect(nullLeafConv.getSessionTree().getActiveLeafId()).toBeNull();
+      expect(nullLeafConv.getSessionTree().toState().entries).toHaveLength(1);
+
+      expect(
+        writeRecoveryFile(
+          { messages: [{ role: 'user', content: 'placeholder' }], tree: nullLeafTree.toState() },
+          'sess-null-leaf',
+          'Null leaf test',
+          { surface: recoverySurface },
+        ),
+      ).toBe(true);
+      const parsedNullLeaf = loadRecoveryConversation({ surface: recoverySurface }, 'sess-null-leaf');
+      expect(parsedNullLeaf?.tree?.activeLeafId).toBeNull();
+      expect(parsedNullLeaf?.tree?.entries).toHaveLength(1);
+
+      // SessionTree.collectBranchFiles() extracts paths from batched files: [{ path }] and edits: [{ path }] tool calls
+      const batchTree = new SessionTree();
+      batchTree.appendMessage({
+        role: 'assistant',
+        content: 'Reading and editing batched files',
+        toolCalls: [
+          {
+            id: 'tc-batch-read',
+            name: 'read',
+            arguments: { files: [{ path: 'src/alpha.ts' }, { path: 'src/beta.ts' }] },
+          },
+          {
+            id: 'tc-batch-write',
+            name: 'write',
+            arguments: { files: [{ path: 'src/created.ts', content: 'export const x = 1;' }] },
+          },
+          {
+            id: 'tc-batch-edit',
+            name: 'edit',
+            arguments: {
+              edits: [
+                { path: 'src/gamma.ts', find: 'a', replace: 'b' },
+                { path: 'src/delta.ts', find: 'c', replace: 'd' },
+              ],
+            },
+          },
+        ],
+      });
+      const collected = collectBranchFiles(batchTree.getBranch());
+      expect(collected.readFiles).toEqual(['src/alpha.ts', 'src/beta.ts']);
+      expect(collected.modifiedFiles).toEqual(['src/created.ts', 'src/delta.ts', 'src/gamma.ts']);
     } finally {
       await services.close();
       rmSync(dir, { recursive: true, force: true });
@@ -309,7 +439,7 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
   });
 
   test('SSH target validation, POSIX remoteCwd quoting, and live Python3 batched tool shim execute end-to-end', async () => {
-    // 1. parseSshTarget rejects option-injection hosts/users and control characters, and parses IPv6
+    // 1. parseSshTarget rejects option-injection hosts/users and control characters, parses IPv6, and allows '@' inside remoteCwd
     expect(() => parseSshTarget('-oProxyCommand=id')).toThrow(/Invalid SSH host/);
     expect(() => parseSshTarget('-alice@dev.example.com')).toThrow(/Invalid SSH user/);
     expect(() => parseSshTarget('alice@dev.example.com\n/srv')).toThrow(/control characters/);
@@ -319,6 +449,10 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
       host: '::1',
       port: 2222,
       remoteCwd: '/srv/repo',
+    });
+    expect(parseSshTarget('host:/srv/my@dir')).toEqual({
+      host: 'host',
+      remoteCwd: '/srv/my@dir',
     });
 
     // 2. buildSshToolShimRemoteCommand POSIX single-quotes remoteCwd so $(id) cannot shell-expand
@@ -412,11 +546,15 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
       expect(editRes.success).toBe(true);
       expect(readFileSync(join(workspaceDir, 'src', 'demo.ts'), 'utf-8')).toContain('marker = "after-edit"');
 
-      // Batched find: { queries: [...] }
+      // Batched find: { queries: [...] } including single-file path and recursive src/**/*.ts glob
+      mkdirSync(join(workspaceDir, 'src', 'nested'), { recursive: true });
+      writeFileSync(join(workspaceDir, 'src', 'nested', 'deep.ts'), 'export const deep = true;\n', 'utf-8');
       const findRes = await getTool('find').execute({
         queries: [
           { id: 'content-q', mode: 'content', pattern: 'after-edit' },
           { id: 'files-q', mode: 'files', patterns: ['*.ts'] },
+          { id: 'single-file-q', mode: 'content', path: 'src/demo.ts', pattern: 'after-edit' },
+          { id: 'recursive-glob-q', mode: 'files', patterns: ['src/**/*.ts'] },
         ],
       });
       expect(findRes.success).toBe(true);
@@ -424,10 +562,71 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
         results: {
           'content-q': { matches: Array<{ file: string; text: string }> };
           'files-q': { files: string[] };
+          'single-file-q': { matches: Array<{ file: string; text: string }> };
+          'recursive-glob-q': { files: string[] };
         };
       };
       expect(findPayload.results['content-q'].matches.some((m) => m.file === 'src/demo.ts')).toBe(true);
       expect(findPayload.results['files-q'].files).toContain('src/demo.ts');
+      expect(findPayload.results['single-file-q'].matches.some((m) => m.file === 'demo.ts' && m.text.includes('after-edit'))).toBe(true);
+      expect(findPayload.results['recursive-glob-q'].files).toContain('src/demo.ts');
+      expect(findPayload.results['recursive-glob-q'].files).toContain('src/nested/deep.ts');
+
+      // Ranged read on >2 MiB file & empty file without throwing
+      const largeLine = `${'L'.repeat(1023)}\n`;
+      writeFileSync(join(workspaceDir, 'huge.log'), `header-line-1\ntarget-line-2\ntarget-line-3\n${largeLine.repeat(2200)}`, 'utf-8');
+      writeFileSync(join(workspaceDir, 'empty.txt'), '', 'utf-8');
+
+      const rangedLargeRead = await getTool('read').execute({
+        files: [
+          { path: 'huge.log', range: { start: 2, end: 3 } },
+          { path: 'empty.txt' },
+        ],
+      });
+      expect(rangedLargeRead.success).toBe(true);
+      const rangedLargePayload = JSON.parse(rangedLargeRead.output ?? '{}') as {
+        files: Array<{ path: string; content?: string; lines?: number; error?: string }>;
+        summary: { total: number; read: number; failed: number };
+      };
+      expect(rangedLargePayload.summary).toEqual({ total: 2, read: 2, failed: 0 });
+      expect(rangedLargePayload.files[0]?.content).toContain('target-line-2');
+      expect(rangedLargePayload.files[0]?.content).toContain('target-line-3');
+      expect(rangedLargePayload.files[1]?.content).toBe('');
+      expect(rangedLargePayload.files[1]?.lines).toBe(0);
+
+      // Un-ranged read on >2 MiB file refuses cleanly with guidance
+      const unrangedLargeRead = await getTool('read').execute({
+        files: [{ path: 'huge.log' }],
+      });
+      expect(unrangedLargeRead.success).toBe(false);
+      expect(unrangedLargeRead.error).toContain('File too large');
+
+      // edit normalizes ./a.ts vs a.ts in one batched call, honors replace_all: true, and refuses non-UTF-8
+      writeFileSync(join(workspaceDir, 'a.ts'), 'const first = 1;\nconst second = 2;\n', 'utf-8');
+      const normalizedBatchEdit = await getTool('edit').execute({
+        edits: [
+          { path: './a.ts', find: 'first = 1', replace: 'first = 10' },
+          { path: 'a.ts', find: 'second = 2', replace: 'second = 20' },
+        ],
+      });
+      expect(normalizedBatchEdit.success).toBe(true);
+      const aContents = readFileSync(join(workspaceDir, 'a.ts'), 'utf-8');
+      expect(aContents).toContain('first = 10');
+      expect(aContents).toContain('second = 20');
+
+      writeFileSync(join(workspaceDir, 'repeat.ts'), 'foo + foo + foo\n', 'utf-8');
+      const replaceAllEdit = await getTool('edit').execute({
+        edits: [{ path: 'repeat.ts', find: 'foo', replace: 'bar', replace_all: true }],
+      });
+      expect(replaceAllEdit.success).toBe(true);
+      expect(readFileSync(join(workspaceDir, 'repeat.ts'), 'utf-8')).toBe('bar + bar + bar\n');
+
+      writeFileSync(join(workspaceDir, 'bad-utf8.bin'), Buffer.from([0x61, 0xff, 0xfe, 0x62]));
+      const nonUtf8Edit = await getTool('edit').execute({
+        edits: [{ path: 'bad-utf8.bin', find: 'a', replace: 'z' }],
+      });
+      expect(nonUtf8Edit.success).toBe(false);
+      expect(nonUtf8Edit.error).toContain('not valid UTF-8');
 
       // Batched exec with non-zero exit code MUST return ok: false / success: false
       const directExec = await client.invoke('exec', { commands: [{ command: 'exit 7' }] });
@@ -586,6 +785,7 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
       footerLines,
     });
     expect(controller.committedLineCount).toBe(2);
+    expect(inlineChunks.join('')).toContain('streaming token 1 + token 2');
 
     // Even without explicit immutableHistoryLines, streamingActive: true keeps committedLineCount bounded
     controller.renderFrame({
@@ -605,6 +805,35 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
       footerLines,
     });
     expect(controller.committedLineCount).toBe(4);
+
+    // onResize() reconciles committed prefix when narrow wrap increases line count without duplicating prior scrollback
+    const chunksBeforeResize = inlineChunks.length;
+    controller.onResize();
+    historyLines = [
+      toGridLine('finalized line 1 (part a)'),
+      toGridLine('finalized line 1 (part b)'),
+      toGridLine('finalized line 2 (part a)'),
+      toGridLine('finalized line 2 (part b)'),
+      toGridLine('streaming token 1 + token 2'),
+      toGridLine('streaming line 2'),
+    ];
+    controller.renderFrame({
+      totalHistoryLines: historyLines.length,
+      immutableHistoryLines: historyLines.length,
+      streamingActive: false,
+      readHistorySlice: readSlice,
+      footerLines,
+    });
+    expect(controller.committedLineCount).toBe(4);
+    const postResizeOutput = inlineChunks.slice(chunksBeforeResize).join('');
+    expect(postResizeOutput).not.toContain('finalized line 1');
+    expect(postResizeOutput).not.toContain('finalized line 2');
+
+    // reset() erases the rendered inline block cleanly and resets tracking
+    const chunksBeforeReset = inlineChunks.length;
+    controller.reset();
+    const resetOutput = inlineChunks.slice(chunksBeforeReset).join('');
+    expect(resetOutput).toContain('\x1b[J');
 
     // 2. Compositor emits \x1b[?25l when hardwareCursor transitions from defined { x, y } to undefined
     const prevNoColor = process.env['NO_COLOR'];
@@ -684,6 +913,9 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
 
       writeFileSync(themePath, makeCustomThemeJson('#778899', '#aabbcc'), 'utf-8');
       reloadCustomThemes([themesDir]);
+      // Auto-invalidation: activeTokens() and activeTheme() MUST reflect the edited JSON BEFORE manual invalidateResolvedThemeCache()
+      expect(activeTokens().accent).toBe('#778899');
+      expect(activeTheme().heading1).toBe('#aabbcc');
       invalidateResolvedThemeCache();
       expect(activeTokens().accent).toBe('#778899');
       expect(activeTheme().heading1).toBe('#aabbcc');
@@ -780,7 +1012,16 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
     expect(() => normalizeGitHubDomain('[::1]')).toThrow();
     expect(normalizeGitHubDomain('https://Company.GHE.com/login')).toBe('company.ghe.com');
 
-    // 4. formatPluginUpdateChangelog strips ANSI CSI, OSC, and C0 control escapes from untrusted commit messages
+    // 4. parseGitPluginSpec preserves URL userinfo '@' without splitting on it, while still splitting trailing @ref
+    expect(parseGitPluginSpec('git:https://user@github.com/org/repo')).toEqual({
+      url: 'https://user@github.com/org/repo',
+    });
+    expect(parseGitPluginSpec('git:https://user@github.com/org/repo@v1.2.3')).toEqual({
+      url: 'https://user@github.com/org/repo',
+      ref: 'v1.2.3',
+    });
+
+    // 5. formatPluginUpdateChangelog strips ANSI CSI, OSC, and C0 control escapes from untrusted commit messages
     const formatted = formatPluginUpdateChangelog('evil\x1b[31m-plugin\x1b[0m', {
       previousVersion: '1.0.0',
       nextVersion: '1.2.0',

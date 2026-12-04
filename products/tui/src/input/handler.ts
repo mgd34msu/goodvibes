@@ -262,6 +262,7 @@ export class InputHandler extends TerminalInputHandlerState implements InputHand
       },
       {
         ...projectFeedContextClosures(this),
+        isLinePromptActive: () => this.isLinePromptActive(),
         handleUndo: () => {
           this.handleUndo();
         },
@@ -505,17 +506,23 @@ export class InputHandler extends TerminalInputHandlerState implements InputHand
 
   /** Begin one line of concealed (masked) composer input. See concealed-input.ts. */
   public beginConcealedInput(request: ConcealedInputRequest): void {
+    this.commandMode = false;
     cancelPlainLineInputFor(this);
     beginConcealedInputFor(this, request);
   }
   /** Begin one line of plain (echoed, unmasked) composer input. See plain-line-input.ts. */
   public beginPlainInput(request: PlainLineInputRequest): void {
+    this.commandMode = false;
     cancelConcealedInputFor(this);
     beginPlainLineInputFor(this, request);
   }
   /** True while a concealed-input request is active. */
   public isConcealedInput(): boolean {
     return this.concealedInput !== null;
+  }
+  /** True while either a concealed or plain composer line-prompt is active. */
+  public isLinePromptActive(): boolean {
+    return this.concealedInput !== null || this.plainLineInput !== null;
   }
   /** Deliver a line-prompt submission (concealed first, then plain); returns true when consumed. */
   public submitConcealedInput(value: string): boolean {

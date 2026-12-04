@@ -29,6 +29,8 @@ import { factsFor } from '@goodvibes/engine/platform/platform/routing';
  *   - lifecycle.ts: save/shutdown helpers
  */
 import { logger } from '@goodvibes/engine/platform/platform/utils';
+import { firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
+import type { SessionLiveTurnControls } from '@goodvibes/engine/platform/platform/control-plane';
 import { collectStartupAnnouncements } from '@goodvibes/engine/platform/platform/runtime/feature-announcements';
 import type { PermissionRequestHandler } from '@goodvibes/engine/platform/platform/permissions';
 import type { CommandContext } from '../input/command-registry.ts';
@@ -387,11 +389,51 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
   conversationFollowUpRef.value = (item) => orchestrator.enqueueConversationFollowUp(item);
   // Bind this repo's live interactive Orchestrator into the platform's live-turn
   // controls holder (platform round: sessions.toolCalls.cancel, sessions.
-  // queuedMessages.list/edit/delete). The Orchestrator's public cancelToolCall/
-  // listQueuedMessages/editQueuedMessage/deleteQueuedMessage methods already
-  // structurally satisfy SessionLiveTurnControls, no adapter needed. Until this
-  // bind call the gateway verbs refuse honestly (LIVE_TURN_CONTROLS_UNAVAILABLE).
-  services.sessionLiveTurnControls.bind(orchestrator);
+  // queuedMessages.list/edit/delete), gating editQueuedMessage through Pre:input:submit.
+  // Until this bind call the gateway verbs refuse honestly (LIVE_TURN_CONTROLS_UNAVAILABLE).
+  const liveTurnControls: SessionLiveTurnControls = {
+    cancelTurn: (expectedTurnId) => orchestrator.cancelTurn(expectedTurnId),
+    cancelToolCall: (callId) => orchestrator.cancelToolCall(callId),
+    listQueuedMessages: () => orchestrator.listQueuedMessages(),
+    editQueuedMessage: (id, text) => {
+      if (!text.trim()) return false;
+      const exists = orchestrator.listQueuedMessages().some((m) => m.id === id);
+      if (!exists) return false;
+      if (!hookDispatcher) {
+        const ok = orchestrator.editQueuedMessage(id, text);
+        if (ok) requestRender();
+        return ok;
+      }
+      void firePreInputHook(hookDispatcher, runtime.sessionId, {
+        text,
+        surface: 'agent',
+        delivery: 'follow-up',
+      }).then((outcome) => {
+        if (!outcome.allowed) {
+          conversation.addInputNotice(outcome.reason ?? 'Queued message edit blocked by Pre:input:submit hook.', 'warning');
+          requestRender();
+          return;
+        }
+        const finalText = outcome.additionalContext
+          ? (outcome.text.trim().length > 0
+              ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
+              : `[Pre:input:submit hook] ${outcome.additionalContext}`)
+          : outcome.text;
+        if (!finalText.trim()) {
+          conversation.addInputNotice('Queued message edit skipped: Pre:input:submit hook rewrote text to empty.', 'warning');
+          requestRender();
+          return;
+        }
+        if (orchestrator.editQueuedMessage(id, finalText)) requestRender();
+      }).catch((error: unknown) => {
+        logger.warn('[agent] Pre:input:submit hook for editQueuedMessage failed', { error: summarizeError(error) });
+      });
+      return true;
+    },
+    deleteQueuedMessage: (id) => orchestrator.deleteQueuedMessage(id),
+  };
+  services.sessionLiveTurnControls.bind(liveTurnControls);
+  runtimeUnsubs.push(() => services.sessionLiveTurnControls.unbind(liveTurnControls));
   // A companion message is the owner speaking from another device: once the shell
   // has bound the owner-input route it takes the composer's path (intake, routing,
   // turn-finished signal); before that (boot, headless) it runs a local turn.

@@ -93,7 +93,7 @@ import {
   type TurnKnowledgeRegistrySource,
   type TurnCodeIndexSource,
 } from '../agents/turn-knowledge-injection.js';
-import type { HostKey } from './host-instructions.js';
+import { HOST_MESSAGE_HEADER, type HostKey } from './host-instructions.js';
 import { environmentBlock, sessionEnvironment } from './environment-block.js';
 import { describeAwaitingHandoffs, type CrossSessionTaskRegistry } from '../sessions/orchestration/registry.js';
 import type { OrchestratorUsageTotals } from './orchestrator-usage.js';
@@ -154,6 +154,32 @@ const DEFAULT_PASSIVE_KNOWLEDGE_INJECTION_CONTEXT_THRESHOLD = 0.85;
 
 function cloneProviderMessages(messages: ChatRequest['messages']): ChatRequest['messages'] {
   return messages.map((msg) => structuredClone(msg));
+}
+
+/**
+ * Attach a per-attempt `Pre:llm:chat` hook note to the outbound host message without
+ * writing it into `hostInstructions` (preventing duplication across in-turn retries),
+ * while keeping trailing quoted evidence strictly last.
+ */
+function appendPreLlmHookContext(
+  messages: ChatRequest['messages'],
+  hookNote: string | undefined,
+  quotedEvidence: string,
+): ChatRequest['messages'] {
+  if (!hookNote) return messages;
+  const last = messages[messages.length - 1];
+  if (last && last.role === 'user' && typeof last.content === 'string' && last.content.startsWith(HOST_MESSAGE_HEADER)) {
+    const trimmedEvidence = quotedEvidence.trim();
+    if (trimmedEvidence.length > 0) {
+      const suffix = `\n\n${trimmedEvidence}`;
+      if (last.content.endsWith(suffix)) {
+        const prefix = last.content.slice(0, -suffix.length);
+        return [...messages.slice(0, -1), { ...last, content: `${prefix}\n\n${hookNote}${suffix}` }];
+      }
+    }
+    return [...messages.slice(0, -1), { ...last, content: `${last.content}\n\n${hookNote}` }];
+  }
+  return [...messages, { role: 'user' as const, content: `${HOST_MESSAGE_HEADER}\n\n${hookNote}` }];
 }
 
 interface CachedModelPoolBlock {
@@ -814,6 +840,7 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
     const systemPromptForCall = withOpenTierProfileBlock(promptWithModelPool);
     let hookMutatedSystemPrompt: string | undefined;
     let hookMutatedMessages: ChatRequest['messages'] | undefined;
+    let hookAdditionalContext: string | undefined;
     if (context.hookDispatcher) {
       markNativeConversationTurnEffectsPossible();
       const currentLlmMessages = cloneProviderMessages(context.conversation.getMessagesForLLM());
@@ -871,12 +898,24 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
               (m) => m !== null && typeof m === 'object' && typeof (m as Record<string, unknown>)['role'] === 'string',
             );
             if (valid) {
-              hookMutatedMessages = cloneProviderMessages(preResult.updatedInput['messages'] as ChatRequest['messages']);
+              try {
+                hookMutatedMessages = cloneProviderMessages(preResult.updatedInput['messages'] as ChatRequest['messages']);
+              } catch (cloneErr) {
+                logger.warn('Pre:llm:chat hook returned non-cloneable messages mutation (fail-open); ignoring mutation', {
+                  sessionId: context.sessionId,
+                  error: cloneErr instanceof Error ? cloneErr.message : String(cloneErr),
+                });
+              }
             }
           }
         }
-        // The hook's note reaches the model with this request, in the host channel after the history.
-        if (preResult.additionalContext) hostInstructions.set('correction', `[Pre:llm:chat hook] ${preResult.additionalContext}`, { once: true, append: true });
+        // Keep the hook's note in a per-attempt slot so in-turn retries never duplicate it.
+        const trimmedHookContext = typeof preResult.additionalContext === 'string'
+          ? preResult.additionalContext.trim()
+          : '';
+        if (trimmedHookContext.length > 0) {
+          hookAdditionalContext = `[Pre:llm:chat hook] ${trimmedHookContext}`;
+        }
       }
     }
     const effectiveSystemPrompt = hookMutatedSystemPrompt ?? systemPromptForCall;
@@ -949,7 +988,11 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
       toolDefinitions = context.toolRegistry.getModelToolDefinitions(effectiveToolProfile);
       response = await chat({
         model: model.id,
-        messages: context.conversation.getMessagesForRequest(hookMutatedMessages),
+        messages: appendPreLlmHookContext(
+          context.conversation.getMessagesForRequest(hookMutatedMessages),
+          hookAdditionalContext,
+          evidence,
+        ),
         // The closing request after a stop rule keeps the definitions (providers reject a tool history without them)
         // and forbids new calls, so the model answers in text; a call it makes anyway is not run.
         tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,

@@ -1,8 +1,14 @@
 export { TurnHookOwner, bindTurnHookDispatcher } from './turn-ownership.js';
 export type { HookDispatchOptions, HookWorkAdmission, TurnHookDispatcher } from './turn-ownership.js';
 export type { HookExecutionOptions } from './execution.js';
-export { HookDispatcher, chainProblem, hookDefinitionProblem, hooksFileRefusal } from './dispatcher.js';
+export { HookDispatcher, hooksFileRefusal } from './dispatcher.js';
 export type { HookRunnerDeps } from './dispatcher.js';
+export {
+  chainProblem,
+  hookDefinitionProblem,
+  hookPatternProblem,
+  patternReachesDecisionPoint,
+} from './validation.js';
 export { ChainEngine } from './chain-engine.js';
 export { HookActivityTracker } from './activity.js';
 export { HookWorkbench, HooksFileAwaitingTrustError, createHookWorkbench } from './workbench.js';
@@ -39,12 +45,12 @@ export type { HookExecutionMode, HookAuthority, HookPointContract } from './cont
 export {
   listHookPointContracts,
   getHookPointContract,
-  hookPatternProblem,
   parseHookPath,
 } from './contracts.js';
 export { matchesEventPath, matchesMatcher, patternsOverlap } from './matcher.js';
 export { safeEvaluate } from './chain-engine.js';
 export {
+  combinePreInputHookText,
   firePreInputHook,
   firePreShellHook,
   firePreBranchHook,

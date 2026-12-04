@@ -4,7 +4,7 @@ import type { FeedContextMutableInit } from '@goodvibes/engine/terminal-shell/in
 export type { FeedContextMutableInit };
 /** Product-only ports stay bound here; allocation and scalar synchronization are platform owned. */
 export type FeedContextStableRefs = Pick<InputFeedContext, FeedContextStableKeys | "burstGuard" | "processModal" | "liveTailModal">;
-export type FeedContextClosures = Pick<InputFeedContext, FeedContextClosureKeys | "footerTargetAt" | "openFooterTarget">;
+export type FeedContextClosures = Pick<InputFeedContext, FeedContextClosureKeys | "isLinePromptActive" | "footerTargetAt" | "openFooterTarget">;
 export function buildInitialFeedContext(mutable: FeedContextMutableInit, stable: FeedContextStableRefs, closures: FeedContextClosures): InputFeedContext {
   // Add to the built context itself: spreading it would copy the composer fields' current values and
   // detach them from the handler, so typing would edit a copy the screen never draws.

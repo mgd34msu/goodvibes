@@ -135,6 +135,8 @@ export interface InputFeedContext {
   readonly handleEscape: () => void;
   /** Deliver a concealed submission; returns true when concealed mode consumed it. */
   readonly submitConcealedInput: (value: string) => boolean;
+  /** True while either a concealed or plain composer line-prompt is active. */
+  readonly isLinePromptActive?: () => boolean;
   readonly handleCopy: () => void;
   readonly handleCtrlC: () => void;
   readonly handleBlockCopy: () => void;
@@ -190,11 +192,19 @@ export const feedInputTokens = createFeedInputTokens<InputFeedContext>({
     token,
   ),
   text: (context, token) => handlePromptTextToken(
-    { ...capturePromptTextState(context), saveUndoStateForText: context.saveUndoStateForText, killRing: context.killRing }, token,
+    {
+      ...capturePromptTextState(context),
+      isLinePromptActive: context.isLinePromptActive,
+      saveUndoStateForText: context.saveUndoStateForText,
+      killRing: context.killRing,
+    },
+    token,
   ),
   key: (context, token, { viewportHeight, scrollTop, lineCount }) => handlePromptKeyToken(
     {
       ...capturePromptKeyState(context),
+      isLinePromptActive: context.isLinePromptActive,
+      getLivePrompt: () => ({ prompt: context.prompt, cursorPos: context.cursorPos }),
       commandRegistry: context.commandRegistry,
       getBlockAnchorLine: () => getViewportBottomLine(scrollTop, viewportHeight, lineCount),
       openAgentsView: () => { context.commandContext?.openAgents?.(); },

@@ -286,6 +286,31 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
       if (sub === 'logout' || sub === 'remove') {
         const provider = rest[0];
         if (!provider) return usage(`Usage: ${policy.binary(runtime)} subscription logout <provider>`);
+        const normalizedLogoutProvider = provider.toLowerCase();
+        if (normalizedLogoutProvider === 'github-copilot' || normalizedLogoutProvider === 'copilot') {
+          let removedSecret = false;
+          if (typeof services.secretsManager.deleteWithReceipt === 'function') {
+            const deletions = await services.secretsManager.deleteWithReceipt('COPILOT_GITHUB_TOKEN');
+            removedSecret = deletions.length > 0;
+          } else {
+            const existing = typeof services.secretsManager.list === 'function'
+              ? (await services.secretsManager.list()).includes('COPILOT_GITHUB_TOKEN')
+              : Boolean(await services.secretsManager.get('COPILOT_GITHUB_TOKEN'));
+            if (existing) {
+              await services.secretsManager.delete('COPILOT_GITHUB_TOKEN');
+              removedSecret = true;
+            }
+          }
+          const removedSub = await services.subscriptionManager.logout('github-copilot');
+          return removedSecret || removedSub
+            ? cliCommandDone(`Subscription removed${separator}github-copilot`)
+            : cliCommandRefusal(
+              runtime.cli,
+              'subscription_not_stored',
+              'No stored subscription session existed for github-copilot.',
+              [`${policy.binary(runtime)} subscription list`],
+            );
+        }
         const removed = await services.subscriptionManager.logout(provider);
         return removed
           ? cliCommandDone(`Subscription removed${separator}${provider}`)

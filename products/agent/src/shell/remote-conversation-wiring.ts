@@ -44,6 +44,8 @@ export interface RemoteConversationWiringOptions {
 }
 
 export interface RemoteConversationWiring {
+  /** True when hosted conversation turn routing is enabled, active, and the connected host is available. */
+  isHostedRoutingActive(): boolean;
   /** Request cancellation while retaining observation until terminal settlement. */
   cancelHostedTurn(): boolean;
   /** Steer an active daemon-hosted turn mid-flight via `sessions.steer`; false when no hosted turn is running. */
@@ -364,6 +366,11 @@ export function installRemoteConversationRouting(
   };
 
   return {
+    isHostedRoutingActive: () =>
+      !disposed
+      && options.disableHostedRouting !== true
+      && ctx.services.configManager.get('hostedSessions.routeConversationTurns') !== false
+      && ctx.services.daemonVerbs.probe().available,
     isHostedTurn: (turnId: string) => hostedTurnIds.has(turnId),
     observeNative,
     routeNativeOrExplain: async (source, intake, onNotSent, onUncertain) => {

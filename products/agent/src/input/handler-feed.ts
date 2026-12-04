@@ -148,6 +148,8 @@ export interface InputFeedContext {
    * input/concealed-input.ts and input/plain-line-input.ts.
    */
   readonly submitConcealedInput: (value: string) => boolean;
+  /** True while either a concealed or plain composer line-prompt is active. */
+  readonly isLinePromptActive?: () => boolean;
   readonly handleCopy: () => void;
   readonly handleCtrlC: () => void;
   readonly handleBlockCopy: () => void;
@@ -198,10 +200,18 @@ export const feedInputTokens = createFeedInputTokens<InputFeedContext>({
     },
     token,
   ),
-  text: (context, token) => handlePromptTextToken(capturePromptTextState(context), token),
+  text: (context, token) => handlePromptTextToken(
+    {
+      ...capturePromptTextState(context),
+      isLinePromptActive: context.isLinePromptActive,
+    },
+    token,
+  ),
   key: (context, token) => handlePromptKeyToken(
     {
       ...capturePromptKeyState(context),
+      isLinePromptActive: context.isLinePromptActive,
+      getLivePrompt: () => ({ prompt: context.prompt, cursorPos: context.cursorPos }),
       commandRegistry: context.commandRegistry,
       openAgentsView: () => { context.commandContext?.openAgents?.(); },
       syncModals: () => context.surfaceModals?.sync(),

@@ -30,6 +30,7 @@ import {
   InlineViewportRenderer,
   type HardwareCursorPosition,
 } from './renderer/inline-renderer.js';
+import { allowTerminalWrite } from './terminal-write.js';
 
 /** Default directories scanned for custom JSON theme files (project overrides global). */
 export function customThemeDirectories(homeDirectory: string, workingDirectory: string): readonly string[] {
@@ -65,6 +66,7 @@ export function createRuntimeReloader(deps: {
   readonly workingDirectory: string;
   readonly surfaceRoot: string;
   readonly hooksFilePath?: string | undefined;
+  readonly getHooksFilePath?: (() => string | undefined) | undefined;
   readonly pluginManager?: Pick<PluginManager, 'reload'> | undefined;
   readonly hookWorkbench?: Pick<HookWorkbench, 'loadAndApplyManagedHooks' | 'getHooksFilePath'> | undefined;
   readonly hookDispatcher?: Pick<HookDispatcher, 'listHooks' | 'clearLoaded'> | undefined;
@@ -97,8 +99,9 @@ export function createRuntimeReloader(deps: {
     let hooksCount: number | undefined;
     if (deps.hookWorkbench || deps.hookDispatcher) {
       const projectRoot = projectIdentityOf(deps.workingDirectory);
-      const candidatePath = deps.hooksFilePath
-        ? (isAbsolute(deps.hooksFilePath) ? deps.hooksFilePath : resolve(projectRoot, deps.hooksFilePath))
+      const configuredHooksFilePath = deps.getHooksFilePath?.() ?? deps.hooksFilePath;
+      const candidatePath = configuredHooksFilePath
+        ? (isAbsolute(configuredHooksFilePath) ? configuredHooksFilePath : resolve(projectRoot, configuredHooksFilePath))
         : (deps.hookWorkbench?.getHooksFilePath() ?? join(projectRoot, '.goodvibes', 'hooks.json'));
       if (deps.hookWorkbench) {
         try {
@@ -328,10 +331,14 @@ export interface InlineFrameController {
   }): void;
   /** Number of committed lines written to native scrollback. */
   readonly committedLineCount: number;
+  /** Erase the currently rendered inline block cleanly without changing committed scrollback tracking. */
+  clearInline(): void;
   /** Reconcile inline state on terminal resize without clobbering committed scrollback. */
   onResize(): void;
   /** Clear the active inline block cleanly before a modal/full-screen overlay takes over. */
   suspendForOverlay(): void;
+  /** Restore inline main-screen rendering after a modal/full-screen overlay closes. */
+  resumeFromOverlay(): void;
   /** Reset inline footer state (e.g., on clear or shutdown). */
   reset(): void;
 }
@@ -348,6 +355,14 @@ export function createInlineFrameController(
   const accessible = options.accessible === true;
   const renderer = new InlineViewportRenderer(stdout, { accessible });
   let committedHistoryLines = 0;
+  let overlayAltScreenActive = false;
+  let syncCommittedAfterResize = false;
+
+  const leaveOverlayAltScreen = (): void => {
+    if (!overlayAltScreenActive) return;
+    overlayAltScreenActive = false;
+    allowTerminalWrite(() => stdout.write('\x1b[?1049l'));
+  };
 
   return {
     renderFrame({
@@ -359,11 +374,25 @@ export function createInlineFrameController(
       footerLines,
       cursor,
     }) {
-      const finalizedLimit = immutableHistoryLines !== undefined
+      if (overlayAltScreenActive) {
+        leaveOverlayAltScreen();
+        renderer.reset();
+      }
+      const clampedImmutable = immutableHistoryLines !== undefined
         ? Math.max(0, Math.min(totalHistoryLines, immutableHistoryLines))
-        : streamingActive === true
-          ? Math.min(totalHistoryLines, committedHistoryLines)
-          : totalHistoryLines;
+        : undefined;
+      const finalizedLimit = streamingActive === true
+        ? (clampedImmutable !== undefined ? clampedImmutable : Math.min(totalHistoryLines, committedHistoryLines))
+        : (clampedImmutable !== undefined ? clampedImmutable : totalHistoryLines);
+
+      if (syncCommittedAfterResize) {
+        syncCommittedAfterResize = false;
+        // After a terminal resize re-wrapped prior lines, reconcile committedHistoryLines
+        // to the newly wrapped finalized prefix without re-emitting already-committed lines.
+        if (committedHistoryLines > 0) {
+          committedHistoryLines = finalizedLimit;
+        }
+      }
 
       if (finalizedLimit < committedHistoryLines || totalHistoryLines < committedHistoryLines) {
         // Conversation was cleared, switched, or re-wrapped shorter; reset tracking cleanly.
@@ -396,19 +425,44 @@ export function createInlineFrameController(
     get committedLineCount() {
       return renderer.committedLineCount;
     },
+    clearInline() {
+      renderer.clearInline();
+    },
     onResize() {
-      // After a resize the terminal re-wrapped prior output; reset cursor-up tracking
-      // without discarding committedHistoryLines so we never re-emit scrollback.
-      renderer.reset();
+      // Clear the active inline block before dropping cursor-up tracking, and reconcile
+      // committedHistoryLines against the re-wrapped prefix on the next frame so prior
+      // scrollback lines are never re-emitted.
+      renderer.clearInline();
+      syncCommittedAfterResize = true;
     },
     suspendForOverlay() {
-      // Erase the active inline block cleanly before a modal/overlay paints, while
-      // retaining committedHistoryLines so closing the modal doesn't duplicate history.
+      // Erase the active inline block cleanly before a modal/overlay paints. In non-accessible
+      // inline mode, enter the alternate screen so full-screen modals never overwrite or leave
+      // stale frames on the primary screen or scrollback.
       renderer.clearInline();
+      if (!accessible && !overlayAltScreenActive) {
+        overlayAltScreenActive = true;
+        allowTerminalWrite(() => stdout.write('\x1b[?1049h\x1b[2J\x1b[H'));
+      }
+    },
+    resumeFromOverlay() {
+      if (overlayAltScreenActive) {
+        leaveOverlayAltScreen();
+      } else if (!accessible) {
+        // Fallback viewport clear without ESC[3J so primary scrollback stays intact.
+        allowTerminalWrite(() => stdout.write('\x1b[H\x1b[2J'));
+      }
+      renderer.reset();
     },
     reset() {
       committedHistoryLines = 0;
-      renderer.clearInline();
+      syncCommittedAfterResize = false;
+      if (overlayAltScreenActive) {
+        leaveOverlayAltScreen();
+        renderer.reset();
+      } else {
+        renderer.clearInline();
+      }
     },
   };
 }

@@ -35,6 +35,7 @@ import {
 export interface LinePromptHandler {
   prompt: string;
   cursorPos: number;
+  commandMode?: boolean;
   concealedInput: ConcealedInputRequest | null;
   plainLineInput: PlainLineInputRequest | null;
   requestRender: () => void;
@@ -48,12 +49,14 @@ export interface LinePromptHandler {
  * a card number to the echoed path.
  */
 export function beginConcealedInputForHandler(handler: LinePromptHandler, request: ConcealedInputRequest): void {
+  if ('commandMode' in handler) handler.commandMode = false;
   cancelPlainLineInputFor(handler);
   beginConcealedInputFor(handler, request);
 }
 
 /** Begin one line of ORDINARY, echoed entry, cancelling any pending masked prompt first. */
 export function beginPlainInputForHandler(handler: LinePromptHandler, request: PlainLineInputRequest): void {
+  if ('commandMode' in handler) handler.commandMode = false;
   cancelConcealedInputFor(handler);
   beginPlainLineInputFor(handler, request);
 }

@@ -232,7 +232,7 @@ export function createTerminalLifecycle(deps: TerminalLifecycleDeps): TerminalLi
   let terminalRestored = false;
   let resumeTokenEmitted = false;
   const emitResumeToken = (argv?: readonly string[] | undefined): void => {
-    if (terminalRestored) return;
+    if (!terminalActive || terminalRestored) return;
     const resolved = argv ?? deps.getResumeArgv?.();
     if (!resolved || resolved.length === 0) return;
     const seq = buildOsc7577ResumeSequence(resolved);
@@ -264,7 +264,11 @@ export function createTerminalLifecycle(deps: TerminalLifecycleDeps): TerminalLi
     if (terminalRestored) return;
     terminalRestored = true;
     try {
-      suspendTerminal();
+      if (terminalActive) {
+        suspendTerminal();
+      } else {
+        resumeTokenEmitted = false;
+      }
     } finally {
       // Dispose the guard AFTER the restore write so a crash stack reaches the
       // real stderr instead of being suppressed by the guard.

@@ -329,13 +329,13 @@ export class HostedSessionManager {
    * A steer (`sessions.steer`) while this session runs a turn: the message goes into that turn before its next request
    * to the model. False when no turn runs (or the session has no loop): the caller delivers it, which starts one.
    */
-  steerRunning(
+  async steerRunning(
     sessionId: string,
     text: string,
     correlationId?: string,
     delivery?: { readonly operatorInput?: boolean | undefined; readonly ownerTyped?: boolean | undefined },
-  ): boolean {
-    return steerRunningSession(this.state, sessionId, text, correlationId, delivery);
+  ): Promise<boolean> {
+    return await steerRunningSession(this.state, sessionId, text, correlationId, delivery);
   }
 
   /** Dedicated native path: exact broker input, real permit, no ordinary queue/retry. */

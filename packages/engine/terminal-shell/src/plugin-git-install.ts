@@ -24,7 +24,14 @@ export interface GitPluginInstallResult {
 const SAFE_GIT_URL = /^(https:\/\/[^\s"'`$;|&<>\x00-\x1f\x7f]+|ssh:\/\/[^\s"'`$;|&<>\x00-\x1f\x7f]+|git@[a-zA-Z0-9._-]+:[^\s"'`$;|&<>\x00-\x1f\x7f]+)$/;
 const SAFE_GIT_REF = /^[a-zA-Z0-9][a-zA-Z0-9._/@-]{0,127}$/;
 const COMMIT_SHA_REF = /^[0-9a-fA-F]{7,40}$/;
-const GIT_SAFE_CONFIG = ['-c', 'core.symlinks=false', '-c', 'core.hooksPath=/dev/null'] as const;
+const GIT_SAFE_CONFIG = [
+  '-c',
+  'core.symlinks=false',
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'submodule.recurse=false',
+] as const;
 
 // Strip ANSI CSI, OSC, DCS/PM/APC/SOS, 2-byte ESC sequences, and C0/C1 control characters.
 const UNTRUSTED_ANSI_AND_CTRL_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|$)|\x1b[@-Z\\-_]|[\x00-\x1f\x7f-\x9f]/g;
@@ -38,14 +45,15 @@ export function parseGitPluginSpec(spec: string): { readonly url: string; readon
   if (!trimmed.startsWith('git:')) return null;
   const body = trimmed.slice('git:'.length).trim();
   if (!body) return null;
-  // Split optional @ref only after the host/path separator (avoid splitting git@host:...)
+  // Split optional @ref only inside the repository path (never on URL userinfo or SCP user@host).
   const lastAt = body.lastIndexOf('@');
-  const firstSlash = body.indexOf('/');
-  const firstColon = body.indexOf(':');
-  const pathStart = Math.max(firstSlash, firstColon);
+  const schemeEnd = body.indexOf('://');
+  const pathStart = schemeEnd !== -1
+    ? body.indexOf('/', schemeEnd + 3)
+    : body.indexOf(':');
   let url = body;
   let ref: string | undefined;
-  if (lastAt > pathStart && lastAt < body.length - 1) {
+  if (pathStart !== -1 && lastAt > pathStart && lastAt < body.length - 1) {
     url = body.slice(0, lastAt);
     ref = body.slice(lastAt + 1);
   }

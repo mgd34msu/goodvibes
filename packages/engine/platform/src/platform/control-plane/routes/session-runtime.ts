@@ -99,7 +99,7 @@ export interface SessionLiveTurnControls {
   cancelTurn?(expectedTurnId: string): TurnCancellationResult;
   cancelToolCall(callId: string): boolean;
   listQueuedMessages(): ReadonlyArray<{ readonly id: string; readonly queuedAt: number; readonly text: string }>;
-  editQueuedMessage(id: string, text: string): boolean;
+  editQueuedMessage(id: string, text: string): boolean | Promise<boolean>;
   deleteQueuedMessage(id: string): boolean;
 }
 
@@ -321,7 +321,7 @@ export function createSessionQueuedMessagesListHandler(controls: SessionRuntimeC
 }
 
 export function createSessionQueuedMessageEditHandler(controls: SessionRuntimeControls): GatewayMethodHandler {
-  return (invocation) => {
+  return async (invocation) => {
     const params = readInvocationParams(invocation);
     const sessionId = requireLocalSessionId(controls, params);
     const live = requireLiveTurnControls(controls, sessionId, invocation, 'session.steer');
@@ -333,7 +333,7 @@ export function createSessionQueuedMessageEditHandler(controls: SessionRuntimeCo
     if (!text.trim()) {
       throw new GatewayVerbError('text must be non-empty', 'INVALID_ARGUMENT', 400, 'text');
     }
-    if (!live.editQueuedMessage(messageId, text)) {
+    if (!(await live.editQueuedMessage(messageId, text))) {
       throw new GatewayVerbError(
         `Message ${messageId} is not in the pending queue (already delivered, delivered messages are immutable).`,
         'MESSAGE_NOT_QUEUED',

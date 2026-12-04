@@ -86,6 +86,8 @@ export interface ProcessLifecycleDeps {
   readonly inlineMode?: boolean;
   /** Optional hook run on terminal resize before resetting compositor and re-rendering. */
   readonly onResize?: () => void;
+  /** Optional synchronous hook run immediately before restoring the terminal on exit (e.g. clearing inline footer state). */
+  readonly onBeforeRestore?: () => void;
   readonly ansi: ProcessLifecycleAnsi;
   /** Late-bound: the InputHandler is constructed after this factory runs. */
   readonly getInput: () => InputHandler;
@@ -303,6 +305,7 @@ export function installProcessLifecycle(deps: ProcessLifecycleDeps): ProcessLife
   const restoreTerminal = (): void => {
     noticesClosed = true;
     rejectionNotices.dispose();
+    bestEffort('inline cleanup before terminal restore', () => deps.onBeforeRestore?.());
     bestEffort('terminal restore write', () => terminalLifecycle.restoreTerminal());
   };
 

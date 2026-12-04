@@ -28,7 +28,7 @@ import { readSessionContextUsage, type SessionLiveTurnControls } from '../contro
 import { estimateConversationTokens } from '../core/context-compaction.js';
 import type { ModelDefinition } from '../providers/registry.js';
 import { withHostedSessionModel } from './model-route.js';
-import { firePreInputHook } from '../hooks/dispatch-helpers.js';
+import { combinePreInputHookText, firePreInputHook } from '../hooks/dispatch-helpers.js';
 import { MediaProviderRegistry, ensureBuiltinMediaProviders } from '../media/index.js';
 import { createCodemodeImageGenerator } from '../tools/codemode/index.js';
 import { HostedSessionUnavailableError } from './errors.js';
@@ -240,7 +240,7 @@ export interface HostedSessionRuntime {
    * Put a message into the turn running now (`sessions.steer` while one runs): it joins that turn before its next
    * request to the model. False when no turn runs: the caller submits it instead, which starts one.
    */
-  steer(text: string, correlationId?: string, options?: HostedSubmitOptions): boolean;
+  steer(text: string, correlationId?: string, options?: HostedSubmitOptions): Promise<boolean>;
   /** Dedicated native delivery; refuses queue acceptance and requires actual completion. */
   /** `content`: what the model receives when the request carried files (the text with them); its text alone otherwise. */
   submitNative(permit: NativeConversationTurnPermit, inputId: string, correlationId: string, content?: ContentPart[]): Promise<void>;
@@ -610,33 +610,27 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       cancelTurn: (expectedTurnId: string) => orchestrator.cancelTurn(expectedTurnId),
       cancelToolCall: (callId: string) => orchestrator.cancelToolCall(callId),
       listQueuedMessages: () => orchestrator.listQueuedMessages(),
-      editQueuedMessage: (id: string, text: string) => {
+      editQueuedMessage: async (id: string, text: string): Promise<boolean> => {
         if (disposed || !text.trim()) return false;
         const exists = orchestrator.listQueuedMessages().some((m) => m.id === id);
         if (!exists) return false;
         if (!sessionHookDispatcher) return orchestrator.editQueuedMessage(id, text);
-        void firePreInputHook(sessionHookDispatcher, sessionId, {
+        const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
           text,
           surface: 'daemon',
           delivery: 'follow-up',
-        }).then((inputHook) => {
-          if (disposed) return;
-          if (!inputHook.allowed) {
-            conversation.addInputNotice(inputHook.reason ?? 'Queued message edit blocked by Pre:input:submit hook.');
-            return;
-          }
-          const finalText = inputHook.additionalContext
-            ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
-            : inputHook.text;
-          if (!finalText.trim()) {
-            conversation.addInputNotice('Queued message edit rewritten to empty text by Pre:input:submit hook.');
-            return;
-          }
-          orchestrator.editQueuedMessage(id, finalText);
-        }).catch((error: unknown) => {
-          logger.warn('[hosted-sessions] Pre:input:submit hook for editQueuedMessage failed', { sessionId, error: summarizeError(error) });
         });
-        return true;
+        if (disposed) return false;
+        if (!inputHook.allowed) {
+          conversation.addInputNotice(inputHook.reason ?? 'Queued message edit blocked by Pre:input:submit hook.');
+          return false;
+        }
+        const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+        if (!finalText.trim()) {
+          conversation.addInputNotice('Queued message edit rewritten to empty text by Pre:input:submit hook.');
+          return false;
+        }
+        return orchestrator.editQueuedMessage(id, finalText);
       },
       deleteQueuedMessage: (id: string) => {
         const deleted = orchestrator.deleteQueuedMessage(id);
@@ -667,9 +661,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         busyEnded();
         throw new Error(inputHook.reason ?? 'Input blocked by Pre:input:submit hook.');
       }
-      const finalText = inputHook.additionalContext
-        ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
-        : inputHook.text;
+      const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
       if (!finalText.trim()) {
         busyEnded();
         throw new Error('Input rewritten to empty text by Pre:input:submit hook.');
@@ -684,7 +676,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         });
       } finally { busyEnded(); }
     },
-    steer: (text: string, correlationId?: string, submitOptions?: HostedSubmitOptions): boolean => {
+    steer: async (text: string, correlationId?: string, submitOptions?: HostedSubmitOptions): Promise<boolean> => {
       if (disposed || !text.trim() || !orchestrator.isTurnInFlight) return false;
       // Into the turn running now; if that turn makes no further request it runs as the next turn, with the
       // options a submitted message would have had.
@@ -693,40 +685,22 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       if (!sessionHookDispatcher) {
         return orchestrator.steerRunningTurn(text, inputOpts);
       }
-      void firePreInputHook(sessionHookDispatcher, sessionId, {
+      const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
         text,
         surface: 'daemon',
         delivery: 'steer',
-      }).then((inputHook) => {
-        if (disposed) return;
-        if (!inputHook.allowed) {
-          conversation.addInputNotice(inputHook.reason ?? 'Steer blocked by Pre:input:submit hook.');
-          return;
-        }
-        const finalText = inputHook.additionalContext
-          ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
-          : inputHook.text;
-        if (!finalText.trim()) {
-          conversation.addInputNotice('Steer rewritten to empty text by Pre:input:submit hook.');
-          return;
-        }
-        const steered = orchestrator.steerRunningTurn(finalText, inputOpts);
-        if (!steered && !disposed) {
-          // The running turn finished while Pre:input:submit resolved; deliver as the next turn.
-          void withUntrustedContentScope(contentScope, async () => {
-            if (submitOptions?.operatorInput === true && !orchestrator.isTurnInFlight && !orchestrator.isThinking) ledger.startTurn();
-            await withExecutionModeOwner(modeOwner, () => orchestrator.handleUserInput(finalText, undefined, {
-              awaitQueuedTurn: true,
-              ...inputOpts,
-            }));
-          }).catch((error: unknown) => {
-            logger.warn('[hosted-sessions] deferred steer submission failed', { sessionId, error: summarizeError(error) });
-          }).finally(() => { busyEnded(); });
-        }
-      }).catch((error: unknown) => {
-        logger.warn('[hosted-sessions] Pre:input:submit hook for steer failed', { sessionId, error: summarizeError(error) });
       });
-      return true;
+      if (disposed) return false;
+      if (!inputHook.allowed) {
+        conversation.addInputNotice(inputHook.reason ?? 'Steer blocked by Pre:input:submit hook.');
+        return false;
+      }
+      const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+      if (!finalText.trim()) {
+        conversation.addInputNotice('Steer rewritten to empty text by Pre:input:submit hook.');
+        return false;
+      }
+      return orchestrator.steerRunningTurn(finalText, inputOpts);
     },
     submitNative: async (permit, inputId, correlationId, content): Promise<void> => {
       const source = readNativeConversationTurnPermit(permit);
@@ -743,9 +717,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         busyEnded();
         throw new Error(inputHook.reason ?? 'Input blocked by Pre:input:submit hook.');
       }
-      const effectiveHookText = inputHook.additionalContext
-        ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
-        : inputHook.text;
+      const effectiveHookText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
       if (!effectiveHookText.trim()) {
         busyEnded();
         throw new Error('Input rewritten to empty text by Pre:input:submit hook.');

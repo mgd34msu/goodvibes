@@ -910,7 +910,7 @@ async function handleEditMessage(
     // Same attestation as a posted message: an edit is new owner input, which is
     // what restarts the untrusted-content window. A regenerate is not, and passes none.
     return Response.json(
-      context.chatManager.editMessage(sessionId, input, { ownerDirect: isOwnerRequest(req, context), clientId: requestClientId(req, context) }),
+      await context.chatManager.editMessage(sessionId, input, { ownerDirect: isOwnerRequest(req, context), clientId: requestClientId(req, context) }),
       { status: 202 },
     );
   } catch (err: unknown) {
@@ -986,7 +986,7 @@ async function handleEditQueuedMessage(
   if (!context.chatManager.getSession(sessionId)) {
     return Response.json({ error: `Session not found: ${sessionId}`, code: 'SESSION_NOT_FOUND' }, { status: 404 });
   }
-  return context.chatManager.editQueuedMessage(sessionId, messageId, text)
+  return (await context.chatManager.editQueuedMessage(sessionId, messageId, text))
     ? Response.json({ sessionId, id: messageId, text })
     : notQueued(messageId);
 }

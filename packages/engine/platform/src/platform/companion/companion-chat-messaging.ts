@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { RefusalError, refusal } from '@goodvibes/engine/errors';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
-import { firePreInputHook, type HookDispatcherFire } from '../hooks/dispatch-helpers.js';
+import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '../hooks/dispatch-helpers.js';
 import type {
   BranchSwitchCompanionChatOutput,
   CancelCompanionChatTurnInput,
@@ -92,7 +92,7 @@ export class CompanionChatMessaging {
         : new CompanionChatRateLimiter(deps.rateLimiter ?? {});
   }
 
-  private getHookDispatcher(): HookDispatcherFire | null {
+  getHookDispatcher(): HookDispatcherFire | null {
     return this.hookDispatcher
       ?? (this.turnRunner as unknown as { readonly hookDispatcher?: HookDispatcherFire | null | undefined }).hookDispatcher
       ?? null;
@@ -252,9 +252,7 @@ export class CompanionChatMessaging {
           status: 403,
         });
       }
-      effectiveContent = inputHook.additionalContext
-        ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
-        : inputHook.text;
+      effectiveContent = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
       if (!effectiveContent.trim() && attachments.length === 0) {
         throw Object.assign(new Error('Input rewritten to empty text by Pre:input:submit hook.'), {
           code: 'HOOK_DENIED',
@@ -526,7 +524,7 @@ export class CompanionChatMessaging {
    * Replace the text of a message still waiting for its turn; its attachments
    * stay. False once it has left the queue (its turn started, or it was removed).
    */
-  editQueuedMessage(sessionId: string, messageId: string, text: string): boolean {
+  async editQueuedMessage(sessionId: string, messageId: string, text: string): Promise<boolean> {
     const session = this.store.sessions.get(sessionId);
     const queue = session?.pendingTurns;
     const index = queue?.findIndex((entry) => entry.userMessageId === messageId) ?? -1;
@@ -554,21 +552,15 @@ export class CompanionChatMessaging {
     };
     const dispatcher = this.getHookDispatcher();
     if (!dispatcher) return applyEdit(text);
-    void firePreInputHook(dispatcher, sessionId, {
+    const inputHook = await firePreInputHook(dispatcher, sessionId, {
       text,
       surface: 'daemon',
       delivery: 'follow-up',
-    }).then((inputHook) => {
-      if (!inputHook.allowed) return;
-      const finalText = inputHook.additionalContext
-        ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
-        : inputHook.text;
-      if (!finalText.trim()) return;
-      applyEdit(finalText);
-    }).catch((error: unknown) => {
-      logger.warn('[companion-chat] Pre:input:submit hook for editQueuedMessage failed', { sessionId, error: summarizeError(error) });
     });
-    return true;
+    if (!inputHook.allowed) return false;
+    const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+    if (!finalText.trim()) return false;
+    return applyEdit(finalText);
   }
 
   /**
@@ -686,18 +678,49 @@ export class CompanionChatMessaging {
    * `revisionOf` back to the original, and run a fresh turn. Same closed/unknown
    * refusals as {@link regenerateMessage}.
    */
-  editMessage(
+  async editMessage(
     sessionId: string,
     input: EditCompanionChatMessageInput,
     options: { readonly ownerDirect?: boolean | undefined; readonly clientId?: string | undefined } = {},
-  ): EditCompanionChatMessageOutput {
+  ): Promise<EditCompanionChatMessageOutput> {
     const session = this.store.requireOpenSession(sessionId);
     assertNoTurnInFlight(session, 'edit a message');
     this.rateLimiter?.check(options.clientId ?? '', this.waitingFor(session, options.clientId ?? ''));
+    const dispatcher = this.getHookDispatcher();
+    let effectiveInput = input;
+    if (dispatcher) {
+      const resolvedAttachments = resolveAttachments(input.attachments ?? [], this.store.artifactStore);
+      if (!input.content.trim() && resolvedAttachments.length === 0) {
+        throw Object.assign(new Error('content or attachments are required'), { code: 'INVALID_ARGUMENT', status: 400 });
+      }
+      const inputHook = await firePreInputHook(dispatcher, sessionId, {
+        text: input.content,
+        surface: 'daemon',
+        delivery: 'turn',
+      });
+      if (!inputHook.allowed) {
+        throw Object.assign(new Error(inputHook.reason ?? 'Input blocked by Pre:input:submit hook.'), {
+          code: 'HOOK_DENIED',
+          status: 403,
+        });
+      }
+      const effectiveContent = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+      if (!effectiveContent.trim() && resolvedAttachments.length === 0) {
+        throw Object.assign(new Error('Input rewritten to empty text by Pre:input:submit hook.'), {
+          code: 'HOOK_DENIED',
+          status: 400,
+        });
+      }
+      if (effectiveContent !== input.content) {
+        effectiveInput = { ...input, content: effectiveContent };
+      }
+      this.store.requireOpenSession(sessionId);
+      assertNoTurnInFlight(session, 'edit a message');
+    }
     const route = captureTurnRoute(session.meta, this.resolveDefaultRoute);
     const now = Date.now();
     const branch = { messages: [...this.store.transcript(session)], lastActivityAt: session.lastActivityAt };
-    const plan = applyEditBranch(branch, sessionId, input, this.store.artifactStore, now);
+    const plan = applyEditBranch(branch, sessionId, effectiveInput, this.store.artifactStore, now);
     this.commitBranchAndRun(session, branch, plan.newMessageId, now, route, options.ownerDirect === true);
     const { editedFrom, newMessageId, supersededMessageIds } = plan;
     return { sessionId, editedFrom, messageId: newMessageId, supersededMessageIds, turnStarted: true };

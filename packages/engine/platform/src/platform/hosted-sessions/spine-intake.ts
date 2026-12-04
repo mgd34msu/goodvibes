@@ -127,7 +127,7 @@ export interface HostedSessionSpineIntakeOptions {
    * A steer while the session runs a turn: put it into that turn (before its next request) and say true, without
    * waiting in the session's lane behind the turn being delivered. False when no turn runs: it is delivered as usual.
    */
-  readonly steerRunning?: ((sessionId: string, text: string, correlationId?: string | undefined, delivery?: { readonly operatorInput?: boolean | undefined; readonly ownerTyped?: boolean | undefined }) => boolean) | undefined;
+  readonly steerRunning?: ((sessionId: string, text: string, correlationId?: string | undefined, delivery?: { readonly operatorInput?: boolean | undefined; readonly ownerTyped?: boolean | undefined }) => boolean | Promise<boolean>) | undefined;
   readonly now: () => number;
   /** Interval read. Default 750ms without a spine `subscribe`; with one, a 5 s retry pass for deliveries and marks that did not land. */
   readonly intervalMs?: number | undefined;
@@ -485,8 +485,8 @@ export class HostedSessionSpineIntake {
           // A steer while the session runs a turn goes into that turn now (before its next request), not behind it in
           // the lane: the lane is waiting for that very turn. Without a running turn it is delivered, which starts one.
           if (input.intent === 'steer' && delivery.answersContractQuestion === undefined
-            && this.options.steerRunning?.(record.id, delivery.body, delivery.correlationId,
-              operatorInput ? { operatorInput: true, ...(delivery.ownerTyped === true ? { ownerTyped: true } : {}) } : undefined) === true) {
+            && (await this.options.steerRunning?.(record.id, delivery.body, delivery.correlationId,
+              operatorInput ? { operatorInput: true, ...(delivery.ownerTyped === true ? { ownerTyped: true } : {}) } : undefined)) === true) {
             const key = pendingKey(record.id, delivery.inputId);
             try { await spine.markInputDelivered(record.id, delivery.inputId, { consumed: true }); }
             catch { this.unconsumed.set(key, { sessionId: record.id, inputId: delivery.inputId }); }

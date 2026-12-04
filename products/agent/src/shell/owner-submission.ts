@@ -24,6 +24,7 @@ import { SHELL_USAGE_HINT, type ShellPassthrough, type ShellRunResult } from '..
 export interface OwnerTurnHow {
   readonly notSent?: ((text: string) => void) | undefined;
   readonly attachShellOutput?: boolean | undefined;
+  readonly preInputChecked?: boolean | undefined;
 }
 
 export interface OwnerSubmissionPorts {
@@ -45,7 +46,7 @@ export interface OwnerSubmissionPorts {
    * Runs a turn that carries an image in this process, with the image (the conversation's image control): the
    * connected host and the native intake take text only.
    */
-  readonly sendImageTurn: (text: string, content: ContentPart[]) => void;
+  readonly sendImageTurn: (text: string, content: ContentPart[], preInputChecked?: boolean) => void;
   /**
    * The message's images uploaded to the host the conversation's turns run on (its artifact store), so the turn there
    * is given them as a chat message's are; undefined when turns run here (no host, routing off) or an upload failed.
@@ -62,6 +63,8 @@ export interface OwnerSubmissionPorts {
   /** Optional hook dispatcher for Pre:input:submit and fail-closed Pre:shell:run hooks. */
   readonly hookDispatcher?: HookDispatcherFire | undefined;
   readonly getSessionId?: (() => string) | undefined;
+  /** True when turns/steers are routed to the connected daemon (which already runs Pre:input:submit). */
+  readonly isHostedRoutingActive?: (() => boolean) | undefined;
 }
 
 export interface OwnerSubmission {
@@ -178,19 +181,29 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     const expandedReferences = options.source?.unsupportedSources.some((part) => part.kind === 'file' || part.kind === 'context') === true;
     const resendableAfterPin = (unsent: string): string => !expandedReferences ? unsent
       : marker.kind === 'memory-pin' ? draft.replace(/^\s*!#\s*/, '') : draft;
-    const dispatchTurn = (finalText: string, pinBody?: string): void => {
+    const dispatchTurn = (finalText: string, pinBody: string | undefined, preInputChecked: boolean): void => {
       if (!finalText.trim() && !content) {
         ports.notify('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
         ports.render();
         return;
       }
-      if (marker.kind === 'memory-pin') {
+      const applyPin = (): void => {
+        if (marker.kind !== 'memory-pin') return;
         const bodyToPin = (pinBody ?? marker.body).trim() || marker.body;
         applyComposerCapture(`!# ${bodyToPin}`, {
           sessionMemoryStore: ports.sessionMemoryStore,
           notify: (message) => ports.notify(message),
         });
+      };
+      // When local Pre:input:submit already approved (local mode), pin now. When hosted routing
+      // defers Pre:input:submit to the daemon, defer pinning until the turn is accepted so a
+      // daemon hook denial does not leak an unapproved pin and restores the original draft.
+      if (preInputChecked) {
+        applyPin();
       }
+      const restoreOnRefusal = (unsent: string): void => {
+        ports.restoreDraft(marker.kind === 'memory-pin' && !preInputChecked ? draft : resendableAfterPin(unsent));
+      };
       const turnInputOptions = finalText !== candidateText && options.source
         ? { ...options, source: { ...options.source, text: finalText } }
         : options;
@@ -199,25 +212,39 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
           const steeredText = ports.shellPassthrough.consumeContext
             ? ports.shellPassthrough.consumeContext(finalText)
             : finalText;
-          if (ports.steerTurn?.(steeredText, undefined, () => ports.restoreDraft(resendableAfterPin(finalText)))) {
+          if (ports.steerTurn?.(steeredText, undefined, () => restoreOnRefusal(finalText))) {
+            if (!preInputChecked) applyPin();
             ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
             ports.render();
             return;
           }
           return ports.sendTurn(steeredText, turnInputOptions, undefined, {
-            notSent: (unsent) => ports.restoreDraft(resendableAfterPin(unsent)),
+            notSent: restoreOnRefusal,
             attachShellOutput: !ports.shellPassthrough.consumeContext,
+            preInputChecked,
+          }).then((accepted) => {
+            if (accepted && !preInputChecked) {
+              applyPin();
+              ports.render();
+            }
           });
         });
         return;
       }
       // The held `!` output goes with this message, once every running command has finished.
       shellCommands.afterShellCommands(() => ports.sendTurn(finalText, turnInputOptions, undefined, {
-        notSent: (unsent) => ports.restoreDraft(resendableAfterPin(unsent)),
+        notSent: restoreOnRefusal,
         attachShellOutput: true,
+        preInputChecked,
+      }).then((accepted) => {
+        if (accepted && !preInputChecked) {
+          applyPin();
+          ports.render();
+        }
       }));
     };
-    if (ports.hookDispatcher) {
+    const routeHosted = ports.isHostedRoutingActive?.() === true;
+    if (ports.hookDispatcher && !routeHosted) {
       void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
         text: candidateText,
         surface: 'agent',
@@ -232,16 +259,16 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
           return;
         }
         const finalText = combineHookText(outcome.text, outcome.additionalContext);
-        dispatchTurn(finalText, outcome.text);
+        dispatchTurn(finalText, outcome.text, true);
       });
     } else {
-      dispatchTurn(candidateText, candidateText);
+      dispatchTurn(candidateText, candidateText, !routeHosted);
     }
   };
 
   const submitTurn = (text: string, content?: ContentPart[], options: ProductInputContext = {}): void => {
     ports.prepare();
-    const dispatchDirectTurn = (finalText: string): void => {
+    const dispatchDirectTurn = (finalText: string, preInputChecked: boolean): void => {
       if (!finalText.trim() && !content) {
         ports.notify('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
         ports.render();
@@ -253,10 +280,10 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
         shellCommands.afterShellCommands(async () => {
           const attachments = finalText.trim() ? await ports.attachImages?.(content).catch(() => undefined) : undefined;
           if (attachments && attachments.length > 0) {
-            await ports.sendTurn(finalText, { source: { ...captureNativeConversationInput(finalText), attachments } }, undefined, { attachShellOutput: true });
+            await ports.sendTurn(finalText, { source: { ...captureNativeConversationInput(finalText), attachments } }, undefined, { attachShellOutput: true, preInputChecked });
             return;
           }
-          ports.sendImageTurn(finalText, content);
+          ports.sendImageTurn(finalText, content, preInputChecked);
         });
         return;
       }
@@ -264,9 +291,10 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
         ? { ...options, source: { ...options.source, text: finalText } }
         : options;
       if (ports.refuseUnsendable(finalText, nextOptions.source, content)) return;
-      shellCommands.afterShellCommands(() => ports.sendTurn(finalText, nextOptions, undefined, { attachShellOutput: true }));
+      shellCommands.afterShellCommands(() => ports.sendTurn(finalText, nextOptions, undefined, { attachShellOutput: true, preInputChecked }));
     };
-    if (ports.hookDispatcher) {
+    const routeHosted = ports.isHostedRoutingActive?.() === true;
+    if (ports.hookDispatcher && !routeHosted) {
       void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
         text,
         surface: 'agent',
@@ -278,10 +306,10 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
           ports.render();
           return;
         }
-        dispatchDirectTurn(combineHookText(outcome.text, outcome.additionalContext));
+        dispatchDirectTurn(combineHookText(outcome.text, outcome.additionalContext), true);
       });
     } else {
-      dispatchDirectTurn(text);
+      dispatchDirectTurn(text, !routeHosted);
     }
   };
 

@@ -18,7 +18,7 @@
  * recovered (the same turn-moment snapshot the apps write, and the session lock
  * held while the run has its session open).
  */
-import type { SessionBranches, SessionManager, SessionTreeState } from '@goodvibes/engine/platform/platform/sessions';
+import { SessionTree, type SessionBranches, type SessionManager, type SessionTreeState } from '@goodvibes/engine/platform/platform/sessions';
 import type { ConversationMessageSnapshot } from '@goodvibes/engine/platform/platform/core';
 import type { RuntimeEventBus } from '@goodvibes/engine/platform/platform/runtime/state';
 import type { ToolEvent, TurnEvent } from '@goodvibes/engine/platform/events';
@@ -184,25 +184,92 @@ function refusalLine(refusal: RecoveryApplyRefusal | undefined): string {
  * session store and retire the snapshot. Never throws; the report says what
  * happened.
  */
+function stableMessageKey(message: object): string {
+  return JSON.stringify(message, (key, value: unknown) => (key === 'presentation' ? undefined : value));
+}
+
+function reconcileSettledTree(
+  baseTree: SessionTreeState,
+  messages: readonly ConversationMessageSnapshot[],
+): SessionTreeState {
+  const tree = new SessionTree(baseTree);
+  const activeNonSystem = tree.getMessages().filter((m) => m.role !== 'system');
+  const nextNonSystem = messages.filter((m) => m.role !== 'system');
+  let common = 0;
+  const limit = Math.min(activeNonSystem.length, nextNonSystem.length);
+  while (common < limit && stableMessageKey(activeNonSystem[common]!) === stableMessageKey(nextNonSystem[common]!)) {
+    common++;
+  }
+  if (common === activeNonSystem.length && common === nextNonSystem.length) {
+    return baseTree;
+  }
+  if (common < activeNonSystem.length) {
+    const branch = tree.getBranch();
+    let lastCompactionIdx = -1;
+    for (let i = 0; i < branch.length; i++) {
+      if (branch[i]?.type === 'compaction') lastCompactionIdx = i;
+    }
+    const nonSysBranchIndices: number[] = [];
+    if (lastCompactionIdx !== -1) {
+      nonSysBranchIndices.push(lastCompactionIdx);
+      for (let i = lastCompactionIdx + 1; i < branch.length; i++) {
+        const entry = branch[i]!;
+        if (entry.type === 'message' && entry.message.role !== 'system') {
+          nonSysBranchIndices.push(i);
+        }
+      }
+    } else {
+      for (let i = 0; i < branch.length; i++) {
+        const entry = branch[i]!;
+        if (entry.type === 'message' && entry.message.role !== 'system') {
+          nonSysBranchIndices.push(i);
+        }
+      }
+    }
+    const divergeIdx = nonSysBranchIndices[common];
+    if (divergeIdx !== undefined) {
+      const divergeEntry = branch[divergeIdx]!;
+      tree.navigateTo(divergeEntry.type === 'compaction' ? null : divergeEntry.parentId);
+    } else {
+      tree.navigateTo(null);
+    }
+  }
+  for (let i = common; i < nextNonSystem.length; i++) {
+    tree.appendMessage(nextNonSystem[i]!);
+  }
+  return tree.toState();
+}
+
 export function restoreCrashSnapshot(input: CrashRecoveryInput): CrashRecoveryReport {
   const { surface, info, conversation, runtime } = input;
   const sessionId = info.sessionId;
   const lost: string[] = [];
+  // Read the existing saved session tree and legacy side branches BEFORE
+  // applyRecoverySnapshot resets the live conversation and invokes persistSnapshot,
+  // so crash recovery never overwrites or erases non-active /tree branches,
+  // durable labels, compactions, or branch-scoped stores.
+  let priorSavedTree: SessionTreeState | undefined;
+  let priorSavedBranches: SessionBranches | undefined;
+  try {
+    const prior = input.sessionManager.load?.(sessionId);
+    if (prior?.tree && prior.tree.entries.length > 0) priorSavedTree = prior.tree;
+    if (prior?.branches) priorSavedBranches = prior.branches;
+  } catch {
+    // Session may never have been cleanly saved before crashing.
+  }
   // Saving over a session replaces the whole file, so side branches made with
   // /branch are carried across: the live conversation's, or else the saved ones.
   const carriedBranches = (): SessionBranches | undefined => {
     const live = conversation.branchState();
     if (Object.keys(live.branches).length > 0 || live.currentBranch !== 'main') return live;
-    try {
-      return input.sessionManager.load?.(sessionId).branches;
-    } catch {
-      return undefined;
-    }
+    return priorSavedBranches;
   };
   const persist = (messages: ConversationMessageSnapshot[]): void => {
-    const tree: SessionTreeState | undefined = typeof conversation.getSessionTree === 'function'
+    const liveTree = typeof conversation.getSessionTree === 'function'
       ? conversation.getSessionTree().toState()
       : undefined;
+    const tree: SessionTreeState | undefined =
+      (liveTree && liveTree.entries.length > 0 ? liveTree : undefined) ?? priorSavedTree;
     // The recovered session becomes the live one, so this terminal opens it for writing.
     input.sessionManager.save(sessionId, messages as never[], {
       title: conversation.title || '',
@@ -214,7 +281,14 @@ export function restoreCrashSnapshot(input: CrashRecoveryInput): CrashRecoveryRe
       saveSource: 'user',
     }, undefined, undefined, carriedBranches(), { open: true, ...(tree ? { tree } : {}) });
   };
-  const result = applyRecoverySnapshot({ sessionId, conversation, surface, persistSnapshot: persist, confirmation: input.confirmation });
+  const result = applyRecoverySnapshot({
+    sessionId,
+    conversation,
+    surface,
+    persistSnapshot: persist,
+    confirmation: input.confirmation,
+    ...(priorSavedTree ? { tree: priorSavedTree } : {}),
+  });
   if (!result.applied) {
     return { sessionId, applied: false, refusal: result.refusal, retired: result.retired, snapshotAt: info.timestamp, messageCount: 0, turns: 0, lost: [refusalLine(result.refusal)] };
   }
@@ -237,13 +311,8 @@ export function restoreCrashSnapshot(input: CrashRecoveryInput): CrashRecoveryRe
     const liveTree = typeof conversation.getSessionTree === 'function'
       ? conversation.getSessionTree().toState()
       : undefined;
-    if (liveTree && liveTree.entries.length > 0) return liveTree;
-    try {
-      const savedTree = input.sessionManager.load?.(sessionId).tree;
-      return savedTree && savedTree.entries.length > 0 ? savedTree : undefined;
-    } catch {
-      return undefined;
-    }
+    const base = (liveTree && liveTree.entries.length > 0 ? liveTree : undefined) ?? priorSavedTree;
+    return base && settled.interrupted ? reconcileSettledTree(base, settled.messages) : base;
   })();
   let settledInMemory = true;
   if (settled.interrupted || readable) {

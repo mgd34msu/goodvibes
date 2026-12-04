@@ -73,6 +73,7 @@ import {
 import { CompanionChatSessionStore } from './companion-chat-session-store.js';
 import { CompanionChatTurnRunner } from './companion-chat-turn-runner.js';
 import { CompanionChatMessaging } from './companion-chat-messaging.js';
+import type { HookDispatcherFire } from '../hooks/dispatch-helpers.js';
 
 export type {
   CompanionLLMProvider,
@@ -549,7 +550,11 @@ export class CompanionChatManager {
     return this.messaging.listQueuedMessages(sessionId);
   }
 
-  editQueuedMessage(sessionId: string, messageId: string, text: string): boolean {
+  getHookDispatcher(): HookDispatcherFire | null {
+    return this.messaging.getHookDispatcher();
+  }
+
+  async editQueuedMessage(sessionId: string, messageId: string, text: string): Promise<boolean> {
     return this.messaging.editQueuedMessage(sessionId, messageId, text);
   }
 
@@ -569,11 +574,11 @@ export class CompanionChatManager {
     return this.messaging.regenerateMessage(sessionId, input, options);
   }
 
-  editMessage(
+  async editMessage(
     sessionId: string,
     input: EditCompanionChatMessageInput,
     options: { readonly ownerDirect?: boolean | undefined; readonly clientId?: string | undefined } = {},
-  ): EditCompanionChatMessageOutput {
+  ): Promise<EditCompanionChatMessageOutput> {
     return this.messaging.editMessage(sessionId, input, options);
   }
 

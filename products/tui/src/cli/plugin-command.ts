@@ -280,7 +280,7 @@ export async function handlePluginCommand(runtime: CliCommandRuntime): Promise<C
   if (sub === 'bundles') {
     return handlePluginBundlesCommand(runtime, runtime.cli.commandArgs.slice(1), {
       binary: 'goodvibes',
-      confirmed: runtime.cli.flags.yes,
+      confirmed: runtime.cli.flags.yes || runtime.cli.commandArgs.includes('-y') || runtime.cli.commandArgs.includes('--yes'),
       // No /marketplace command: the script form of the capability (a person has "roll back" on Tools and extensions, Installed).
       rollbackHint: (receipt) => `goodvibes do marketplace.rollback --input kind=${receipt.kind} --input entry=${receipt.entry.id} --input scope=${receipt.scope}`,
     });
@@ -288,5 +288,5 @@ export async function handlePluginCommand(runtime: CliCommandRuntime): Promise<C
   if (sub === 'trust' || sub === 'verify' || sub === 'capabilities') {
     return handlePluginTrustCli(runtime, runtime.cli.commandArgs);
   }
-  return { output: 'Usage: goodvibes plugin [init <name> [directory]|validate <path>|bundles browse|install|uninstall|list|trust <name> <tier>|verify <name>|capabilities <name>]', exitCode: 2 };
+  return { output: 'Usage: goodvibes plugin [init <name> [directory]|validate <path>|install git:<url>[@ref] [--yes]|bundles browse|install|uninstall|list|trust <name> <tier>|verify <name>|capabilities <name>]', exitCode: 2 };
 }

@@ -21,6 +21,19 @@ export interface PreInputHookOutcome {
 }
 
 /**
+ * Combine `Pre:input:submit` hook text with optional `additionalContext` cleanly
+ * without introducing leading blank lines when `text` is empty or whitespace-only.
+ */
+export function combinePreInputHookText(text: string, additionalContext?: string): string {
+  const note = typeof additionalContext === 'string' && additionalContext.trim().length > 0
+    ? `[Pre:input:submit hook] ${additionalContext.trim()}`
+    : undefined;
+  if (!note) return text;
+  if (!text.trim()) return note;
+  return `${text}\n\n${note}`;
+}
+
+/**
  * Dispatch `Pre:input:submit` before sending user text into a turn.
  * Fail-open per contract (`hooks/contracts.ts`); `decision: 'deny'` blocks submission,
  * `updatedInput.text` rewrites the prompt, and `additionalContext` appends context.

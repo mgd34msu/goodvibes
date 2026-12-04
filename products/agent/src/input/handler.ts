@@ -245,6 +245,7 @@ export class InputHandler extends TerminalInputHandlerState {
       },
       {
         ...projectFeedContextClosures(this),
+        isLinePromptActive: () => this.isLinePromptActive(),
         handleUndo: () => {
           this.handleUndo();
           return this.promptEdit();
@@ -360,6 +361,16 @@ export class InputHandler extends TerminalInputHandlerState {
   /** Begin one line of ordinary, echoed composer entry. */
   public beginPlainInput(request: PlainLineInputRequest): void {
     beginPlainInputForHandler(this, request);
+  }
+
+  /** True while a concealed-input request is active. */
+  public isConcealedInput(): boolean {
+    return this.concealedInput !== null;
+  }
+
+  /** True while either a concealed or plain composer line-prompt is active. */
+  public isLinePromptActive(): boolean {
+    return this.concealedInput !== null || this.plainLineInput !== null;
   }
 
   /** Deliver an Enter to a pending line prompt. True means it was consumed. */

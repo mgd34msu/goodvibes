@@ -437,36 +437,55 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   }
 
   // 4. Write allows: /dev/null, /dev/tty, privateTmpDir (or /tmp fallback),
-  // workspaceDir (unless readOnlyWorkspace), writableExtras, writable view.binds.
+  // homeView.binds ordered shallowest-first (emitting write allows for 'write' binds
+  // and write denies for deeper 'read' binds nested inside a shallower 'write' bind),
+  // then workspaceDir (unless readOnlyWorkspace) and writableExtras LAST so they win.
   lines.push('(allow file-write* (literal "/dev/null") (literal "/dev/tty"))');
-  const writableSubpaths = new Set<string>();
-  if (privateTmpVariants.length > 0) {
-    for (const tmpPath of privateTmpVariants) {
-      writableSubpaths.add(tmpPath);
-    }
-  } else {
-    for (const fallbackTmp of ['/tmp', '/private/tmp', '/private/var/tmp']) {
-      writableSubpaths.add(fallbackTmp);
-    }
+  const baseTmpWriteSubpaths = new Set<string>(
+    privateTmpVariants.length > 0
+      ? privateTmpVariants
+      : ['/tmp', '/private/tmp', '/private/var/tmp'],
+  );
+  for (const subpath of baseTmpWriteSubpaths) {
+    lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
   }
-  if (input.readOnlyWorkspace !== true) {
-    for (const wsPath of workspaceVariants) {
-      writableSubpaths.add(wsPath);
-    }
-  }
-  for (const extraPath of writableExtraVariants) {
-    writableSubpaths.add(extraPath);
-  }
+
   if (homeView && input.readOnlyWorkspace !== true) {
-    for (const bind of homeView.binds) {
+    const pathDepth = (rawPath: string): number => normalizeSbplPath(rawPath).split(sep).length;
+    const sortedBinds = [...homeView.binds].sort(
+      (a, b) =>
+        pathDepth(a.path) - pathDepth(b.path)
+        || a.path.length - b.path.length
+        || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
+    );
+    const allowedHomeWriteSubpaths: string[] = [];
+    for (const bind of sortedBinds) {
+      const variants = sbplPathVariants(bind.path);
       if (bind.access === 'write') {
-        for (const variant of sbplPathVariants(bind.path)) {
-          writableSubpaths.add(variant);
+        for (const variant of variants) {
+          lines.push(`(allow file-write* (subpath "${escapeSbplString(variant)}"))`);
+          allowedHomeWriteSubpaths.push(variant);
+        }
+      } else {
+        for (const variant of variants) {
+          if (allowedHomeWriteSubpaths.some((writePath) => isPathInside(variant, writePath))) {
+            lines.push(`(deny file-write* (subpath "${escapeSbplString(variant)}"))`);
+          }
         }
       }
     }
   }
-  for (const subpath of writableSubpaths) {
+
+  const finalWritableSubpaths = new Set<string>();
+  if (input.readOnlyWorkspace !== true) {
+    for (const wsPath of workspaceVariants) {
+      finalWritableSubpaths.add(wsPath);
+    }
+  }
+  for (const extraPath of writableExtraVariants) {
+    finalWritableSubpaths.add(extraPath);
+  }
+  for (const subpath of finalWritableSubpaths) {
     lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
   }
 
@@ -503,15 +522,28 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   }
 
   if (homeVariants.length > 0) {
+    const workspaceOrExtraVariants = [...workspaceVariants, ...writableExtraVariants];
+    const eligibleFolderCandidates = [...workspaceOrExtraVariants, ...privateTmpVariants];
     for (const sub of SEATBELT_MACOS_SENSITIVE_HOME_SUBPATHS) {
       const targetVariants = [...new Set(homeVariants.flatMap((hv) => sbplPathVariants(`${hv}/${sub}`)))];
-      // Do not block Documents/Desktop/Downloads when the workspace itself lives inside that folder;
-      // step 2 already denied the rest of $HOME so sibling files remain blocked.
-      if (SEATBELT_WORKSPACE_ELIGIBLE_HOME_SUBPATHS.has(sub)) {
-        const workspaceInsideFolder = workspaceVariants.some((ws) =>
-          targetVariants.some((target) => isPathInside(ws, target)),
+      // When the workspace or a writableExtra lies inside ~/.goodvibes (e.g. a worktree under
+      // ~/.goodvibes/.worktrees/...), skip the blanket ~/.goodvibes deny here so
+      // goodVibesStateCovers()'s coverAround entries deny sibling state while keeping the
+      // worktree readable and writable.
+      if (sub === '.goodvibes') {
+        const insideGoodVibes = workspaceOrExtraVariants.some((candidate) =>
+          targetVariants.some((target) => isPathInside(candidate, target)),
         );
-        if (workspaceInsideFolder) continue;
+        if (insideGoodVibes) continue;
+      }
+      // Do not block Documents/Desktop/Downloads when the workspace, a writableExtra, or
+      // privateTmpDir itself lives inside that folder; step 2 already denied the rest of $HOME
+      // so sibling files remain blocked.
+      if (SEATBELT_WORKSPACE_ELIGIBLE_HOME_SUBPATHS.has(sub)) {
+        const insideEligibleFolder = eligibleFolderCandidates.some((candidate) =>
+          targetVariants.some((target) => isPathInside(candidate, target)),
+        );
+        if (insideEligibleFolder) continue;
       }
       for (const target of targetVariants) {
         pushDeny('dir', target);

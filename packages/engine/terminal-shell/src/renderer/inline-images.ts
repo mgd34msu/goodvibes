@@ -140,9 +140,10 @@ export function emitToolResultImages(
     readonly env?: Readonly<Record<string, string | undefined>> | undefined;
     readonly columns?: number | undefined;
     readonly rows?: number | undefined;
+    readonly accessible?: boolean | undefined;
   },
 ): readonly { readonly protocol: InlineImageProtocol; readonly output: string }[] {
-  if (images.length === 0) return [];
+  if (options?.accessible === true || images.length === 0) return [];
   const protocol = options?.protocol ?? detectInlineImageProtocol(options?.env);
   const rendered = images.map((image) => renderInlineImage(
     {

@@ -13,6 +13,8 @@ import type { CommandContext } from '../input/command-registry.ts';
 import type { PowerManager } from '@goodvibes/engine/platform/platform/power';
 import type { Line } from '@goodvibes/engine/platform/platform/types';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
+import { firePreInputHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
+import { logger, summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { createCancelToolCall, type ToolCancelOrchestrator } from '../core/turn-cancellation.ts';
 import { powerSurfaceFromState } from '../core/power-status.ts';
 import { memoryRecordIdsFromTurn, readMemoryShowProvenance } from '../core/memory-provenance.ts';
@@ -34,6 +36,8 @@ export interface InteractionSeamDeps {
   readonly notify: (message: string) => void;
   readonly getActiveToolCallId: () => string | undefined;
   readonly toggleMemoryProvenance: () => void;
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
+  readonly getSessionId?: (() => string) | undefined;
 }
 
 /** Wire the per-tool cancel, queue edit/delete, power, and memory-provenance seams onto the command context. */
@@ -43,7 +47,41 @@ export function wireInteractionSeams(cc: CommandContext, deps: InteractionSeamDe
     deps.render();
   });
   cc.listQueuedMessages = () => deps.orchestrator.listQueuedMessages();
-  cc.editQueuedMessage = (id, text) => { const ok = deps.orchestrator.editQueuedMessage(id, text); if (ok) deps.render(); return ok; };
+  cc.editQueuedMessage = (id, text) => {
+    if (!text.trim()) return false;
+    const exists = deps.orchestrator.listQueuedMessages().some((m) => m.id === id);
+    if (!exists) return false;
+    if (!deps.hookDispatcher) {
+      const ok = deps.orchestrator.editQueuedMessage(id, text);
+      if (ok) deps.render();
+      return ok;
+    }
+    void firePreInputHook(deps.hookDispatcher, deps.getSessionId?.() ?? '', {
+      text,
+      surface: 'tui',
+      delivery: 'follow-up',
+    }).then((outcome) => {
+      if (!outcome.allowed) {
+        deps.notify(`[Queue] Edit blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`);
+        deps.render();
+        return;
+      }
+      const finalText = outcome.additionalContext
+        ? (outcome.text.trim().length > 0
+            ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
+            : `[Pre:input:submit hook] ${outcome.additionalContext}`)
+        : outcome.text;
+      if (!finalText.trim()) {
+        deps.notify('[Queue] Edit skipped: Pre:input:submit hook rewrote text to empty.');
+        deps.render();
+        return;
+      }
+      if (deps.orchestrator.editQueuedMessage(id, finalText)) deps.render();
+    }).catch((error: unknown) => {
+      logger.warn('[tui] Pre:input:submit hook for editQueuedMessage failed', { error: summarizeError(error) });
+    });
+    return true;
+  };
   cc.deleteQueuedMessage = (id) => { const ok = deps.orchestrator.deleteQueuedMessage(id); if (ok) deps.render(); return ok; };
   cc.toggleMemoryProvenance = deps.toggleMemoryProvenance;
   cc.getPowerState = () => (deps.readPowerSurface ? deps.readPowerSurface() : powerSurfaceFromState(deps.powerManager.getState()));

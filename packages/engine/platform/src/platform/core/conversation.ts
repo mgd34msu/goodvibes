@@ -719,7 +719,10 @@ export class ConversationManager {
   public removeMessagesAfter(count: number, options: { readonly preserveCompletedTools?: boolean } = {}): void {
     if (count < this.messages.length) {
       const treeNonSystemBefore = this.sessionTree.getMessages().filter((m) => m.role !== 'system').length;
+      const streamingIdx = this.streamingMessageIndex;
       let keptPositions: Map<number, number> | undefined;
+      let firstRemovedNonSysOffset = -1;
+      const keptNonSysAfterFirstRemoved: Message[] = [];
       if (options.preserveCompletedTools) {
         // Tool batches are appended only after their results settle. Preserve
         // their exact call/result pairs: interrupting a later private answer
@@ -728,18 +731,38 @@ export class ConversationManager {
         let through = count;
         for (let index = count; index < this.messages.length; index++) if (this.messages[index]?.role === 'tool') through = index + 1;
         const positions = new Map<number, number>();
+        let nonSysIdx = 0;
         this.messages = this.messages.filter((message, index) => {
           const keep = index < count || message.role === 'user' || message.role === 'system'
             || index < through && (message.role === 'tool' || message.role === 'assistant' && !!message.toolCalls?.length);
+          const isTreeTrackedNonSystem = message.role !== 'system' && index !== streamingIdx;
+          if (isTreeTrackedNonSystem) {
+            if (!keep && firstRemovedNonSysOffset === -1) {
+              firstRemovedNonSysOffset = nonSysIdx;
+            } else if (keep && firstRemovedNonSysOffset !== -1) {
+              keptNonSysAfterFirstRemoved.push(message);
+            }
+            nonSysIdx++;
+          }
           if (keep) positions.set(index, positions.size);
           return keep;
         });
         keptPositions = positions;
       } else this.messages.length = count;
-      const remainingNonSystem = this.messages.filter((m) => m.role !== 'system').length;
-      const toRewind = Math.max(0, treeNonSystemBefore - remainingNonSystem);
-      if (toRewind > 0) {
-        this.sessionTree.navigateTo(this.findLeafBeforeRemovedMessages(toRewind));
+      if (firstRemovedNonSysOffset !== -1 && keptNonSysAfterFirstRemoved.length > 0) {
+        const toRewind = Math.max(0, treeNonSystemBefore - firstRemovedNonSysOffset);
+        if (toRewind > 0) {
+          this.sessionTree.navigateTo(this.findLeafBeforeRemovedMessages(toRewind));
+        }
+        for (const msg of keptNonSysAfterFirstRemoved) {
+          this.sessionTree.appendMessage(msg);
+        }
+      } else {
+        const remainingNonSystem = this.messages.filter((m) => m.role !== 'system').length;
+        const toRewind = Math.max(0, treeNonSystemBefore - remainingNonSystem);
+        if (toRewind > 0) {
+          this.sessionTree.navigateTo(this.findLeafBeforeRemovedMessages(toRewind));
+        }
       }
       this.streamingMessageIndex = -1;
       this._messagesRevision++;

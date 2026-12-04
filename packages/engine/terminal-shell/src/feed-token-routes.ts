@@ -78,6 +78,8 @@ export type TextRouteState<Context extends FeedCommandContext> = {
   registerPaste: (content: string) => string;
   /** True while the composer is collecting a concealed value: typed text is data, never a shortcut or paste marker. */
   isConcealedInput?: (() => boolean) | undefined;
+  /** True while either a concealed or plain composer line-prompt is active. */
+  isLinePromptActive?: (() => boolean) | undefined;
   requestRender: () => void;
   killRing?:
     | {
@@ -111,6 +113,10 @@ export type KeyRouteState<Context extends FeedCommandContext> = {
   submitConcealedInput?: ((value: string) => boolean) | undefined;
   /** True while the composer is collecting a concealed value; history recall must not write into the masked field. */
   isConcealedInput?: (() => boolean) | undefined;
+  /** True while either a concealed or plain composer line-prompt is active. */
+  isLinePromptActive?: (() => boolean) | undefined;
+  /** Live reader for the owner's prompt and cursor, used to preserve a synchronously chained line prompt's defaultValue. */
+  getLivePrompt?: (() => { readonly prompt: string; readonly cursorPos: number }) | undefined;
   /**
    * Used by Enter for a line that starts with '/' while command mode is off: a
    * pasted command line, or a '/' typed while the registry was detached. When
@@ -226,10 +232,10 @@ export function createFeedTokenRoutes<
     if (token.type !== 'text') {
       return { handled: false, prompt: state.prompt, cursorPos: state.cursorPos, commandMode: state.commandMode };
     }
-    // A concealed value is typed verbatim: no help key, no file picker, no slash
+    // A concealed or plain line prompt is typed verbatim: no help key, no file picker, no slash
     // command and no paste marker (the submit path does not expand markers).
-    const concealed = state.isConcealedInput?.() ?? false;
-    if (!concealed && token.value === '?' && state.prompt === '' && !state.commandMode) {
+    const linePrompt = (state.isConcealedInput?.() ?? false) || (state.isLinePromptActive?.() ?? false);
+    if (!linePrompt && token.value === '?' && state.prompt === '' && !state.commandMode) {
       const helpContext = state.commandContext;
       if (helpContext?.openSelection && state.commandRegistry) {
         void state.commandRegistry.execute('help', [], helpContext).catch((error: unknown) => {
@@ -246,12 +252,12 @@ export function createFeedTokenRoutes<
     state.killRing?.clearYankState();
     if (state.saveUndoStateForText) state.saveUndoStateForText();
     else state.saveUndoState();
-    const text = concealed ? token.value.replace(/\r\n?/g, '\n') : state.registerPaste(token.value);
+    const text = linePrompt ? token.value.replace(/\r\n?/g, '\n') : state.registerPaste(token.value);
     let prompt = state.prompt.slice(0, state.cursorPos) + text + state.prompt.slice(state.cursorPos);
     let cursorPos = state.cursorPos + text.length;
     let commandMode = state.commandMode;
     state.ensureInputCursorVisible();
-    if (!concealed && token.value === '@' && !commandMode) {
+    if (!linePrompt && token.value === '@' && !commandMode) {
       const charBefore = cursorPos >= 2 ? prompt[cursorPos - 2] : undefined;
       if (charBefore === '!') {
         state.filePicker.open(cursorPos - 2, true);
@@ -259,8 +265,8 @@ export function createFeedTokenRoutes<
         state.filePicker.open(cursorPos - 1);
       }
     }
-    if (concealed) {
-      // Nothing else to arm: the buffer is a secret, not a command.
+    if (linePrompt) {
+      // Nothing else to arm: the buffer is a line-prompt answer, not a slash command.
     } else if (prompt === '/') {
       // Arm commandMode as soon as the prompt becomes a bare '/', regardless of
       // whether commandRegistry has been (re)attached yet, this is a one-shot
@@ -330,12 +336,23 @@ export function createFeedTokenRoutes<
         ensureLocalInputCursorVisible();
         return { handled: true, prompt, cursorPos, inputScrollTop, commandMode, indicatorFocused };
       }
-      // Concealed input: the typed line is a secret. Deliver the plaintext (the
-      // live feed snapshot, not the possibly-stale handler buffer) to the
-      // concealed consumer, never to input history or the transcript, then clear.
+      // Concealed or plain line prompt: deliver the typed line directly to the requester,
+      // bypassing chat/command dispatch and input history. If onSubmit synchronously opened
+      // a follow-up line prompt (possibly with its own defaultValue), preserve that new
+      // buffer instead of overwriting it with ''.
       if (state.submitConcealedInput?.(prompt)) {
-        prompt = '';
-        cursorPos = 0;
+        const followUpActive = (state.isConcealedInput?.() ?? false) || (state.isLinePromptActive?.() ?? false);
+        if (followUpActive) {
+          if (state.getLivePrompt) {
+            const live = state.getLivePrompt();
+            prompt = live.prompt;
+            cursorPos = live.cursorPos;
+          }
+        } else {
+          prompt = '';
+          cursorPos = 0;
+        }
+        commandMode = false;
         state.requestRender();
         return { handled: true, prompt, cursorPos, inputScrollTop, commandMode, indicatorFocused };
       }
@@ -554,7 +571,7 @@ export function createFeedTokenRoutes<
       } else {
         const info = computeWrappedPromptInfo(prompt, cursorPos, inputScrollTop, state.contentWidth, state.maxInputRows);
         if (info.cursorWrappedLine === 0) {
-          if (state.inputHistory && !state.isConcealedInput?.()) {
+          if (state.inputHistory && !state.isConcealedInput?.() && !state.isLinePromptActive?.()) {
             const recalled = state.inputHistory.up(prompt);
             if (recalled !== null) {
               prompt = state.restoreRecalledInput(recalled);

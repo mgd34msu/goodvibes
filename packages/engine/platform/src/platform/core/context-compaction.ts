@@ -176,6 +176,9 @@ export function estimateConversationTokens(messages: ProviderMessage[]): number 
         }
       }
     }
+    if (msg.role === 'assistant' && msg.toolCalls?.length) {
+      total += estimateTokens(JSON.stringify(msg.toolCalls));
+    }
   }
   return total;
 }
@@ -303,7 +306,10 @@ export function compactSmallWindow(
       )
     : Number.POSITIVE_INFINITY;
 
-  if (messages.length <= keepCount && !Number.isFinite(maxTailTokens)) {
+  if (
+    messages.length <= keepCount
+    && (!Number.isFinite(maxTailTokens) || estimateConversationTokens(messages) <= maxTailTokens)
+  ) {
     return messages;
   }
 
@@ -327,27 +333,40 @@ export function compactSmallWindow(
     recentMessages.splice(0, dropCount);
   }
 
+  const focusNote = options?.customInstructions?.trim()
+    ? ` Focus note: ${options.customInstructions.trim()}`
+    : '';
+  const buildSummaryMsg = (omitted: number): ProviderMessage => ({
+    role: 'user' as const,
+    content: `[Context compacted, small window mode: ${omitted} earlier message${omitted === 1 ? ' was' : 's were'} dropped, not summarised, to fit the context window. Their tool results are gone: re-read any file you still need.${focusNote}]`,
+  });
+  const buildSummaryReply = (omitted: number): ProviderMessage => ({
+    role: 'assistant' as const,
+    content: `[${omitted} earlier messages omitted to fit context window. Continuing from recent conversation.]`,
+  });
+
   if (Number.isFinite(maxTailTokens) && recentMessages.length > 0) {
-    recentMessages = trimKeptTailToBudget([], recentMessages, Math.max(0, maxTailTokens), estimateConversationTokens);
+    const budgetOmitted = Math.max(2, messages.length);
+    const noticeMessages: ProviderMessage[] = [
+      buildSummaryMsg(budgetOmitted),
+      buildSummaryReply(budgetOmitted),
+    ];
+    recentMessages = trimKeptTailToBudget(
+      noticeMessages,
+      recentMessages,
+      Math.max(0, maxTailTokens),
+      estimateConversationTokens,
+    );
   }
 
   const omittedCount = messages.length - recentMessages.length;
   if (omittedCount <= 0) return messages;
 
-  const focusNote = options?.customInstructions?.trim()
-    ? ` Focus note: ${options.customInstructions.trim()}`
-    : '';
-  const summaryMsg: ProviderMessage = {
-    role: 'user' as const,
-    content: `[Context compacted, small window mode: ${omittedCount} earlier message${omittedCount === 1 ? ' was' : 's were'} dropped, not summarised, to fit the context window. Their tool results are gone: re-read any file you still need.${focusNote}]`,
-  };
+  const summaryMsg = buildSummaryMsg(omittedCount);
   if (recentMessages[0]?.role === 'assistant') {
     return [summaryMsg, ...recentMessages];
   }
-  const summaryReply: ProviderMessage = {
-    role: 'assistant' as const,
-    content: `[${omittedCount} earlier messages omitted to fit context window. Continuing from recent conversation.]`,
-  };
+  const summaryReply = buildSummaryReply(omittedCount);
   return [summaryMsg, summaryReply, ...recentMessages];
 }
 

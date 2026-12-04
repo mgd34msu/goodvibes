@@ -143,17 +143,18 @@ export function createOrchestratorPromptCacheWarmer(
         return 0.005;
       }
     },
-    sendWarmPing: async (signal) => {
+    sendWarmPing: async (signal): Promise<boolean> => {
       const services = deps.getCoreServices();
       const registry = services.providerRegistry;
-      if (!registry) return;
+      if (!registry) return false;
       const historyMessages = deps.conversation.getMessagesForLLM();
-      if (historyMessages.length === 0) return;
+      if (historyMessages.length === 0) return false;
       // Never warm-ping right after an assistant tool_calls turn whose tool results have not been recorded.
       const lastHistory = historyMessages[historyMessages.length - 1];
-      if (lastHistory?.role === 'assistant' && lastHistory.toolCalls && lastHistory.toolCalls.length > 0) return;
+      if (lastHistory?.role === 'assistant' && lastHistory.toolCalls && lastHistory.toolCalls.length > 0) return false;
       const current = registry.getCurrentModel();
       const provider = registry.getForModel(current.registryKey, current.provider);
+      if (!provider) return false;
       const sysPrompt = await deps.getSystemPrompt(signal);
       const codemodeEnabled = services.configManager?.get('tools.codemode.enabled') !== false;
       const configuredProfile = services.configManager?.get('tools.profile') === 'codemode-first' && codemodeEnabled
@@ -161,10 +162,12 @@ export function createOrchestratorPromptCacheWarmer(
         : 'full';
       const tools = deps.toolRegistry.getModelToolDefinitions(configuredProfile);
       const requestMessages = deps.conversation.getMessagesForRequest();
-      if (requestMessages.length === 0) return;
-      // Anthropic and Gemini reject trailing `role: 'assistant'` turns; ensure the keepalive request ends with `role: 'user'`.
+      if (requestMessages.length === 0) return false;
+      // Anthropic and Gemini reject trailing `role: 'assistant'` turns; treat both `'user'`
+      // and `'tool'` (serialized as user-role `tool_result` blocks on Anthropic) as valid
+      // terminal roles to avoid consecutive `role: 'user'` turns.
       const lastRequestMsg = requestMessages[requestMessages.length - 1];
-      const warmMessages = lastRequestMsg?.role === 'user'
+      const warmMessages = lastRequestMsg?.role === 'user' || lastRequestMsg?.role === 'tool'
         ? requestMessages
         : [...requestMessages, { role: 'user' as const, content: '[cache-keepalive]' }];
       const response = await provider.chat({
@@ -188,6 +191,7 @@ export function createOrchestratorPromptCacheWarmer(
           usage.costUsd = (usage.costUsd ?? 0) + costUsdCents / 100;
         }
       }
+      return true;
     },
   });
 }

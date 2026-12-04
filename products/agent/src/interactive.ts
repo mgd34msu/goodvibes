@@ -25,6 +25,8 @@ import { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
 import { createPluginPanelsModal } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { detectInlineImageProtocol, emitToolResultImages } from '@goodvibes/engine/terminal-shell/inline-images';
 import { firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
+import { isInvocationAdmitted } from '@goodvibes/engine/platform/platform/gate';
+import { currentToolExecuteOptions } from '@goodvibes/engine/platform/platform/tools';
 import { installSshToolOverrides, createSshRemoteToolClient, createSshStdioTransport, parseSshTarget } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { installAgentToolPolicyGuard } from './tools/agent-tool-policy-guard.ts';
 import {
@@ -517,6 +519,7 @@ async function main(prepared: PreparedShellCliRuntime) {
   const terminalGuards = installTerminalExitGuards(terminalLifecycle, {
     restore: () => {
       paintWindow.close();
+      inlineFrameController?.reset();
       terminalLifecycle.restoreTerminal();
     },
   });
@@ -579,7 +582,10 @@ async function main(prepared: PreparedShellCliRuntime) {
         stdin.removeListener('close', terminalClosed);
         processFaults.dispose();
       },
-      restoreTerminal: () => terminalLifecycle.restoreTerminal(),
+      restoreTerminal: () => {
+        inlineFrameController?.reset();
+        terminalLifecycle.restoreTerminal();
+      },
       warn: (message, error) => logger.warn(message, { error: summarizeError(error) }),
       warnPlain: (message) => logger.warn(message),
       printToTerminal: writeFatalLine,
@@ -693,6 +699,36 @@ async function main(prepared: PreparedShellCliRuntime) {
   };
   commandContext.dispatchNativeIntakeTurn = (state) => dispatchNativeTurn(state);
 
+  const applyLocalPreInputHook = async (
+    text: string,
+    delivery: 'turn' | 'steer' | 'follow-up',
+    spokenOutput?: boolean,
+  ): Promise<{ readonly allowed: true; readonly text: string } | { readonly allowed: false; readonly reason: string }> => {
+    const outcome = await firePreInputHook(hookDispatcher, runtime.sessionId, {
+      text,
+      surface: 'agent',
+      delivery,
+      spokenOutput,
+    });
+    if (!outcome.allowed) {
+      const reason = outcome.reason ?? 'denied';
+      systemMessageRouter.high(`[Input] Blocked by Pre:input:submit hook: ${reason}`, 'warning');
+      render();
+      return { allowed: false, reason };
+    }
+    const finalText = outcome.additionalContext
+      ? (outcome.text.trim().length > 0
+          ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
+          : `[Pre:input:submit hook] ${outcome.additionalContext}`)
+      : outcome.text;
+    if (!finalText.trim()) {
+      systemMessageRouter.high('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
+      render();
+      return { allowed: false, reason: 'Pre:input:submit hook rewrote input to empty.' };
+    }
+    return { allowed: true, text: finalText };
+  };
+
   // The owner-input path every message ends in, see shell/owner-turn-sender.ts.
   const ownerTurns = createOwnerTurnSender({
     remoteConversation,
@@ -700,8 +736,24 @@ async function main(prepared: PreparedShellCliRuntime) {
     shellContextHold,
     restoreDraft,
     // The turn starts once the connected host is found or started (at once after the first): nothing is asked.
-    runTurn: (text, spokenOutput, turnOptions) => ctx.daemonReady.then(() => orchestrator.handleUserInput(text, undefined,
-      spokenOutput ? { ...turnOptions, ...createSpokenTurnInputOptions() } : turnOptions)),
+    // When hosted routing fell back to local after deferring Pre:input:submit, run the local hook once here.
+    runTurn: async (text, spokenOutput, turnOptions, preInputChecked) => {
+      let effectiveText = text;
+      if (preInputChecked !== true) {
+        const checked = await applyLocalPreInputHook(text, 'turn', spokenOutput);
+        if (!checked.allowed) {
+          restoreDraft(text);
+          return;
+        }
+        effectiveText = checked.text;
+      }
+      await ctx.daemonReady;
+      await orchestrator.handleUserInput(
+        effectiveText,
+        undefined,
+        spokenOutput ? { ...turnOptions, ...createSpokenTurnInputOptions() } : turnOptions,
+      );
+    },
     dispatchNativeTurn: (state, spokenOutput, turnOptions) => dispatchNativeTurn(state, spokenOutput, turnOptions),
     isBusy: () => orchestrator.isBusy,
     announcements: {
@@ -773,8 +825,28 @@ async function main(prepared: PreparedShellCliRuntime) {
     },
     // The image control's message runs here with its image (the connected host and the native intake carry text only),
     // as the terminal app sends it; a turn that could not start says so in the conversation.
-    sendImageTurn: (text, content) => {
-      void ctx.daemonReady.then(() => orchestrator.handleUserInput(text, content, undefined)).catch((error: unknown) => {
+    sendImageTurn: (text, content, preInputChecked) => {
+      void (async () => {
+        let effectiveText = text;
+        if (preInputChecked !== true) {
+          const outcome = await firePreInputHook(hookDispatcher, runtime.sessionId, {
+            text,
+            surface: 'agent',
+            delivery: 'turn',
+          });
+          if (!outcome.allowed) {
+            systemMessageRouter.high(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
+            return;
+          }
+          effectiveText = outcome.additionalContext
+            ? (outcome.text.trim().length > 0
+                ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
+                : `[Pre:input:submit hook] ${outcome.additionalContext}`)
+            : outcome.text;
+        }
+        await ctx.daemonReady;
+        await orchestrator.handleUserInput(effectiveText, content, undefined);
+      })().catch((error: unknown) => {
         systemMessageRouter.high(`Your message and its image were not sent: ${summarizeError(error)}`, 'error');
       }).finally(() => render());
       render();
@@ -807,6 +879,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     render: () => render(),
     hookDispatcher,
     getSessionId: () => runtime.sessionId,
+    isHostedRoutingActive: () => remoteConversation.isHostedRoutingActive() && !orchestrator.isTurnInFlight,
   });
   const { submitComposerText, submitTurn } = submission;
 
@@ -841,6 +914,10 @@ async function main(prepared: PreparedShellCliRuntime) {
   );
   // Companion messages and an activated plan take the composer's path as sent; one refused is held (shell/owner-turn-sender.ts).
   bindOwnerInput(orchestrator, (text, turnOptions, answered) => {
+    if (remoteConversation.isHostedRoutingActive() && !orchestrator.isTurnInFlight) {
+      ownerTurns.receiveOwnerInput(text, turnOptions, answered, false);
+      return;
+    }
     void firePreInputHook(hookDispatcher, runtime.sessionId, {
       text,
       surface: 'agent',
@@ -863,7 +940,7 @@ async function main(prepared: PreparedShellCliRuntime) {
         render();
         return;
       }
-      ownerTurns.receiveOwnerInput(finalText, turnOptions, answered);
+      ownerTurns.receiveOwnerInput(finalText, turnOptions, answered, true);
     });
   });
   // Composer line prompts: masked for card material, echoed for addresses (see input/handler-line-prompts.ts).
@@ -878,7 +955,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     homeDirectory,
     workingDirectory: workingDir,
     surfaceRoot: GOODVIBES_AGENT_SURFACE_ROOT,
-    hooksFilePath: (configManager.get('tools.hooksFile') as string | undefined) || undefined,
+    getHooksFilePath: () => (configManager.get('tools.hooksFile') as string | undefined) || undefined,
     pluginManager: ctx.services.pluginManager,
     hookWorkbench: ctx.services.hookWorkbench,
     hookDispatcher: ctx.hookDispatcher,
@@ -913,49 +990,28 @@ async function main(prepared: PreparedShellCliRuntime) {
       const sshTarget = parseSshTarget(cli.flags.ssh);
       const sshTransport = createSshStdioTransport(sshTarget);
       unsubs.push(() => sshTransport.close());
-      let gatedByOrchestrator = 0;
-      let activeSshSignal: AbortSignal | undefined;
       const sshClient = createSshRemoteToolClient({
         target: sshTarget,
-        authorize: async (tool, params) => {
-          // Avoid double-prompting when the orchestrator's PermissionManager already gated this call.
-          if (gatedByOrchestrator > 0) return { allowed: true };
+        authorize: async (tool, params, signal?: AbortSignal) => {
+          // Avoid double-prompting when the orchestrator's PermissionManager already admitted this exact call.
+          if (isInvocationAdmitted(tool, params)) return { allowed: true };
+          const effectiveSignal = signal ?? currentToolExecuteOptions()?.signal;
           const allowed = await ctx.permissions.check(
             tool,
             params,
             undefined,
-            activeSshSignal ? { signal: activeSshSignal } : undefined,
+            effectiveSignal ? { signal: effectiveSignal } : undefined,
           );
           return allowed ? { allowed: true } : { allowed: false, reason: `Local permission gate denied remote ${tool} on ${sshTarget.host}.` };
         },
-        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal ?? activeSshSignal),
+        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal),
       });
       const overridden = installSshToolOverrides(ctx.toolRegistry, sshClient);
-      const overriddenSet = new Set<string>(overridden);
-      for (const wrapped of ctx.toolRegistry.list()) {
-        const name = wrapped.definition.name;
-        if (!overriddenSet.has(name)) continue;
-        const regOpts = ctx.toolRegistry.registrationOptionsFor(name);
-        const innerExecute = wrapped.execute.bind(wrapped);
-        ctx.toolRegistry.unregister(name);
-        ctx.toolRegistry.register({
-          ...wrapped,
-          async execute(args, options) {
-            const hasOrchestratorGate = Boolean(options?.callId);
-            const prevSignal = activeSshSignal;
-            activeSshSignal = options?.signal;
-            if (hasOrchestratorGate) gatedByOrchestrator += 1;
-            try {
-              return await innerExecute(args, options);
-            } finally {
-              if (hasOrchestratorGate) gatedByOrchestrator -= 1;
-              activeSshSignal = prevSignal;
-            }
-          },
-        }, regOpts);
-      }
-      // Re-apply Agent's tool policy guard over the SSH-overridden tools so Agent policy is never stripped.
-      installAgentToolPolicyGuard(ctx.toolRegistry);
+      // Re-apply Agent's tool policy guard over the SSH-overridden tools with SSH-aware read admission.
+      installAgentToolPolicyGuard(ctx.toolRegistry, {
+        sshOverriddenTools: new Set<string>(overridden),
+        sshRemoteRoot: sshTarget.remoteCwd ?? '/',
+      });
       systemMessageRouter.high(
         `[SSH] Remote tool shim active for ${sshTarget.user ? `${sshTarget.user}@` : ''}${sshTarget.host} (${overridden.join(', ')}). Credentials and permission gate stay local.`,
         'info',
@@ -969,7 +1025,7 @@ async function main(prepared: PreparedShellCliRuntime) {
   let lastImageSessionId = runtime.sessionId;
   let lastImageMessageCount = 0;
   const emitPendingInlineImages = (inInlineMode: boolean): void => {
-    if (!inInlineMode) return;
+    if (!inInlineMode || cli.flags.accessible) return;
     if (detectInlineImageProtocol() === 'none') return;
     const messageCount = conversation.getMessageCount();
     if (runtime.sessionId !== lastImageSessionId || messageCount < lastImageMessageCount) {
@@ -993,7 +1049,8 @@ async function main(prepared: PreparedShellCliRuntime) {
     if (images.length < renderedInlineImageCount) {
       renderedInlineImageCount = images.length;
     } else if (images.length > renderedInlineImageCount) {
-      emitToolResultImages(images.slice(renderedInlineImageCount), stdout);
+      inlineFrameController?.clearInline();
+      emitToolResultImages(images.slice(renderedInlineImageCount), stdout, { accessible: cli.flags.accessible });
       renderedInlineImageCount = images.length;
     }
   };
@@ -1575,9 +1632,9 @@ async function main(prepared: PreparedShellCliRuntime) {
     if (inlineFrameController && !viewFrame && layers.length === 0) {
       if (inlineWasSuspended) {
         inlineWasSuspended = false;
-        allowTerminalWrite(() => stdout.write('\r\x1b[J'));
-        inlineFrameController.onResize();
+        inlineFrameController.resumeFromOverlay();
       }
+      emitPendingInlineImages(true);
       const totalLines = conversation.history.getLineCount();
       inlineFrameController.renderFrame({
         totalHistoryLines: totalLines,
@@ -1588,7 +1645,6 @@ async function main(prepared: PreparedShellCliRuntime) {
         footerLines: shellFooterLines,
         cursor: hardwareCursor ? { x: hardwareCursor.x, y: Math.max(0, hardwareCursor.y - Math.max(0, height - shellFooterLines.length)) } : null,
       });
-      emitPendingInlineImages(true);
     } else {
       if (inlineFrameController && !inlineWasSuspended) {
         inlineFrameController.suspendForOverlay();

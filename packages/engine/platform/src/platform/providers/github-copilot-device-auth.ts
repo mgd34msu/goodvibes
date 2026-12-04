@@ -1,6 +1,8 @@
 import { isIP } from 'node:net';
-import { fetchWithTimeout, instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { fetchWithTimeout } from '../utils/fetch-with-timeout.js';
 import { classifyHostTrustTier } from '../tools/fetch/trust-tiers.js';
+import { resolveCheckedAddresses } from '../tools/fetch/pinned-request.js';
+import { pinnedFetch, type ResolvedAddress } from '../runtime/network/destination.js';
 import { ProviderError } from '../types/errors.js';
 
 /** Standard GitHub Copilot OAuth App client ID (public device-flow client). */
@@ -94,6 +96,32 @@ export function normalizeGitHubDomain(raw?: string): string {
   return stripped;
 }
 
+async function buildCopilotAuthFetch(
+  url: string,
+  domain: string,
+  fetchImpl: typeof fetch | undefined,
+): Promise<(targetUrl: string | URL | Request, targetInit?: RequestInit) => Promise<Response>> {
+  if (fetchImpl) return fetchImpl;
+  let checkedAddresses: readonly ResolvedAddress[];
+  try {
+    checkedAddresses = await resolveCheckedAddresses(url, {
+      trustTierConfig: {},
+      localhostApproved: false,
+    });
+  } catch (error) {
+    throw new ProviderError(
+      `GitHub Copilot auth request blocked for "${domain}": ${error instanceof Error ? error.message : String(error)}`,
+      {
+        category: 'config',
+        provider: 'github-copilot',
+        operation: 'auth',
+        phase: 'request',
+      },
+    );
+  }
+  return (targetUrl, targetInit) => pinnedFetch(String(targetUrl), targetInit ?? {}, checkedAddresses);
+}
+
 /**
  * Start an interactive GitHub Copilot device-code OAuth login flow
  * (supports both github.com and GitHub Enterprise Server domains).
@@ -101,12 +129,14 @@ export function normalizeGitHubDomain(raw?: string): string {
 export async function startCopilotDeviceFlow(
   options: CopilotDeviceFlowStartOptions = {},
 ): Promise<CopilotDeviceFlowChallenge> {
+  options.signal?.throwIfAborted();
   const domain = normalizeGitHubDomain(options.domain);
   const clientId = options.clientId?.trim() || DEFAULT_COPILOT_OAUTH_CLIENT_ID;
-  const doFetch = options.fetchImpl ?? instrumentedFetch;
+  const deviceCodeUrl = `https://${domain}/login/device/code`;
+  const doFetch = await buildCopilotAuthFetch(deviceCodeUrl, domain, options.fetchImpl);
 
   const res = await fetchWithTimeout(
-    `https://${domain}/login/device/code`,
+    deviceCodeUrl,
     {
       method: 'POST',
       redirect: 'error',
@@ -181,9 +211,11 @@ export async function pollCopilotDeviceToken(
   challenge: CopilotDeviceFlowChallenge,
   options: CopilotDeviceFlowPollOptions = {},
 ): Promise<CopilotDeviceTokenResult> {
-  const domain = normalizeGitHubDomain(challenge.domain);
-  const doFetch = options.fetchImpl ?? instrumentedFetch;
   const signal = options.signal;
+  signal?.throwIfAborted();
+  const domain = normalizeGitHubDomain(challenge.domain);
+  const tokenUrl = `https://${domain}/login/oauth/access_token`;
+  const doFetch = await buildCopilotAuthFetch(tokenUrl, domain, options.fetchImpl);
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error('GitHub Copilot device login aborted.'));
@@ -208,7 +240,7 @@ export async function pollCopilotDeviceToken(
     signal?.throwIfAborted();
 
     const res = await fetchWithTimeout(
-      `https://${domain}/login/oauth/access_token`,
+      tokenUrl,
       {
         method: 'POST',
         redirect: 'error',

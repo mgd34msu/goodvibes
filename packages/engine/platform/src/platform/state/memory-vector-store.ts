@@ -469,12 +469,6 @@ export class SqliteVecMemoryIndex {
     }
     if (this.db !== db || this.space() !== space) return [];
     this.clearEmbeddingError();
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS memory_vector_meta (
-        key   TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      )
-    `);
 
     if (this.usePureTsFallback) {
       const fbWhere: string[] = ['space = ?'];
@@ -808,5 +802,6 @@ function normalizeLimit(value: number | undefined, fallback: number): number {
 
 function distanceToSimilarity(distance: number): number {
   if (!Number.isFinite(distance)) return 0;
-  return Math.max(0, Math.min(1, 1 - (distance / 2)));
+  // Unit-normalized L2 distance d = sqrt(2 - 2*cos) -> cos = 1 - (d^2)/2, matching pure-TS cosine similarity.
+  return Math.max(0, Math.min(1, 1 - (distance * distance) / 2));
 }

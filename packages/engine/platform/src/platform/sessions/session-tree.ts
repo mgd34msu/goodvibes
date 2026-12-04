@@ -149,19 +149,31 @@ function entryPreview(entry: SessionTreeEntry): string {
   }
 }
 
-function extractFilePathsFromArgs(args: Record<string, unknown>): string[] {
-  const paths: string[] = [];
-  for (const key of ['path', 'file_path', 'filePath', 'target', 'targetPath']) {
+const READ_BRANCH_TOOLS = new Set(['read', 'find', 'inspect', 'analyze', 'repo_map']);
+const WRITE_BRANCH_TOOLS = new Set(['edit', 'write', 'apply_patch', 'notebook_edit']);
+
+function collectFilePathsFromArgs(args: Record<string, unknown>, out: Set<string>): void {
+  for (const key of ['path', 'file', 'file_path', 'filePath', 'target', 'targetPath']) {
     const val = args[key];
-    if (typeof val === 'string' && val.trim().length > 0) paths.push(val.trim());
+    if (typeof val === 'string' && val.trim().length > 0) out.add(val.trim());
   }
-  const list = args.paths ?? args.files;
-  if (Array.isArray(list)) {
+  for (const listKey of ['files', 'edits', 'paths', 'queries']) {
+    const list = args[listKey];
+    if (!Array.isArray(list)) continue;
     for (const item of list) {
-      if (typeof item === 'string' && item.trim().length > 0) paths.push(item.trim());
+      if (typeof item === 'string' && item.trim().length > 0) {
+        out.add(item.trim());
+      } else if (isPlainRecord(item)) {
+        collectFilePathsFromArgs(item, out);
+      }
     }
   }
-  return paths;
+}
+
+function extractFilePathsFromArgs(args: Record<string, unknown>): string[] {
+  const out = new Set<string>();
+  collectFilePathsFromArgs(args, out);
+  return [...out];
 }
 
 /** Extract cumulative read and modified file paths from a sequence of session tree entries. */
@@ -177,9 +189,10 @@ export function collectBranchFiles(entries: readonly SessionTreeEntry[]): Sessio
     if (entry.type !== 'message' || entry.message.role !== 'assistant' || !entry.message.toolCalls) continue;
     for (const tc of entry.message.toolCalls) {
       const paths = extractFilePathsFromArgs(tc.arguments);
-      if (tc.name === 'read' || tc.name === 'find' || tc.name === 'inspect' || tc.name === 'analyze') {
+      const lower = tc.name.toLowerCase();
+      if (READ_BRANCH_TOOLS.has(lower)) {
         for (const p of paths) readSet.add(p);
-      } else if (tc.name === 'edit' || tc.name === 'write') {
+      } else if (WRITE_BRANCH_TOOLS.has(lower)) {
         for (const p of paths) modifiedSet.add(p);
       }
     }
@@ -288,10 +301,19 @@ export class SessionTree {
       for (const entry of initial.entries) {
         this.insertExisting(structuredClone(entry));
       }
-      if (initial.activeLeafId !== null && this.byId.has(initial.activeLeafId)) {
+      if (initial.activeLeafId === null) {
+        this.activeLeafId = null;
+      } else if (this.byId.has(initial.activeLeafId)) {
         this.activeLeafId = initial.activeLeafId;
       } else {
-        this.activeLeafId = this.entries.length > 0 ? this.entries[this.entries.length - 1]!.id : null;
+        let fallbackLeaf: string | null = null;
+        for (let i = this.entries.length - 1; i >= 0; i--) {
+          if (this.entries[i]!.type !== 'label') {
+            fallbackLeaf = this.entries[i]!.id;
+            break;
+          }
+        }
+        this.activeLeafId = fallbackLeaf;
       }
     }
   }

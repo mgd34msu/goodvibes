@@ -2,8 +2,10 @@ import type { PreparedConfigMutationReceipt } from '../config/manager.js';
 import { withAdmittedToolDecision } from '../gate/admitted-decision.js';
 import { buildDenialErrorMessage, toolDecisionOf } from '../permissions/denial.js';
 import type { PermissionManager } from '../permissions/manager.js';
+import { clearPreToolHookNote } from '../permissions/manager-prompts.js';
 import type { PermissionCheckResult } from '../permissions/types.js';
 import type { ToolExecuteOptions, ToolResult } from '../types/tools.js';
+import { summarizeError } from '../utils/error-display.js';
 import {
   ToolInputProjectionError,
   assertProjectionCurrent,
@@ -260,52 +262,71 @@ export async function runRegisteredTool(
   const signal = options?.signal;
   // The owner's Pre:tool hooks see a tool run on another's behalf as they see a model's own call.
   const hooked = await owner.preToolHooks(callId, name, args, signal);
-  if (hooked.refusal !== undefined) return hookRefusal(callId, name, hooked.refusal);
-  const verdict = await owner.checkDetailed(name, hooked.args, undefined, {
-    definition,
-    ...(signal ? { signal } : {}),
-    ...(hooked.ask !== undefined ? { ownerAsk: hooked.ask } : {}),
-  });
-  if (!verdict.approved) {
-    const source = {
+  try {
+    if (hooked.refusal !== undefined) return hookRefusal(callId, name, hooked.refusal);
+    const verdict = await owner.checkDetailed(name, hooked.args, undefined, {
+      definition,
+      ...(signal ? { signal } : {}),
+      ...(hooked.ask !== undefined ? { ownerAsk: hooked.ask } : {}),
+    });
+    if (!verdict.approved) {
+      clearPreToolHookNote(callId);
+      const source = {
+        reasonCode: verdict.reasonCode,
+        sourceLayer: verdict.sourceLayer,
+        userReason: verdict.userReason,
+        detail: verdict.detail,
+        decision: verdict.decision,
+      };
+      return {
+        callId,
+        success: false,
+        error: buildDenialErrorMessage(name, source, hooked.args),
+        decision: toolDecisionOf({ ...source, approved: false }, name, hooked.args),
+      };
+    }
+    const admitted = toolDecisionOf({
       reasonCode: verdict.reasonCode,
       sourceLayer: verdict.sourceLayer,
       userReason: verdict.userReason,
       detail: verdict.detail,
       decision: verdict.decision,
-    };
-    return {
-      callId,
-      success: false,
-      error: buildDenialErrorMessage(name, source, hooked.args),
-      decision: toolDecisionOf({ ...source, approved: false }, name, hooked.args),
-    };
+      approved: true,
+    }, name);
+    // The owner's own yes to exactly this call, as their card showed it: a one-call grant (gate/admitted-decision.ts).
+    const ownersYes = verdict.sourceLayer === 'user_prompt' && verdict.modifiedArgs === undefined;
+    const effectiveArgs = verdict.modifiedArgs ?? hooked.args;
+    let result: ToolResult;
+    try {
+      result = await withAdmittedToolDecision(
+        admitted,
+        () => registry.execute(callId, name, effectiveArgs, signal ? { signal } : undefined),
+        ownersYes,
+      );
+    } catch (err) {
+      try {
+        await owner.postToolHooks(callId, name, effectiveArgs, {
+          success: false,
+          error: summarizeError(err),
+        });
+      } catch {
+        // Post/Fail hooks must never mask the tool's own error.
+      }
+      throw err;
+    }
+    const postTransform = await owner.postToolHooks(callId, name, effectiveArgs, result);
+    if (postTransform.output !== undefined || postTransform.error !== undefined || postTransform.success !== undefined) {
+      return {
+        ...result,
+        ...(postTransform.success !== undefined ? { success: postTransform.success } : {}),
+        ...(postTransform.output !== undefined ? { output: postTransform.output } : {}),
+        ...(postTransform.error !== undefined ? { error: postTransform.error } : {}),
+      };
+    }
+    return result;
+  } finally {
+    clearPreToolHookNote(callId);
   }
-  const admitted = toolDecisionOf({
-    reasonCode: verdict.reasonCode,
-    sourceLayer: verdict.sourceLayer,
-    userReason: verdict.userReason,
-    detail: verdict.detail,
-    decision: verdict.decision,
-    approved: true,
-  }, name);
-  // The owner's own yes to exactly this call, as their card showed it: a one-call grant (gate/admitted-decision.ts).
-  const ownersYes = verdict.sourceLayer === 'user_prompt' && verdict.modifiedArgs === undefined;
-  const result = await withAdmittedToolDecision(
-    admitted,
-    () => registry.execute(callId, name, verdict.modifiedArgs ?? hooked.args, signal ? { signal } : undefined),
-    ownersYes,
-  );
-  const postTransform = await owner.postToolHooks(callId, name, verdict.modifiedArgs ?? hooked.args, result);
-  if (postTransform.output !== undefined || postTransform.error !== undefined || postTransform.success !== undefined) {
-    return {
-      ...result,
-      ...(postTransform.success !== undefined ? { success: postTransform.success } : {}),
-      ...(postTransform.output !== undefined ? { output: postTransform.output } : {}),
-      ...(postTransform.error !== undefined ? { error: postTransform.error } : {}),
-    };
-  }
-  return result;
 }
 
 /** The result of a call the owner's Pre:tool hook refused (or that failed): not run, with the hook's reason. */

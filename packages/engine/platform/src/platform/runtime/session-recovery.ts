@@ -64,6 +64,7 @@ import { isSessionOpenElsewhere } from './session-open-lock.js';
 import { logger } from '../utils/logger.js';
 import { loadedReturnContext, type SessionReturnContextSummary } from './session-return-context.js';
 import type { ConversationTitleSource } from '../core/conversation.js';
+import { readSessionTreeEntry, type SessionTreeEntry, type SessionTreeState } from '../sessions/session-tree.js';
 import { summarizeError } from '../utils/error-display.js';
 import type { SessionSurface } from './session-surface.js';
 import {
@@ -180,9 +181,15 @@ function publishRecoverySnapshot(
     ...(snapshot.titleSource ? { titleSource: snapshot.titleSource } : {}),
     ...(snapshot.returnContext ? { returnContext: loadedReturnContext(snapshot.returnContext) } : {}),
     ...(snapshot.turn ? { turn: snapshot.turn } : {}),
+    ...(snapshot.tree && snapshot.tree.entries.length > 0 ? { activeLeafId: snapshot.tree.activeLeafId } : {}),
   }));
   for (const message of snapshot.messages) {
     lines.push(JSON.stringify({ type: 'message', ...message }));
+  }
+  if (snapshot.tree && snapshot.tree.entries.length > 0) {
+    for (const entry of snapshot.tree.entries) {
+      lines.push(JSON.stringify({ type: 'tree_entry', entry }));
+    }
   }
   if (Buffer.byteLength(lines[0]!, 'utf8') > RECOVERY_HEADER_LIMIT) throw new Error('Recovery header exceeds its supported limit');
   const directory = resolveRecoveryDirPath(options);
@@ -519,6 +526,53 @@ function parseRecoveryFile(recoveryFile: string, expectedSessionId?: string, exp
   const meta = parse(lines[0] ?? '');
   if (meta['type'] !== 'meta') throw new Error('Invalid recovery header');
   if (expectedSessionId !== undefined && meta['sessionId'] !== expectedSessionId) throw new Error('Recovery snapshot belongs to another session');
+  const messages: Array<Record<string, unknown>> = [];
+  const treeEntries: SessionTreeEntry[] = [];
+  let inlineTree: SessionTreeState | undefined;
+  const lastNonLabelId = (entries: readonly SessionTreeEntry[]): string | null => {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i]!.type !== 'label') return entries[i]!.id;
+    }
+    return null;
+  };
+  for (const line of lines.slice(1)) {
+    const record = parse(line);
+    if (record['type'] === 'tree_entry') {
+      const entry = readSessionTreeEntry(record['entry']);
+      if (entry !== null) treeEntries.push(entry);
+      continue;
+    }
+    if (record['type'] === 'tree') {
+      const rawEntries = Array.isArray(record['entries']) ? record['entries'] : [];
+      const parsedEntries: SessionTreeEntry[] = [];
+      for (const item of rawEntries) {
+        const entry = readSessionTreeEntry(item);
+        if (entry !== null) parsedEntries.push(entry);
+      }
+      if (parsedEntries.length > 0) {
+        const activeLeafId = record['activeLeafId'] === null
+          ? null
+          : typeof record['activeLeafId'] === 'string' && record['activeLeafId'].length > 0
+            ? record['activeLeafId']
+            : lastNonLabelId(parsedEntries);
+        inlineTree = { entries: parsedEntries, activeLeafId };
+      }
+      continue;
+    }
+    const { type: _type, ...message } = record;
+    messages.push(message);
+  }
+  let tree: SessionTreeState | undefined = inlineTree;
+  if (treeEntries.length > 0) {
+    const hasMetaLeaf = Object.prototype.hasOwnProperty.call(meta, 'activeLeafId');
+    const rawLeaf = meta['activeLeafId'];
+    const activeLeafId = hasMetaLeaf && rawLeaf === null
+      ? null
+      : typeof rawLeaf === 'string' && rawLeaf.length > 0
+        ? rawLeaf
+        : lastNonLabelId(treeEntries);
+    tree = { entries: treeEntries, activeLeafId };
+  }
   const snapshot: SessionSnapshot = {
     // When the snapshot was written: journal records after it are newer than it.
     timestamp: typeof meta['timestamp'] === 'number' && Number.isFinite(meta['timestamp']) ? meta['timestamp'] : undefined,
@@ -526,7 +580,8 @@ function parseRecoveryFile(recoveryFile: string, expectedSessionId?: string, exp
     titleSource: meta['titleSource'] as ConversationTitleSource | undefined,
     returnContext: loadedReturnContext(meta['returnContext']),
     turn: readSnapshotTurn(meta['turn']),
-    messages: lines.slice(1).map(line => { const { type: _type, ...message } = parse(line); return message; }),
+    messages,
+    ...(tree ? { tree } : {}),
   };
   return { snapshot, physical: source.physical };
 }

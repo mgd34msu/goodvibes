@@ -39,6 +39,110 @@ import { maskJudgmentStateCredentials } from '../gate/judgment-input.js';
 import { withWebuiAnswerBoundary, type WebuiAnswerBoundaryOptions } from '../judgment-browser/batteries/webui-answers.js';
 import { decisionModelReadinessCheck } from './batteries/decision-model-readiness.js';
 import type { DisposalRegistry } from './disposal.js';
+import { registry as automationJudgmentRegistry } from '../automation/judgment-registry.js';
+import { registry as checkinJudgmentRegistry } from '../checkin/judgment-registry.js';
+import { registry as configJudgmentRegistry } from '../config/judgment-registry.js';
+import { registry as contractJudgmentRegistry } from '../contract/judgment-registry.js';
+import { registry as coreJudgmentRegistry } from '../core/judgment-registry.js';
+import { registry as daemonJudgmentRegistry } from '../daemon/judgment-registry.js';
+import { registry as gateJudgmentRegistry } from '../gate/judgment-registry.js';
+import { registry as googleJudgmentRegistry } from '../google/judgment-registry.js';
+import { registry as hooksJudgmentRegistry } from '../hooks/judgment-registry.js';
+import { registry as browserJudgmentRegistry } from '../judgment-browser/batteries/judgment-registry.js';
+import { registry as knowledgeActivationJudgmentRegistry } from '../knowledge/activation/judgment-registry.js';
+import { registry as knowledgeAliasesJudgmentRegistry } from '../knowledge/aliases/judgment-registry.js';
+import { registry as knowledgeExtractionJudgmentRegistry } from '../knowledge/extraction/judgment-registry.js';
+import { registry as knowledgeHomeAutoLinkJudgmentRegistry } from '../knowledge/home-graph/auto-link/judgment-registry.js';
+import { registry as knowledgeHomeQualityJudgmentRegistry } from '../knowledge/home-graph/quality/judgment-registry.js';
+import { registry as knowledgeHomeTriageJudgmentRegistry } from '../knowledge/home-graph/triage/judgment-registry.js';
+import { registry as knowledgeJudgmentRegistry } from '../knowledge/judgment-registry.js';
+import { registry as knowledgeSemanticExcerptsJudgmentRegistry } from '../knowledge/semantic/answer-excerpts/judgment-registry.js';
+import { registry as knowledgeSemanticGapPlanJudgmentRegistry } from '../knowledge/semantic/answer-gap-plan/judgment-registry.js';
+import { registry as knowledgeSemanticAlignmentJudgmentRegistry } from '../knowledge/semantic/answer-object-alignment/judgment-registry.js';
+import { registry as knowledgeSemanticAnswerVerifyJudgmentRegistry } from '../knowledge/semantic/answer-verification/judgment-registry.js';
+import { registry as knowledgeSemanticEvidenceRankJudgmentRegistry } from '../knowledge/semantic/evidence-ranking/judgment-registry.js';
+import { registry as knowledgeSemanticExtractValueJudgmentRegistry } from '../knowledge/semantic/extraction-value/judgment-registry.js';
+import { registry as knowledgeSemanticRankingJudgmentRegistry } from '../knowledge/semantic/ranking/judgment-registry.js';
+import { registry as knowledgeSemanticRepairProfileJudgmentRegistry } from '../knowledge/semantic/repair-profile/judgment-registry.js';
+import { registry as knowledgeSemanticRepairAuthorityJudgmentRegistry } from '../knowledge/semantic/repair-source-authority/judgment-registry.js';
+import { registry as knowledgeSemanticRepairSubjectJudgmentRegistry } from '../knowledge/semantic/repair-subject-selection/judgment-registry.js';
+import { registry as knowledgeSemanticRepairUsefulJudgmentRegistry } from '../knowledge/semantic/repair-usefulness/judgment-registry.js';
+import { registry as knowledgeSemanticVerifyJudgmentRegistry } from '../knowledge/semantic/verification/judgment-registry.js';
+import { registry as knowledgeSemanticWebGapJudgmentRegistry } from '../knowledge/semantic/web-gap-repair/judgment-registry.js';
+import { registry as knowledgeUriCanonJudgmentRegistry } from '../knowledge/uri-canonicalization/judgment-registry.js';
+import { registry as multimodalJudgmentRegistry } from '../multimodal/judgment-registry.js';
+import { registry as occasionsJudgmentRegistry } from '../occasions/judgment-registry.js';
+import { registry as ownerProfileJudgmentRegistry } from '../owner-profile/judgment-registry.js';
+import { registry as paymentsJudgmentRegistry } from '../payments/judgment-registry.js';
+import { registry as routingJudgmentRegistry } from '../routing/judgment-registry.js';
+import { registry as taskRoutesJudgmentRegistry } from '../routing/task-routes/judgment-registry.js';
+import { registry as runtimeJudgmentRegistry } from './judgment-registry.js';
+import { registry as securityJudgmentRegistry } from '../security/judgment-registry.js';
+import { registry as utilsJudgmentRegistry } from '../utils/batteries/judgment-registry.js';
+import { registry as workspaceJudgmentRegistry } from '../workspace/judgment-registry.js';
+
+const PLATFORM_JUDGMENT_REGISTRIES = [
+  automationJudgmentRegistry,
+  checkinJudgmentRegistry,
+  configJudgmentRegistry,
+  contractJudgmentRegistry,
+  coreJudgmentRegistry,
+  daemonJudgmentRegistry,
+  gateJudgmentRegistry,
+  googleJudgmentRegistry,
+  hooksJudgmentRegistry,
+  browserJudgmentRegistry,
+  knowledgeActivationJudgmentRegistry,
+  knowledgeAliasesJudgmentRegistry,
+  knowledgeExtractionJudgmentRegistry,
+  knowledgeHomeAutoLinkJudgmentRegistry,
+  knowledgeHomeQualityJudgmentRegistry,
+  knowledgeHomeTriageJudgmentRegistry,
+  knowledgeJudgmentRegistry,
+  knowledgeSemanticExcerptsJudgmentRegistry,
+  knowledgeSemanticGapPlanJudgmentRegistry,
+  knowledgeSemanticAlignmentJudgmentRegistry,
+  knowledgeSemanticAnswerVerifyJudgmentRegistry,
+  knowledgeSemanticEvidenceRankJudgmentRegistry,
+  knowledgeSemanticExtractValueJudgmentRegistry,
+  knowledgeSemanticRankingJudgmentRegistry,
+  knowledgeSemanticRepairProfileJudgmentRegistry,
+  knowledgeSemanticRepairAuthorityJudgmentRegistry,
+  knowledgeSemanticRepairSubjectJudgmentRegistry,
+  knowledgeSemanticRepairUsefulJudgmentRegistry,
+  knowledgeSemanticVerifyJudgmentRegistry,
+  knowledgeSemanticWebGapJudgmentRegistry,
+  knowledgeUriCanonJudgmentRegistry,
+  multimodalJudgmentRegistry,
+  occasionsJudgmentRegistry,
+  ownerProfileJudgmentRegistry,
+  paymentsJudgmentRegistry,
+  routingJudgmentRegistry,
+  taskRoutesJudgmentRegistry,
+  runtimeJudgmentRegistry,
+  securityJudgmentRegistry,
+  utilsJudgmentRegistry,
+  workspaceJudgmentRegistry,
+] as const;
+
+let cachedPlatformAccuracyFloors: ReadonlyMap<string, number> | undefined;
+
+/**
+ * Collect accuracy floors across every registered platform judgment battery
+ * for online statistical drift monitoring.
+ */
+export function collectPlatformBatteryAccuracyFloors(): ReadonlyMap<string, number> {
+  if (cachedPlatformAccuracyFloors === undefined) {
+    const floors = new Map<string, number>();
+    for (const reg of PLATFORM_JUDGMENT_REGISTRIES) {
+      for (const decision of reg.list()) {
+        floors.set(decision.name, decision.accuracyFloor);
+      }
+    }
+    cachedPlatformAccuracyFloors = floors;
+  }
+  return cachedPlatformAccuracyFloors;
+}
 
 /** The secret-store and environment name of the judgment API key. */
 export const JUDGMENT_KEY_NAME = 'TYPESAFE_API_KEY';
@@ -527,6 +631,8 @@ export interface JudgmentServicesInput extends JudgmentSettingsSource {
   readonly stateRoot: string;
   /** Cancels owned calls, drains their records, then closes the log on disposal. */
   readonly disposal: DisposalRegistry;
+  /** Start the built-in periodic 15m statistical drift monitor (default true). Pass false when the host owns its own monitor. */
+  readonly startDriftMonitor?: boolean | undefined;
 }
 
 /**
@@ -671,29 +777,40 @@ export function composeJudgment(input: JudgmentServicesInput): JudgmentServices 
     });
     return computeStatisticalDrift(entries, options);
   };
-  const driftMonitor = startStatisticalDriftMonitor(statisticalDrift, {
-    onDrift: (report, fingerprint) => {
-      const summary = report.findings
-        .slice(0, 3)
-        .map((finding) => `${finding.battery}: ${finding.message}`)
-        .join('; ');
-      logger.warn('[judgment] statistical calibration drift detected', {
-        findingCount: report.findings.length,
-        fingerprint,
-        summary,
-      });
-    },
-    onError: (error) => {
-      logger.warn('[judgment] failed to evaluate statistical drift', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    },
-  });
-  input.disposal.add('judgment statistical drift monitor', () => {
-    driftMonitor.dispose();
-  });
-  return { port, browserPort, decisionLog, volumeMonitor, statisticalDrift, driftMonitor, unrecordedNotes: () => unrecordedNotes,
+  let driftMonitor: StatisticalDriftMonitorHandle | undefined;
+  if (input.startDriftMonitor !== false) {
+    driftMonitor = startStatisticalDriftMonitor(statisticalDrift, {
+      onDrift: (report, fingerprint) => {
+        const summary = report.findings
+          .slice(0, 3)
+          .map((finding) => `${finding.battery}: ${finding.message}`)
+          .join('; ');
+        logger.warn('[judgment] statistical calibration drift detected', {
+          findingCount: report.findings.length,
+          fingerprint,
+          summary,
+        });
+      },
+      onError: (error) => {
+        logger.warn('[judgment] failed to evaluate statistical drift', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
+    input.disposal.add('judgment statistical drift monitor', () => {
+      driftMonitor?.dispose();
+    });
+  }
+  return {
+    port,
+    browserPort,
+    decisionLog,
+    volumeMonitor,
+    statisticalDrift,
+    ...(driftMonitor ? { driftMonitor } : {}),
+    unrecordedNotes: () => unrecordedNotes,
     decisionLogCarriedForward: carriedForward.promise,
     primaryEndpoint: () => requestedDecisionEndpoint(input.config.get('judgment.endpoint'), input.env),
-    ...(decisionLogNotice === undefined ? {} : { decisionLogNotice }) };
+    ...(decisionLogNotice === undefined ? {} : { decisionLogNotice }),
+  };
 }

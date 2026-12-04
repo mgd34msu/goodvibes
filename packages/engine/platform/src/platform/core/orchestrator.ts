@@ -129,7 +129,7 @@ export class Orchestrator {
   }
   public set usage(value: OrchestratorUsageTotals) {
     this._usage = value;
-    this.promptCacheWarmer?.reset();
+    this.promptCacheWarmer?.reset({ preservePaused: this.isTurnInFlight });
   }
   /**
    * Input tokens from the most recent LLM response (incl. cache read/write),
@@ -298,7 +298,7 @@ export class Orchestrator {
       getSystemPrompt: (signal) => this.getSystemPrompt(signal),
     });
     this.unsubscribeConversationReset = typeof this.conversation.onReset === 'function'
-      ? this.conversation.onReset(() => this.promptCacheWarmer.reset())
+      ? this.conversation.onReset(() => this.promptCacheWarmer.reset({ preservePaused: this.isTurnInFlight }))
       : () => {};
   }
 
@@ -314,7 +314,7 @@ export class Orchestrator {
         () => this.coreServices.providerRegistry,
       );
       this.compactionSessionId = sessionId;
-      this.promptCacheWarmer.reset();
+      this.promptCacheWarmer.reset({ preservePaused: this.isTurnInFlight });
     }
     return this.compactionManager;
   }

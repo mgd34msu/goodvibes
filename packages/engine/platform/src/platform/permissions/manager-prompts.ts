@@ -34,6 +34,11 @@ function rememberNestedPreToolNote(callId: string, note: string): void {
   }
 }
 
+/** Drop any stored Pre:tool additionalContext note when a nested call is denied, aborted, or exits early. */
+export function clearPreToolHookNote(callId: string): void {
+  nestedPreToolNotes.delete(callId);
+}
+
 async function decideHookChange(
   deps: ManagerDependencies,
   state: ManagerSharedState,
@@ -336,6 +341,7 @@ export async function preToolHooks(
   readonly ask?: string;
   readonly additionalContext?: string | undefined;
 }> {
+  nestedPreToolNotes.delete(callId);
   const dispatcher = deps.hookDispatcher;
   if (!dispatcher) return { args };
   let result: Awaited<ReturnType<HookDispatcher['fire']>>;

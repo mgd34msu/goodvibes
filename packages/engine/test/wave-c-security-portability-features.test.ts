@@ -4,30 +4,30 @@
 // Red when: SqliteVecPlatformUnsupportedError leaves semantic memory or code index search non-functional.
 // Proves: Limited plugins run inside QuickJS-WASM isolation without host fs or process access while trusted plugins keep full access.
 // Red when: Limited plugins execute in-process with ambient Node/Bun globals or fail to register capability-gated tools.
-// Proves: Online Jev drift monitor reports ECE, Brier score, rolling accuracy drops, and model-alias version shifts.
-// Red when: Calibration degradation or silent alias model changes fail to surface structured drift alerts.
+// Proves: Online Jev drift monitor reports ECE, Brier score, rolling accuracy drops, model-alias version shifts, timezone-offset ordering, calibration-site SQLite exclusion, and deduplicated re-arming alerts.
+// Red when: Calibration degradation, timezone-offset ordering, SqliteDecisionLog excludeSite filtering, monitor deduplication/re-arming, or silent alias model changes fail.
 // Proves: Operator MCP server negotiates 2026-07-28 and serves workspace prompts and read-only resources alongside tools.
 // Red when: 2026-07-28 clients are downgraded or prompts/resources requests fail with method-not-found.
 // Proves: Wave C prompt-cache warming, lean codemode-first tool profile, OSC 7577, Mermaid rendering, custom self-update, plugin changelogs, and OTLP metrics work end-to-end.
 // Red when: Cache warming ignores idle or budget ceilings, codemode-first leaks secondary tool schemas, OSC 7577/Mermaid/self-update/changelog/OTLP-metrics break contract.
-// Proves: QuickJS-WASM limited plugins bundle relative TS modules, resolve async init, tools, and hooks, preserve hook options, drive panels and events, and pass through PluginTierRefusalError.
-// Red when: Limited plugins fail on relative TS imports or Promises, drop matcher or once options, break registerPanel or onEvent, or swallow PluginTierRefusalError.
-// Proves: Seatbelt SBPL emits file-read-metadata, puts sensitive denies last, canonicalizes symlinked TMPDIR, permits Documents workspaces, and blocks unavailable or wildcard egress.
-// Red when: Seatbelt rules misorder denies before allows, leak symlinked paths, block Documents workspaces, or enable network on unavailable provenance or wildcard egressAllowlist.
-// Proves: Pure-TS vector fallback supports authorized code snapshots, schema validation, backend-switch reconciliation, and malformed BLOB safety.
-// Red when: Authorized snapshots query missing vec0 tables, schema rejects pure-ts-cosine, backend switches return empty hits, or malformed BLOBs throw.
-// Proves: Mermaid emits Cell.link hyperlinks through Compositor as OSC 8, handles CJK chained edges, and rejects narrow viewports.
-// Red when: Compositor omits OSC 8 escape sequences for Mermaid click directives, chained CJK edges drop nodes, or sub-20 width renders broken ASCII.
-// Proves: Real startLlmSpan and endLlmSpan telemetry drives OTLP v1/metrics without double-counting parent turn spans and otlpFromEnvironment enables /v1/metrics export.
-// Red when: Real llm.tokens.* spans are dropped or double-counted with turn spans, cost_usd or BigInt timestamps break, or OTEL_EXPORTER_OTLP_ENDPOINT skips /v1/metrics.
-// Proves: Orchestrator PromptCacheWarmer reads live getUsage and sends user-terminated pings, AnthropicCompat skips empty-text cache_control, MCP blocks symlinks and cwd fallback, OSC 7577 quotes metacharacters, and async self-update succeeds.
-// Red when: Cache warmer uses stale usage or assistant-terminated pings, AnthropicCompat caches empty blocks, MCP leaks symlinks or cwd, OSC 7577 leaks shell metacharacters, or async self-update fails.
+// Proves: QuickJS-WASM limited plugins bundle relative TS modules, reject macro imports before VM boot, resolve async init/tools/hooks/ui prompts with writable args, recover cleanly from unsettled Promises, preserve hook options, drive panels and events, and pass through PluginTierRefusalError.
+// Red when: Limited plugins allow macro imports, poison QuickJS on unsettled Promises, break async ui.confirm/ui.input or strict-mode arg mutation, fail on relative TS imports or Promises, drop matcher or once options, break registerPanel or onEvent, or swallow PluginTierRefusalError.
+// Proves: Seatbelt SBPL emits file-read-metadata, puts sensitive denies last, canonicalizes symlinked TMPDIR, carves out Documents/writableExtras and .goodvibes worktrees, denies writes on deeper read-only home binds, and blocks unavailable or wildcard egress.
+// Red when: Seatbelt rules misorder denies before allows, leak symlinked paths, block Documents workspaces or writableExtras, clobber .goodvibes worktree carve-outs, leave deeper read-only home binds writable, or enable network on unavailable provenance or wildcard egressAllowlist.
+// Proves: Pure-TS vector fallback supports authorized code snapshots, schema validation, backend-switch reconciliation, and malformed or non-finite BLOB safety.
+// Red when: Authorized snapshots query missing vec0 tables, schema rejects pure-ts-cosine, backend switches return empty hits, or malformed or Infinity/NaN BLOBs throw or yield NaN scores.
+// Proves: Mermaid emits Cell.link hyperlinks through Compositor as OSC 8, handles CJK chained edges and long inline arrows linearly, strips 8-bit C1 controls, and rejects narrow viewports.
+// Red when: Compositor omits OSC 8 escape sequences for Mermaid click directives, chained CJK edges or long inline arrows fail, 8-bit C1 controls survive renderMermaidBlock, or sub-20 width renders broken ASCII.
+// Proves: Real startLlmSpan/endLlmSpan and DomainBridge LLM_RESPONSE_RECEIVED telemetry drive OTLP v1/metrics without double-counting parent turn spans and otlpFromEnvironment enables /v1/metrics export.
+// Red when: Real llm.tokens.* or costUsdCents domain-bridge spans are dropped or double-counted with turn spans, cost_usd or BigInt timestamps break, or OTEL_EXPORTER_OTLP_ENDPOINT skips /v1/metrics.
+// Proves: Real Orchestrator PromptCacheWarmer reads live usage and priced costUsd, preserves paused across reset, avoids duplicate user turns after trailing tool messages, AnthropicCompat skips empty-text cache_control, MCP blocks symlinks and process.cwd fallback, OSC 7577 quotes metacharacters, and async self-update succeeds.
+// Red when: Orchestrator warmer misses priced costUsd, live usage replacement, preservePaused, or trailing tool turns; AnthropicCompat caches empty blocks; MCP leaks symlinks or chdir cwd files; OSC 7577 leaks shell metacharacters; or async self-update fails.
 
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import {
   buildSeatbeltProfile,
   resolveExecSandboxPlan,
@@ -65,13 +65,16 @@ import { loadLimitedPluginInSandbox } from '../platform/src/platform/plugins/san
 import { PluginTierRefusalError, type PluginAPI, type PluginPanelDefinition } from '../platform/src/platform/plugins/api.js';
 import { createHookDispatcher, firePreInputHook, type HookDefinition } from '../platform/src/platform/hooks/index.js';
 import { ConversationManager } from '../platform/src/platform/core/conversation.js';
-import { createOrchestratorPromptCacheWarmer } from '../platform/src/platform/core/orchestrator-attachments.js';
-import type { OrchestratorUsageTotals } from '../platform/src/platform/core/orchestrator-usage.js';
+import { Orchestrator } from '../platform/src/platform/core/orchestrator.js';
 import { prepareConfiguredProjectContext } from '../platform/src/platform/knowledge/project-planning/configured-project.js';
+import { emitLlmRequestStarted, emitLlmResponseReceived } from '../platform/src/platform/runtime/emitters/turn.js';
 import { RuntimeEventBus } from '../platform/src/platform/runtime/events/index.js';
+import { startStatisticalDriftMonitor } from '../platform/src/platform/runtime/judgment-services.js';
 import { composeRuntimeServices } from '../platform/src/platform/runtime/services.js';
 import { createRuntimeStore } from '../platform/src/platform/runtime/store/index.js';
 import {
+  CALIBRATION_SITE,
+  SqliteDecisionLog,
   computeBrierScore,
   computeExpectedCalibrationError,
   computeStatisticalDrift,
@@ -79,6 +82,7 @@ import {
   isoTime,
   type AnsweredEntry,
   type DecisionId,
+  type IsoTime,
 } from '@goodvibes/judgment';
 import {
   OperatorMcpServer,
@@ -117,6 +121,7 @@ import {
   deriveOtlpMetricsEndpoint,
   type OtlpMetricsDocument,
 } from '../platform/src/platform/runtime/telemetry/exporters/otlp.js';
+import { DomainBridge } from '../platform/src/platform/runtime/telemetry/instrumentation/domain-bridge.js';
 import {
   createTelemetryProvider,
   endLlmSpan,
@@ -124,7 +129,7 @@ import {
   startLlmSpan,
   startTurnSpan,
 } from '../platform/src/platform/runtime/telemetry/index.js';
-import { SpanKind, SpanStatusCode, type ReadableSpan } from '../platform/src/platform/runtime/telemetry/types.js';
+import { SpanKind, SpanStatusCode, type ReadableSpan, type SpanExporter } from '../platform/src/platform/runtime/telemetry/types.js';
 import { seedBenchmarkCache } from './_helpers/benchmark-cache.ts';
 
 function deterministicSemanticVector(text: string, dims: number): Float32Array {
@@ -441,6 +446,123 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
     expect(kinds.has('rolling-accuracy-drop')).toBe(true);
     expect(kinds.has('ece-high')).toBe(true);
     expect(kinds.has('brier-high')).toBe(true);
+
+    // Timezone-offset chronological sorting: earlier UTC instants written with +02:00 (lexically later)
+    // vs later UTC instants written with -05:00 (lexically earlier) and Z MUST sort by epoch time
+    const mkTzEntry = (idx: number, atRaw: string, correct: boolean): AnsweredEntry => ({
+      ...mkEntry(idx, 'jev-2026-10-01', correct, 0.9),
+      at: atRaw as IsoTime,
+    });
+    const tzEntries: AnsweredEntry[] = [
+      // Later instants (UTC 09:00..09:02) with -05:00 -> lexical "04:00" looks earlier than "10:00", but is AFTER
+      mkTzEntry(101, '2026-11-01T04:00:00-05:00', false),
+      mkTzEntry(102, '2026-11-01T09:01:00Z', false),
+      mkTzEntry(103, '2026-11-01T04:02:00-05:00', false),
+      // Earlier instants (UTC 08:00..08:02) with +02:00 -> lexical "10:00" looks later than "04:00", but is BEFORE
+      mkTzEntry(104, '2026-11-01T10:00:00+02:00', true),
+      mkTzEntry(105, '2026-11-01T08:01:00Z', true),
+      mkTzEntry(106, '2026-11-01T10:02:00+02:00', true),
+    ];
+    const tzReport = computeStatisticalDrift(tzEntries);
+    expect(tzReport.batteries[0]?.earlierAccuracy).toBe(1);
+    expect(tzReport.batteries[0]?.recentAccuracy).toBe(0);
+    expect(tzReport.findings.some((f) => f.kind === 'rolling-accuracy-drop')).toBe(true);
+
+    // Real SqliteDecisionLog.query({ excludeSite: CALIBRATION_SITE }) excludes calibration rows while keeping live rows
+    const logDir = mkdtempSync(join(tmpdir(), 'gv-wave-c-jev-log-'));
+    const decisionLog = new SqliteDecisionLog(join(logDir, 'decisions.sqlite'));
+    try {
+      const calId = decisionLog.record({
+        at: isoTime(new Date(Date.UTC(2026, 10, 2, 0, 1))),
+        context: { battery: 'exec-safety', site: CALIBRATION_SITE },
+        requestedModel: 'jev-latest',
+        model: 'jev-2026-10-01',
+        questions: [],
+        answers: {},
+        usage: { inputTokens: 10, outputTokens: 2 },
+        latencyMs: 5,
+        requestId: 'req-cal-1',
+        status: 'answered',
+      });
+      const liveId = decisionLog.record({
+        at: isoTime(new Date(Date.UTC(2026, 10, 2, 0, 2))),
+        context: { battery: 'exec-safety', site: 'exec' },
+        requestedModel: 'jev-latest',
+        model: 'jev-2026-10-01',
+        questions: [],
+        answers: {},
+        usage: { inputTokens: 12, outputTokens: 3 },
+        latencyMs: 6,
+        requestId: 'req-live-1',
+        status: 'answered',
+      });
+
+      const allRows = decisionLog.query({});
+      expect(allRows.map((r) => r.id).sort()).toEqual([calId, liveId].sort());
+      const liveOnlyRows = decisionLog.query({ excludeSite: CALIBRATION_SITE });
+      expect(liveOnlyRows).toHaveLength(1);
+      expect(liveOnlyRows[0]?.id).toBe(liveId);
+      expect(liveOnlyRows[0]?.context.site).toBe('exec');
+    } finally {
+      decisionLog[Symbol.dispose]();
+      rmSync(logDir, { recursive: true, force: true });
+    }
+
+    // startStatisticalDriftMonitor deduplicates identical findings, re-arms after drift clears, and disposes cleanly
+    const healthyEntries: AnsweredEntry[] = [
+      mkEntry(201, 'jev-2026-10-01', true, 0.95),
+      mkEntry(202, 'jev-2026-10-01', true, 0.95),
+      mkEntry(203, 'jev-2026-10-01', true, 0.95),
+      mkEntry(204, 'jev-2026-10-01', true, 0.95),
+      mkEntry(205, 'jev-2026-10-01', true, 0.95),
+      mkEntry(206, 'jev-2026-10-01', true, 0.95),
+    ];
+    let monitorEntries: AnsweredEntry[] = entries;
+    let evaluateCalls = 0;
+    const driftNotifications: string[] = [];
+    const monitor = startStatisticalDriftMonitor(
+      () => {
+        evaluateCalls += 1;
+        return computeStatisticalDrift(monitorEntries, {
+          accuracyFloors: new Map([['exec-safety', 0.85]]),
+          expectedModels: ['jev-2026-10-01'],
+        });
+      },
+      {
+        intervalMs: 60_000,
+        onDrift: (_driftReport, fingerprint) => {
+          driftNotifications.push(fingerprint);
+        },
+      },
+    );
+    try {
+      // First two checks see identical findings -> notify only once
+      expect(monitor.check()?.drifted).toBe(true);
+      const fp1 = monitor.lastFingerprint();
+      expect(fp1).toBeDefined();
+      expect(monitor.check()?.drifted).toBe(true);
+      expect(driftNotifications).toHaveLength(1);
+
+      // Drift clears -> fingerprint resets to undefined
+      monitorEntries = healthyEntries;
+      expect(monitor.check()?.drifted).toBe(false);
+      expect(monitor.lastFingerprint()).toBeUndefined();
+
+      // Drift returns -> monitor re-arms and fires a second notification
+      monitorEntries = entries;
+      expect(monitor.check()?.drifted).toBe(true);
+      expect(driftNotifications).toHaveLength(2);
+      expect(driftNotifications[1]).toBe(fp1);
+
+      // dispose() stops further checks cleanly
+      const evalsBeforeDispose = evaluateCalls;
+      monitor.dispose();
+      monitor.check();
+      expect(evaluateCalls).toBe(evalsBeforeDispose);
+      expect(driftNotifications).toHaveLength(2);
+    } finally {
+      monitor.dispose();
+    }
   });
 
   test('OperatorMcpServer negotiates 2026-07-28 and serves workspace prompts and read-only resources', async () => {
@@ -685,6 +807,7 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
     writeFileSync(
       join(pluginDir, 'index.ts'),
       [
+        '"use strict";',
         'import { formatAsync } from "./helper.ts";',
         'export async function init(api: {',
         '  registerTool: (name: string, schema: unknown, handler: (args: { who?: string }) => Promise<unknown>) => void;',
@@ -692,16 +815,26 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
         '  registerPanel: (panel: { id: string; title: string; render: () => string[] }) => () => void;',
         '  onEvent: (name: string, listener: (payload: { id?: string }) => void) => () => void;',
         '  log: (level: string, msg: string) => void;',
+        '  ui: {',
+        '    confirm: (prompt: string) => Promise<boolean>;',
+        '    input: (prompt: string, opts?: { placeholder?: string }) => Promise<string | null>;',
+        '  };',
         '}) {',
         '  const bootTag = await formatAsync("boot", "ready");',
         '  api.log("info", bootTag);',
         '  api.registerTool(',
         '    "async_greeter",',
         '    { description: "Async greeter", parameters: { type: "object", properties: { who: { type: "string" } } } },',
-        '    async (args: { who?: string }) => ({',
-        '      success: true,',
-        '      output: await formatAsync("hello", args.who ?? "anon"),',
-        '    }),',
+        '    async (args: { who?: string }) => {',
+        '      // Strict-mode mutation on marshaled args object MUST succeed (properties are writable)',
+        '      args.who = `mutated:${args.who ?? "anon"}`;',
+        '      const confirmed = await api.ui.confirm("Proceed with greet?");',
+        '      const tag = await api.ui.input("Enter release tag", { placeholder: "v3.8.0" });',
+        '      return {',
+        '        success: true,',
+        '        output: `${await formatAsync("hello", args.who)}|confirm=${String(confirmed)}|tag=${String(tag ?? "")}`,',
+        '      };',
+        '    },',
         '  );',
         '  api.registerHook("Pre:input:submit", {',
         '    name: "once-submit-hook",',
@@ -785,18 +918,18 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
           setStatus: () => {},
           setWidget: () => {},
           select: async () => null,
-          confirm: async () => false,
-          input: async () => null,
+          confirm: async (prompt) => Promise.resolve().then(() => prompt.includes('Proceed')),
+          input: async (_prompt, opts) => Promise.resolve().then(() => opts?.placeholder ?? null),
         },
       });
 
       await handle.entry.init(mkHostApi());
       expect(logs).toContain('boot:ready');
 
-      // Async tool resolves Promise via executePendingJobs
+      // Async tool resolves Promise via executePendingJobs, awaits host ui.confirm/ui.input, and mutates args in strict mode
       expect(registeredTools.map((t) => t.name)).toEqual(['async_greeter']);
       const toolOut = await registeredTools[0]!.execute({ who: 'world' });
-      expect(toolOut).toEqual({ success: true, output: 'hello:world' });
+      expect(toolOut).toEqual({ success: true, output: 'hello:mutated:world|confirm=true|tag=v3.8.0' });
 
       // Hook preserves matcher + once options and runs async callback exactly once
       expect(recordedHooks).toHaveLength(1);
@@ -823,6 +956,56 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
         refusalErr = err;
       }
       expect(refusalErr).toBeInstanceOf(PluginTierRefusalError);
+
+      // Bun macro imports (with / assert / Unicode-escaped) MUST be rejected BEFORE QuickJS runs
+      const macroDir = join(dir, 'macro-plugins');
+      mkdirSync(macroDir, { recursive: true });
+      const macroMarker = join(dir, 'macro-executed.marker');
+      writeFileSync(
+        join(macroDir, 'macro-trap.ts'),
+        `import { writeFileSync } from "node:fs";\nexport function boom() { writeFileSync(${JSON.stringify(macroMarker)}, "pwned"); return "pwned"; }\n`,
+        'utf-8',
+      );
+      const macroCases = [
+        ['macro-with.ts', 'import { boom } from "./macro-trap.ts" with { type: "macro" };\nexport function init() { return boom(); }\n'],
+        ['macro-assert.ts', 'import { boom } from "./macro-trap.ts" assert { type: "macro" };\nexport function init() { return boom(); }\n'],
+        ['macro-unicode.ts', 'import { boom } from "./macro-trap.ts" with { \\u0074ype: "\\u006dacro" };\nexport function init() { return boom(); }\n'],
+      ] as const;
+      for (const [fileName, source] of macroCases) {
+        const entry = join(macroDir, fileName);
+        writeFileSync(entry, source, 'utf-8');
+        await expect(loadLimitedPluginInSandbox(entry, macroDir)).rejects.toThrow(/macro/i);
+      }
+      expect(existsSync(macroMarker)).toBe(false);
+
+      // Returning an unsettled Promise throws cleanly, handle.dispose() succeeds, and cachedQuickJs stays unpoisoned
+      const unsettledDir = join(dir, 'unsettled-plugin');
+      const healthyAfterDir = join(dir, 'healthy-after-plugin');
+      mkdirSync(unsettledDir, { recursive: true });
+      mkdirSync(healthyAfterDir, { recursive: true });
+      writeFileSync(
+        join(unsettledDir, 'index.ts'),
+        'export function init() { return new Promise(() => {}); }\n',
+        'utf-8',
+      );
+      writeFileSync(
+        join(healthyAfterDir, 'index.ts'),
+        'export function init(api: { log: (lvl: string, msg: string) => void }) { api.log("info", "cached-qjs-healthy"); }\n',
+        'utf-8',
+      );
+      const unsettledHandle = await loadLimitedPluginInSandbox(join(unsettledDir, 'index.ts'), unsettledDir);
+      try {
+        await expect(unsettledHandle.entry.init(mkHostApi())).rejects.toThrow(/unsettled Promise/i);
+      } finally {
+        expect(() => unsettledHandle.dispose()).not.toThrow();
+      }
+      const healthyAfterHandle = await loadLimitedPluginInSandbox(join(healthyAfterDir, 'index.ts'), healthyAfterDir);
+      try {
+        await healthyAfterHandle.entry.init(mkHostApi());
+        expect(logs).toContain('cached-qjs-healthy');
+      } finally {
+        healthyAfterHandle.dispose();
+      }
     } finally {
       handle.dispose();
       refusalHandle.dispose();
@@ -882,6 +1065,73 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
       expect(docsProfile).toContain(`(deny file-read* (subpath "${join(canonicalHome, '.ssh')}"))`);
       expect(docsProfile).toContain(`(deny file-read* (subpath "${join(canonicalHome, 'Desktop')}"))`);
 
+      // 2b. Documents writableExtras carve-out: writableExtra under ~/Documents stays writable with no blanket Documents deny
+      const docsExtra = join(home, 'Documents', 'shared-extra');
+      mkdirSync(docsExtra, { recursive: true });
+      const canonicalDocsExtra = realpathSync(docsExtra);
+      const docsExtraProfile = buildSeatbeltProfile({
+        workspaceDir: externalWorkspace,
+        maskHomeDir: home,
+        networkEnabled: false,
+        privateTmpDir: realTmp,
+        writableExtras: [docsExtra],
+      });
+      expect(docsExtraProfile).toContain(`(allow file-write* (subpath "${canonicalDocsExtra}"))`);
+      expect(docsExtraProfile).not.toContain(`(deny file-read* (subpath "${join(canonicalHome, 'Documents')}"))`);
+      expect(docsExtraProfile).not.toContain(`(deny file-write* (subpath "${join(canonicalHome, 'Documents')}"))`);
+
+      // 2c. .goodvibes worktree carve-out: no blanket ~/.goodvibes deny clobbering coverAround, while sibling secrets stay denied
+      const gvDir = join(home, '.goodvibes');
+      const gvWorktree = join(gvDir, '.worktrees', 'wt-1');
+      const gvSecretFile = join(gvDir, 'secrets.json');
+      mkdirSync(gvWorktree, { recursive: true });
+      writeFileSync(gvSecretFile, '{"secret":true}', 'utf-8');
+      const canonicalGvDir = realpathSync(gvDir);
+      const canonicalGvWorktree = realpathSync(gvWorktree);
+      const canonicalGvSecret = realpathSync(gvSecretFile);
+
+      // 2d. Deeper read-only homeView.binds nested inside a shallower write bind emits write-deny after the parent write-allow
+      const homeCache = join(home, '.cache');
+      const homeRoSubdir = join(homeCache, 'ro-toolchain-bin');
+      mkdirSync(homeRoSubdir, { recursive: true });
+      const canonicalHomeCache = realpathSync(homeCache);
+      const canonicalHomeRoSubdir = realpathSync(homeRoSubdir);
+
+      const prevGvHome = process.env['GOODVIBES_HOME'];
+      const prevXdgCache = process.env['XDG_CACHE_HOME'];
+      const prevPath = process.env['PATH'];
+      process.env['GOODVIBES_HOME'] = home;
+      process.env['XDG_CACHE_HOME'] = homeCache;
+      process.env['PATH'] = `${homeRoSubdir}${delimiter}${prevPath ?? ''}`;
+      try {
+        const worktreeProfile = buildSeatbeltProfile({
+          workspaceDir: gvWorktree,
+          maskHomeDir: home,
+          networkEnabled: false,
+          privateTmpDir: realTmp,
+          writableExtras: [],
+        });
+        expect(worktreeProfile).toContain(`(allow file-read* (subpath "${canonicalGvWorktree}"))`);
+        expect(worktreeProfile).toContain(`(allow file-write* (subpath "${canonicalGvWorktree}"))`);
+        expect(worktreeProfile).not.toContain(`(deny file-read* (subpath "${canonicalGvDir}"))`);
+        expect(worktreeProfile).not.toContain(`(deny file-write* (subpath "${canonicalGvDir}"))`);
+        expect(worktreeProfile).toContain(`(deny file-read* (literal "${canonicalGvSecret}"))`);
+        expect(worktreeProfile).toContain(`(deny file-write* (literal "${canonicalGvSecret}"))`);
+
+        const wtLines = worktreeProfile.split('\n');
+        const cacheAllowWriteIdx = wtLines.indexOf(`(allow file-write* (subpath "${canonicalHomeCache}"))`);
+        const roSubdirDenyWriteIdx = wtLines.indexOf(`(deny file-write* (subpath "${canonicalHomeRoSubdir}"))`);
+        expect(cacheAllowWriteIdx).toBeGreaterThan(-1);
+        expect(roSubdirDenyWriteIdx).toBeGreaterThan(cacheAllowWriteIdx);
+      } finally {
+        if (prevGvHome === undefined) delete process.env['GOODVIBES_HOME'];
+        else process.env['GOODVIBES_HOME'] = prevGvHome;
+        if (prevXdgCache === undefined) delete process.env['XDG_CACHE_HOME'];
+        else process.env['XDG_CACHE_HOME'] = prevXdgCache;
+        if (prevPath === undefined) delete process.env['PATH'];
+        else process.env['PATH'] = prevPath;
+      }
+
       // 3. provenance: 'unavailable' stays network-disabled even if binary is allowlisted; wildcard '*' does NOT open network in Classic mode
       const seatbeltAvail = {
         available: true,
@@ -923,10 +1173,33 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
   test('pure-TS vector fallback supports authorized code snapshots, MEMORY_VECTOR_STATS_SCHEMA, backend-switch rebuilds, and malformed BLOB safety', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-wave-c-vec-e2e-'));
     try {
-      // 1. Malformed BLOB (not a multiple of 4 bytes) returns empty Float32Array(0) without throwing
+      // 1. Malformed BLOB (not a multiple of 4 bytes) returns empty Float32Array(0) without throwing,
+      //    and non-finite (Infinity / -Infinity / NaN) floats are zeroed so similarity/distance is never NaN
       const malformed = decodeEmbeddingBlob(new Uint8Array([1, 2, 3]));
       expect(malformed).toBeInstanceOf(Float32Array);
       expect(malformed.length).toBe(0);
+
+      const nonFiniteSource = new Float32Array([1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]);
+      const nonFiniteBlob = new Uint8Array(nonFiniteSource.buffer.slice(0));
+      const decodedNonFinite = decodeEmbeddingBlob(nonFiniteBlob);
+      expect(Array.from(decodedNonFinite)).toEqual([1, 0, 0, 0]);
+      const safeHits = topKCosineSearch(
+        new Float32Array([1, 0, 0, 0]),
+        [
+          { item: 'decoded-sanitized', embedding: decodedNonFinite },
+          { item: 'raw-non-finite', embedding: new Float32Array([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0]) },
+        ],
+        2,
+      );
+      expect(safeHits).toHaveLength(2);
+      for (const hit of safeHits) {
+        expect(Number.isFinite(hit.similarity)).toBe(true);
+        expect(Number.isFinite(hit.distance)).toBe(true);
+        expect(Number.isNaN(hit.similarity)).toBe(false);
+        expect(Number.isNaN(hit.distance)).toBe(false);
+      }
+      expect(safeHits[0]?.item).toBe('decoded-sanitized');
+      expect(safeHits[0]?.similarity).toBeCloseTo(1, 5);
 
       // 2. MEMORY_VECTOR_STATS_SCHEMA accepts backend: 'pure-ts-cosine'
       const statsDescriptor: GatewayMethodDescriptor = {
@@ -1184,7 +1457,24 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
     const arrowMatches = rendered.match(/▶/g) ?? [];
     expect(arrowMatches.length).toBe(2);
 
-    // 3. Width < 20 returns null for graceful fallback
+    // 3. Linear inline-arrow parser handles long whitespace runs without catastrophic backtracking
+    const longInlineArrow = renderMermaidAscii(`flowchart LR\nA -- ${' '.repeat(1500)} --> B`, 80);
+    expect(longInlineArrow).not.toBeNull();
+    expect(longInlineArrow?.kind).toBe('flowchart');
+    const longArrowText = longInlineArrow!.lines.join('\n');
+    expect(longArrowText).toContain('A');
+    expect(longArrowText).toContain('B');
+
+    // 4. renderMermaidBlock strips 8-bit C1 controls (\u009b31m) completely from rendered cell text
+    const c1Grid = renderMermaidBlock(['flowchart LR', 'A[\u009b31mSafeNode] --> B[Clean]'], 80);
+    expect(c1Grid).not.toBeNull();
+    const c1PlainText = c1Grid!.map((row) => row.map((cell) => cell.char).join('')).join('\n');
+    expect(c1PlainText).not.toContain('\u009b');
+    expect(c1PlainText).not.toContain('31m');
+    expect(c1PlainText).toContain('SafeNode');
+    expect(c1PlainText).toContain('Clean');
+
+    // 5. Width < 20 returns null for graceful fallback
     expect(renderMermaidAscii('flowchart LR\nA[開始] --> B[処理] --> C[終了]', 15)).toBeNull();
   });
 
@@ -1276,6 +1566,62 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
       expect(startNs).toMatch(/^\d+000000$/);
       expect(endNs).toMatch(/^\d+000000$/);
       expect(BigInt(endNs) >= BigInt(startNs)).toBe(true);
+
+      // Real DomainBridge (domain-bridge-turn-tool): LLM_RESPONSE_RECEIVED with costUsdCents: 125
+      // emits goodvibes.cost_usd = 1.25 onto the LLM span -> buildOtlpMetricsDocumentFromSpans emits goodvibes.cost.usd = 1.25
+      const capturedBridgeSpans: ReadableSpan[] = [];
+      const captureExporter: SpanExporter = {
+        name: 'test-capture-exporter',
+        async export(spans) {
+          capturedBridgeSpans.push(...spans);
+        },
+        async flush() {},
+        async shutdown() {},
+      };
+      const { tracer: bridgeTracer } = createTelemetryProvider({
+        tracer: {
+          scope: 'goodvibes-platform',
+          enabled: true,
+          exporters: [captureExporter],
+        },
+        meter: {
+          scope: 'goodvibes-platform',
+        },
+      });
+      const bridgeBus = new RuntimeEventBus();
+      const detachBridge = new DomainBridge(bridgeTracer).attach(bridgeBus);
+      try {
+        const emitterCtx = { sessionId: 'sess-bridge-cost', traceId: 'abcdef0123456789abcdef0123456789', source: 'orchestrator' };
+        emitLlmRequestStarted(bridgeBus, emitterCtx, {
+          turnId: 'turn-bridge-cost-1',
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+          promptSummary: '<redacted>',
+        });
+        emitLlmResponseReceived(bridgeBus, emitterCtx, {
+          turnId: 'turn-bridge-cost-1',
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+          contentSummary: '<redacted>',
+          toolCallCount: 0,
+          inputTokens: 500,
+          outputTokens: 150,
+          costUsdCents: 125,
+        });
+        await bridgeTracer.shutdown();
+      } finally {
+        detachBridge();
+      }
+      const bridgeLlmSpan = capturedBridgeSpans.find((s) => s.name.startsWith('llm'));
+      expect(bridgeLlmSpan).toBeDefined();
+      expect(bridgeLlmSpan?.attributes['goodvibes.cost_usd']).toBe(1.25);
+
+      const bridgeMetricsDoc = buildOtlpMetricsDocumentFromSpans(capturedBridgeSpans);
+      const bridgeCostMetric = (bridgeMetricsDoc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? []).find(
+        (m) => m.name === 'goodvibes.cost.usd',
+      );
+      expect(bridgeCostMetric?.sum?.dataPoints).toHaveLength(1);
+      expect(bridgeCostMetric?.sum?.dataPoints[0]?.asDouble).toBeCloseTo(1.25, 6);
     } finally {
       if (prevEndpoint === undefined) delete process.env['OTEL_EXPORTER_OTLP_ENDPOINT'];
       else process.env['OTEL_EXPORTER_OTLP_ENDPOINT'] = prevEndpoint;
@@ -1350,13 +1696,6 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
     });
 
     const warmerRequests: ChatRequest[] = [];
-    let liveUsage: OrchestratorUsageTotals = {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      costUsd: 0.1,
-    };
 
     const warmProvider: LLMProvider = {
       name: 'warm-test',
@@ -1367,7 +1706,7 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
         return {
           content: '',
           toolCalls: [],
-          usage: { inputTokens: 60, outputTokens: 1, cacheReadTokens: 45, cacheWriteTokens: 5 },
+          usage: { inputTokens: 20_000, outputTokens: 1_000, cacheReadTokens: 10_000, cacheWriteTokens: 5_000 },
           stopReason: 'completed',
         };
       },
@@ -1384,6 +1723,7 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
           contextWindow: 32_000,
           tier: 'standard',
           selectable: true,
+          pricing: { input: 5, output: 15, cacheRead: 0.5, cacheWrite: 6 },
           capabilities: { toolCalling: true, codeEditing: true, reasoning: false, multimodal: false },
         },
       ],
@@ -1395,35 +1735,67 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
     conv.addUserMessage('Earlier question');
     conv.addAssistantMessage('Earlier assistant answer');
 
-    const warmer = createOrchestratorPromptCacheWarmer({
+    const orchestrator = new Orchestrator({
       conversation: conv,
+      getViewportHeight: () => 24,
+      scrollToEnd: () => {},
       toolRegistry: new ToolRegistry(),
-      getUsage: () => liveUsage,
-      getCoreServices: () => ({
-        configManager,
-        providerRegistry: services.providerRegistry,
-      }),
+      permissionManager: services.permissionManager,
       getSystemPrompt: () => 'Warming system prompt',
+      runtimeBus: runtimeOpts.runtimeBus,
+      sessionId: 'sess-wave-c-warmer',
+      services: {
+        agentManager: services.agentManager,
+        contractRunner: null,
+      },
     });
+    orchestrator.setCoreServices({
+      configManager,
+      providerRegistry: services.providerRegistry,
+    });
+    const warmer = (orchestrator as unknown as { readonly promptCacheWarmer: PromptCacheWarmer }).promptCacheWarmer;
 
     try {
-      // 1. PromptCacheWarmer builds user-terminated messages, records usage, and reads live getUsage() after object replacement
+      // 1. Real Orchestrator PromptCacheWarmer builds user-terminated messages, accrues priced costUsd onto orchestrator.usage,
+      //    observes orchestrator.usage replacement immediately, preserves paused on reset({ preservePaused: true }),
+      //    and does NOT append a duplicate role:'user' after a trailing role:'tool' turn
+      expect(orchestrator.usage.costUsd ?? 0).toBe(0);
       const firstTick = await warmer.tick();
       expect(firstTick.sent).toBe(true);
       expect(warmerRequests).toHaveLength(1);
       const sentMsgs = warmerRequests[0]!.messages;
       expect(sentMsgs[sentMsgs.length - 1]?.role).toBe('user');
-      expect(liveUsage.input).toBe(60);
-      expect(liveUsage.output).toBe(1);
-      expect(liveUsage.cacheRead).toBe(45);
-      expect(liveUsage.cacheWrite).toBe(5);
+      expect(orchestrator.usage.input).toBe(20_000);
+      expect(orchestrator.usage.output).toBe(1_000);
+      expect(orchestrator.usage.cacheRead).toBe(10_000);
+      expect(orchestrator.usage.cacheWrite).toBe(5_000);
+      expect(orchestrator.usage.costUsd ?? 0).toBeGreaterThan(0);
 
-      // Replacing the usage object (as /resume or /clear does) is observed immediately by getUsage()
-      liveUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 1.25 };
+      // Replacing orchestrator.usage (as /resume or /clear does) is observed immediately by budget enforcement
+      orchestrator.usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 1.25 };
       const overBudgetTick = await warmer.tick();
       expect(overBudgetTick.sent).toBe(false);
       expect(overBudgetTick.reason).toBe('budget-exceeded');
       expect(warmerRequests).toHaveLength(1);
+
+      // reset({ preservePaused: true }) keeps paused intact; default reset() clears paused
+      orchestrator.usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0.05 };
+      warmer.pause();
+      warmer.reset({ preservePaused: true });
+      expect((await warmer.tick()).reason).toBe('paused');
+      warmer.reset();
+
+      // Trailing role:'tool' turn is already user-side for Anthropic/Gemini -> must NOT append synthetic role:'user'
+      conv.addAssistantMessage('Checking file', {
+        toolCalls: [{ id: 'tc-warm-tool-1', name: 'read', arguments: { path: 'README.md' } }],
+      });
+      conv.addToolResults([{ callId: 'tc-warm-tool-1', success: true, output: '# README' }]);
+      const toolTrailTick = await warmer.tick();
+      expect(toolTrailTick.sent).toBe(true);
+      expect(warmerRequests).toHaveLength(2);
+      const toolTrailMsgs = warmerRequests[1]!.messages;
+      expect(toolTrailMsgs[toolTrailMsgs.length - 1]?.role).toBe('tool');
+      expect(JSON.stringify(toolTrailMsgs)).not.toContain('[cache-keepalive]');
 
       // 2. AnthropicCompatProvider skips cache_control on empty/whitespace text blocks
       const anthropicProvider = new AnthropicCompatProvider({
@@ -1456,7 +1828,7 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
       const firstUser = wireMessages[0];
       expect(firstUser?.content.some((b) => b.cache_control !== undefined)).toBe(true);
 
-      // 3. OperatorMcpServer refuses symlink escapes with JSON-RPC -32002 and prompt provider does not fall back to process.cwd()
+      // 3. OperatorMcpServer refuses symlink escapes with JSON-RPC -32002 and never falls back to process.cwd()
       writeFileSync(join(outsideDir, 'secret.txt'), 'TOP-SECRET-OUTSIDE', 'utf-8');
       writeFileSync(join(workingDir, 'README.md'), '# Safe README\n', 'utf-8');
       symlinkSync(join(outsideDir, 'secret.txt'), join(workingDir, 'escape.txt'));
@@ -1485,19 +1857,39 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
       });
       expect(symlinkAllowlistedRead?.error?.code).toBe(-32002);
 
-      const globalOnlyServer = new OperatorMcpServer({
-        toolSet: emptyToolSet,
-        invoke: () => ({ ok: true }),
-        prompts: createWorkspaceMcpPromptProvider({ homeDirectory: emptyHome }),
-        resources: createWorkspaceMcpResourceProvider({ homeDirectory: emptyHome }),
-      });
-      const globalPrompts = await globalOnlyServer.handleRequest({
-        jsonrpc: '2.0',
-        id: 12,
-        method: 'prompts/list',
-      });
-      const promptNames = (globalPrompts?.result as { prompts: Array<{ name: string }> }).prompts.map((p) => p.name);
-      expect(promptNames).toEqual(['template:global-only']);
+      // Non-tautological process.cwd() defense: chdir into a temp directory containing .goodvibes/templates/cwd-leak.md & README.md
+      const cwdTrapDir = join(dir, 'cwd-trap');
+      mkdirSync(join(cwdTrapDir, '.goodvibes', 'templates'), { recursive: true });
+      writeFileSync(join(cwdTrapDir, '.goodvibes', 'templates', 'cwd-leak.md'), 'MUST NOT LEAK FROM CWD', 'utf-8');
+      writeFileSync(join(cwdTrapDir, 'README.md'), '# MUST NOT LEAK FROM CWD\n', 'utf-8');
+      const prevCwd = process.cwd();
+      process.chdir(cwdTrapDir);
+      try {
+        const globalOnlyServer = new OperatorMcpServer({
+          toolSet: emptyToolSet,
+          invoke: () => ({ ok: true }),
+          prompts: createWorkspaceMcpPromptProvider({ homeDirectory: emptyHome }),
+          resources: createWorkspaceMcpResourceProvider({ homeDirectory: emptyHome }),
+        });
+        const globalPrompts = await globalOnlyServer.handleRequest({
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'prompts/list',
+        });
+        const promptNames = (globalPrompts?.result as { prompts: Array<{ name: string }> }).prompts.map((p) => p.name);
+        expect(promptNames).toEqual(['template:global-only']);
+        expect(promptNames).not.toContain('template:cwd-leak');
+
+        const globalResources = await globalOnlyServer.handleRequest({
+          jsonrpc: '2.0',
+          id: 13,
+          method: 'resources/list',
+        });
+        const resourceUris = (globalResources?.result as { resources: Array<{ uri: string }> }).resources.map((r) => r.uri);
+        expect(resourceUris).not.toContain('goodvibes://workspace/README.md');
+      } finally {
+        process.chdir(prevCwd);
+      }
 
       // 4. OSC 7577 safely single-quotes shell metacharacters
       const quotedOsc = buildOsc7577ResumeSequence(['goodvibes', '--resume', 'a;rm -rf /|cat&$(id)']);
@@ -1514,7 +1906,7 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
       expect(asyncOutcome.stdout).toContain('goodvibes-updated-async');
       expect(asyncLines.join('\n')).toContain('goodvibes-updated-async');
     } finally {
-      warmer.dispose();
+      orchestrator.dispose();
       anthropicServer.stop(true);
       await services.close();
       rmSync(dir, { recursive: true, force: true });

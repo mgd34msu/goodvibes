@@ -71,7 +71,11 @@ export interface SshRemoteToolClientOptions {
   readonly authorize: (
     tool: SshShimToolName,
     params: Record<string, unknown>,
-  ) => SshRemoteAuthorizationDecision | Promise<SshRemoteAuthorizationDecision>;
+    signal?: AbortSignal,
+  ) =>
+    | boolean
+    | SshRemoteAuthorizationDecision
+    | Promise<boolean | SshRemoteAuthorizationDecision>;
   /** Transport hook sending a single framed JSON-RPC request over SSH stdio. */
   readonly sendFrame: (frame: string, signal?: AbortSignal) => Promise<string>;
 }
@@ -248,7 +252,9 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
     target: options.target,
     async invoke(tool, params, signal) {
       signal?.throwIfAborted();
-      const decision = await options.authorize(tool, params);
+      const rawDecision = await options.authorize(tool, params, signal);
+      const decision: SshRemoteAuthorizationDecision =
+        typeof rawDecision === 'boolean' ? { allowed: rawDecision } : rawDecision;
       if (!decision.allowed) {
         return {
           ok: false,
@@ -368,13 +374,25 @@ export function parseSshTarget(raw: string): SshRemoteTarget {
     };
   }
 
+  const findColonOutsideBrackets = (value: string): number => {
+    let inBrackets = false;
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i]!;
+      if (ch === '[') inBrackets = true;
+      else if (ch === ']') inBrackets = false;
+      else if (ch === ':' && !inBrackets) return i;
+    }
+    return -1;
+  };
+
   let rest = trimmed;
   let user: string | undefined;
   const atIdx = rest.indexOf('@');
+  const colonIdx = findColonOutsideBrackets(rest);
   if (atIdx === 0) {
     throw new Error(`Invalid SSH target "${raw}": missing user before "@".`);
   }
-  if (atIdx > 0) {
+  if (atIdx > 0 && !rest.startsWith('[') && (colonIdx === -1 || atIdx < colonIdx)) {
     user = validateSshUser(rest.slice(0, atIdx), raw);
     rest = rest.slice(atIdx + 1);
   }
@@ -455,7 +473,7 @@ const REMOTE_SHIM_PYTHON = [
   'def rp(x,base):',
   ' if not isinstance(x,str) or not x.strip(): raise ValueError("Missing file path")',
   ' if "\\x00" in x: raise ValueError("Path must not contain NUL byte")',
-  ' return x if os.path.isabs(x) else os.path.join(base,x)',
+  ' return os.path.normpath(x if os.path.isabs(x) else os.path.join(base,x))',
   'def dec_field(obj,keys,b64_key,required=True):',
   ' if b64_key in obj and obj[b64_key] is not None:',
   '  return base64.b64decode(str(obj[b64_key])).decode("utf-8")',
@@ -467,7 +485,36 @@ const REMOTE_SHIM_PYTHON = [
   ' full=rp(path_str,base)',
   ' if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {path_str}")',
   ' st=os.stat(full)',
-  ' if st.st_size>MAX_READ_BYTES and not isinstance(rng,dict):',
+  ' if isinstance(rng,dict):',
+  '  s=max(1,int(rng.get("start",1)))',
+  '  raw_e=rng.get("end")',
+  '  e=int(raw_e) if raw_e is not None else None',
+  '  if e is not None and e<s: raise ValueError(f"Invalid line range {s}..{e}")',
+  '  with open(full,"rb") as f:',
+  '   head=f.read(8192)',
+  '   if not force_text and b"\\x00" in head:',
+  '    return {"path":path_str,"binary":True,"size":st.st_size,"content":f"[binary file skipped: {path_str} ({st.st_size} bytes)]"}',
+  '   f.seek(0)',
+  '   lines=[]; out_bytes=0; trunc=False',
+  '   for ln_no,raw_ln in enumerate(f,1):',
+  '    if ln_no<s: continue',
+  '    if e is not None and ln_no>e: break',
+  '    if isinstance(max_items,int) and max_items>0 and len(lines)>=max_items:',
+  '     trunc=True; break',
+  '    if raw_ln.endswith(b"\\r\\n"): raw_ln=raw_ln[:-2]',
+  '    elif raw_ln.endswith((b"\\n",b"\\r")): raw_ln=raw_ln[:-1]',
+  '    ln=raw_ln.decode("utf-8",errors="replace")',
+  '    ln_b=len(ln.encode("utf-8"))+(1 if lines else 0)',
+  '    if out_bytes+ln_b>MAX_READ_BYTES:',
+  '     if not lines: lines.append(raw_ln[:MAX_READ_BYTES].decode("utf-8",errors="replace"))',
+  '     trunc=True; break',
+  '    lines.append(ln); out_bytes+=ln_b',
+  '  if line_nums: content="\\n".join(f"{s+i}: {ln}" for i,ln in enumerate(lines))',
+  '  else: content="\\n".join(lines)',
+  '  res={"path":path_str,"content":content,"lines":len(lines)}',
+  '  if trunc: res["truncated"]=True',
+  '  return res',
+  ' if st.st_size>MAX_READ_BYTES:',
   '  raise ValueError(f"File too large ({st.st_size} bytes; limit {MAX_READ_BYTES} bytes). Specify a line range.")',
   ' with open(full,"rb") as f: raw_b=f.read(MAX_READ_BYTES+1)',
   ' trunc=len(raw_b)>MAX_READ_BYTES',
@@ -476,18 +523,19 @@ const REMOTE_SHIM_PYTHON = [
   '  return {"path":path_str,"binary":True,"size":st.st_size,"content":f"[binary file skipped: {path_str} ({st.st_size} bytes)]"}',
   ' text=raw_b.decode("utf-8",errors="replace")',
   ' lines=text.splitlines()',
-  ' start_ln=1',
-  ' if isinstance(rng,dict):',
-  '  s=max(1,int(rng.get("start",1))); e=int(rng.get("end",len(lines)))',
-  '  if e<s: raise ValueError(f"Invalid line range {s}..{e}")',
-  '  lines=lines[s-1:e]; start_ln=s',
   ' if isinstance(max_items,int) and max_items>0 and len(lines)>max_items:',
   '  lines=lines[:max_items]; trunc=True',
-  ' if line_nums: content="\\n".join(f"{start_ln+i}: {ln}" for i,ln in enumerate(lines))',
-  ' else: content="\\n".join(lines) if (isinstance(rng,dict) or (isinstance(max_items,int) and max_items>0)) else text',
+  ' if line_nums: content="\\n".join(f"{1+i}: {ln}" for i,ln in enumerate(lines))',
+  ' else: content="\\n".join(lines) if (isinstance(max_items,int) and max_items>0) else text',
   ' res={"path":path_str,"content":content,"lines":len(lines)}',
   ' if trunc: res["truncated"]=True',
   ' return res',
+  'def read_utf8_edit(full,pt):',
+  ' if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
+  ' with open(full,"rb") as f: raw_eb=f.read()',
+  ' if b"\\x00" in raw_eb[:8192]: raise ValueError(f"Cannot edit binary file: {pt}")',
+  ' try: return raw_eb.decode("utf-8",errors="strict")',
+  ' except UnicodeDecodeError: raise ValueError(f"File is not valid UTF-8: {pt}")',
   'def write_bytes_of(item):',
   ' if "content_base64" in item and item["content_base64"] is not None:',
   '  return base64.b64decode(str(item["content_base64"]))',
@@ -512,11 +560,32 @@ const REMOTE_SHIM_PYTHON = [
   ' if strict_ambig and cnt>1: raise ValueError(f"Ambiguous match: target text appeared {cnt} times; specify occurrence")',
   ' return data.replace(old,new,1),1',
   'def match_glob(rel,pat):',
-  ' if fnmatch.fnmatch(rel,pat) or fnmatch.fnmatch(os.path.basename(rel),pat): return True',
-  ' if pat.startswith("**/") and fnmatch.fnmatch(rel,pat[3:]): return True',
-  ' return False',
+  ' pat=pat.replace("\\\\","/")',
+  ' if pat.startswith("./"): pat=pat[2:]',
+  ' if "/" not in pat:',
+  '  return fnmatch.fnmatch(rel,pat) or fnmatch.fnmatch(os.path.basename(rel),pat)',
+  ' cands={pat}; q=[pat]',
+  ' while q and len(cands)<64:',
+  '  cur=q.pop()',
+  '  if cur.startswith("**/"):',
+  '   nxt=cur[3:]',
+  '   if nxt not in cands: cands.add(nxt); q.append(nxt)',
+  '  pos=0',
+  '  while len(cands)<64:',
+  '   idx=cur.find("/**/",pos)',
+  '   if idx==-1: break',
+  '   nxt=cur[:idx]+"/"+cur[idx+4:]',
+  '   if nxt not in cands: cands.add(nxt); q.append(nxt)',
+  '   pos=idx+1',
+  '  if cur.endswith("/**"):',
+  '   nxt=cur[:-3]',
+  '   if nxt not in cands: cands.add(nxt); q.append(nxt)',
+  ' return any(fnmatch.fnmatch(rel,c) for c in cands)',
   'def walk_files(root,include_hidden=False,follow_links=False,excludes=None):',
   ' ex=excludes or []',
+  ' if os.path.isfile(root):',
+  '  rel=os.path.basename(root)',
+  '  return [] if any(match_glob(rel,ep) for ep in ex) else [(rel,root)]',
   ' out_files=[]',
   ' for dirpath,dirnames,filenames in os.walk(root,followlinks=follow_links):',
   '  dirnames[:]=[d for d in sorted(dirnames) if d not in (".git","node_modules") and (include_hidden or not d.startswith("."))]',
@@ -537,7 +606,7 @@ const REMOTE_SHIM_PYTHON = [
   '  env_map=dict(os.environ)',
   '  for k,v in extra_env.items(): env_map[str(k)]=str(v)',
   ' try:',
-  '  r=subprocess.run(cmd_str,shell=True,cwd=cmd_cwd,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=t_sec,env=env_map)',
+  '  r=subprocess.run(cmd_str,shell=True,cwd=cmd_cwd,stdin=subprocess.DEVNULL,capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=t_sec,env=env_map)',
   '  res={"cmd":cmd_str,"exit_code":r.returncode,"stdout":r.stdout or "","stderr":r.stderr or "","success":r.returncode==0}',
   ' except subprocess.TimeoutExpired as te:',
   '  so=te.stdout.decode("utf-8",errors="replace") if isinstance(te.stdout,bytes) else (te.stdout or "")',
@@ -624,19 +693,19 @@ const REMOTE_SHIM_PYTHON = [
   '   dry=bool(p.get("dry_run"))',
   '   if isinstance(p.get("edits"),list):',
   '    tx=(p.get("transaction") or {}).get("mode","atomic") if isinstance(p.get("transaction"),dict) else "atomic"',
-  '    staged={}; results=[]; failed=0',
+  '    staged={}; dirty=set(); results=[]; failed=0',
   '    for it in p["edits"]:',
   '     it_d=it if isinstance(it,dict) else {}',
   '     pt=str(it_d.get("path") or it_d.get("file_path") or "")',
   '     try:',
   '      full=rp(pt,cwd)',
   '      if full not in staged:',
-  '       if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
-  '       with open(full,"r",encoding="utf-8",errors="replace") as f: staged[full]=f.read()',
+  '       staged[full]=read_utf8_edit(full,pt)',
   '      old=dec_field(it_d,("find","oldText","old_string"),"find_base64",True)',
   '      new=dec_field(it_d,("replace","newText","new_string"),"replace_base64",True)',
-  '      updated,repl=apply_edit(staged[full],old,new,it_d.get("occurrence"),True)',
-  '      staged[full]=updated',
+  '      occ=it_d.get("occurrence") if it_d.get("occurrence") is not None else ("all" if it_d.get("replace_all") is True else None)',
+  '      updated,repl=apply_edit(staged[full],old,new,occ,True)',
+  '      staged[full]=updated; dirty.add(full)',
   '      results.append({"path":pt,"status":"applied","replacements":repl})',
   '     except Exception as ie:',
   '      failed+=1; results.append({"path":pt,"status":"failed","error":str(ie)})',
@@ -644,19 +713,20 @@ const REMOTE_SHIM_PYTHON = [
   '     out={"output":json.dumps({"edits":results,"rolled_back":True}),"exitCode":1}',
   '    else:',
   '     if not dry:',
-  '      for full,content in staged.items():',
-  '       with open(full,"w",encoding="utf-8") as f: f.write(content)',
+  '      for full in dirty:',
+  '       with open(full,"wb") as f: f.write(staged[full].encode("utf-8"))',
   '     out={"output":json.dumps({"edits":results})}',
   '     if failed>0: out["exitCode"]=1',
   '   else:',
   '    pt=str(p.get("path") or p.get("file_path") or "")',
   '    full=rp(pt,cwd)',
-  '    with open(full,"r",encoding="utf-8",errors="replace") as f: data=f.read()',
+  '    data=read_utf8_edit(full,pt)',
   '    old=dec_field(p,("find","oldText","old_string"),"find_base64",True)',
   '    new=dec_field(p,("replace","newText","new_string"),"replace_base64",True)',
-  '    updated,_=apply_edit(data,old,new,p.get("occurrence"),False)',
+  '    occ=p.get("occurrence") if p.get("occurrence") is not None else ("all" if p.get("replace_all") is True else None)',
+  '    updated,_=apply_edit(data,old,new,occ,False)',
   '    if not dry:',
-  '     with open(full,"w",encoding="utf-8") as f: f.write(updated)',
+  '     with open(full,"wb") as f: f.write(updated.encode("utf-8"))',
   '    out={"output":f"Edited {full}"}',
   '  elif m=="find":',
   '   if isinstance(p.get("queries"),list):',
@@ -709,7 +779,10 @@ const REMOTE_SHIM_PYTHON = [
   '   else:',
   '    base=rp(str(p["path"]),cwd) if p.get("path") else cwd',
   '    pat=str(p.get("pattern") or p.get("glob") or "*")',
-  '    matches=sorted(glob.glob(os.path.join(base,pat),recursive=True))[:500]',
+  '    if os.path.isfile(base):',
+  '     matches=[base] if match_glob(os.path.basename(base),pat) else []',
+  '    else:',
+  '     matches=sorted(glob.glob(os.path.join(base,pat),recursive=True))[:500]',
   '    out={"output":"\\n".join(matches)}',
   '  elif m=="exec":',
   '   if isinstance(p.get("commands"),list):',
@@ -965,9 +1038,14 @@ export function installSshToolOverrides(
   registry: {
     list(): readonly import('../../types/tools.js').Tool[];
     unregister(name: string): boolean;
-    register(tool: import('../../types/tools.js').Tool): void;
+    register(
+      tool: import('../../types/tools.js').Tool,
+      options?: import('../../tools/input-projection.js').ToolRegistrationOptions,
+    ): void;
+    registrationOptionsFor?(name: string): import('../../tools/input-projection.js').ToolRegistrationOptions | undefined;
   },
   client: ReturnType<typeof createSshRemoteToolClient>,
+  overrideOptions?: { readonly preserveRegistrationOptions?: boolean | undefined },
 ): readonly SshShimToolName[] {
   const toolNames: readonly SshShimToolName[] = ['read', 'write', 'edit', 'find', 'exec'];
   const existingByName = new Map(registry.list().map((tool) => [tool.definition.name, tool]));
@@ -975,6 +1053,8 @@ export function installSshToolOverrides(
   for (const name of toolNames) {
     const existing = existingByName.get(name);
     if (!existing) continue;
+    const preserveOpts = overrideOptions?.preserveRegistrationOptions ?? (name !== 'read');
+    const regOpts = preserveOpts ? registry.registrationOptionsFor?.(name) : undefined;
     registry.unregister(name);
     registry.register({
       definition: {
@@ -1010,7 +1090,7 @@ export function installSshToolOverrides(
           };
         }
       },
-    });
+    }, regOpts);
     installed.push(name);
   }
   return installed;

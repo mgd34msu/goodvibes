@@ -10,7 +10,7 @@ import type { DaemonUpdateArtifact } from '@goodvibes/engine/platform/platform/d
 import { captureUpdateFileIo, isCompiledBunModuleUrl, DAEMON_NATIVE_TARGETS, inspectDaemonNativeInstallation, nativeReaderCapabilities, realUpdateFileIo,
   createNativeDataWriteOwner, createInstalledReaderCohort, type NativeDataWriteOwner, type DarwinDaemonInstallation,
   inspectDarwinDaemonInstallation,
-  releaseAbandonedUpdateClaim, resolveDaemonNativePayloads, resolveDaemonNativeTargets, retainDaemonNativeFiles, UPDATE_TRANSACTION_SUFFIXES } from '@goodvibes/engine/platform/platform/runtime/self-update';
+  releaseAbandonedUpdateClaim, resolveCustomSelfUpdateCommand, resolveDaemonNativePayloads, resolveDaemonNativeTargets, retainDaemonNativeFiles, UPDATE_TRANSACTION_SUFFIXES } from '@goodvibes/engine/platform/platform/runtime/self-update';
 import { detectInstallKind } from '@goodvibes/engine/platform/platform/runtime/install-kind';
 import { COMPILED_VERSION, VERSION } from '../version.js';
 import { installationRefused } from './installation-refusal.js';
@@ -23,19 +23,38 @@ const darwinWriters = new WeakMap<OriginalDarwinDaemonInstallation, NativeDataWr
 // The early loader's shared source record is immutable and carries no cache slot.
 const darwinInstallations = new WeakMap<OriginalDarwinDaemonInstallation, DarwinDaemonInstallation>();
 
+function hasCustomSelfUpdateCommand(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return resolveCustomSelfUpdateCommand(env) !== null;
+  } catch {
+    // Malformed GOODVIBES_SELF_UPDATE_COMMAND: still return true so DaemonAutoUpdater
+    // surfaces the configuration error honestly via update status instead of staying off
+    // or aborting daemon startup.
+    return true;
+  }
+}
+
 export interface ResolveDaemonUpdateArtifactOptions {
   /** The executable to identify; defaults to process.execPath. */
   readonly execPath?: string;
   /** Injectable so tests can pin a fixture version. */
   readonly version?: string;
+  /** Environment checked for `GOODVIBES_SELF_UPDATE_COMMAND`; defaults to `process.env`. */
+  readonly env?: NodeJS.ProcessEnv;
 }
 
-/** Returns no artifact for source or package-managed installs. */
+/** Returns no artifact for source or package-managed installs unless `GOODVIBES_SELF_UPDATE_COMMAND` is configured. */
 export function resolveDaemonUpdateArtifact(
   options: ResolveDaemonUpdateArtifactOptions = {},
 ): DaemonUpdateArtifact | undefined {
   const execPath = options.execPath ?? process.execPath;
-  if (detectInstallKind(execPath) !== 'binary') return undefined;
+  const env = options.env ?? process.env;
+  if (detectInstallKind(execPath) !== 'binary') {
+    if (hasCustomSelfUpdateCommand(env)) {
+      return { version: options.version ?? VERSION, execPath, customUpdateCommandOnly: true, env };
+    }
+    return undefined;
+  }
   return { version: options.version ?? VERSION, execPath };
 }
 
@@ -49,16 +68,24 @@ export interface ResolveInstalledDaemonUpdateArtifactOptions extends ResolveDaem
   readonly runningExecutableIdentity?: () => string;
   readonly signal?: AbortSignal;
   readonly darwinInstallation?: OriginalDarwinDaemonInstallation;
+  /** Allow non-binary installs to obtain a custom-command-only update artifact when `GOODVIBES_SELF_UPDATE_COMMAND` is set. */
+  readonly allowCustomUpdateCommand?: boolean;
 }
 
-/** Only a compiled daemon owning a complete native installation can self-manage. */
+/** Only a compiled daemon owning a complete native installation can self-manage (or a non-binary install opting into `GOODVIBES_SELF_UPDATE_COMMAND`). */
 export function resolveInstalledDaemonUpdateArtifact(
   ownership: Pick<GoodVibesHomeOwnership, 'isOverridden'>,
   options: ResolveInstalledDaemonUpdateArtifactOptions = {},
 ): DaemonUpdateArtifact | undefined {
   const { execPath = process.execPath, version = COMPILED_VERSION, platform = process.platform, arch = process.arch,
-    bundled = isCompiledBunModuleUrl(import.meta.url), signal } = options;
-  if (ownership.isOverridden || !bundled || detectInstallKind(execPath) !== 'binary') return undefined;
+    bundled = isCompiledBunModuleUrl(import.meta.url), signal, env = process.env, allowCustomUpdateCommand = false } = options;
+  if (ownership.isOverridden) return undefined;
+  if (!bundled || detectInstallKind(execPath) !== 'binary') {
+    if (allowCustomUpdateCommand && hasCustomSelfUpdateCommand(env)) {
+      return Object.freeze({ version: options.version ?? VERSION, execPath, customUpdateCommandOnly: true as const, env });
+    }
+    return undefined;
+  }
   signal?.throwIfAborted();
   if (!isAbsolute(execPath) || resolve(execPath) !== execPath) throw installationRefused('INSTALLATION_UNAVAILABLE', 'Native daemon executable must have an absolute normalized path');
   if (platform === 'darwin') {
@@ -88,7 +115,12 @@ export function resolveInstalledDaemonUpdateArtifact(
       currentReader: Object.freeze({ readers: actualReaders, assertCurrent: original }) });
   }
   const targets = resolveDaemonNativeTargets(execPath, platform, arch);
-  if (!targets) return undefined;
+  if (!targets) {
+    if (allowCustomUpdateCommand && hasCustomSelfUpdateCommand(env)) {
+      return Object.freeze({ version: options.version ?? VERSION, execPath, customUpdateCommandOnly: true as const, env });
+    }
+    return undefined;
+  }
   const io = captureUpdateFileIo(realUpdateFileIo);
   const runningImage = options.runningExecutableIdentity?.() ?? (() => {
     const stat = statSync('/proc/self/exe', { bigint: true });

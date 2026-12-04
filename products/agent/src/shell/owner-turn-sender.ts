@@ -32,8 +32,13 @@ export interface OwnerTurnSenderDeps {
   readonly shellContextHold: Pick<ShellContextHold, 'take'>;
   /** Typed text refused before admission goes back here. */
   readonly restoreDraft: (text: string) => void;
-  /** Runs the turn in this process. */
-  readonly runTurn: (text: string, spokenOutput: boolean, turnOptions: OrchestratorUserInputOptions | undefined) => Promise<void>;
+  /** Runs the turn in this process. `preInputChecked` is true when Pre:input:submit already ran locally. */
+  readonly runTurn: (
+    text: string,
+    spokenOutput: boolean,
+    turnOptions: OrchestratorUserInputOptions | undefined,
+    preInputChecked?: boolean,
+  ) => Promise<void>;
   /** Runs a turn the native intake admitted for this process. */
   readonly dispatchNativeTurn: (state: NativeConversationIntakeState, spokenOutput: boolean, turnOptions: OrchestratorUserInputOptions | undefined) => Promise<void>;
   /** True while a turn runs here; a held message waits for it. */
@@ -76,13 +81,15 @@ export interface OwnerTurnSendOptions {
    * events. Refused and held, it is told when the held message is sent.
    */
   readonly answered?: OwnerInputAnswered | undefined;
+  /** True when the caller already ran local Pre:input:submit for this message. */
+  readonly preInputChecked?: boolean | undefined;
 }
 
 export interface OwnerTurnSender {
   /** Resolves true once the message was taken (its turn ran or the host has it), false when it was refused and handed to `notSent`. */
   sendTurn(text: string, options: ProductInputContext, turnOptions?: OrchestratorUserInputOptions, how?: OwnerTurnSendOptions): Promise<boolean>;
   /** The companion/plan route (bindOwnerInput): sent as given, or held when refused. */
-  receiveOwnerInput(text: string, turnOptions: OrchestratorUserInputOptions | undefined, answered?: OwnerInputAnswered): void;
+  receiveOwnerInput(text: string, turnOptions: OrchestratorUserInputOptions | undefined, answered?: OwnerInputAnswered, preInputChecked?: boolean): void;
   /** Messages held from the phone or a plan, oldest first. */
   held(): readonly string[];
   /** Messages that may have been sent (their intake answer never came), oldest first: never sent again on their own. */
@@ -167,7 +174,7 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
       }
       // The held output now goes with this turn; a later failure does not bring it back.
       shell?.release();
-      return deps.runTurn(source.text, spokenOutput, turnOptions);
+      return deps.runTurn(source.text, spokenOutput, turnOptions, how.preInputChecked);
     };
     const mayHaveBeenSent = (): false => {
       shell?.release();
@@ -197,17 +204,23 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
         if (routed) {
           shell?.release();
           hostTookMessage();
-          // The connected host runs the turn: its completion carries the answer this process never sees as turn events.
+          // The connected host runs the turn: restore draft if the daemon's Pre:input:submit hook rejected it,
+          // and forward the completion answer when the caller awaits one.
           const answered = how.answered;
-          if (answered) {
-            void routed.completion.then(
-              (done) => answered({
+          void routed.completion.then(
+            (done) => {
+              if (done.status === 'error' && done.error && /Pre:input:submit/i.test(done.error)) {
+                notSent(text);
+              }
+              answered?.({
                 answer: done.response || done.error || '',
                 status: done.status === 'completed' ? 'completed' : done.status === 'cancelled' ? 'cancelled' : 'failed',
-              }),
-              (error: unknown) => answered({ answer: `The connected host did not report how this message ended: ${summarizeError(error)}`, status: 'failed' }),
-            );
-          }
+              });
+            },
+            (error: unknown) => {
+              answered?.({ answer: `The connected host did not report how this message ended: ${summarizeError(error)}`, status: 'failed' });
+            },
+          );
           return true;
         }
         const state = await routeNativeConversationInput({
@@ -253,7 +266,12 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
   // the way clears: when a message here settles, and every few seconds while
   // something is held. Nothing from the phone or a plan's first turn is dropped,
   // and the draft is never touched.
-  const heldOwnerInput: Array<{ readonly text: string; readonly turnOptions: OrchestratorUserInputOptions | undefined; readonly answered?: OwnerInputAnswered | undefined }> = [];
+  const heldOwnerInput: Array<{
+    readonly text: string;
+    readonly turnOptions: OrchestratorUserInputOptions | undefined;
+    readonly answered?: OwnerInputAnswered | undefined;
+    readonly preInputChecked?: boolean | undefined;
+  }> = [];
   let heldOwnerTimer: ReturnType<typeof setTimeout> | null = null;
   let heldOwnerSending = false;
   let disposed = false;
@@ -280,6 +298,7 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
           let mayHaveBeenSent = false;
           const taken = await sendTurn(next.text, {}, next.turnOptions, {
             notSent: () => {}, quiet: true, answered: next.answered,
+            ...(next.preInputChecked !== undefined ? { preInputChecked: next.preInputChecked } : {}),
             uncertain: () => { mayHaveBeenSent = true; keepUncertain(next.text, 'the intake did not answer'); },
           });
           // A message that may have been sent leaves the queue: sending it again on a timer could send it twice.
@@ -298,13 +317,18 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
       }
     })());
   }
-  const receiveOwnerInput = (text: string, turnOptions: OrchestratorUserInputOptions | undefined, answered?: OwnerInputAnswered): void => {
+  const receiveOwnerInput = (text: string, turnOptions: OrchestratorUserInputOptions | undefined, answered?: OwnerInputAnswered, preInputChecked?: boolean): void => {
     const hold = (): void => {
       if (heldOwnerInput.length >= HELD_OWNER_INPUT_LIMIT) {
         messages.high(`Not sent: ${describeOwnerInput(text, turnOptions)}. ${HELD_OWNER_INPUT_LIMIT} messages are already waiting; send it again once they are taken.`, 'warning');
         answered?.({ answer: `This message was not taken: ${HELD_OWNER_INPUT_LIMIT} messages were already waiting. Send it again once they are answered.`, status: 'failed' });
       } else {
-        heldOwnerInput.push({ text, turnOptions, ...(answered ? { answered } : {}) });
+        heldOwnerInput.push({
+          text,
+          turnOptions,
+          ...(answered ? { answered } : {}),
+          ...(preInputChecked !== undefined ? { preInputChecked } : {}),
+        });
         messages.high(`Held ${describeOwnerInput(text, turnOptions)}: the current message is still being taken. It is sent on its own once that clears.`, 'warning');
         scheduleHeldOwnerInput();
       }
@@ -312,7 +336,12 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
     };
     // Behind a held message, a new one waits its turn so the order is kept.
     if (heldOwnerInput.length > 0) hold();
-    else track(sendTurn(text, {}, turnOptions, { notSent: hold, uncertain: () => keepUncertain(text, 'the intake did not answer'), answered }));
+    else track(sendTurn(text, {}, turnOptions, {
+      notSent: hold,
+      uncertain: () => keepUncertain(text, 'the intake did not answer'),
+      answered,
+      ...(preInputChecked !== undefined ? { preInputChecked } : {}),
+    }));
   };
 
   return {

@@ -59,6 +59,7 @@ import { createWorkspaceTrustDecisionAsk, trustGatedApprovalRaiser, WORKSPACE_TR
 import { GOODVIBES_DAEMON_SURFACE_ROOT } from '../config/surface.js';
 import type { RuntimeServices } from './runtime-services-types.js';
 import { daemonWorkspaceCheckpoints } from './workspace-checkpointing.js';
+import { mirrorGlobalHooksIntoDispatcher } from './project-turn-facilities.js';
 import { hostedRewindStorage, hostedSessionConversations } from './conversation-rewind-port.js';
 import { createAgentHostedTurn } from '@goodvibes/engine/terminal-shell/agent-turn/hosted-turn';
 import {
@@ -202,9 +203,14 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
       // A folder the daemon keeps no project environment for (its own): the floor's own hooks file, held until the
       // owner trusts the folder, its runs in the hook trace as this folder's. Read before the first session's first turn.
       let stopHookTrust = (): void => {};
+      let stopGlobalHookMirror = (): void => {};
+      let mirroredFloorHookDispatcher: typeof floor.hookDispatcher | undefined;
       if (!lent) {
         stopHookTrust = floor.hookWorkbench.bindTrustGate(repositoryFileGate(trustFor(workspaceRoot), services.homeDirectory));
         traceProjectHookRuns(services.shellPaths, workspaceRoot, floor.hookActivityTracker);
+        const mirrored = mirrorGlobalHooksIntoDispatcher(floor.hookDispatcher, services.hookDispatcher, workspaceRoot);
+        mirroredFloorHookDispatcher = mirrored.dispatcher;
+        stopGlobalHookMirror = mirrored.dispose;
         await floor.hookWorkbench.loadAndApplyManagedHooks().catch((error: unknown) => {
           if (!(error instanceof HooksFileAwaitingTrustError)) logger.warn('[daemon] a hosted project\'s hooks file was not loaded; its sessions run without its hooks', { workspaceRoot, error: summarizeError(error) });
         });
@@ -226,7 +232,7 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
         // The daemon's whole capability catalog, read before the first session's tools are built from it.
         await preloadDaemonCapabilityCatalog();
         return {
-          services: floor,
+          services: mirroredFloorHookDispatcher ? { ...floor, hookDispatcher: mirroredFloorHookDispatcher } : floor,
           capabilityTools: {
             catalog: daemonCapabilityCatalog,
             loaded: loadedDaemonCapabilityCatalog,
@@ -242,7 +248,7 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
           ...(held.project ? { project: held.project } : {}),
           // Resolves once every owner the floor started has drained (its background processes included).
           dispose: async (): Promise<void> => {
-            stopLending(); stopHookTrust();
+            stopLending(); stopHookTrust(); stopGlobalHookMirror();
             try { await floor.close(); } finally { await held.release(); }
           },
         };
@@ -252,6 +258,7 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
         // the create with the workspace named.
         stopLending();
         stopHookTrust();
+        stopGlobalHookMirror();
         void environment.release();
         try { floor.dispose(); }
         catch (cleanupError) { throw new AggregateError([error, cleanupError], 'Daemon hosted workspace provider preload and cleanup failed'); }

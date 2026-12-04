@@ -24,6 +24,8 @@ export interface FeedPipelineContext extends FeedContextMutableInit {
   readonly getSessionView: () => SessionViewControls | null;
   /** True while the composer collects a concealed value; command dispatch must not see that text. */
   readonly isConcealedInput?: (() => boolean) | undefined;
+  /** True while either a concealed or plain composer line-prompt is active; command dispatch must not see that text. */
+  readonly isLinePromptActive?: (() => boolean) | undefined;
   /** The open concealed request: while there is one, concealed-input-route.ts takes every key and text token. */
   readonly concealedRequest?: (() => ConcealedInputRequest | null) | undefined;
   /** Delivers a concealed value to its request. */
@@ -221,8 +223,8 @@ export function createFeedInputTokens<Context extends FeedPipelineContext>(ports
       if (adopt(context, snapshot(context, INDICATOR_KEYS), ports.indicator(context, token, env), INDICATOR_KEYS)) return;
       if (adopt(context, snapshot(context, PROMPT_KEYS), ports.text(context, token, env), PROMPT_KEYS)) return;
       if (token.type === 'key') {
-        // A concealed value is never a slash command, even when it starts with '/'.
-        if (!context.isConcealedInput?.()) {
+        // A concealed or plain line prompt is never a slash command, even when it starts with '/'.
+        if (!context.isConcealedInput?.() && !context.isLinePromptActive?.()) {
           if (adopt(context, snapshot(context, COMMAND_KEYS), ports.command(context, token, env), COMMAND_KEYS)) return;
         }
         adopt(context, snapshot(context, KEY_KEYS), ports.key(context, token, env), KEY_KEYS);

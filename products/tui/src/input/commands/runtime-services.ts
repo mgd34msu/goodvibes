@@ -130,6 +130,8 @@ export class CompactBusyError extends Error {
 
 /** Compact the conversation and say what happened (see CompactionRunResult). */
 export async function compactConversation(context: CommandContext, userInstructions?: string): Promise<CompactionRunResult> {
+  // Check busy state before firing Pre:compact:manual so a blocked/busy attempt never invokes hooks.
+  if (context.isGenerating?.()) throw new CompactBusyError();
   const conversationManager = context.session.conversationManager;
   const providerRegistry = context.provider.providerRegistry;
   // Resolve the live context window for the current model so manual /compact
@@ -172,46 +174,82 @@ export async function compactConversation(context: CommandContext, userInstructi
   // pipeline, so mirror the platform auto-compaction path and degrade to the
   // simplified "keep the most recent messages" compaction.
   if (contextWindow > 0 && contextWindow < SMALL_WINDOW_THRESHOLD) {
-    // This branch replaces the transcript in place, so a running turn would lose what it appends.
+    // Re-check after awaiting Pre:compact:manual in case a turn started meanwhile.
     if (context.isGenerating?.()) throw new CompactBusyError();
     const before = conversationManager.getMessagesForLLM();
-    if (before.length <= SMALL_WINDOW_KEEP_RECENT) {
+    const hasSummaryOverride = Boolean(hookGate.summaryOverride && hookGate.summaryOverride.trim().length > 0);
+    const hasHookSmallWindowOverride = hasSummaryOverride || hookGate.budgetOverrides !== undefined;
+    if (before.length <= SMALL_WINDOW_KEEP_RECENT && !hasHookSmallWindowOverride) {
       return { kind: 'unchanged', reason: `the conversation has ${before.length} message(s), and this model's small window keeps the last ${SMALL_WINDOW_KEEP_RECENT} as they are` };
     }
-    const compacted = compactSmallWindow(before, SMALL_WINDOW_KEEP_RECENT);
-    const beforeJson = conversationManager.toJSON() as Record<string, unknown>;
-    const lineageTracker = context.session.sessionLineageTracker;
-    const preLineage = lineageTracker
-      ? { originalTask: lineageTracker.getOriginalTask(), entries: lineageTracker.getEntries() }
-      : undefined;
-    conversationManager.replaceMessagesForLLM(compacted);
-    const snap = recordCompactionSnapshot({
-      sessionId: context.session.runtime.sessionId,
-      timestamp: Date.now(),
-      trigger: 'manual',
-      strategy: 'small-window',
-      messagesBefore: before.length,
-      messagesAfter: compacted.length,
-      tokensBeforeEstimate: estimateConversationTokens(before),
-      tokensAfterEstimate: estimateConversationTokens(compacted),
-      before: beforeJson,
-      ...(preLineage ? { lineage: preLineage } : {}),
-    });
-    const event = recordSmallWindowCompaction(before, compacted, {
-      modelId: context.session.runtime.model,
-      trigger: 'manual',
-      sessionId: context.session.runtime.sessionId,
-      snapshotId: snap.snapshotId,
-    });
-    lineageTracker?.addCompactionEntry(`small window: dropped ${before.length - SMALL_WINDOW_KEEP_RECENT} earlier message(s) without a summary`);
-    fireCompactManualOutcome('Post', {
-      strategy: 'small-window',
-      messagesBefore: before.length,
-      messagesAfter: compacted.length,
-      tokensBefore: estimateConversationTokens(before),
-      tokensAfter: estimateConversationTokens(compacted),
-    });
-    return { kind: 'dropped', event, dropped: before.length - SMALL_WINDOW_KEEP_RECENT, kept: SMALL_WINDOW_KEEP_RECENT };
+    const tokensBefore = estimateConversationTokens(before);
+    const smallWindowOptions = {
+      ...(hookGate.summaryOverride !== undefined ? { summaryOverride: hookGate.summaryOverride } : {}),
+      ...(hookGate.budgetOverrides !== undefined ? { budgetOverrides: hookGate.budgetOverrides } : {}),
+      ...(hookGate.customInstructions !== undefined ? { customInstructions: hookGate.customInstructions } : {}),
+    };
+    try {
+      const compacted = compactSmallWindow(before, SMALL_WINDOW_KEEP_RECENT, smallWindowOptions);
+      if (compacted === before) {
+        return { kind: 'unchanged', reason: `the conversation has ${before.length} message(s), and this model's small window keeps the last ${SMALL_WINDOW_KEEP_RECENT} as they are` };
+      }
+      const beforeJson = conversationManager.toJSON() as Record<string, unknown>;
+      const lineageTracker = context.session.sessionLineageTracker;
+      const preLineage = lineageTracker
+        ? { originalTask: lineageTracker.getOriginalTask(), entries: lineageTracker.getEntries() }
+        : undefined;
+      conversationManager.replaceMessagesForLLM(compacted);
+      const tokensAfter = estimateConversationTokens(compacted);
+      const snap = recordCompactionSnapshot({
+        sessionId: context.session.runtime.sessionId,
+        timestamp: Date.now(),
+        trigger: 'manual',
+        strategy: 'small-window',
+        messagesBefore: before.length,
+        messagesAfter: compacted.length,
+        tokensBeforeEstimate: tokensBefore,
+        tokensAfterEstimate: tokensAfter,
+        before: beforeJson,
+        ...(preLineage ? { lineage: preLineage } : {}),
+      });
+      const event = recordSmallWindowCompaction(before, compacted, {
+        modelId: context.session.runtime.model,
+        trigger: 'manual',
+        sessionId: context.session.runtime.sessionId,
+        snapshotId: snap.snapshotId,
+      });
+      const syntheticPrefix = hasSummaryOverride
+        ? compacted.length
+        : compacted.length >= 2
+            && compacted[1]?.role === 'assistant'
+            && typeof compacted[1].content === 'string'
+            && compacted[1].content.includes('earlier messages omitted')
+          ? 2
+          : 1;
+      const kept = hasSummaryOverride ? compacted.length : Math.max(0, compacted.length - syntheticPrefix);
+      const dropped = hasSummaryOverride ? before.length : Math.max(0, before.length - kept);
+      lineageTracker?.addCompactionEntry(
+        hasSummaryOverride
+          ? `small window: applied hook summary override (${before.length} -> ${compacted.length} message(s))`
+          : `small window: dropped ${dropped} earlier message(s) without a summary`,
+      );
+      fireCompactManualOutcome('Post', {
+        strategy: 'small-window',
+        messagesBefore: before.length,
+        messagesAfter: compacted.length,
+        tokensBefore,
+        tokensAfter,
+      });
+      return { kind: 'dropped', event, dropped, kept };
+    } catch (err: unknown) {
+      fireCompactManualOutcome('Fail', {
+        strategy: 'small-window',
+        messagesBefore: before.length,
+        tokensBefore,
+        error: summarizeError(err),
+      });
+      throw err;
+    }
   }
 
   // The event log is shared by every session in the process: read this session's own events.
@@ -222,6 +260,12 @@ export async function compactConversation(context: CommandContext, userInstructi
   const lineageTracker = context.session.sessionLineageTracker;
   const agentManager = context.ops.agentManager;
   const planManager = context.ops.planManager;
+  const configuredStrategy = context.platform?.configManager?.get?.('behavior.compactionStrategy');
+  const distillerAllowed = context.platform?.featureFlagManager
+    ? context.platform.featureFlagManager.isEnabled('compaction-distiller-strategy')
+    : true;
+  const activeStrategy: 'distiller' | 'structured' =
+    configuredStrategy === 'distiller' && distillerAllowed ? 'distiller' : 'structured';
   const compactionCtx: CompactionContext = {
     messages: messagesBefore,
     sessionId,
@@ -245,6 +289,7 @@ export async function compactConversation(context: CommandContext, userInstructi
     originalTask: lineageTracker?.getOriginalTask() ?? undefined,
     contextWindow,
     trigger: 'manual',
+    strategy: activeStrategy,
     extractionModelId: context.session.runtime.model,
     extractionProvider: context.session.runtime.provider,
     // A dedicated helper route writes the summary when one is configured, as in an automatic compaction.
@@ -265,7 +310,7 @@ export async function compactConversation(context: CommandContext, userInstructi
   } catch (err: unknown) {
     if (!(err instanceof NothingToCompactError)) {
       fireCompactManualOutcome('Fail', {
-        strategy: 'structured',
+        strategy: activeStrategy,
         messagesBefore: messagesBefore.length,
         tokensBefore: estimateConversationTokens(messagesBefore),
         error: summarizeError(err),
@@ -281,7 +326,7 @@ export async function compactConversation(context: CommandContext, userInstructi
     if (qualityScore) recordCompactionQualityScore(eventAfter.timestamp, qualityScore);
     const messagesAfter = conversationManager.getMessagesForLLM();
     fireCompactManualOutcome('Post', {
-      strategy: receipt?.strategy ?? 'structured',
+      strategy: receipt?.strategy ?? activeStrategy,
       messagesBefore: receipt?.messagesBefore ?? messagesBefore.length,
       messagesAfter: receipt?.messagesAfter ?? messagesAfter.length,
       tokensBefore: receipt?.tokensBefore ?? estimateConversationTokens(messagesBefore),

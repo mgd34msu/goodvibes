@@ -1,10 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { captureJudgmentBackendSettings } from '@goodvibes/judgment';
-import { gateJudgmentRegistry } from '@goodvibes/engine/platform/platform/gate';
-import { paymentsJudgmentRegistry } from '@goodvibes/engine/platform/platform/payments';
-import { routingRegistry } from '@goodvibes/engine/platform/platform/routing';
-import { contractJudgmentRegistry } from '@goodvibes/engine/platform/platform/contract';
-import { startStatisticalDriftMonitor } from '@goodvibes/engine/platform/platform/runtime/judgment-services';
+import {
+  collectPlatformBatteryAccuracyFloors,
+  startStatisticalDriftMonitor,
+} from '@goodvibes/engine/platform/platform/runtime/judgment-services';
 import { REGULAR_KNOWLEDGE_DB_FILE, normalizeProjectId, prepareConfiguredProjectContext, projectIdentityOfFolder } from '@goodvibes/engine/platform/platform/knowledge';
 import { FileStateCache, ProjectIndex } from '@goodvibes/engine/platform/platform/state';
 import { projectProxy, requestProject, routeByProject } from '@goodvibes/engine/platform/platform/control-plane';
@@ -87,14 +86,8 @@ export type { RuntimeServicesOptions, RuntimeServices } from './runtime-services
  */
 
 /** Registered engine battery accuracy floors for online Jev statistical drift monitoring. */
-function registeredBatteryAccuracyFloors(): Map<string, number> {
-  const floors = new Map<string, number>();
-  for (const reg of [gateJudgmentRegistry, paymentsJudgmentRegistry, routingRegistry, contractJudgmentRegistry]) {
-    for (const decision of reg.list()) {
-      floors.set(decision.name, decision.accuracyFloor);
-    }
-  }
-  return floors;
+function registeredBatteryAccuracyFloors(): ReadonlyMap<string, number> {
+  return collectPlatformBatteryAccuracyFloors();
 }
 
 /** Explicit expected decision models when response-model aliases are configured in settings. */
@@ -103,6 +96,7 @@ function configuredDriftExpectedModels(
   primaryModel: string,
 ): readonly string[] | undefined {
   const explicit = new Set<string>();
+  const fallbackModels = new Set<string>();
   let hasExplicitDeclaration = false;
   try {
     const backend = captureJudgmentBackendSettings(configManager.get('judgment.backend'));
@@ -114,15 +108,17 @@ function configuredDriftExpectedModels(
   try {
     const fallbacks = captureJudgmentFallbackSettings(configManager.get('judgment.fallbacks'));
     for (const target of fallbacks) {
+      const trimmedModel = target.model.trim();
+      if (trimmedModel.length > 0) fallbackModels.add(trimmedModel);
       if (target.backend?.responseModels && target.backend.responseModels.length > 0) {
         hasExplicitDeclaration = true;
         for (const alias of target.backend.responseModels) explicit.add(alias);
       }
-      if (hasExplicitDeclaration && target.model.trim().length > 0) explicit.add(target.model.trim());
     }
   } catch { /* invalid fallback settings are surfaced by the transport layer */ }
   if (!hasExplicitDeclaration) return undefined;
   if (primaryModel.trim().length > 0) explicit.add(primaryModel.trim());
+  for (const fallbackModel of fallbackModels) explicit.add(fallbackModel);
   return [...explicit];
 }
 
@@ -316,6 +312,8 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
     // Periodic online Jev statistical drift monitor (ECE, Brier, accuracy floors, or silent model-alias shifts),
     // persisting the last-alerted fingerprint across restarts so acknowledged unchanged drift is not re-emitted.
     if (judgment.statisticalDrift) {
+      // Retire the base composition's default monitor so the daemon runs a single 15m drift monitor.
+      judgment.driftMonitor?.dispose();
       const evaluateStatisticalDrift = judgment.statisticalDrift;
       const accuracyFloors = registeredBatteryAccuracyFloors();
       const driftStatePath = join(configManager.getControlPlaneConfigDir(), 'control-plane', 'judgment-drift-state.json');
@@ -339,8 +337,6 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
         {
           onDrift: (report, fingerprint) => {
             if (fingerprint === persistedDriftFingerprint) return;
-            persistedDriftFingerprint = fingerprint;
-            writePersistedDriftFingerprint(driftStatePath, fingerprint);
             const summary = report.findings
               .slice(0, 3)
               .map((finding) => `${finding.battery}: ${finding.message}`)
@@ -349,6 +345,8 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
               `[Judgment drift] ${report.findings.length} calibration finding(s) detected: ${summary}. Run "goodvibes doctor" to inspect decision-model diagnostics.`,
               { audience: 'owner' },
             );
+            persistedDriftFingerprint = fingerprint;
+            writePersistedDriftFingerprint(driftStatePath, fingerprint);
           },
           onError: (error: unknown) => {
             logger.warn('[daemon] failed to compute Jev statistical drift diagnostic', { error: summarizeError(error) });

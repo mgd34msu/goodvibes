@@ -51,6 +51,7 @@ import {
 } from '../personal-capture/spawn-contract.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
+import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '../hooks/dispatch-helpers.js';
 import { isAdmissionRefusal } from './work-admission.js';
 
 /**
@@ -137,6 +138,32 @@ export interface ConversationGateDeps {
    * has no project and makes none, and its work is not started anywhere (never in the daemon's own folder).
    */
   readonly projectForWork?: ((sessionId: string, message: string) => Promise<{ readonly folder: string; readonly said?: string | undefined } | { readonly refused: string } | undefined>) | undefined;
+  /** Optional hook dispatcher for enforcing Pre:input:submit on inbound channel messages before spawning or proposing work. */
+  readonly hookDispatcher?: HookDispatcherFire | null | undefined;
+}
+
+/**
+ * Apply a `Pre:input:submit` hook rewrite and optional `additionalContext` to
+ * an inbound channel spawn task, preserving surrounding framing when `task`
+ * wraps `originalText`.
+ */
+export function applyPreInputHookToTask(
+  task: string | undefined,
+  originalText: string,
+  rewrittenText: string,
+  additionalContext?: string,
+): string {
+  if (task === undefined || task === originalText) {
+    return combinePreInputHookText(rewrittenText, additionalContext);
+  }
+  let updatedTask = task;
+  if (originalText.length > 0 && rewrittenText !== originalText) {
+    const lastIdx = task.lastIndexOf(originalText);
+    updatedTask = lastIdx >= 0
+      ? `${task.slice(0, lastIdx)}${rewrittenText}${task.slice(lastIdx + originalText.length)}`
+      : rewrittenText;
+  }
+  return combinePreInputHookText(updatedTask, additionalContext);
 }
 
 /**
@@ -202,14 +229,43 @@ async function gateOwnedSurfaceSpawn(
     const held = await holdForRestart(deps, origin, sessionId);
     if (held) return held;
   }
+  const rawInboundText = origin?.text ?? input.task ?? '';
+  let effectiveInput = input;
+  let effectiveInboundText = rawInboundText;
+  let textRewritten = false;
+  if (deps.hookDispatcher && rawInboundText.length > 0) {
+    const inputHook = await firePreInputHook(deps.hookDispatcher, sessionId ?? origin?.surface ?? 'daemon-channel', {
+      text: rawInboundText,
+      surface: 'daemon',
+      delivery: 'turn',
+    });
+    deps.readingOptions?.signal?.throwIfAborted();
+    if (!inputHook.allowed) {
+      const reason = inputHook.reason ?? 'Input blocked by Pre:input:submit hook.';
+      await failHeldInput(deps, origin, sessionId, reason);
+      return Response.json({ ok: false, error: reason, code: 'HOOK_DENIED', outcome: 'hook-denied' }, { status: 403 });
+    }
+    const combinedText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+    if (!combinedText.trim()) {
+      const reason = 'Input rewritten to empty text by Pre:input:submit hook.';
+      await failHeldInput(deps, origin, sessionId, reason);
+      return Response.json({ ok: false, error: reason, code: 'HOOK_DENIED', outcome: 'hook-denied' }, { status: 400 });
+    }
+    if (inputHook.text !== rawInboundText || inputHook.additionalContext !== undefined) {
+      textRewritten = inputHook.text !== rawInboundText;
+      effectiveInboundText = combinedText;
+      const nextTask = applyPreInputHookToTask(input.task, rawInboundText, inputHook.text, inputHook.additionalContext);
+      effectiveInput = { ...input, task: nextTask };
+    }
+  }
   const classic = isClassicOperation();
   const store = deps.workProposals;
   const spawn = (spawnInput: SpawnInput) => spawnOrSettle(deps, origin, spawnInput, logLabel, sessionId);
-  if (!store && !classic) return spawn(input);
+  if (!store && !classic) return spawn(effectiveInput);
 
   const config = readConversationGateConfig(deps.configManager);
   if (!isGatedSurface(config, origin?.surface) && !classic) {
-    return spawn(input);
+    return spawn(effectiveInput);
   }
 
   // Classify the message the OWNER sent, not the enriched prompt the broker
@@ -217,17 +273,17 @@ async function gateOwnedSurfaceSpawn(
   const options = deps.readingOptions ?? {};
   const sourceCurrent = deps.captureReadingSource?.(origin);
   options.signal?.throwIfAborted();
-  const spawnConversational = () => spawn({ ...input, ...conversationalFirstTurnOptions(deps, origin, input.tools, sessionId),
+  const spawnConversational = () => spawn({ ...effectiveInput, ...conversationalFirstTurnOptions(deps, origin, effectiveInput.tools, sessionId),
     outsideContract: true, replyStyle: 'conversational' as const });
   // No semantic statement about the message: the same native first-turn channel
   // capabilities as conversation, with no autonomous contract launch.
   if (classic) return spawnConversational();
-  const inboundText = origin?.text ?? input.task ?? '';
+  const inboundText = effectiveInboundText;
   // Screen the actual task before it can be retained in a pending proposal.
-  snapshotJudgmentInput(input.task);
+  snapshotJudgmentInput(effectiveInput.task);
   // Ingress asks the intent in the message's one reading; a spawn that did not
   // come through ingress (a continuation) asks it here, alone.
-  const intent = origin?.intent
+  const intent = (!textRewritten ? origin?.intent : undefined)
     ?? (await readInboundMessage({ message: inboundText, intent: true }, { signal: options.signal })).intent;
   // The policy that admitted the message is compared once, at the point the reading is acted on.
   options.signal?.throwIfAborted();
@@ -261,7 +317,7 @@ async function gateOwnedSurfaceSpawn(
   const inputId = findHeldInput(deps, origin, sessionId)?.id;
   const proposal = store.create({
     surfaceKind: origin?.surface ?? 'unknown',
-    task: input.task ?? inboundText ?? '',
+    task: effectiveInput.task ?? inboundText ?? '',
     summary,
     ttlMs: config.proposalTtlMs,
     ...(binding?.surfaceId ? { surfaceId: binding.surfaceId } : {}),

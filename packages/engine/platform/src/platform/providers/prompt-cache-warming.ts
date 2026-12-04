@@ -75,8 +75,8 @@ export interface PromptCacheWarmerOptions {
   readonly estimatePingCostUsd?: (() => number) | undefined;
   /** Optional settings-change subscription so runtime config edits take effect immediately. */
   readonly subscribeSettings?: ((onChange: () => void) => () => void) | undefined;
-  /** Executes the minimal 1-token prefix-keeping request. */
-  readonly sendWarmPing: (signal: AbortSignal) => Promise<void>;
+  /** Executes the minimal 1-token prefix-keeping request. Return `false` when skipped before sending. */
+  readonly sendWarmPing: (signal: AbortSignal) => Promise<boolean | void>;
   /** Injectable clock for deterministic tests. */
   readonly now?: (() => number) | undefined;
 }
@@ -87,6 +87,7 @@ export type PromptCacheWarmSkipReason =
   | 'idle-window-expired'
   | 'budget-exceeded'
   | 'in-flight'
+  | 'skipped'
   | 'disposed';
 
 export interface PromptCacheWarmAttempt {
@@ -155,13 +156,15 @@ export class PromptCacheWarmer {
   }
 
   /** Reset session-scoped warming state (on /clear, /new, /resume, or session switch). */
-  reset(): void {
+  reset(options?: { readonly preservePaused?: boolean | undefined }): void {
     if (this.disposed) return;
     this.clearTimer();
     this.activeAbort?.abort();
     this.activeAbort = undefined;
     this.warmCount = 0;
-    this.paused = false;
+    if (options?.preservePaused !== true) {
+      this.paused = false;
+    }
     this.lastActivityAt = this.now();
   }
 
@@ -221,7 +224,10 @@ export class PromptCacheWarmer {
     this.activeAbort = controller;
     this.inFlight = true;
     try {
-      await this.options.sendWarmPing(controller.signal);
+      const result = await this.options.sendWarmPing(controller.signal);
+      if (result === false) {
+        return { sent: false, reason: 'skipped' };
+      }
       this.warmCount += 1;
       return { sent: true };
     } catch (error: unknown) {

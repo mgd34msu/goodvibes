@@ -116,7 +116,12 @@ export function runConfiguredDaemonCli(
       // Installed native artifacts select the complete suite updater. Its
       // admitted transaction owns the configured WebUI alongside programs;
       // startup serves that exact directory without a second download path.
-      const updateArtifact = resolveInstalledDaemonUpdateArtifact({ isOverridden }, { signal: maintenance.signal });
+      // Package-managed / non-binary installs with GOODVIBES_SELF_UPDATE_COMMAND
+      // also receive a custom-command-only artifact so DaemonAutoUpdater runs.
+      const updateArtifact = resolveInstalledDaemonUpdateArtifact(
+        { isOverridden },
+        { signal: maintenance.signal, env, allowCustomUpdateCommand: true },
+      );
       const companion = getOrCreateCompanionToken('tui', { daemonHomeDir: daemonHomeDirectory });
       if (companion.quarantined) {
         stderr('The selected daemon operator token store was unreadable. A new shared token was created; paired clients must pair again. '

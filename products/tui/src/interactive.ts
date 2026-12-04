@@ -161,6 +161,8 @@ import { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
 import { createPluginPanelsModal } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { detectInlineImageProtocol, emitToolResultImages } from '@goodvibes/engine/terminal-shell/inline-images';
 import { firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
+import { isInvocationAdmitted } from '@goodvibes/engine/platform/platform/gate';
+import { currentToolExecuteOptions } from '@goodvibes/engine/platform/platform/tools';
 import {
   createSshRemoteToolClient,
   createSshStdioTransport,
@@ -425,7 +427,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     agentManager,
     fleetNodes,
     pendingCallId: () => pendingPermission?.callId,
-    turnActive: () => orchestrator.isThinking,
+    turnActive: () => orchestrator.isThinking || orchestrator.isTurnInFlight,
     sessionsDir: ctx.services.surface.sessionsDir,
     sessionId: () => runtime.sessionId,
     requestRender: () => render(),
@@ -513,6 +515,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     noAltScreen: cli.flags.noAltScreen,
     inlineMode,
     onResize: () => inlineFrameController?.onResize(),
+    onBeforeRestore: () => inlineFrameController?.reset(),
     ansi: { CLEAR_SCREEN, ALT_SCREEN_EXIT, PASTE_DISABLE, KEYBOARD_EXT_DISABLE, MOUSE_DISABLE, CURSOR_SHOW, FOCUS_DISABLE },
     getInput: () => input,
     render: () => renderScheduler.flushNow(), // resize: synchronous immediate path
@@ -755,6 +758,8 @@ async function main(prepared: PreparedShellCliRuntime) {
     notify: (m) => systemMessageRouter.high(m),
     getActiveToolCallId: () => oldestRunningTool(streamMetrics)?.callId,
     toggleMemoryProvenance: () => memoryProvenanceUi.toggle(),
+    hookDispatcher,
+    getSessionId: () => runtime.sessionId,
   });
   commandContext.isGenerating = () => orchestrator.isBusy;
   commandContext.restoreDraft = (text) => {
@@ -772,7 +777,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     homeDirectory,
     workingDirectory: workingDir,
     surfaceRoot: GOODVIBES_TUI_SURFACE_ROOT,
-    hooksFilePath: (configManager.get('tools.hooksFile') as string | undefined) || undefined,
+    getHooksFilePath: () => (configManager.get('tools.hooksFile') as string | undefined) || undefined,
     pluginManager: ctx.services.pluginManager,
     hookWorkbench: ctx.services.hookWorkbench,
     hookDispatcher: ctx.hookDispatcher,
@@ -807,47 +812,23 @@ async function main(prepared: PreparedShellCliRuntime) {
       const sshTarget = parseSshTarget(cli.flags.ssh);
       const sshTransport = createSshStdioTransport(sshTarget);
       unsubs.push(() => sshTransport.close());
-      let gatedByOrchestrator = 0;
-      let activeSshSignal: AbortSignal | undefined;
       const sshClient = createSshRemoteToolClient({
         target: sshTarget,
-        authorize: async (tool, params) => {
-          // Avoid double-prompting when the orchestrator's PermissionManager already gated this call.
-          if (gatedByOrchestrator > 0) return { allowed: true };
+        authorize: async (tool, params, signal?: AbortSignal) => {
+          // Avoid double-prompting when the orchestrator's PermissionManager already admitted this exact call.
+          if (isInvocationAdmitted(tool, params)) return { allowed: true };
+          const effectiveSignal = signal ?? currentToolExecuteOptions()?.signal;
           const allowed = await ctx.permissions.check(
             tool,
             params,
             undefined,
-            activeSshSignal ? { signal: activeSshSignal } : undefined,
+            effectiveSignal ? { signal: effectiveSignal } : undefined,
           );
           return allowed ? { allowed: true } : { allowed: false, reason: `Local permission gate denied remote ${tool} on ${sshTarget.host}.` };
         },
-        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal ?? activeSshSignal),
+        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal),
       });
       const overridden = installSshToolOverrides(ctx.toolRegistry, sshClient);
-      const overriddenSet = new Set<string>(overridden);
-      for (const wrapped of ctx.toolRegistry.list()) {
-        const name = wrapped.definition.name;
-        if (!overriddenSet.has(name)) continue;
-        const regOpts = ctx.toolRegistry.registrationOptionsFor(name);
-        const innerExecute = wrapped.execute.bind(wrapped);
-        ctx.toolRegistry.unregister(name);
-        ctx.toolRegistry.register({
-          ...wrapped,
-          async execute(args, options) {
-            const hasOrchestratorGate = Boolean(options?.callId);
-            const prevSignal = activeSshSignal;
-            activeSshSignal = options?.signal;
-            if (hasOrchestratorGate) gatedByOrchestrator += 1;
-            try {
-              return await innerExecute(args, options);
-            } finally {
-              if (hasOrchestratorGate) gatedByOrchestrator -= 1;
-              activeSshSignal = prevSignal;
-            }
-          },
-        }, regOpts);
-      }
       systemMessageRouter.high(
         `[SSH] Remote tool shim active for ${sshTarget.user ? `${sshTarget.user}@` : ''}${sshTarget.host} (${overridden.join(', ')}). Credentials and permission gate stay local.`,
         'info',
@@ -861,7 +842,7 @@ async function main(prepared: PreparedShellCliRuntime) {
   let lastImageSessionId = runtime.sessionId;
   let lastImageMessageCount = 0;
   const emitPendingInlineImages = (inInlineMode: boolean): void => {
-    if (!inInlineMode) return;
+    if (!inInlineMode || cli.flags.accessible) return;
     if (detectInlineImageProtocol() === 'none') return;
     const messageCount = conversation.getMessageCount();
     if (runtime.sessionId !== lastImageSessionId || messageCount < lastImageMessageCount) {
@@ -885,7 +866,8 @@ async function main(prepared: PreparedShellCliRuntime) {
     if (images.length < renderedInlineImageCount) {
       renderedInlineImageCount = images.length;
     } else if (images.length > renderedInlineImageCount) {
-      emitToolResultImages(images.slice(renderedInlineImageCount), stdout);
+      inlineFrameController?.clearInline();
+      emitToolResultImages(images.slice(renderedInlineImageCount), stdout, { accessible: cli.flags.accessible });
       renderedInlineImageCount = images.length;
     }
   };
@@ -1434,9 +1416,9 @@ async function main(prepared: PreparedShellCliRuntime) {
     if (inlineFrameController && !onboardingOwnsScreen && !viewFrame && layers.length === 0) {
       if (inlineWasSuspended) {
         inlineWasSuspended = false;
-        allowTerminalWrite(() => stdout.write('\r\x1b[J'));
-        inlineFrameController.onResize();
+        inlineFrameController.resumeFromOverlay();
       }
+      emitPendingInlineImages(true);
       const totalLines = conversation.history.getLineCount();
       inlineFrameController.renderFrame({
         totalHistoryLines: totalLines,
@@ -1447,7 +1429,6 @@ async function main(prepared: PreparedShellCliRuntime) {
         footerLines: shellFooterLines,
         cursor: hardwareCursor ? { x: hardwareCursor.x, y: Math.max(0, hardwareCursor.y - Math.max(0, height - shellFooterLines.length)) } : null,
       });
-      emitPendingInlineImages(true);
     } else {
       if (inlineFrameController && !inlineWasSuspended) {
         inlineFrameController.suspendForOverlay();

@@ -276,21 +276,44 @@ export type ChainActionRunner = (chain: HookChain, event: HookEvent) => Promise<
  */
 export const DECISION_RANK: Readonly<Record<NonNullable<HookResult['decision']>, number>> = { allow: 1, ask: 2, deny: 3 };
 
-const decisionRank = (result: HookResult): number => (result.decision ? DECISION_RANK[result.decision] ?? 0 : 0);
+const decisionRank = (result: HookResult): number => {
+  if (!result.decision || !(result.decision in DECISION_RANK)) return 0;
+  // A failed result never contributes an 'allow' decision.
+  if (!result.ok && result.decision === 'allow') return 0;
+  return DECISION_RANK[result.decision] ?? 0;
+};
 
-/** Combines two results: any failure fails, the higher-ranked decision wins with its reason (the first on a tie), context joins. */
+const plainUpdatedInput = (result: HookResult): Record<string, unknown> | undefined => (
+  result.ok && result.updatedInput && typeof result.updatedInput === 'object' && !Array.isArray(result.updatedInput)
+    ? result.updatedInput
+    : undefined
+);
+
+/** Combines two results: any failure fails, the higher-ranked decision wins with its reason (the first on a tie), context joins, and updatedInput shallow-merges across succeeding results. */
 function mergeResults(a: HookResult | null, b: HookResult): HookResult {
   if (!a) return b;
   const merged: HookResult = { ok: a.ok && b.ok };
   const error = a.error ?? b.error;
   if (error !== undefined) merged.error = error;
-  const decider = decisionRank(b) > decisionRank(a) ? b : a;
-  if (decider.decision !== undefined) merged.decision = decider.decision;
-  const reason = decider.decision !== undefined ? decider.reason : (a.reason ?? b.reason);
-  if (reason !== undefined) merged.reason = reason;
-  const context = [a.additionalContext, b.additionalContext].filter((part): part is string => !!part).join('\n');
+  const aRank = decisionRank(a);
+  const bRank = decisionRank(b);
+  const decider = bRank > aRank ? b : a;
+  const winningRank = Math.max(aRank, bRank);
+  if (winningRank > 0 && decider.decision !== undefined) {
+    merged.decision = decider.decision;
+    if (decider.reason !== undefined) merged.reason = decider.reason;
+  } else {
+    const reason = a.reason ?? b.reason;
+    if (reason !== undefined) merged.reason = reason;
+  }
+  const context = [
+    a.ok ? a.additionalContext : undefined,
+    b.ok ? b.additionalContext : undefined,
+  ].filter((part): part is string => !!part).join('\n');
   if (context) merged.additionalContext = context;
-  const updatedInput = b.updatedInput ?? a.updatedInput;
+  const aInput = plainUpdatedInput(a);
+  const bInput = plainUpdatedInput(b);
+  const updatedInput = aInput && bInput ? { ...aInput, ...bInput } : (bInput ?? aInput);
   if (updatedInput !== undefined) merged.updatedInput = updatedInput;
   const code = a.code ?? b.code;
   if (code !== undefined) merged.code = code;

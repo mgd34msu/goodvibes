@@ -346,7 +346,7 @@ const COMMAND_OPTIONS: Partial<Record<GoodVibesCliCommand, readonly CommandOptio
   'channel-profiles': options('channel-id', 'model', 'permission-mode', 'provider', 'yes'),
   workspaces: options('label', 'yes'),
   browser: [...options('arg', 'repair', 'visible'), { tokens: ['--help', '-h'], takesValue: false }],
-  plugin: [{ tokens: ['--sha256'], takesValue: true }, { tokens: ['--ref'], takesValue: true }, ...options('yes')],
+  plugin: [{ tokens: ['--sha256'], takesValue: true }, { tokens: ['--ref'], takesValue: true }, { tokens: ['--yes', '-y'], takesValue: false }],
   fleet: options('workstream', 'yes'),
   knowledge: KNOWLEDGE_OPTIONS,
   compat: KNOWLEDGE_OPTIONS,

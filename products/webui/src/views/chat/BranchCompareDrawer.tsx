@@ -3,7 +3,7 @@
  * drawer for edited/regenerated conversation turns in WebUI Chat.
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { GitBranch, X } from 'lucide-react';
 import type { ChatMessage } from './types';
 import { bestId, messageText, messageTone } from './message-utils';
@@ -134,6 +134,8 @@ export function BranchCompareDrawer({
 }: BranchCompareDrawerProps) {
   const [selectedIndex, setSelectedIndex] = useState(() => Math.max(0, priorMessages.length - 1));
   const [showAllLines, setShowAllLines] = useState(false);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  tabRefs.current.length = priorMessages.length;
 
   const clampedIndex = priorMessages.length === 0
     ? 0
@@ -170,6 +172,28 @@ export function BranchCompareDrawer({
     ? `Version ${selectedVersionNumber} vs active Version ${currentVersionNumber} · ${priorMessages.length + 1} in branch`
     : `${priorMessages.length + 1} in branch`;
 
+  const handleTabListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const count = priorMessages.length;
+    if (count <= 1) return;
+    const targetIdx = tabRefs.current.indexOf(event.target as HTMLButtonElement);
+    const currentIdx = targetIdx >= 0 ? targetIdx : clampedIndex;
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIdx + 1) % count;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIdx - 1 + count) % count;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = count - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setSelectedIndex(nextIndex);
+    setShowAllLines(false);
+    tabRefs.current[nextIndex]?.focus();
+  };
+
   return (
     <section className="message-lineage__retained" aria-label="Compare versions">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
@@ -181,13 +205,22 @@ export function BranchCompareDrawer({
       </div>
 
       {priorMessages.length > 1 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }} role="tablist" aria-label="Prior versions">
+        <div
+          style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}
+          role="tablist"
+          aria-label="Prior versions"
+          aria-orientation="horizontal"
+          onKeyDown={handleTabListKeyDown}
+        >
           {priorMessages.map((msg, idx) => {
             const versionNumber = priorVersionNumbers?.[idx] ?? (idx + 1);
             const isSelected = idx === clampedIndex;
             return (
               <Button
                 key={`${bestId(msg) || 'prior'}-${idx}`}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
                 role="tab"
                 aria-selected={isSelected}
                 tabIndex={isSelected ? 0 : -1}

@@ -83,16 +83,16 @@ export async function deliverSession(
  * A steer (`sessions.steer`) while this session runs a turn: the message goes into that turn before its next request
  * to the model. False when no turn runs (or the session has no loop): the caller delivers it, which starts one.
  */
-export function steerRunningSession(
+export async function steerRunningSession(
   state: HostedSessionManagerState,
   sessionId: string,
   text: string,
   correlationId?: string,
   delivery?: { readonly operatorInput?: boolean | undefined; readonly ownerTyped?: boolean | undefined },
-): boolean {
+): Promise<boolean> {
   const live = state.sessions.get(sessionId);
   if (!live?.runtime || !live.runtime.isRunning()) return false;
-  return live.runtime.steer(text, correlationId, delivery);
+  return await live.runtime.steer(text, correlationId, delivery);
 }
 
 /** Dedicated native path: exact broker input, real permit, no ordinary queue/retry. */

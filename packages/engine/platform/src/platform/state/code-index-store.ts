@@ -147,7 +147,8 @@ const EMBED_BATCH_SIZE = 64;
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
 function distanceToSimilarity(distance: number): number {
   if (!Number.isFinite(distance)) return 0;
-  return Math.max(0, Math.min(1, 1 - distance / 2));
+  // Unit-normalized L2 distance d = sqrt(2 - 2*cos) -> cos = 1 - (d^2)/2, matching pure-TS cosine similarity.
+  return Math.max(0, Math.min(1, 1 - (distance * distance) / 2));
 }
 
 function yieldToEventLoop(): Promise<void> {

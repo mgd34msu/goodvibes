@@ -35,7 +35,7 @@ import { assertPermissionActive, awaitPermission } from '../permissions/cancella
  * reads as undecided and is asked once more.
  */
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   openWorkspaceRegistrationStore,
   readWorkspaceRegisterSync,
@@ -302,6 +302,33 @@ export async function repositoryTrustNotice(input: {
 }
 
 /**
+ * Canonicalize `targetPath` via its nearest existing ancestor so symlinked
+ * parent directories resolve to their real target even when the leaf (or an
+ * intermediate directory) does not exist yet.
+ */
+function canonicalPathThroughAncestor(targetPath: string): string {
+  const abs = resolve(targetPath);
+  try {
+    return normalizeWorkspaceRoot(realpathSync(abs));
+  } catch {
+    const trailing: string[] = [];
+    let current = abs;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) return normalizeWorkspaceRoot(abs);
+      trailing.unshift(basename(current));
+      current = parent;
+      try {
+        const realParent = realpathSync(current);
+        return normalizeWorkspaceRoot(join(realParent, ...trailing));
+      } catch {
+        // Keep walking up to the nearest existing ancestor.
+      }
+    }
+  }
+}
+
+/**
  * True when `path` is a file the repository in `trust.workspaceRoot` could have
  * brought, so it waits on the owner's trust. A workspace that is the owner's
  * home directory holds no repository: files there are their own.
@@ -310,10 +337,15 @@ export function heldForRepositoryTrust(trust: Pick<RepositoryTrust, 'workspaceRo
   if (coversRepositoryFiles(trust)) return false;
   const root = trust.workspaceRoot;
   if (root === canonicalWorkspaceRoot(homeDirectory)) return false;
-  // Where the path is written and where it leads: a link in the checkout does not make its file the owner's.
+  const abs = resolve(path);
+  // Where the path is written, where its parent resolves, and where it leads:
+  // a link in (or pointing into) the checkout does not make its file the owner's.
   let real: string;
-  try { real = realpathSync(path); } catch { real = resolve(path); }
-  return pathCovers(root, normalizeWorkspaceRoot(resolve(path))) || pathCovers(root, real);
+  try { real = normalizeWorkspaceRoot(realpathSync(abs)); } catch { real = normalizeWorkspaceRoot(abs); }
+  const viaParent = normalizeWorkspaceRoot(join(canonicalPathThroughAncestor(dirname(abs)), basename(abs)));
+  return pathCovers(root, normalizeWorkspaceRoot(abs))
+    || pathCovers(root, real)
+    || pathCovers(root, viaParent);
 }
 
 /** The file earlier builds kept inside the workspace; read only to say it is no longer honored. */

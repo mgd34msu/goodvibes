@@ -298,7 +298,7 @@ const COMMANDS: readonly CommandSpec<GoodVibesCliCommand, GoodVibesCliFlagField>
   ['remote', [], ['discover']],
   ['bridge', [], []],
   ['hooks', ['hook'], ['validate']],
-  ['plugin', ['plugins'], ['init', 'validate', 'bundles', 'trust', 'verify', 'capabilities']],
+  ['plugin', ['plugins'], ['init', 'validate', 'install', 'bundles', 'trust', 'verify', 'capabilities']],
   ['completion', ['completions'], ['bash', 'zsh', 'fish']],
   ['help', [], []],
   ['version', [], []],

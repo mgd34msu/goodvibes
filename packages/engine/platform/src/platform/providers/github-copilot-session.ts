@@ -3,6 +3,8 @@
  * A new provider exchanges once; subsequent callers share its live session. */
 import { readJsonFileOrQuarantine, writeJsonFileAtomicSafe } from '../utils/atomic-json-store.js';
 import { logger } from '../utils/logger.js';
+import { pinnedFetch } from '../runtime/network/destination.js';
+import { resolveCheckedAddresses } from '../tools/fetch/pinned-request.js';
 import { ProviderAttemptDeniedError } from './attempt-guard.js';
 import { normalizeGitHubDomain } from './github-copilot-device-auth.js';
 import { VERSION } from '../version.js';
@@ -249,6 +251,18 @@ export class CopilotSessions {
     }
   }
 
+  private async fetchCopilotEndpoint(url: string, init: RequestInit): Promise<Response> {
+    if (this.#options.fetchFn) {
+      return this.#options.fetchFn(url, init);
+    }
+    const checkedAddresses = await resolveCheckedAddresses(url, {
+      trustTierConfig: {},
+      localhostApproved: false,
+    });
+    init.signal?.throwIfAborted();
+    return pinnedFetch(url, init, checkedAddresses);
+  }
+
   private async exchange(owner: CopilotCredentialOwner): Promise<CopilotSession> {
     this.retirePreviousCache(owner); this.assertCurrent(owner);
     const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(COPILOT_IO_TIMEOUT_MS)]);
@@ -261,12 +275,13 @@ export class CopilotSessions {
     if (credential.direct) return this.directSession(owner, source, domain, signal, null);
     let response: Response;
     try {
-      response = await (this.#options.fetchFn ?? fetch)(endpoints.tokenUrl, {
+      response = await this.fetchCopilotEndpoint(endpoints.tokenUrl, {
         method: 'GET', signal, redirect: 'error',
         headers: { Accept: 'application/json', Authorization: `Bearer ${source}`, ...copilotIdeHeaders(true) },
       });
-    } catch {
+    } catch (error) {
       this.assertCurrent(owner); signal.throwIfAborted();
+      if (error instanceof Error && error.message.startsWith('Request blocked:')) throw error;
       throw new Error(`GitHub Copilot session exchange could not reach ${domain}. Check the configured account and connection.`);
     }
     try {
@@ -301,12 +316,13 @@ export class CopilotSessions {
     const endpoints = copilotEndpointsForDomain(domain);
     let response: Response;
     try {
-      response = await (this.#options.fetchFn ?? fetch)(endpoints.accountUrl, {
+      response = await this.fetchCopilotEndpoint(endpoints.accountUrl, {
         method: 'GET', signal, redirect: 'error',
         headers: { Accept: 'application/json', Authorization: `Bearer ${source}`, ...copilotIdeHeaders(true) },
       });
-    } catch {
+    } catch (error) {
       this.assertCurrent(owner); signal.throwIfAborted();
+      if (error instanceof Error && error.message.startsWith('Request blocked:')) throw error;
       throw new Error(`${refused}the GitHub Copilot account could not be read from ${domain}. Check the configured account and connection.`);
     }
     try {

@@ -5,8 +5,8 @@ import type { ToolRegistry } from '../tools/registry.js';
 import type { Tool, ToolDefinition } from '../types/tools.js';
 import type { RuntimeEventBus, AnyRuntimeEvent, RuntimeEventPayload } from '../runtime/events/index.js';
 import type { HookDefinition } from '../hooks/types.js';
-import { hookDefinitionProblem, type HookDispatcher } from '../hooks/dispatcher.js';
-import { hookPatternProblem } from '../hooks/contracts.js';
+import type { HookDispatcher } from '../hooks/dispatcher.js';
+import { hookDefinitionProblem, hookPatternProblem } from '../hooks/validation.js';
 import type { VirtualModelDefinition } from '../providers/virtual-models.js';
 import type { GatewayMethodCatalog, GatewayMethodDescriptor, GatewayMethodHandler } from '../control-plane/index.js';
 import {
@@ -133,7 +133,7 @@ export interface PluginUIHost {
   registerPanel?(panel: PluginPanelDefinition): () => void;
   select?(prompt: string, choices: readonly { readonly value: string; readonly label: string }[]): Promise<string | null>;
   confirm?(prompt: string): Promise<boolean>;
-  input?(prompt: string, options?: { readonly placeholder?: string | undefined; readonly secret?: boolean | undefined }): Promise<string | null>;
+  input?(prompt: string, options?: { readonly placeholder?: string | undefined; readonly defaultValue?: string | undefined; readonly secret?: boolean | undefined }): Promise<string | null>;
 }
 
 export interface PluginUIAPI {
@@ -142,7 +142,7 @@ export interface PluginUIAPI {
   setWidget(id: string, widget: PluginWidgetDefinition | null): void;
   select(prompt: string, choices: readonly { readonly value: string; readonly label: string }[]): Promise<string | null>;
   confirm(prompt: string): Promise<boolean>;
-  input(prompt: string, options?: { readonly placeholder?: string | undefined; readonly secret?: boolean | undefined }): Promise<string | null>;
+  input(prompt: string, options?: { readonly placeholder?: string | undefined; readonly defaultValue?: string | undefined; readonly secret?: boolean | undefined }): Promise<string | null>;
 }
 
 export interface PluginAPI {
@@ -706,12 +706,11 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
           if (!active) return;
           active = false;
           if (slotKey !== undefined) {
-            const current = activeHooksBySlot.get(slotKey);
-            if (current !== undefined) {
-              ctx.hookDispatcher?.unregisterExact(pattern, current);
+            if (activeHooksBySlot.get(slotKey) === ownedDef) {
               activeHooksBySlot.delete(slotKey);
-              return;
+              ctx.hookDispatcher?.unregisterExact(pattern, ownedDef);
             }
+            return;
           }
           ctx.hookDispatcher?.unregisterExact(pattern, ownedDef);
         };

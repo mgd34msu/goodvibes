@@ -42,6 +42,7 @@
 
 import { loadRecoveryConversation, releaseOfferedRecoverySnapshot, removeRecoveryPoint } from './session-recovery.js';
 import type { ConversationManager, ConversationMessageSnapshot } from '../core/conversation.js';
+import { SessionTree, type SessionTreeState } from '../sessions/session-tree.js';
 import type { SessionSurface } from './session-surface.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
@@ -100,6 +101,12 @@ export interface ApplyRecoverySnapshotOptions {
   readonly persistSnapshot: (messages: ConversationMessageSnapshot[]) => void;
   /** The user's answer, from {@link confirmRecoveryRestore}. */
   readonly confirmation: RecoveryRestoreConfirmation;
+  /**
+   * Optional fallback v3 DAG session tree (e.g. read from the durable store
+   * before recovery overwrites it) used when the recovery snapshot did not
+   * include a tree, preserving non-active branches, labels, and branch stores.
+   */
+  readonly tree?: SessionTreeState | undefined;
 }
 
 /** Why a restore did not happen. Each value is a fact a surface can report as-is. */
@@ -160,6 +167,63 @@ function readOptionalString(snapshot: unknown, key: string): string | undefined 
   return typeof value === 'string' ? value : undefined;
 }
 
+function stableMessageKey(message: object): string {
+  return JSON.stringify(message, (key, value: unknown) => (key === 'presentation' ? undefined : value));
+}
+
+function reconcileTreeWithMessages(
+  baseTree: SessionTreeState,
+  messages: readonly ConversationMessageSnapshot[],
+): SessionTreeState {
+  const tree = new SessionTree(baseTree);
+  const activeNonSystem = tree.getMessages().filter((m) => m.role !== 'system');
+  const nextNonSystem = messages.filter((m) => m.role !== 'system');
+  let common = 0;
+  const limit = Math.min(activeNonSystem.length, nextNonSystem.length);
+  while (common < limit && stableMessageKey(activeNonSystem[common]!) === stableMessageKey(nextNonSystem[common]!)) {
+    common++;
+  }
+  if (common === activeNonSystem.length && common === nextNonSystem.length) {
+    return baseTree;
+  }
+  if (common < activeNonSystem.length) {
+    const branch = tree.getBranch();
+    let lastCompactionIdx = -1;
+    for (let i = 0; i < branch.length; i++) {
+      if (branch[i]?.type === 'compaction') lastCompactionIdx = i;
+    }
+    const nonSysBranchIndices: number[] = [];
+    if (lastCompactionIdx !== -1) {
+      nonSysBranchIndices.push(lastCompactionIdx);
+      for (let i = lastCompactionIdx + 1; i < branch.length; i++) {
+        const entry = branch[i]!;
+        if (entry.type === 'message' && entry.message.role !== 'system') {
+          nonSysBranchIndices.push(i);
+        }
+      }
+    } else {
+      for (let i = 0; i < branch.length; i++) {
+        const entry = branch[i]!;
+        if (entry.type === 'message' && entry.message.role !== 'system') {
+          nonSysBranchIndices.push(i);
+        }
+      }
+    }
+    const divergeIdx = nonSysBranchIndices[common];
+    if (divergeIdx !== undefined) {
+      const divergeEntry = branch[divergeIdx]!;
+      const rewindTarget = divergeEntry.type === 'compaction' ? null : divergeEntry.parentId;
+      tree.navigateTo(rewindTarget);
+    } else {
+      tree.navigateTo(null);
+    }
+  }
+  for (let i = common; i < nextNonSystem.length; i++) {
+    tree.appendMessage(nextNonSystem[i]!);
+  }
+  return tree.toState();
+}
+
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 /**
@@ -205,6 +269,11 @@ export function applyRecoverySnapshot(options: ApplyRecoverySnapshotOptions): Ap
     };
   }
 
+  const snapshotTree = snapshot.tree && snapshot.tree.entries.length > 0 ? snapshot.tree : undefined;
+  const fallbackTree = options.tree && options.tree.entries.length > 0 ? options.tree : undefined;
+  const baseTree = snapshotTree ?? fallbackTree;
+  const restoredTree = baseTree ? reconcileTreeWithMessages(baseTree, messages) : undefined;
+
   const before = conversation.toJSON();
   try {
     conversation.resetAll();
@@ -212,6 +281,7 @@ export function applyRecoverySnapshot(options: ApplyRecoverySnapshotOptions): Ap
       messages: messages as never[],
       title: readOptionalString(snapshot, 'title'),
       titleSource: readOptionalString(snapshot, 'titleSource') as never,
+      ...(restoredTree ? { tree: restoredTree } : {}),
     });
     conversation.rebuildHistory?.();
   } catch (error) {

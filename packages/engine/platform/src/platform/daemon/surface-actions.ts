@@ -40,6 +40,7 @@ import { refuseCardShapedIngress, refuseCardTalk, CARD_SHAPES_REFUSED_REASON, JU
 import { readInboundMessage, type InboundReading } from './inbound-reading.js';
 import { isGatedSurface, readConversationGateConfig } from '../agents/conversation-gate.js';
 import {
+  applyPreInputHookToTask,
   deliverProposalNotice,
   settleUnstartedWork,
   gateSurfaceSpawn,
@@ -48,6 +49,7 @@ import {
   type OwnerConversation,
   type SurfaceIngressOrigin,
 } from './surface-conversation-gate.js';
+import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '../hooks/dispatch-helpers.js';
 import type { OwnerAnswer, OwnerInbox, OwnerItem } from '../control-plane/owner-inbox.js';
 import { isOwnerConversation, orderOwnerAlertRoutes } from './owner-alert.js';
 import { isChannelSurfaceKind } from '../../events/surfaces.js';
@@ -160,6 +162,8 @@ interface DaemonSurfaceActionContext {
   readonly ingressAlarm?: import('../channels/ingress-alarm.js').ChannelIngressAlarm | undefined;
   /** Where a channel conversation's work runs when its channel has no project (surface-conversation-gate.ts). */
   readonly projectForWork?: import('./surface-conversation-gate.js').ConversationGateDeps['projectForWork'];
+  /** Optional hook dispatcher for Pre:input:submit on inbound channel/webhook messages (falls back to companionChatManager's dispatcher). */
+  readonly hookDispatcher?: HookDispatcherFire | null | undefined;
 }
 
 /**
@@ -369,20 +373,72 @@ export class DaemonSurfaceActionHelper {
     };
   }
 
+  private resolveHookDispatcher(): HookDispatcherFire | null {
+    return this.context.hookDispatcher ?? this.context.companionChatManager?.getHookDispatcher?.() ?? null;
+  }
+
   buildGenericWebhookAdapterContext(): GenericWebhookAdapterContext {
     // The same scope as the chat surfaces, so `status`, `cancel` and `retry <id>`
-    // work over the webhook under the same rules. Its spawn stays ungated: a
-    // webhook is authorized when it is configured.
+    // work over the webhook under the same rules. Its spawn stays outside the
+    // conversation-first gate (webhooks are machine automation), while still
+    // enforcing Pre:input:submit hooks before starting work.
     const scope = this.createIngressScope();
+    let webhookPreInput: {
+      readonly originalText: string;
+      readonly rewrittenText: string;
+      readonly additionalContext?: string | undefined;
+    } | null = null;
     return {
       secretsManager: this.context.secretsManager,
       configManager: this.context.configManager,
       routeBindings: this.context.routeBindings,
       sessionBroker: this.context.sessionBroker,
-      authorizeSurfaceIngress: (input) => scope.authorizeSurfaceIngress(input),
+      authorizeSurfaceIngress: async (input) => {
+        webhookPreInput = null;
+        const decision = await scope.authorizeSurfaceIngress(input);
+        if (!decision.allowed) return decision;
+        const hookDispatcher = this.resolveHookDispatcher();
+        if (!hookDispatcher || !input.text || !input.text.trim()) return decision;
+        const inputHook = await firePreInputHook(hookDispatcher, input.channelId ?? input.threadId ?? 'webhook', {
+          text: input.text,
+          surface: 'daemon',
+          delivery: 'turn',
+        });
+        if (!inputHook.allowed) {
+          return {
+            ...decision,
+            allowed: false,
+            reason: inputHook.reason ?? 'Input blocked by Pre:input:submit hook.',
+          };
+        }
+        const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+        if (!finalText.trim()) {
+          return {
+            ...decision,
+            allowed: false,
+            reason: 'Input rewritten to empty text by Pre:input:submit hook.',
+          };
+        }
+        if (inputHook.text !== input.text || inputHook.additionalContext !== undefined) {
+          webhookPreInput = {
+            originalText: input.text,
+            rewrittenText: inputHook.text,
+            ...(inputHook.additionalContext !== undefined ? { additionalContext: inputHook.additionalContext } : {}),
+          };
+        }
+        return decision;
+      },
       parseSurfaceControlCommand: scope.parseSurfaceControlCommand,
       performSurfaceControlCommand: scope.performSurfaceControlCommand,
-      trySpawnAgent: (input, logLabel, sessionId) => this.context.trySpawnAgent(input, logLabel, sessionId),
+      trySpawnAgent: (input, logLabel, sessionId) => {
+        const effectiveInput = webhookPreInput !== null
+          ? {
+            ...input,
+            task: applyPreInputHookToTask(input.task, webhookPreInput.originalText, webhookPreInput.rewrittenText, webhookPreInput.additionalContext),
+          }
+          : input;
+        return this.context.trySpawnAgent(effectiveInput, logLabel, sessionId);
+      },
       surfaceDeliveryEnabled: (surface) => this.context.surfaceDeliveryEnabled(surface),
       signWebhookPayload: (body, secret) => this.context.signWebhookPayload(body, secret),
       queueWebhookReply: (input) => this.context.queueWebhookReply(input),
@@ -483,6 +539,7 @@ export class DaemonSurfaceActionHelper {
       ownerInbox: this.context.ownerInbox,
       senderIsGuest: (surface: string, userId: string | undefined) => this.senderIsGuest(surface, userId),
       projectForWork: this.context.projectForWork,
+      hookDispatcher: this.resolveHookDispatcher(),
     };
   }
 

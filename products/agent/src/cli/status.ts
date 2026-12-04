@@ -5,6 +5,7 @@ import type { PermissionModeInForce } from '@goodvibes/engine/platform/platform/
 import { yesNo } from '@goodvibes/engine/terminal-shell/cli-output';
 import type { ConnectedHostReadiness } from '../runtime/connected-host-readiness.ts';
 import { resolveGoodVibesDaemonHome, type ConfigManager } from '@goodvibes/engine/platform/platform/config';
+import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/daemon/lifecycle-marker';
 import type { OnboardingCheckMarkerState } from '../runtime/onboarding/index.ts';
 import { resolveRuntimeEndpointBinding } from './endpoints.ts';
 import type { GoodVibesCliOutputFormat } from './types.ts';
@@ -245,19 +246,31 @@ function findingSlug(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64).replace(/-+$/g, '');
 }
 
+function parseDriftUpdatedAt(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
 /** Read the daemon's persisted Jev statistical drift alert state without modifying disk. */
 export function readPersistedJudgmentDriftStatus(
   configManager: Partial<Pick<ConfigManager, 'getControlPlaneConfigDir'>>,
   homeDirectory: string,
 ): CliJudgmentDriftStatus {
   const candidates = new Set<string>();
+  // The daemon writes to ~/.goodvibes/<DAEMON_STATE_SURFACE_ROOT>/control-plane/judgment-drift-state.json;
+  // check that primary location first before the Agent surface configDir and legacy fallbacks.
+  candidates.add(join(homeDirectory, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
   const configDir = configManager.getControlPlaneConfigDir?.();
   if (configDir) candidates.add(join(configDir, 'control-plane', 'judgment-drift-state.json'));
   candidates.add(join(resolveGoodVibesDaemonHome(homeDirectory), 'control-plane', 'judgment-drift-state.json'));
   candidates.add(join(homeDirectory, '.goodvibes', 'daemon', 'control-plane', 'judgment-drift-state.json'));
   candidates.add(join(homeDirectory, '.goodvibes', 'control-plane', 'judgment-drift-state.json'));
 
-  let clearRecord: CliJudgmentDriftStatus | null = null;
+  let authoritative: CliJudgmentDriftStatus | null = null;
   for (const path of candidates) {
     try {
       if (!existsSync(path)) continue;
@@ -267,18 +280,23 @@ export function readPersistedJudgmentDriftStatus(
       const fingerprint = typeof record.lastAlertedFingerprint === 'string' && record.lastAlertedFingerprint.trim().length > 0
         ? record.lastAlertedFingerprint.trim()
         : null;
-      const updatedAt = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt)
-        ? record.updatedAt
-        : null;
-      if (fingerprint !== null) {
-        return { state: 'active', fingerprint, updatedAt, path };
+      const updatedAt = parseDriftUpdatedAt(record.updatedAt);
+      const current: CliJudgmentDriftStatus = fingerprint !== null
+        ? { state: 'active', fingerprint, updatedAt, path }
+        : { state: 'clear', fingerprint: null, updatedAt, path };
+      if (authoritative === null) {
+        authoritative = current;
+      } else if (
+        current.updatedAt !== null
+        && (authoritative.updatedAt === null || current.updatedAt > authoritative.updatedAt)
+      ) {
+        authoritative = current;
       }
-      clearRecord ??= { state: 'clear', fingerprint: null, updatedAt, path };
     } catch {
       // Unreadable or malformed file; try remaining candidates without failing status/doctor.
     }
   }
-  return clearRecord ?? { state: 'none', fingerprint: null, updatedAt: null, path: null };
+  return authoritative ?? { state: 'none', fingerprint: null, updatedAt: null, path: null };
 }
 
 function describeJudgmentDriftStatus(drift: CliJudgmentDriftStatus): string {

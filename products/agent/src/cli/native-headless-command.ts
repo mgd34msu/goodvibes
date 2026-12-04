@@ -84,6 +84,8 @@ export async function runNativeHeadlessCommand(runtime: HeadlessCommandRuntime, 
                 messages: conversationMessagesAsSessionRecords(messages),
                 timestamp: Date.now(),
                 title: ctx.conversation.title,
+                ...ctx.conversation.branchState(),
+                tree: ctx.conversation.getSessionTree().toState(),
                 ...buildPersistedSessionContextFromFacts(messages, ctx.conversation.getTitleSource(), {
                   pendingApprovals: ctx.uiServices.readModels.session.getSnapshot().pendingApproval ? 1 : 0,
                 }),

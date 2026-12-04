@@ -3,7 +3,7 @@ import { isTerminalContractStatus } from '@goodvibes/engine/platform/platform/co
 import type { ContractRunner, ContractStatus } from '@goodvibes/engine/platform/platform/contract';
 import type { ConversationMessageSnapshot, Orchestrator, TurnFailoverMove } from '@goodvibes/engine/platform/platform/core';
 import { describePermissionModeInForce, setRunAnswersEveryQuestion, setRunHoldsForOwner, type PermissionManager, type PermissionRequestHandler } from '@goodvibes/engine/platform/platform/permissions';
-import { firePreInputHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
+import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { VERSION } from '@goodvibes/engine/platform/platform/version';
 import { buildPersistedSessionContextFromFacts } from '@goodvibes/engine/platform/platform/runtime/operations';
 import type { RuntimeEventBus } from '@goodvibes/engine/platform/platform/runtime/state';
@@ -164,11 +164,7 @@ export async function executeHeadlessTurn(
           error: preInput.reason ?? 'Input blocked by Pre:input:submit hook.',
         };
       }
-      const nextText = preInput.additionalContext
-        ? (preInput.text.trim().length > 0
-            ? `${preInput.text}\n\n[Pre:input:submit hook] ${preInput.additionalContext}`
-            : `[Pre:input:submit hook] ${preInput.additionalContext}`)
-        : preInput.text;
+      const nextText = combinePreInputHookText(preInput.text, preInput.additionalContext);
       if (!nextText.trim()) {
         return {
           exitCode: 1,

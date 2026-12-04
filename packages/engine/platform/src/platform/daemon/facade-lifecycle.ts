@@ -1171,6 +1171,8 @@ export class DaemonLifecycleRuntime {
     const intervalMinutes = Number(configManager.get('update.intervalMinutes') ?? 60);
     const firstCheckSeconds = Number(configManager.get('update.firstCheckSeconds') ?? 30);
     const alertAfter = Number(configManager.get('update.alertAfterFailedChecks') ?? 3);
+    const isCompiled = this.options.isCompiledBinary ?? (() => isCompiledBinaryInvocation(currentProcessSignals()));
+    const allowAdoption = !artifact.customUpdateCommandOnly && isCompiled();
     const updater = new DaemonAutoUpdater({
       currentVersion: artifact.version,
       ...(artifact.suite ? { suite: { configManager } } : {}),
@@ -1189,7 +1191,7 @@ export class DaemonLifecycleRuntime {
       ...(this.options.workAdmission ? { workAdmission: this.options.workAdmission } : {}),
       receipts: this.receiptStore(),
       receiptTimeZone: () => receiptTimeZone(this.options.configManager),
-      serviceActions: this.buildServiceActions(),
+      serviceActions: this.buildServiceActions(undefined, undefined, allowAdoption),
       // Read from disk on every check, not captured once: the rejection this
       // has to honor was written by the boot BEFORE the one running now.
       rejectedVersion: () => this.rejectedUpdateVersion(),
@@ -1304,7 +1306,7 @@ export class DaemonLifecycleRuntime {
   }
 
   /** The service-manager actions shared by the update swap and boot promotion. */
-  private buildServiceActions(signal?: AbortSignal, assertCurrent?: () => void): AutoUpdateServiceActions {
+  private buildServiceActions(signal?: AbortSignal, assertCurrent?: () => void, allowAdoption = true): AutoUpdateServiceActions {
     // The manager's own reading: the owner's setting, else the install's default unit name.
     const requestedName = this.options.platformServiceManager.serviceName();
     let serviceName = requestedName;
@@ -1335,6 +1337,7 @@ export class DaemonLifecycleRuntime {
     // and reloaded before the runtime stops, so `enable` is the only step after the stop.
     let adoptionPrepared = false;
     const prepareAdoption = async (actionSignal: AbortSignal | undefined): Promise<ServiceHandoverOutcome> => {
+      if (!allowAdoption) return { status: 'unsupported', detail: 'service adoption is disabled for non-binary or package-managed daemons' };
       if (adoptionPrepared) return { status: 'accepted' };
       // No supported enqueue path means no unit should be installed either.
       if (platform !== 'linux') return { status: 'unsupported', detail: 'service adoption is only supported on systemd' };
@@ -1376,14 +1379,17 @@ export class DaemonLifecycleRuntime {
           if (selectedService && (name !== selectedService.name || status.path !== selectedService.path
             || platform === 'darwin' && (status.pid !== selectedService.pid || status.contents !== selectedService.contents))) return { supported: false,
             detail: 'The selected service identity or definition changed before unattended handover.' };
-          if (supervised !== (status.installed && status.running)) return { supported: false,
+          const isCurrentlySupervised = status.installed && status.running;
+          if (!allowAdoption && !isCurrentlySupervised) return { supported: false, supervised: false,
+            detail: 'Unattended service adoption is disabled for non-binary or package-managed daemons.' };
+          if (supervised !== isCurrentlySupervised) return { supported: false,
             detail: 'The selected service identity or supervision changed before unattended handover.' };
           if (platform === 'darwin' && (!supervised || status.pid !== process.pid || !status.serviceName?.trim()
             || !status.path || typeof status.contents !== 'string' || typeof process.getuid !== 'function')) return { supported: false,
             detail: 'Unattended launchd handover requires this process to own its selected loaded service.' };
           selectedService ??= { name, path: status.path, pid: status.pid, contents: status.contents };
           serviceName = selectedService.name;
-          return { supported: true, supervised: status.installed && status.running };
+          return { supported: true, supervised: isCurrentlySupervised };
         } catch { return { supported: false, detail: 'The selected service manager could not be confirmed for unattended handover.' }; }
       },
       ...(platform === 'darwin' ? { reserve: async (supervised: boolean, actionSignal: AbortSignal) => {
@@ -1418,6 +1424,7 @@ export class DaemonLifecycleRuntime {
       },
       prepareAdoption: async (actionSignal = signal) => prepareAdoption(actionSignal),
       adoptIntoService: async (actionSignal = signal) => {
+        if (!allowAdoption) return { status: 'unsupported', detail: 'service adoption is disabled for non-binary or package-managed daemons' };
         const prepared = await prepareAdoption(actionSignal);
         if (prepared.status !== 'accepted') return prepared;
         if (actionSignal?.aborted || this.hasTransactionRecovery()) return { status: 'unknown', detail: 'handover cancelled or filesystem recovery required' };

@@ -52,6 +52,7 @@ import {
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '../hooks/dispatch-helpers.js';
+import { isSurfaceInputPreInputChecked } from '../adapters/surface-message.js';
 import { isAdmissionRefusal } from './work-admission.js';
 
 /**
@@ -78,6 +79,8 @@ export interface SurfaceIngressOrigin {
    * for is proposed to the owner, never to them.
    */
   readonly guest?: true | undefined;
+  /** True when `Pre:input:submit` already validated and transformed this inbound message before broker submission. */
+  readonly preInputChecked?: true | undefined;
 }
 
 /** One of the owner's own conversations, with the id the owner writes from there. */
@@ -233,7 +236,10 @@ async function gateOwnedSurfaceSpawn(
   let effectiveInput = input;
   let effectiveInboundText = rawInboundText;
   let textRewritten = false;
-  if (deps.hookDispatcher && rawInboundText.length > 0) {
+  const heldInput = findHeldInput(deps, origin, sessionId);
+  const alreadyPreInputChecked = origin?.preInputChecked === true
+    || (sessionId !== undefined && heldInput !== undefined && isSurfaceInputPreInputChecked(sessionId, heldInput.id));
+  if (!alreadyPreInputChecked && deps.hookDispatcher && rawInboundText.length > 0) {
     const inputHook = await firePreInputHook(deps.hookDispatcher, sessionId ?? origin?.surface ?? 'daemon-channel', {
       text: rawInboundText,
       surface: 'daemon',

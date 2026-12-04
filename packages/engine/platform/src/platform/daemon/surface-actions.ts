@@ -40,7 +40,6 @@ import { refuseCardShapedIngress, refuseCardTalk, CARD_SHAPES_REFUSED_REASON, JU
 import { readInboundMessage, type InboundReading } from './inbound-reading.js';
 import { isGatedSurface, readConversationGateConfig } from '../agents/conversation-gate.js';
 import {
-  applyPreInputHookToTask,
   deliverProposalNotice,
   settleUnstartedWork,
   gateSurfaceSpawn,
@@ -49,6 +48,11 @@ import {
   type OwnerConversation,
   type SurfaceIngressOrigin,
 } from './surface-conversation-gate.js';
+import {
+  attachSurfacePreInputRunner,
+  type SurfacePreInputContext,
+  type SurfacePreInputDecision,
+} from '../adapters/surface-message.js';
 import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '../hooks/dispatch-helpers.js';
 import type { OwnerAnswer, OwnerInbox, OwnerItem } from '../control-plane/owner-inbox.js';
 import { isOwnerConversation, orderOwnerAlertRoutes } from './owner-alert.js';
@@ -342,12 +346,59 @@ export class DaemonSurfaceActionHelper {
         };
         return gateSurfaceSpawn(this.conversationGateDeps({ signal: lifecycle, beforeAttempt: assertCurrent }), capturedOrigin, input, logLabel, sessionId);
       },
+      // Runs Pre:input:submit once before sessionBroker.submitMessage / followUpMessage so
+      // spawn, continued-live, and queued-follow-up modes all enforce deny/rewrite/context uniformly.
+      runPreInput: async (ctx: SurfacePreInputContext): Promise<SurfacePreInputDecision> => {
+        const hookDispatcher = this.resolveHookDispatcher();
+        if (!hookDispatcher || !ctx.text.trim()) {
+          return { allowed: true, text: ctx.text, checked: false };
+        }
+        const inputHook = await firePreInputHook(
+          hookDispatcher,
+          ctx.sessionId ?? ctx.channelId ?? ctx.threadId ?? ctx.surface,
+          {
+            text: ctx.text,
+            surface: 'daemon',
+            delivery: ctx.intent === 'follow-up' ? 'follow-up' : 'turn',
+          },
+        );
+        lifecycle.throwIfAborted();
+        if (!inputHook.allowed) {
+          return {
+            allowed: false,
+            text: ctx.text,
+            checked: true,
+            reason: inputHook.reason ?? 'Input blocked by Pre:input:submit hook.',
+            status: 403,
+          };
+        }
+        const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+        if (!finalText.trim()) {
+          return {
+            allowed: false,
+            text: ctx.text,
+            checked: true,
+            reason: 'Input rewritten to empty text by Pre:input:submit hook.',
+            status: 400,
+          };
+        }
+        const textRewritten = inputHook.text !== ctx.text;
+        if (origin.current) {
+          const { intent: _staleIntent, ...withoutIntent } = origin.current;
+          origin.current = {
+            ...(textRewritten ? withoutIntent : origin.current),
+            text: finalText,
+            preInputChecked: true,
+          };
+        }
+        return { allowed: true, text: finalText, checked: true };
+      },
     };
   }
 
   buildSurfaceAdapterContext(): SurfaceAdapterContext {
-    const scope = this.createIngressScope();
-    return {
+    const { runPreInput, ...scope } = this.createIngressScope();
+    const adapterContext: SurfaceAdapterContext = {
       delegatedTelegram: this.context.delegatedTelegram,
       ...(this.context.deliverSurfaceNotice ? { deliverSurfaceNotice: this.context.deliverSurfaceNotice } : {}),
       hasPaymentReplyWindow: () => this.paymentReplies.pending > 0,
@@ -371,6 +422,9 @@ export class DaemonSurfaceActionHelper {
       postNtfyRemoteChatMessage: (input) => this.postNtfyRemoteChatMessage(input),
       postHomeAssistantChatMessage: (input) => this.postHomeAssistantChatMessage(input),
     };
+    attachSurfacePreInputRunner(adapterContext, runPreInput);
+    attachSurfacePreInputRunner(adapterContext.trySpawnAgent, runPreInput);
+    return adapterContext;
   }
 
   private resolveHookDispatcher(): HookDispatcherFire | null {
@@ -381,68 +435,24 @@ export class DaemonSurfaceActionHelper {
     // The same scope as the chat surfaces, so `status`, `cancel` and `retry <id>`
     // work over the webhook under the same rules. Its spawn stays outside the
     // conversation-first gate (webhooks are machine automation), while still
-    // enforcing Pre:input:submit hooks before starting work.
-    const scope = this.createIngressScope();
-    let webhookPreInput: {
-      readonly originalText: string;
-      readonly rewrittenText: string;
-      readonly additionalContext?: string | undefined;
-    } | null = null;
-    return {
+    // enforcing Pre:input:submit hooks before broker submission for all modes.
+    const { runPreInput, ...scope } = this.createIngressScope();
+    const webhookContext: GenericWebhookAdapterContext = {
       secretsManager: this.context.secretsManager,
       configManager: this.context.configManager,
       routeBindings: this.context.routeBindings,
       sessionBroker: this.context.sessionBroker,
-      authorizeSurfaceIngress: async (input) => {
-        webhookPreInput = null;
-        const decision = await scope.authorizeSurfaceIngress(input);
-        if (!decision.allowed) return decision;
-        const hookDispatcher = this.resolveHookDispatcher();
-        if (!hookDispatcher || !input.text || !input.text.trim()) return decision;
-        const inputHook = await firePreInputHook(hookDispatcher, input.channelId ?? input.threadId ?? 'webhook', {
-          text: input.text,
-          surface: 'daemon',
-          delivery: 'turn',
-        });
-        if (!inputHook.allowed) {
-          return {
-            ...decision,
-            allowed: false,
-            reason: inputHook.reason ?? 'Input blocked by Pre:input:submit hook.',
-          };
-        }
-        const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
-        if (!finalText.trim()) {
-          return {
-            ...decision,
-            allowed: false,
-            reason: 'Input rewritten to empty text by Pre:input:submit hook.',
-          };
-        }
-        if (inputHook.text !== input.text || inputHook.additionalContext !== undefined) {
-          webhookPreInput = {
-            originalText: input.text,
-            rewrittenText: inputHook.text,
-            ...(inputHook.additionalContext !== undefined ? { additionalContext: inputHook.additionalContext } : {}),
-          };
-        }
-        return decision;
-      },
+      authorizeSurfaceIngress: (input) => scope.authorizeSurfaceIngress(input),
       parseSurfaceControlCommand: scope.parseSurfaceControlCommand,
       performSurfaceControlCommand: scope.performSurfaceControlCommand,
-      trySpawnAgent: (input, logLabel, sessionId) => {
-        const effectiveInput = webhookPreInput !== null
-          ? {
-            ...input,
-            task: applyPreInputHookToTask(input.task, webhookPreInput.originalText, webhookPreInput.rewrittenText, webhookPreInput.additionalContext),
-          }
-          : input;
-        return this.context.trySpawnAgent(effectiveInput, logLabel, sessionId);
-      },
+      trySpawnAgent: (input, logLabel, sessionId) => this.context.trySpawnAgent(input, logLabel, sessionId),
       surfaceDeliveryEnabled: (surface) => this.context.surfaceDeliveryEnabled(surface),
       signWebhookPayload: (body, secret) => this.context.signWebhookPayload(body, secret),
       queueWebhookReply: (input) => this.context.queueWebhookReply(input),
     };
+    attachSurfacePreInputRunner(webhookContext, runPreInput);
+    attachSurfacePreInputRunner(webhookContext.trySpawnAgent, runPreInput);
+    return webhookContext;
   }
 
   /** The slice of this helper's context the conversation gate consults. Public

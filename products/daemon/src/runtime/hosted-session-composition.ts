@@ -143,13 +143,20 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
       const lent = project?.hookDispatcher && project.hookActivityTracker && project.hookWorkbench && project.overflowHandler
         ? { hookDispatcher: project.hookDispatcher, hookActivityTracker: project.hookActivityTracker, hookWorkbench: project.hookWorkbench, overflowHandler: project.overflowHandler }
         : undefined;
+      let stopGlobalHookMirror = (): void => {};
       let floor: ReturnType<typeof createClientRuntimeServices>;
       try {
         await environment.ready();
         floor = createClientRuntimeServices({
         // The project's hooks (its dispatcher, with the project's hooks file) and long-output folder: the floor's
         // permission decisions, file watch and workers fire the project's hooks, as every other turn there does.
-        ...(lent ? { projectEnvironment: lent } : {}),
+        ...(lent ? { projectEnvironment: lent } : {
+          wrapHookDispatcher: (baseDispatcher) => {
+            const mirrored = mirrorGlobalHooksIntoDispatcher(baseDispatcher, services.hookDispatcher, workspaceRoot);
+            stopGlobalHookMirror = mirrored.dispose;
+            return mirrored.dispatcher;
+          },
+        }),
         sessionOrchestration,
         judgment: services.judgment,
         configManager: services.configManager,
@@ -196,6 +203,7 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
         configHookSlot: 'host',
         });
       } catch (error) {
+        stopGlobalHookMirror();
         void environment.release();
         throw error;
       }
@@ -203,14 +211,9 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
       // A folder the daemon keeps no project environment for (its own): the floor's own hooks file, held until the
       // owner trusts the folder, its runs in the hook trace as this folder's. Read before the first session's first turn.
       let stopHookTrust = (): void => {};
-      let stopGlobalHookMirror = (): void => {};
-      let mirroredFloorHookDispatcher: typeof floor.hookDispatcher | undefined;
       if (!lent) {
         stopHookTrust = floor.hookWorkbench.bindTrustGate(repositoryFileGate(trustFor(workspaceRoot), services.homeDirectory));
         traceProjectHookRuns(services.shellPaths, workspaceRoot, floor.hookActivityTracker);
-        const mirrored = mirrorGlobalHooksIntoDispatcher(floor.hookDispatcher, services.hookDispatcher, workspaceRoot);
-        mirroredFloorHookDispatcher = mirrored.dispatcher;
-        stopGlobalHookMirror = mirrored.dispose;
         await floor.hookWorkbench.loadAndApplyManagedHooks().catch((error: unknown) => {
           if (!(error instanceof HooksFileAwaitingTrustError)) logger.warn('[daemon] a hosted project\'s hooks file was not loaded; its sessions run without its hooks', { workspaceRoot, error: summarizeError(error) });
         });
@@ -232,7 +235,7 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
         // The daemon's whole capability catalog, read before the first session's tools are built from it.
         await preloadDaemonCapabilityCatalog();
         return {
-          services: mirroredFloorHookDispatcher ? { ...floor, hookDispatcher: mirroredFloorHookDispatcher } : floor,
+          services: floor,
           capabilityTools: {
             catalog: daemonCapabilityCatalog,
             loaded: loadedDaemonCapabilityCatalog,

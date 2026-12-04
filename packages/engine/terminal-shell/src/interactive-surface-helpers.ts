@@ -448,9 +448,10 @@ export function createInlineFrameController(
     resumeFromOverlay() {
       if (overlayAltScreenActive) {
         leaveOverlayAltScreen();
-      } else if (!accessible) {
-        // Fallback viewport clear without ESC[3J so primary scrollback stays intact.
-        allowTerminalWrite(() => stdout.write('\x1b[H\x1b[2J'));
+      } else {
+        // Clear the primary viewport and restore cursor visibility without ESC[3J
+        // so primary scrollback stays intact (including in --accessible mode).
+        allowTerminalWrite(() => stdout.write('\x1b[H\x1b[2J\x1b[?25h'));
       }
       renderer.reset();
     },

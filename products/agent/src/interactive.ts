@@ -24,7 +24,7 @@ import { VERSION } from './version.ts';
 import { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
 import { createPluginPanelsModal } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { detectInlineImageProtocol, emitToolResultImages } from '@goodvibes/engine/terminal-shell/inline-images';
-import { firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
+import { combinePreInputHookText, firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
 import { isInvocationAdmitted } from '@goodvibes/engine/platform/platform/gate';
 import { currentToolExecuteOptions } from '@goodvibes/engine/platform/platform/tools';
 import { installSshToolOverrides, createSshRemoteToolClient, createSshStdioTransport, parseSshTarget } from '@goodvibes/engine/platform/platform/runtime/remote';
@@ -51,7 +51,7 @@ import { buildShellFooter, estimateShellFooterHeight } from './renderer/shell-su
 import { HEADER_GAP_ROWS, withHeaderGap } from './renderer/header-line.ts';
 import { TranscriptScroll, mainBackToBottom, transcriptEscape } from './shell/transcript-scroll.ts';
 import { buildConversationViewport, centerViewportContent } from './renderer/conversation-layout.ts';
-import { applyConversationOverlays, buildConversationLayers } from './renderer/conversation-overlays.ts';
+import { applyConversationOverlays, buildConversationLayers, renderInlineConversationOverlays } from './renderer/conversation-overlays.ts';
 import { WorkBoardModal, waitingAskOf } from '@goodvibes/engine/terminal-shell/work-board-input';
 import { createVerbSpawnGateway, FleetSpawn } from '@goodvibes/engine/terminal-shell/fleet-spawn';
 import { confirmThrough } from './input/confirm-dialog.ts';
@@ -716,11 +716,7 @@ async function main(prepared: PreparedShellCliRuntime) {
       render();
       return { allowed: false, reason };
     }
-    const finalText = outcome.additionalContext
-      ? (outcome.text.trim().length > 0
-          ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
-          : `[Pre:input:submit hook] ${outcome.additionalContext}`)
-      : outcome.text;
+    const finalText = combinePreInputHookText(outcome.text, outcome.additionalContext);
     if (!finalText.trim()) {
       systemMessageRouter.high('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
       render();
@@ -737,22 +733,23 @@ async function main(prepared: PreparedShellCliRuntime) {
     restoreDraft,
     // The turn starts once the connected host is found or started (at once after the first): nothing is asked.
     // When hosted routing fell back to local after deferring Pre:input:submit, run the local hook once here.
-    runTurn: async (text, spokenOutput, turnOptions, preInputChecked) => {
+    runTurn: async (text, spokenOutput, turnOptions, preInputChecked, onPreInputApproved) => {
       let effectiveText = text;
       if (preInputChecked !== true) {
         const checked = await applyLocalPreInputHook(text, 'turn', spokenOutput);
         if (!checked.allowed) {
-          restoreDraft(text);
-          return;
+          return false;
         }
         effectiveText = checked.text;
       }
+      onPreInputApproved?.();
       await ctx.daemonReady;
       await orchestrator.handleUserInput(
         effectiveText,
         undefined,
         spokenOutput ? { ...turnOptions, ...createSpokenTurnInputOptions() } : turnOptions,
       );
+      return true;
     },
     dispatchNativeTurn: (state, spokenOutput, turnOptions) => dispatchNativeTurn(state, spokenOutput, turnOptions),
     isBusy: () => orchestrator.isBusy,
@@ -819,10 +816,9 @@ async function main(prepared: PreparedShellCliRuntime) {
     }),
     refuseUnsendable,
     sendTurn: (text, options, turnOptions, how) => ownerTurns.sendTurn(text, options, turnOptions, how),
-    steerTurn: (text, turnOptions, onFailed) => {
-      if (orchestrator.steerRunningTurn(text, turnOptions)) return true;
-      return remoteConversation.steerHostedTurn(text, onFailed);
-    },
+    steerHostedTurn: (text, onFailed, onAccepted) => remoteConversation.steerHostedTurn(text, onFailed, onAccepted),
+    steerTurn: (text, turnOptions) => orchestrator.steerRunningTurn(text, turnOptions),
+    canSteerLocal: () => orchestrator.isTurnInFlight,
     // The image control's message runs here with its image (the connected host and the native intake carry text only),
     // as the terminal app sends it; a turn that could not start says so in the conversation.
     sendImageTurn: (text, content, preInputChecked) => {
@@ -838,11 +834,7 @@ async function main(prepared: PreparedShellCliRuntime) {
             systemMessageRouter.high(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
             return;
           }
-          effectiveText = outcome.additionalContext
-            ? (outcome.text.trim().length > 0
-                ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
-                : `[Pre:input:submit hook] ${outcome.additionalContext}`)
-            : outcome.text;
+          effectiveText = combinePreInputHookText(outcome.text, outcome.additionalContext);
         }
         await ctx.daemonReady;
         await orchestrator.handleUserInput(effectiveText, content, undefined);
@@ -930,11 +922,7 @@ async function main(prepared: PreparedShellCliRuntime) {
         render();
         return;
       }
-      const finalText = outcome.additionalContext
-        ? (outcome.text.trim().length > 0
-            ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
-            : `[Pre:input:submit hook] ${outcome.additionalContext}`)
-        : outcome.text;
+      const finalText = combinePreInputHookText(outcome.text, outcome.additionalContext);
       if (!finalText.trim()) {
         answered?.({ answer: 'Input skipped: Pre:input:submit hook rewrote input to empty.', status: 'failed' });
         render();
@@ -1634,6 +1622,17 @@ async function main(prepared: PreparedShellCliRuntime) {
         inlineWasSuspended = false;
         inlineFrameController.resumeFromOverlay();
       }
+      extraInlineRows.push(
+        ...renderInlineConversationOverlays({
+          input,
+          conversation,
+          commandRegistry,
+          keybindingsManager: ctx.services.keybindingsManager,
+          conversationWidth,
+          viewportHeight: vHeight,
+          contextWindow: providerRegistry.getKnownContextWindowForModel(currentModel) ?? 0,
+        }),
+      );
       emitPendingInlineImages(true);
       const totalLines = conversation.history.getLineCount();
       inlineFrameController.renderFrame({

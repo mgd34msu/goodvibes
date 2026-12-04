@@ -49,7 +49,7 @@ export interface RemoteConversationWiring {
   /** Request cancellation while retaining observation until terminal settlement. */
   cancelHostedTurn(): boolean;
   /** Steer an active daemon-hosted turn mid-flight via `sessions.steer`; false when no hosted turn is running. */
-  steerHostedTurn(text: string, onFailed?: () => void): boolean;
+  steerHostedTurn(text: string, onFailed?: () => void, onAccepted?: () => void): boolean;
   /**
    * The tool a hosted turn is running right now, for the shell's tool preview
    * and Activity modal, both of which otherwise read a local snapshot that
@@ -482,13 +482,23 @@ export function installRemoteConversationRouting(
       }
       return false;
     },
-    steerHostedTurn: (text: string, onFailed?: () => void) => {
+    steerHostedTurn: (text: string, onFailed?: () => void, onAccepted?: () => void) => {
       const hostedSessionId = router.hostedSessionId();
       if (!hostedSessionId || !activity.isActive()) return false;
       void ctx.services.daemonVerbs.invoke<unknown>('sessions.steer', {
         sessionId: hostedSessionId,
         body: text,
         surfaceKind: 'agent',
+      }).then((result) => {
+        const record = result && typeof result === 'object'
+          ? (result as { readonly accepted?: unknown; readonly steered?: unknown })
+          : undefined;
+        if (record?.accepted === false || record?.steered === false) {
+          onFailed?.();
+          options.render();
+          return;
+        }
+        onAccepted?.();
       }).catch((error: unknown) => {
         logger.debug('[remote-conversation] steering hosted turn failed', { hostedSessionId, error: String(error) });
         options.notify(`Could not steer hosted turn: ${error instanceof Error ? error.message : String(error)}; prompt restored to composer.`);

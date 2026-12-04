@@ -449,6 +449,13 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   for (const subpath of baseTmpWriteSubpaths) {
     lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
   }
+  if (input.readOnlyWorkspace === true) {
+    for (const wsPath of workspaceVariants) {
+      if ([...baseTmpWriteSubpaths].some((tmpPath) => isPathInside(wsPath, tmpPath))) {
+        lines.push(`(deny file-write* (subpath "${escapeSbplString(wsPath)}"))`);
+      }
+    }
+  }
 
   if (homeView && input.readOnlyWorkspace !== true) {
     const pathDepth = (rawPath: string): number => normalizeSbplPath(rawPath).split(sep).length;
@@ -515,7 +522,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     }
   }
 
-  for (const cover of goodVibesStateCovers([...workspaceVariants, ...writableExtraVariants])) {
+  for (const cover of goodVibesStateCovers([...workspaceVariants, ...writableExtraVariants], process.env, input.maskHomeDir)) {
     for (const variant of sbplPathVariants(cover.path)) {
       pushDeny(cover.kind, variant);
     }

@@ -60,7 +60,7 @@ test('history survives a restart with regenerated and edited messages kept as su
   await ended;
   const question = first.manager.getMessages(sessionId).find((message) => message.role === 'user')!;
   ended = first.turnEnded();
-  first.manager.editMessage(sessionId, { messageId: question.id, content: 'what is three plus three' });
+  await first.manager.editMessage(sessionId, { messageId: question.id, content: 'what is three plus three' });
   await ended;
   const expected = [
     ['user', 'what is two plus two', 'edit'],

@@ -328,6 +328,7 @@ export class HostedSessionManager {
   /**
    * A steer (`sessions.steer`) while this session runs a turn: the message goes into that turn before its next request
    * to the model. False when no turn runs (or the session has no loop): the caller delivers it, which starts one.
+   * Propagates `PreInputHookBlockedError` when `Pre:input:submit` blocks or empties the steer.
    */
   async steerRunning(
     sessionId: string,

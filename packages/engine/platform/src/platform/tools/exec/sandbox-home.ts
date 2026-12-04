@@ -21,8 +21,8 @@
  *
  * Cost: a few stat calls per boundary built.
  */
-import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
-import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { resolveGoodVibesDaemonHome, resolveGoodVibesHome } from '../../config/goodvibes-home.js';
 
 /** Paths under home the boundary never shows, relative to home. */
@@ -190,16 +190,48 @@ function coverAround(dir: string, keep: readonly string[], out: { path: string; 
   }
 }
 
+function canonicalizePath(rawPath: string): string {
+  const lexical = resolve(rawPath);
+  try {
+    return realpathSync(lexical);
+  } catch {
+    const suffix: string[] = [];
+    let cursor = lexical;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) return lexical;
+      suffix.push(cursor.slice(parent === '/' ? 1 : parent.length + 1));
+      cursor = parent;
+      try {
+        const realAncestor = realpathSync(cursor);
+        const tail = suffix.reverse().join(sep);
+        return realAncestor === '/' ? `/${tail}` : `${realAncestor}${sep}${tail}`;
+      } catch {
+        // Keep walking up until an existing ancestor resolves.
+      }
+    }
+  }
+}
+
 /**
  * The GoodVibes state folder and the daemon's home (its operator token, pairing and secret stores), wherever they are:
  * `GOODVIBES_HOME` and `GOODVIBES_DAEMON_HOME` may put them outside $HOME (a service install), inside the workspace,
  * or inside a folder a boundary binds, where the home mask does not reach. Covered after every other bind in every
  * boundary, whatever else it shows. Absent ones are skipped.
  */
-export function goodVibesStateCovers(keep: readonly string[], env: NodeJS.ProcessEnv = process.env): readonly { readonly path: string; readonly kind: 'file' | 'dir' }[] {
+export function goodVibesStateCovers(
+  keep: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  maskHomeDir?: string,
+): readonly { readonly path: string; readonly kind: 'file' | 'dir' }[] {
   const root = resolveGoodVibesHome(env);
-  const roots = [...new Set([join(root, '.goodvibes'), resolveGoodVibesDaemonHome(root, env)].map((path) => resolve(path)))];
-  const kept = keep.map((path) => resolve(path));
+  const candidateRoots = [
+    join(root, '.goodvibes'),
+    resolveGoodVibesDaemonHome(root, env),
+    ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes')] : []),
+  ];
+  const roots = [...new Set(candidateRoots.map((path) => canonicalizePath(path)))];
+  const kept = [...new Set(keep.map((path) => canonicalizePath(path)))];
   const out: { path: string; kind: 'file' | 'dir' }[] = [];
   for (const dir of roots) {
     if (!existsSync(dir)) continue;

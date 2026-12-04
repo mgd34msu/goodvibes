@@ -2,6 +2,7 @@ import {
   applyConversationPopupRows,
   isCommonConversationModalOpen,
   composeConversationLayers,
+  renderInlineConversationOverlayLines,
   type ModalEntry,
 } from '@goodvibes/engine/terminal-shell/renderer/conversation-overlays';
 import type { Line } from '@goodvibes/engine/platform/platform/types';
@@ -75,6 +76,24 @@ export function applyConversationOverlays(viewport: Line[], context: Conversatio
     search: renderSearchOverlay,
     historySearch: renderHistorySearchOverlay,
     autocomplete: renderAutocompleteOverlay,
+  });
+}
+
+/**
+ * Render active composer-anchored popups (`@`, `/`, `Ctrl+F`, `Ctrl+R`) for
+ * `--inline` and `--accessible` frames where `viewport` is not composited directly.
+ */
+export function renderInlineConversationOverlays(context: ConversationOverlayContext): Line[] {
+  const { input, conversationWidth: width, viewportHeight: height } = context;
+  return renderInlineConversationOverlayLines(input, width, {
+    height,
+    covered: modalOpen(input) || input.onboardingWizard.active,
+    renderers: {
+      filePicker: renderFilePickerOverlay,
+      search: renderSearchOverlay,
+      historySearch: renderHistorySearchOverlay,
+      autocomplete: renderAutocompleteOverlay,
+    },
   });
 }
 

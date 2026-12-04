@@ -133,6 +133,8 @@ export class HookWorkbench {
   private trustGate: HooksFileTrustGate | null = null;
   /** The hooks file waiting on the owner's trust of the workspace, or null. */
   private awaitingTrust: string | null = null;
+  /** The hooks file whose entries are currently loaded into the dispatcher, updated only when clearLoaded/loadFromFile succeeds. */
+  private activeLoadedPath: string | null = null;
 
   constructor(
     private readonly hookDispatcher: WorkbenchHookDispatcher,
@@ -156,16 +158,17 @@ export class HookWorkbench {
     this.trustGate = gate;
     const unsubscribe = gate.onLevelChanged((level) => {
       const path = this.getHooksFilePath();
-      const appliedPath = this.applied?.path;
+      const activePath = this.activeLoadedPath;
       const heldPath = (existsSync(path) && gate.holds(path))
         ? path
-        : (appliedPath !== undefined && appliedPath !== path && gate.holds(appliedPath))
-          ? appliedPath
+        : (activePath !== null && activePath !== path && gate.holds(activePath))
+          ? activePath
           : null;
       if (this.awaitingTrust === null) {
         // Restricted: nothing from a file the decision now holds back runs from here on.
         if (heldPath === null) return;
         this.hookDispatcher.clearLoaded();
+        this.activeLoadedPath = null;
         this.awaitingTrust = heldPath;
         this.recordAction({ kind: 'reload', target: heldPath, timestamp: Date.now(), detail: 'workspace restricted; its hooks were stopped' });
         return;
@@ -183,14 +186,15 @@ export class HookWorkbench {
     this.hookDispatcher.setLoadedHooksCheck?.(async () => {
       const enforceHeld = (): boolean => {
         const path = this.getHooksFilePath();
-        const appliedPath = this.applied?.path;
+        const activePath = this.activeLoadedPath;
         const heldPath = gate.holds(path)
           ? path
-          : (appliedPath !== undefined && appliedPath !== path && gate.holds(appliedPath))
-            ? appliedPath
+          : (activePath !== null && activePath !== path && gate.holds(activePath))
+            ? activePath
             : null;
         if (heldPath === null) return false;
         this.hookDispatcher.clearLoaded();
+        this.activeLoadedPath = null;
         if (this.awaitingTrust !== heldPath) {
           this.awaitingTrust = heldPath;
           this.recordAction({ kind: 'reload', target: heldPath, timestamp: Date.now(), detail: 'workspace untrusted; its hooks were stopped' });
@@ -337,6 +341,7 @@ export class HookWorkbench {
       if (gate.holds(path)) {
         // Nothing from it runs, including hooks an earlier load of it left registered.
         this.hookDispatcher.clearLoaded();
+        this.activeLoadedPath = null;
         this.awaitingTrust = path;
         this.recordAction({ kind: 'reload', target: path, timestamp: Date.now(), detail: 'waiting on workspace trust; not loaded' });
         throw new HooksFileAwaitingTrustError(path);
@@ -350,7 +355,9 @@ export class HookWorkbench {
     if (refusal !== null) throw new Error(`The running hooks were left unchanged: ${path} was not loaded because ${refusal}.`);
     // Only what came from a file is replaced; hooks added at runtime stay.
     this.hookDispatcher.clearLoaded();
+    this.activeLoadedPath = null;
     this.hookDispatcher.loadFromFile(path);
+    this.activeLoadedPath = existsSync(path) ? path : null;
     this.recordAction({ kind: 'reload', target: path, timestamp: Date.now(), detail: 'dispatcher refreshed' });
   }
 

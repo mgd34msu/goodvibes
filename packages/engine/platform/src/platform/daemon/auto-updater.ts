@@ -950,19 +950,31 @@ export class DaemonAutoUpdater {
       return;
     }
 
+    // Custom self-update commands (Nix, Homebrew, distro packages, dev runs) must never
+    // adopt an unsupervised daemon into a platform service manager. Only attempt handover
+    // when the daemon is already running under a service manager.
     let handover: PreparedServiceHandover | undefined;
-    try {
-      const prepared = prepareServiceHandover(this.options.serviceActions);
-      if (prepared) {
-        handover = prepared;
-        await prepared.reserve(signal);
-        assertLifecycleCurrent();
-        prepared.assertCurrent();
+    const alreadySupervised = (() => {
+      try {
+        return this.options.serviceActions.isSupervised();
+      } catch {
+        return false;
       }
-    } catch (error) {
-      if (signal.aborted) throw error;
-      try { await handover?.cancel(); } catch { /* best-effort cleanup */ }
-      handover = undefined;
+    })();
+    if (alreadySupervised) {
+      try {
+        const prepared = prepareServiceHandover(this.options.serviceActions);
+        if (prepared && prepared.supervised) {
+          handover = prepared;
+          await prepared.reserve(signal);
+          assertLifecycleCurrent();
+          prepared.assertCurrent();
+        }
+      } catch (error) {
+        if (signal.aborted) throw error;
+        try { await handover?.cancel(); } catch { /* best-effort cleanup */ }
+        handover = undefined;
+      }
     }
 
     const { tag } = this.pendingSwap;

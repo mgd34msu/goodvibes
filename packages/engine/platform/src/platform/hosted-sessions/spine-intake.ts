@@ -38,6 +38,7 @@ import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import type { HostedSessionRecord } from './types.js';
 import { HostedSessionNotFoundError, HostedSessionNotReadyError, HostedSessionUnavailableError } from './errors.js';
+import { PreInputHookBlockedError } from './session-runtime.js';
 
 /**
  * The narrow view of the shared session broker hosted sessions use.
@@ -163,6 +164,8 @@ function knownDeliveryFailure(error: unknown): 'retry' | 'terminal' | undefined 
   try {
     if (error instanceof HostedSessionNotReadyError) return 'retry';
     if (error instanceof HostedSessionUnavailableError || error instanceof HostedSessionNotFoundError) return 'terminal';
+    if (error instanceof PreInputHookBlockedError) return 'terminal';
+    if (error instanceof Error && /^Pre:input:submit\b/i.test(error.message)) return 'terminal';
   } catch { /* an exotic thrown value is read as unknown */ }
   return undefined;
 }
@@ -484,13 +487,26 @@ export class HostedSessionSpineIntake {
           }
           // A steer while the session runs a turn goes into that turn now (before its next request), not behind it in
           // the lane: the lane is waiting for that very turn. Without a running turn it is delivered, which starts one.
-          if (input.intent === 'steer' && delivery.answersContractQuestion === undefined
-            && (await this.options.steerRunning?.(record.id, delivery.body, delivery.correlationId,
-              operatorInput ? { operatorInput: true, ...(delivery.ownerTyped === true ? { ownerTyped: true } : {}) } : undefined)) === true) {
-            const key = pendingKey(record.id, delivery.inputId);
-            try { await spine.markInputDelivered(record.id, delivery.inputId, { consumed: true }); }
-            catch { this.unconsumed.set(key, { sessionId: record.id, inputId: delivery.inputId }); }
-            continue;
+          // A steer blocked by Pre:input:submit throws a terminal error and must never fall through to submit().
+          if (input.intent === 'steer' && delivery.answersContractQuestion === undefined && this.options.steerRunning) {
+            let steered = false;
+            try {
+              steered = await this.options.steerRunning(record.id, delivery.body, delivery.correlationId,
+                operatorInput ? { operatorInput: true, ...(delivery.ownerTyped === true ? { ownerTyped: true } : {}) } : undefined);
+            } catch (error) {
+              const known = knownDeliveryFailure(error);
+              if (known !== undefined) {
+                await this.settleKnownFailure(spine, delivery, known, summarizeError(error));
+                continue;
+              }
+              throw error;
+            }
+            if (steered) {
+              const key = pendingKey(record.id, delivery.inputId);
+              try { await spine.markInputDelivered(record.id, delivery.inputId, { consumed: true }); }
+              catch { this.unconsumed.set(key, { sessionId: record.id, inputId: delivery.inputId }); }
+              continue;
+            }
           }
           this.enqueueDelivery(spine, delivery);
         }

@@ -354,6 +354,11 @@ const COMMAND_OPTIONS: Partial<Record<GoodVibesCliCommand, readonly CommandOptio
   search: KNOWLEDGE_OPTIONS,
   delegate: KNOWLEDGE_OPTIONS,
   secrets: options('user', 'project', 'secure', 'plaintext', 'stdin'),
+  subscription: [
+    { tokens: ['--open'], takesValue: false },
+    { tokens: ['--domain'], takesValue: true },
+    { tokens: ['--no-wait'], takesValue: false },
+  ],
   pair: valued('name'),
   do: [{ tokens: ['--input', '-i'], takesValue: true }],
   import: options('apply', 'apply-permissions'),

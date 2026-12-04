@@ -246,7 +246,11 @@ const COMMAND_OPTIONS: Partial<Record<GoodVibesCliCommand, readonly CommandOptio
     { tokens: ['--password-stdin'], takesValue: false },
     { tokens: ['--role'], takesValue: true },
   ],
-  subscription: [{ tokens: ['--open'], takesValue: false }],
+  subscription: [
+    { tokens: ['--open'], takesValue: false },
+    { tokens: ['--domain'], takesValue: true },
+    { tokens: ['--no-wait'], takesValue: false },
+  ],
   secrets: [
     { tokens: ['--user'], takesValue: false },
     { tokens: ['--project'], takesValue: false },

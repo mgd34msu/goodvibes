@@ -47,6 +47,19 @@ export interface MermaidRenderResult {
 const MIN_RENDER_WIDTH = 20;
 const CLICK_DIRECTIVE_RE = /^click\s+([A-Za-z0-9_.-]+)\s+"([^"]+)"(?:\s+"([^"]*)")?$/i;
 const ARROW_PRECEDING_DELIM_RE = /[\s\]\)\}"']/;
+const SGR_SEQUENCE_RE = /\x1b\[[0-9;]*m/g;
+
+function stripAllAnsi(text: string): string {
+  return stripDangerousAnsi(text).replace(SGR_SEQUENCE_RE, '');
+}
+
+function stripTrailingSemicolons(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 59) {
+    end--;
+  }
+  return value.slice(0, end);
+}
 
 type ArrowScanToken = '-->' | '==>' | '.->' | '-.->' | '---' | '|';
 
@@ -90,7 +103,7 @@ function stripSurroundingQuotes(value: string): string {
 }
 
 function cleanNodeLabel(raw: string): { readonly id: string; readonly label: string } {
-  const trimmed = raw.trim().replace(/;+$/, '').trim();
+  const trimmed = stripTrailingSemicolons(raw.trim()).trim();
   const shapeMatch = /^([A-Za-z0-9_.-]+)\s*(?:\[\[([^\]]+)\]\]|\(\(([^)]+)\)\)|\{\{([^}]+)\}\}|\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})/.exec(trimmed);
   if (shapeMatch) {
     const id = shapeMatch[1]!;
@@ -352,7 +365,7 @@ function renderFlowchart(rawLines: readonly string[], width: number, links: Read
   };
 
   for (const raw of rawLines.slice(1)) {
-    const line = raw.trim().replace(/;+$/, '').trim();
+    const line = stripTrailingSemicolons(raw.trim()).trim();
     if (!line || line.startsWith('%%') || /^subgraph\b|^end$|^classDef\b|^class\b|^style\b|^click\b|^linkStyle\b|^direction\b/i.test(line)) {
       continue;
     }
@@ -650,7 +663,7 @@ export function renderMermaidAscii(source: string, width: number): MermaidRender
   // embedded escape/control bytes are rejected by safeTerminalLink rather than rewritten.
   const links = parseClickDirectives(rawNonEmpty);
   const nonEmpty = rawNonEmpty
-    .map((line) => stripDangerousAnsi(line).trimEnd())
+    .map((line) => stripAllAnsi(line).trimEnd())
     .filter((line) => line.trim().length > 0 && !line.trim().startsWith('%%'));
   if (nonEmpty.length === 0) return null;
 
@@ -696,7 +709,7 @@ export function renderMermaidBlock(codeLines: readonly string[], width: number):
 
     outer: for (const segment of segments) {
       const linkUrl = segment.linkUrl;
-      const sanitizedText = stripDangerousAnsi(segment.text);
+      const sanitizedText = stripAllAnsi(segment.text);
       for (const ch of sanitizedText) {
         const cp = ch.codePointAt(0) ?? 0;
         if (cp < 32 || (cp >= 0x7f && cp <= 0x9f)) continue;

@@ -169,13 +169,14 @@ export async function compactConversation(context: CommandContext, userInstructi
   if (!hookGate.allowed) {
     return { kind: 'unchanged', reason: hookGate.reason ?? 'a Pre:compact:manual hook denied compaction' };
   }
+  // Re-check after awaiting Pre:compact:manual in case a turn started meanwhile,
+  // guarding both the small-window and standard compaction paths.
+  if (context.isGenerating?.()) throw new CompactBusyError();
 
   // Small-window models lack room for the structured (multi-LLM) extraction
   // pipeline, so mirror the platform auto-compaction path and degrade to the
   // simplified "keep the most recent messages" compaction.
   if (contextWindow > 0 && contextWindow < SMALL_WINDOW_THRESHOLD) {
-    // Re-check after awaiting Pre:compact:manual in case a turn started meanwhile.
-    if (context.isGenerating?.()) throw new CompactBusyError();
     const before = conversationManager.getMessagesForLLM();
     const hasSummaryOverride = Boolean(hookGate.summaryOverride && hookGate.summaryOverride.trim().length > 0);
     const hasHookSmallWindowOverride = hasSummaryOverride || hookGate.budgetOverrides !== undefined;

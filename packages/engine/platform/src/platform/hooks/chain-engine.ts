@@ -289,9 +289,23 @@ const plainUpdatedInput = (result: HookResult): Record<string, unknown> | undefi
     : undefined
 );
 
+function sanitizeResult(result: HookResult): HookResult {
+  if (result.ok) return result;
+  const sanitized: HookResult = { ok: false };
+  if (result.error !== undefined) sanitized.error = result.error;
+  if (result.code !== undefined) sanitized.code = result.code;
+  if (decisionRank(result) > 0 && result.decision !== undefined) {
+    sanitized.decision = result.decision;
+    if (result.reason !== undefined) sanitized.reason = result.reason;
+  } else if (result.reason !== undefined) {
+    sanitized.reason = result.reason;
+  }
+  return sanitized;
+}
+
 /** Combines two results: any failure fails, the higher-ranked decision wins with its reason (the first on a tie), context joins, and updatedInput shallow-merges across succeeding results. */
 function mergeResults(a: HookResult | null, b: HookResult): HookResult {
-  if (!a) return b;
+  if (!a) return sanitizeResult(b);
   const merged: HookResult = { ok: a.ok && b.ok };
   const error = a.error ?? b.error;
   if (error !== undefined) merged.error = error;

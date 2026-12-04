@@ -2,6 +2,15 @@ import type { Line } from '@goodvibes/engine/platform/platform/types';
 import type { SurfaceLayer } from './surface-kit.js';
 import { overlayViewportBottom } from './conversation-layout.js';
 import { isTrackedModal, type StackedModal } from '../surface-modal-host.js';
+import type { FilePickerModal } from '../file-picker.js';
+import type { HistorySearch } from '../input-history.js';
+import type { AutocompleteEngine } from '../autocomplete.js';
+import { renderFilePickerOverlay } from './file-picker-overlay.js';
+import { renderAutocompleteOverlay } from './autocomplete-overlay.js';
+import { createSearchOverlayRenderer, type SearchOverlayView } from './search-overlay.js';
+import { renderHistorySearchOverlay } from './history-search-overlay.js';
+
+const defaultInlineSearchRenderer = createSearchOverlayRenderer('text');
 export type ModalEntry = readonly [name: string, active: boolean, render: () => SurfaceLayer | null];
 type ActiveModal = { readonly active: boolean };
 type CommonConversationModals = Readonly<Record<'modelPicker' | 'mcpWorkspace' | 'sessionPickerModal'
@@ -104,4 +113,72 @@ export function applyConversationOverlayRows(
     if (rows.length) next = overlayViewportBottom(next, rows, options.width, options.height, inset);
   }
   return next;
+}
+
+export interface InlineConversationOverlays {
+  readonly filePicker?: Pick<FilePickerModal, 'active' | 'query' | 'results' | 'selectedIndex' | 'truncated' | 'loadError' | 'listed'> | undefined;
+  readonly searchManager?: (SearchOverlayView & ActiveModal) | undefined;
+  readonly historySearch?: Pick<HistorySearch, 'active' | 'query' | 'currentMatch'> | undefined;
+  readonly commandMode?: boolean | undefined;
+  readonly autocomplete?: (Pick<AutocompleteEngine, 'getState'> & { readonly isActive: boolean }) | null | undefined;
+}
+
+export interface InlineConversationOverlayOptions<Input extends InlineConversationOverlays = InlineConversationOverlays> {
+  readonly height?: number | undefined;
+  readonly covered?: boolean | undefined;
+  readonly renderers?: {
+    readonly filePicker?: ((picker: NonNullable<Input['filePicker']>, width: number, height: number) => Line[]) | undefined;
+    readonly search?: ((search: NonNullable<Input['searchManager']>, width: number) => Line[]) | undefined;
+    readonly historySearch?: ((search: NonNullable<Input['historySearch']>, width: number) => Line[]) | undefined;
+    readonly autocomplete?: ((autocomplete: NonNullable<Input['autocomplete']>, width: number, height: number) => Line[]) | undefined;
+  } | undefined;
+}
+
+/**
+ * Render active composer-anchored conversation popups (`@` file picker, `/` autocomplete,
+ * `Ctrl+F` find bar, `Ctrl+R` reverse history search) as standalone `Line[]` rows so
+ * `--inline` and `--accessible` frames display them directly above the composer.
+ */
+export function renderInlineConversationOverlayLines<Input extends InlineConversationOverlays>(
+  overlays: Input,
+  width: number,
+  options: InlineConversationOverlayOptions<Input> = {},
+): Line[] {
+  if (width <= 0 || options.covered === true) return [];
+  const height = options.height ?? 16;
+  const rows: Line[] = [];
+
+  if (overlays.filePicker?.active) {
+    const picker = overlays.filePicker as NonNullable<Input['filePicker']>;
+    rows.push(
+      ...(options.renderers?.filePicker
+        ? options.renderers.filePicker(picker, width, height)
+        : renderFilePickerOverlay(picker as FilePickerModal, width, height)),
+    );
+  }
+  if (overlays.autocomplete?.isActive && overlays.commandMode !== false) {
+    const autocomplete = overlays.autocomplete as NonNullable<Input['autocomplete']>;
+    rows.push(
+      ...(options.renderers?.autocomplete
+        ? options.renderers.autocomplete(autocomplete, width, height)
+        : renderAutocompleteOverlay(autocomplete, width, height)),
+    );
+  }
+  if (overlays.searchManager?.active) {
+    const search = overlays.searchManager as NonNullable<Input['searchManager']>;
+    rows.push(
+      ...(options.renderers?.search
+        ? options.renderers.search(search, width)
+        : defaultInlineSearchRenderer(search, width)),
+    );
+  }
+  if (overlays.historySearch?.active) {
+    const history = overlays.historySearch as NonNullable<Input['historySearch']>;
+    rows.push(
+      ...(options.renderers?.historySearch
+        ? options.renderers.historySearch(history, width)
+        : renderHistorySearchOverlay(history as HistorySearch, width)),
+    );
+  }
+  return rows;
 }

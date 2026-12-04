@@ -172,30 +172,32 @@ export interface TelemetryProviderOptions {
  * defines; the general one gets the conventional `/v1/traces` path appended.
  * Metrics export is enabled automatically whenever `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
  * or `OTEL_EXPORTER_OTLP_ENDPOINT` is set (deriving `/v1/metrics` from the
- * general collector URL when no metrics-specific endpoint is configured).
+ * general collector URL when no metrics-specific endpoint is configured), and
+ * `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` alone enables metrics-only export
+ * without posting traces.
  *
- * Returns undefined when no traces endpoint is set, in which case remote-export
- * records spans in-process and says so once at construction, instead of
- * silently behaving like the mode below it.
+ * Returns undefined when neither a traces nor a metrics endpoint is set, in
+ * which case remote-export records spans in-process and says so once at
+ * construction, instead of silently behaving like the mode below it.
  */
-function otlpFromEnvironment(): OtlpConfig | undefined {
-  const specificTraces = process.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT']?.trim();
-  const specificMetrics = process.env['OTEL_EXPORTER_OTLP_METRICS_ENDPOINT']?.trim();
-  const general = process.env['OTEL_EXPORTER_OTLP_ENDPOINT']?.trim();
-  const endpoint = specificTraces && specificTraces.length > 0
+export function otlpFromEnvironment(env: NodeJS.ProcessEnv = process.env): OtlpConfig | undefined {
+  const specificTraces = env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT']?.trim();
+  const specificMetrics = env['OTEL_EXPORTER_OTLP_METRICS_ENDPOINT']?.trim();
+  const general = env['OTEL_EXPORTER_OTLP_ENDPOINT']?.trim();
+  const tracesEndpoint = specificTraces && specificTraces.length > 0
     ? specificTraces
     : general && general.length > 0
       ? `${general.replace(/\/+$/, '')}/v1/traces`
       : undefined;
-  if (endpoint === undefined) return undefined;
   const metricsEndpoint = specificMetrics && specificMetrics.length > 0
     ? specificMetrics
     : general && general.length > 0
       ? deriveOtlpMetricsEndpoint(general)
       : undefined;
-  const headers = otlpHeadersFromEnvironment();
+  if (tracesEndpoint === undefined && metricsEndpoint === undefined) return undefined;
+  const headers = otlpHeadersFromEnvironment(env, tracesEndpoint !== undefined);
   return {
-    endpoint,
+    endpoint: tracesEndpoint ?? '',
     batchSize: 512,
     timeoutMs: 10_000,
     ...(metricsEndpoint !== undefined ? { emitMetrics: true, metricsEndpoint } : {}),
@@ -208,9 +210,12 @@ function otlpFromEnvironment(): OtlpConfig | undefined {
  * `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, else `OTEL_EXPORTER_OTLP_HEADERS`, in
  * the specification's `key=value,key=value` form with URL-encoded values.
  */
-function otlpHeadersFromEnvironment(): Record<string, string> | undefined {
-  const specific = process.env['OTEL_EXPORTER_OTLP_TRACES_HEADERS']?.trim();
-  const raw = specific && specific.length > 0 ? specific : process.env['OTEL_EXPORTER_OTLP_HEADERS']?.trim();
+function otlpHeadersFromEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  includeTraceHeaders = true,
+): Record<string, string> | undefined {
+  const specific = includeTraceHeaders ? env['OTEL_EXPORTER_OTLP_TRACES_HEADERS']?.trim() : undefined;
+  const raw = specific && specific.length > 0 ? specific : env['OTEL_EXPORTER_OTLP_HEADERS']?.trim();
   if (!raw) return undefined;
   const headers: Record<string, string> = {};
   for (const pair of raw.split(',')) {
@@ -246,7 +251,7 @@ export function createTelemetryProvider(config?: TelemetryConfig, options: Telem
   if (remoteExportEnabled && otlp === undefined) {
     logger.warn(
       '[telemetry] telemetry.otelMode is remote-export with no OTLP endpoint, spans are recorded in-process only. '
-      + 'Set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (or OTEL_EXPORTER_OTLP_ENDPOINT) to export them.',
+      + 'Set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, or OTEL_EXPORTER_OTLP_ENDPOINT to export them.',
     );
   }
   const tracer = new RuntimeTracer(

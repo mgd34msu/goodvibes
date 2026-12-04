@@ -18,6 +18,55 @@ import { duplicateDeliveryResponse, surfaceInboundDedup } from './inbound-dedup.
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { isAdmissionRefusal } from '../daemon/work-admission.js';
+import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '../hooks/dispatch-helpers.js';
+
+export interface SurfacePreInputContext {
+  readonly text: string;
+  readonly surface: AutomationRouteBinding['surfaceKind'];
+  readonly sessionId?: string | undefined;
+  readonly channelId?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly intent?: 'submit' | 'follow-up' | undefined;
+}
+
+export interface SurfacePreInputDecision {
+  readonly allowed: boolean;
+  readonly text: string;
+  readonly checked: boolean;
+  readonly reason?: string | undefined;
+  readonly status?: number | undefined;
+}
+
+export type SurfacePreInputRunner = (input: SurfacePreInputContext) => Promise<SurfacePreInputDecision>;
+
+const surfacePreInputRunners = new WeakMap<object, SurfacePreInputRunner>();
+
+/** Bind a Pre:input:submit runner to an adapter context so `submitSurfaceMessage` enforces it before broker submission. */
+export function attachSurfacePreInputRunner(target: object, runner: SurfacePreInputRunner): void {
+  surfacePreInputRunners.set(target, runner);
+}
+
+const MAX_CHECKED_SURFACE_INPUTS = 2_048;
+const checkedSurfaceInputs = new Set<string>();
+
+function surfaceInputKey(sessionId: string, inputId: string): string {
+  return `${sessionId}\u0000${inputId}`;
+}
+
+function markSurfaceInputPreInputChecked(sessionId: string, inputId: string): void {
+  const key = surfaceInputKey(sessionId, inputId);
+  checkedSurfaceInputs.delete(key);
+  checkedSurfaceInputs.add(key);
+  if (checkedSurfaceInputs.size > MAX_CHECKED_SURFACE_INPUTS) {
+    const oldest = checkedSurfaceInputs.values().next();
+    if (!oldest.done) checkedSurfaceInputs.delete(oldest.value);
+  }
+}
+
+/** Whether `(sessionId, inputId)` already passed `Pre:input:submit` inside `submitSurfaceMessage`. */
+export function isSurfaceInputPreInputChecked(sessionId: string, inputId: string): boolean {
+  return checkedSurfaceInputs.has(surfaceInputKey(sessionId, inputId));
+}
 
 type IngressInput = Parameters<SurfaceAdapterContext['authorizeSurfaceIngress']>[0];
 
@@ -88,6 +137,8 @@ export interface SurfaceMessageDeps extends SurfaceControlDeps {
     & Partial<Pick<SurfaceAdapterContext['sessionBroker'], 'failInput' | 'holdForCapacity' | 'followUpMessage'>>;
   readonly trySpawnAgent: (...args: Parameters<SurfaceAdapterContext['trySpawnAgent']>) => TrySpawnAgentResult | Promise<TrySpawnAgentResult>;
   readonly queueSurfaceReplyFromBinding?: SurfaceAdapterContext['queueSurfaceReplyFromBinding'] | undefined;
+  /** Optional hook dispatcher for enforcing Pre:input:submit before broker submission when no bound runner is attached. */
+  readonly hookDispatcher?: HookDispatcherFire | null | undefined;
 }
 
 export interface SurfaceMessageInput {
@@ -210,6 +261,69 @@ export async function submitSurfaceMessage(
     const error = 'This runtime cannot queue a message into a session\'s conversation.';
     return { kind: 'not-started', error, response: Response.json({ error }, { status: 503 }) };
   }
+
+  const preInputRunner = surfacePreInputRunners.get(context) ?? surfacePreInputRunners.get(context.trySpawnAgent);
+  let effectiveText = input.text;
+  let preInputChecked = false;
+  if (preInputRunner) {
+    const preInput = await preInputRunner({
+      text: input.text,
+      surface: input.surface,
+      sessionId: input.sessionId ?? binding.sessionId,
+      channelId: input.channelId ?? binding.channelId,
+      threadId: input.threadId ?? binding.threadId,
+      intent: input.intent,
+    });
+    if (!preInput.allowed) {
+      const error = preInput.reason ?? 'Input blocked by Pre:input:submit hook.';
+      return {
+        kind: 'not-started',
+        error,
+        response: Response.json(
+          { ok: false, error, code: 'HOOK_DENIED', outcome: 'hook-denied' },
+          { status: preInput.status ?? 403 },
+        ),
+      };
+    }
+    effectiveText = preInput.text;
+    preInputChecked = preInput.checked;
+  } else if (context.hookDispatcher && input.text.trim().length > 0) {
+    const inputHook = await firePreInputHook(
+      context.hookDispatcher,
+      input.sessionId ?? binding.sessionId ?? input.channelId ?? binding.channelId ?? input.threadId ?? binding.threadId ?? input.surface,
+      {
+        text: input.text,
+        surface: 'daemon',
+        delivery: input.intent === 'follow-up' ? 'follow-up' : 'turn',
+      },
+    );
+    if (!inputHook.allowed) {
+      const error = inputHook.reason ?? 'Input blocked by Pre:input:submit hook.';
+      return {
+        kind: 'not-started',
+        error,
+        response: Response.json(
+          { ok: false, error, code: 'HOOK_DENIED', outcome: 'hook-denied' },
+          { status: 403 },
+        ),
+      };
+    }
+    const combined = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+    if (!combined.trim()) {
+      const error = 'Input rewritten to empty text by Pre:input:submit hook.';
+      return {
+        kind: 'not-started',
+        error,
+        response: Response.json(
+          { ok: false, error, code: 'HOOK_DENIED', outcome: 'hook-denied' },
+          { status: 400 },
+        ),
+      };
+    }
+    effectiveText = combined;
+    preInputChecked = true;
+  }
+
   const submission = await (followUp ?? context.sessionBroker.submitMessage.bind(context.sessionBroker))({
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     routeId: binding.id,
@@ -221,12 +335,15 @@ export async function submitSurfaceMessage(
     userId: input.userId,
     displayName: input.displayName ?? input.userId,
     title: input.title ?? binding.title,
-    body: input.text,
+    body: effectiveText,
     metadata: input.metadata ?? binding.metadata,
   });
   if (submission.mode === 'rejected') {
     const error = submission.input.error ?? 'The session did not accept the message.';
     return { kind: 'not-started', error, response: Response.json({ error, sessionId: submission.session.id }, { status: 409 }) };
+  }
+  if (preInputChecked) {
+    markSurfaceInputPreInputChecked(submission.session.id, submission.input.id);
   }
   input.saved?.();
   if (submission.mode !== 'spawn') {
@@ -234,7 +351,7 @@ export async function submitSurfaceMessage(
     return { kind: 'continued', bindingId: binding.id, sessionId: submission.session.id, agentId: submission.activeAgentId ?? null, submission };
   }
 
-  const spawned = await context.trySpawnAgent({ mode: 'spawn', task: submission.task ?? input.text }, input.logLabel, submission.session.id);
+  const spawned = await context.trySpawnAgent({ mode: 'spawn', task: submission.task ?? effectiveText }, input.logLabel, submission.session.id);
   // The daemon is restarting into an update: the saved message waits, queued, and the broker starts it after the restart.
   if (spawned instanceof Response && isAdmissionRefusal(spawned)
     && await context.sessionBroker.holdForCapacity?.(submission.session.id, submission.input.id)) {
@@ -262,7 +379,7 @@ export async function submitSurfaceMessage(
     const replyTo = submission.routeBinding ?? binding;
     context.queueSurfaceReplyFromBinding?.(input.replyBinding ? input.replyBinding(replyTo) : replyTo, {
       agentId: spawned.id,
-      task: input.text,
+      task: effectiveText,
       ...(input.trackContract && submission.task ? { agentTask: submission.task } : {}),
       ...(input.trackContract && typeof spawned.contractId === 'string' && spawned.contractId ? { contractId: spawned.contractId } : {}),
       sessionId: submission.session.id,

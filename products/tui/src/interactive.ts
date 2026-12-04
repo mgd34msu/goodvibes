@@ -53,7 +53,7 @@ import { waitingAskOf } from '@goodvibes/engine/terminal-shell/work-board-input'
 import { resolveActiveModelDisplay } from './core/active-model-identity.ts';
 import { computePromptContentWidth } from './renderer/prompt-content-width.ts';
 import { buildConversationViewport, centerViewportContent } from './renderer/conversation-layout.ts';
-import { applyConversationOverlays, buildConversationLayers } from './renderer/conversation-overlays.ts';
+import { applyConversationOverlays, buildConversationLayers, renderInlineConversationOverlays } from './renderer/conversation-overlays.ts';
 import { logger } from '@goodvibes/engine/platform/platform/utils';
 import { bootstrapRuntime } from './runtime/bootstrap.ts';
 import type { BootstrapContext } from './runtime/bootstrap.ts';
@@ -160,7 +160,7 @@ import { GOODVIBES_TUI_SURFACE_ROOT } from './config/surface.ts';
 import { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
 import { createPluginPanelsModal } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { detectInlineImageProtocol, emitToolResultImages } from '@goodvibes/engine/terminal-shell/inline-images';
-import { firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
+import { combinePreInputHookText, firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
 import { isInvocationAdmitted } from '@goodvibes/engine/platform/platform/gate';
 import { currentToolExecuteOptions } from '@goodvibes/engine/platform/platform/tools';
 import {
@@ -1418,6 +1418,9 @@ async function main(prepared: PreparedShellCliRuntime) {
         inlineWasSuspended = false;
         inlineFrameController.resumeFromOverlay();
       }
+      extraInlineRows.push(
+        ...renderInlineConversationOverlays({ ...overlayContext, conversationWidth, viewportHeight: vHeight }),
+      );
       emitPendingInlineImages(true);
       const totalLines = conversation.history.getLineCount();
       inlineFrameController.renderFrame({
@@ -1788,11 +1791,7 @@ async function main(prepared: PreparedShellCliRuntime) {
         render();
         return;
       }
-      const finalText = outcome.additionalContext
-        ? (outcome.text.trim().length > 0
-            ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
-            : `[Pre:input:submit hook] ${outcome.additionalContext}`)
-        : outcome.text;
+      const finalText = combinePreInputHookText(outcome.text, outcome.additionalContext);
       if (!finalText.trim()) {
         answered?.({ answer: 'Input skipped: Pre:input:submit hook rewrote input to empty.', status: 'failed' });
         render();

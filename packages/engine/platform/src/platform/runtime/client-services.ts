@@ -487,6 +487,13 @@ export interface ClientRuntimeServicesOptions {
     readonly hookWorkbench: HookWorkbench;
     readonly overflowHandler: OverflowHandler;
   } | undefined;
+  /**
+   * Optional wrapper applied to the freshly constructed HookDispatcher when no
+   * `projectEnvironment` is lent (for example, mirroring daemon-wide plugin hooks
+   * into a hosted workspace floor before wiring permissionManager, fileWatcher,
+   * and agentOrchestrator so every subsystem shares the same mirrored proxy).
+   */
+  readonly wrapHookDispatcher?: ((dispatcher: HookDispatcher) => HookDispatcher) | undefined;
 }
 
 /**
@@ -592,7 +599,7 @@ function composeClientRuntimeServices(
   // are its project's, from its host.
   const lent = options.projectEnvironment;
   const hookActivityTracker = lent?.hookActivityTracker ?? new HookActivityTracker();
-  const hookDispatcher = lent?.hookDispatcher ?? new HookDispatcher(
+  const baseHookDispatcher = lent?.hookDispatcher ?? new HookDispatcher(
     {
       // Withheld only when the caller says so by name, see `hookAgentManager`.
       ...((options.hookAgentManager ?? 'attach') === 'attach' ? { agentManager: agents.agentManager } : {}),
@@ -601,6 +608,9 @@ function composeClientRuntimeServices(
     },
     hookActivityTracker,
   );
+  const hookDispatcher = !lent && options.wrapHookDispatcher
+    ? options.wrapHookDispatcher(baseHookDispatcher)
+    : baseHookDispatcher;
   // A settings manager lent by a host (a daemon's hosted floor) keeps the host's own dispatcher in its one hook slot:
   // a floor taking it would take the host's settings-change hooks, and leave none when it closes.
   if (options.configHookSlot !== 'host') disposalScope.registry.add('config hook attachment', configManager.attachHookDispatcher(hookDispatcher));

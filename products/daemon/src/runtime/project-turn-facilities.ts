@@ -157,7 +157,17 @@ export function mirrorGlobalHooksIntoDispatcher(
     return { dispatcher: targetDispatcher, sync: () => {}, dispose: () => {} };
   }
   let disposed = false;
-  const mirroredGlobalHooks = new Map<string, Map<HookDefinition, { readonly copy: HookDefinition; lastGlobalEnabled: boolean | undefined }>>();
+  const mirroredGlobalHooks = new Map<string, Map<HookDefinition, { readonly copy: HookDefinition }>>();
+  const consumedOnce = new Map<string, WeakSet<HookDefinition>>();
+  const isConsumedOnce = (pattern: string, hook: HookDefinition): boolean => consumedOnce.get(pattern)?.has(hook) === true;
+  const markConsumedOnce = (pattern: string, hook: HookDefinition): void => {
+    let set = consumedOnce.get(pattern);
+    if (!set) {
+      set = new WeakSet();
+      consumedOnce.set(pattern, set);
+    }
+    set.add(hook);
+  };
   const sync = (): void => {
     if (disposed) return;
     const globalEntries = globalHookDispatcher.listHooks();
@@ -189,13 +199,18 @@ export function mirrorGlobalHooksIntoDispatcher(
       }
       const existing = bySource.get(hook);
       if (existing) {
-        if (hook.enabled !== existing.lastGlobalEnabled) {
+        if (existing.copy.enabled !== hook.enabled) {
           if (hook.enabled === undefined) delete existing.copy.enabled;
           else existing.copy.enabled = hook.enabled;
-          existing.lastGlobalEnabled = hook.enabled;
         }
         const stillPresent = currentTargetHooks.get(pattern)?.includes(existing.copy) === true;
         if (!stillPresent) {
+          if (existing.copy.once === true) {
+            markConsumedOnce(pattern, hook);
+            bySource.delete(hook);
+            if (bySource.size === 0) mirroredGlobalHooks.delete(pattern);
+            continue;
+          }
           try {
             targetDispatcher.register(pattern, existing.copy, { source: 'global-mirror' });
           } catch (error: unknown) {
@@ -209,11 +224,16 @@ export function mirrorGlobalHooksIntoDispatcher(
         }
         continue;
       }
+      if (hook.once === true && isConsumedOnce(pattern, hook)) {
+        if (bySource.size === 0) mirroredGlobalHooks.delete(pattern);
+        continue;
+      }
       const copy: HookDefinition = { ...hook };
       try {
         targetDispatcher.register(pattern, copy, { source: 'global-mirror' });
-        bySource.set(hook, { copy, lastGlobalEnabled: hook.enabled });
+        bySource.set(hook, { copy });
       } catch (error: unknown) {
+        if (bySource.size === 0) mirroredGlobalHooks.delete(pattern);
         logger.warn('[daemon] failed to mirror global hook into project dispatcher', {
           project: contextLabel,
           pattern,
@@ -248,6 +268,7 @@ export function mirrorGlobalHooksIntoDispatcher(
       }
     }
     mirroredGlobalHooks.clear();
+    consumedOnce.clear();
   };
   return { dispatcher, sync, dispose };
 }

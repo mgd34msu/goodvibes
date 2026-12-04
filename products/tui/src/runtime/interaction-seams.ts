@@ -13,7 +13,7 @@ import type { CommandContext } from '../input/command-registry.ts';
 import type { PowerManager } from '@goodvibes/engine/platform/platform/power';
 import type { Line } from '@goodvibes/engine/platform/platform/types';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
-import { firePreInputHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
+import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { logger, summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { createCancelToolCall, type ToolCancelOrchestrator } from '../core/turn-cancellation.ts';
 import { powerSurfaceFromState } from '../core/power-status.ts';
@@ -66,11 +66,7 @@ export function wireInteractionSeams(cc: CommandContext, deps: InteractionSeamDe
         deps.render();
         return;
       }
-      const finalText = outcome.additionalContext
-        ? (outcome.text.trim().length > 0
-            ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
-            : `[Pre:input:submit hook] ${outcome.additionalContext}`)
-        : outcome.text;
+      const finalText = combinePreInputHookText(outcome.text, outcome.additionalContext);
       if (!finalText.trim()) {
         deps.notify('[Queue] Edit skipped: Pre:input:submit hook rewrote text to empty.');
         deps.render();

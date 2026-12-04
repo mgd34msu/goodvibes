@@ -263,14 +263,16 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
       }
       signal?.throwIfAborted();
       const id = `ssh_${++seq}`;
+      const remoteCwd = options.target.remoteCwd;
+      const shouldInjectCwd =
+        typeof remoteCwd === 'string'
+        && remoteCwd.startsWith('/')
+        && params['cwd'] === undefined;
       const frame = encodeShimFrame({
         jsonrpc: '2.0',
         id,
         method: tool,
-        params: {
-          ...(options.target.remoteCwd ? { cwd: options.target.remoteCwd } : {}),
-          ...params,
-        },
+        params: shouldInjectCwd ? { ...params, cwd: remoteCwd } : { ...params },
       });
       const rawReply = await options.sendFrame(frame, signal);
       const reply = decodeShimFrame(rawReply);
@@ -629,7 +631,8 @@ const REMOTE_SHIM_PYTHON = [
   ' req_id=""',
   ' try:',
   '  req=json.loads(raw); req_id=str(req.get("id","")); m=req.get("method",""); p=req.get("params") or {}',
-  '  cwd=p.get("cwd") or os.getcwd()',
+  '  raw_cwd=p.get("cwd")',
+  '  cwd=rp(str(raw_cwd),os.getcwd()) if isinstance(raw_cwd,str) and raw_cwd.strip() else os.getcwd()',
   '  if m=="read":',
   '   if isinstance(p.get("files"),list):',
   '    oo=p.get("output") if isinstance(p.get("output"),dict) else {}',
@@ -805,7 +808,7 @@ const REMOTE_SHIM_PYTHON = [
   '    out={"output":json.dumps({"commands":results}),"exitCode":overall_exit}',
   '   else:',
   '    cmd_s=dec_field(p,("command","cmd"),"cmd_base64",True)',
-  '    c_dir=rp(str(p.get("working_dir") or p.get("cwd")),cwd) if (p.get("working_dir") or p.get("cwd")) else cwd',
+  '    c_dir=rp(str(p["working_dir"]),cwd) if p.get("working_dir") else cwd',
   '    r=run_one_cmd(cmd_s,c_dir,p.get("timeout_ms"),p.get("env"),None)',
   '    combined=(r["stdout"] or "")+(r["stderr"] or "")',
   '    if r.get("timed_out"): combined=(combined+"\\n" if combined else "")+"Command timed out"',

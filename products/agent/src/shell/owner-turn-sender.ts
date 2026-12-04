@@ -32,13 +32,14 @@ export interface OwnerTurnSenderDeps {
   readonly shellContextHold: Pick<ShellContextHold, 'take'>;
   /** Typed text refused before admission goes back here. */
   readonly restoreDraft: (text: string) => void;
-  /** Runs the turn in this process. `preInputChecked` is true when Pre:input:submit already ran locally. */
+  /** Runs the turn in this process. `preInputChecked` is true when Pre:input:submit already ran locally. Returns false when denied before execution. */
   readonly runTurn: (
     text: string,
     spokenOutput: boolean,
     turnOptions: OrchestratorUserInputOptions | undefined,
     preInputChecked?: boolean,
-  ) => Promise<void>;
+    onPreInputApproved?: () => void,
+  ) => Promise<boolean | void>;
   /** Runs a turn the native intake admitted for this process. */
   readonly dispatchNativeTurn: (state: NativeConversationIntakeState, spokenOutput: boolean, turnOptions: OrchestratorUserInputOptions | undefined) => Promise<void>;
   /** True while a turn runs here; a held message waits for it. */
@@ -83,6 +84,8 @@ export interface OwnerTurnSendOptions {
   readonly answered?: OwnerInputAnswered | undefined;
   /** True when the caller already ran local Pre:input:submit for this message. */
   readonly preInputChecked?: boolean | undefined;
+  /** Runs once the turn has been accepted without hook denial (for hosted turns, once completion succeeds without error). */
+  readonly onAccepted?: (() => void) | undefined;
 }
 
 export interface OwnerTurnSender {
@@ -160,21 +163,52 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
       notSent(text);
       return false;
     };
+    let acceptedFired = false;
+    const fireAccepted = (): void => {
+      if (acceptedFired) return;
+      acceptedFired = true;
+      how.onAccepted?.();
+    };
+    let localDenied = false;
+    const refusedByLocalHook = (): false => {
+      shell?.restore();
+      if (how.answered) {
+        how.answered({ answer: 'Input blocked by Pre:input:submit hook.', status: 'failed' });
+      } else {
+        notSent(text);
+      }
+      return false;
+    };
     // The host cannot take this message and nothing was sent for it: the turn runs here (the
     // documented behaviour of hostedSessions.routeConversationTurns), and it works. Why is a
     // standing fact of this machine (no host set up, no host token), so it is said once on this
     // machine and goes to the activity feed after that; it is said again once a host took a
     // message and then could not.
-    const runLocal = (reason: string): Promise<void> => {
+    const runLocal = async (reason: string): Promise<boolean> => {
       if (reason !== localTurnReason) {
         localTurnReason = reason;
         if (deps.announcements.record(`${LOCAL_TURN_ANNOUNCEMENT}${reason}`)) messages.userAction(reason);
         else messages.activity(reason);
         deps.render();
       }
-      // The held output now goes with this turn; a later failure does not bring it back.
+      const started = await deps.runTurn(
+        source.text,
+        spokenOutput,
+        turnOptions,
+        how.preInputChecked,
+        () => {
+          // The held output now goes with this turn; a later failure does not bring it back.
+          shell?.release();
+          fireAccepted();
+        },
+      );
+      if (started === false) {
+        localDenied = true;
+        return false;
+      }
       shell?.release();
-      return deps.runTurn(source.text, spokenOutput, turnOptions, how.preInputChecked);
+      fireAccepted();
+      return true;
     };
     const mayHaveBeenSent = (): false => {
       shell?.release();
@@ -198,19 +232,24 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
         if (hostRefused) return refused();
         if (hostUncertain) return mayHaveBeenSent();
         if (routed && 'local' in routed) {
-          await runLocal(routed.reason);
+          const accepted = await runLocal(routed.reason);
+          if (!accepted) return refusedByLocalHook();
           return true;
         }
         if (routed) {
           shell?.release();
           hostTookMessage();
           // The connected host runs the turn: restore draft if the daemon's Pre:input:submit hook rejected it,
+          // defer post-acceptance hooks (such as `!#` pins) until completion succeeds without error,
           // and forward the completion answer when the caller awaits one.
           const answered = how.answered;
           void routed.completion.then(
             (done) => {
-              if (done.status === 'error' && done.error && /Pre:input:submit/i.test(done.error)) {
-                notSent(text);
+              const blockedByHook = done.status === 'error' && Boolean(done.error && /Pre:input:submit/i.test(done.error));
+              if (blockedByHook) {
+                if (!answered) notSent(text);
+              } else if (done.status === 'completed' && !done.error) {
+                fireAccepted();
               }
               answered?.({
                 answer: done.response || done.error || '',
@@ -233,8 +272,9 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
           },
           record: (message) => messages.activity(message),
           dispatch: (state) => deps.dispatchNativeTurn(state, spokenOutput, turnOptions),
-          runLocal,
+          runLocal: async (reason) => { await runLocal(reason); },
         });
+        if (localDenied) return refusedByLocalHook();
         // The host answered for this message: a later fallback states its reason again.
         if (state?.result) hostTookMessage();
         // Refused (another input still being admitted or unresolved, input not acceptable): nothing was sent.
@@ -243,6 +283,7 @@ export function createOwnerTurnSender(deps: OwnerTurnSenderDeps): OwnerTurnSende
         // refused (it is not sent again on its own); /work intake says which before a resend.
         if (state?.status === 'unknown') return mayHaveBeenSent();
         shell?.release();
+        fireAccepted();
         return true;
       } catch (error) {
         // Routing failed before the input was admitted: give back the draft.

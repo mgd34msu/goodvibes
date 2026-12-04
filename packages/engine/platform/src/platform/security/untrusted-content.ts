@@ -1137,8 +1137,13 @@ export function resetProcessUntrustedContentLedgerForTests(): void {
   processLedger = null;
 }
 
+interface DeferredIngestScope {
+  readonly defer: (record: () => void) => void;
+  readonly ledgers: Set<UntrustedContentLedger>;
+}
+
 /** Where page reads made by an admitted tool call wait until the call ends. */
-const deferredIngests = new AsyncLocalStorage<(record: () => void) => void>();
+const deferredIngests = new AsyncLocalStorage<DeferredIngestScope>();
 
 /**
  * Runs an admitted tool call's body with the reads it records through a port
@@ -1150,7 +1155,14 @@ const deferredIngests = new AsyncLocalStorage<(record: () => void) => void>();
  * joins the outer call's: its reads are recorded when the outer one ends.
  */
 export function deferUntrustedIngests<T>(defer: (record: () => void) => void, run: () => T): T {
-  return deferredIngests.getStore() === undefined ? deferredIngests.run(defer, run) : run();
+  return deferredIngests.getStore() === undefined
+    ? deferredIngests.run({ defer, ledgers: new Set() }, run)
+    : run();
+}
+
+/** Whether the active deferred tool-call scope already has untrusted ingests waiting for `ledger`. */
+export function hasDeferredUntrustedIngests(ledger: UntrustedContentLedger = getProcessUntrustedContentLedger()): boolean {
+  return deferredIngests.getStore()?.ledgers.has(ledger) === true;
 }
 
 export interface UntrustedContentPortOptions {
@@ -1199,11 +1211,15 @@ export function createUntrustedContentPort(options: UntrustedContentPortOptions)
         ...(scope === undefined ? {} : { scope }),
         ...(input.content === undefined ? {} : { content: input.content }),
       };
-      const defer = deferredIngests.getStore();
+      const deferredScope = deferredIngests.getStore();
       // The conversation is marked at once, in the scope the read happened in (the ledger's record may come later).
       noteExposure(surface, input.origin);
-      if (defer) defer(() => { ledger.record(ingest); });
-      else ledger.record(ingest);
+      if (deferredScope) {
+        deferredScope.ledgers.add(ledger);
+        deferredScope.defer(() => { ledger.record(ingest); });
+      } else {
+        ledger.record(ingest);
+      }
     },
     evaluateOutwardEffect: (input) =>
       evaluateOutwardEffect({

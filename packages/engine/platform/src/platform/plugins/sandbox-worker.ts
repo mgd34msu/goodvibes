@@ -425,7 +425,7 @@ function drainPendingJobs(
     const jobResult = runUnderActiveDeadline(() => runtime.executePendingJobs());
     if (jobResult.error) {
       const dumped = ctx.dump(jobResult.error);
-      jobResult.error.dispose();
+      if (ctx.alive && jobResult.error.alive) jobResult.error.dispose();
       onError(dumped);
     }
   }
@@ -438,13 +438,22 @@ async function awaitQuickJsResult(
   runUnderActiveDeadline: <T>(fn: () => T) => T,
   getRemainingDeadlineMs: () => number,
   isDisposed: () => boolean,
+  disposedPromise: Promise<void>,
   pendingHostPromises: ReadonlySet<Promise<void>>,
   resolveVmError: (dumped: unknown) => Error,
 ): Promise<unknown> {
   while (true) {
+    if (isDisposed()) {
+      throw new Error('Isolated plugin runtime has been disposed.');
+    }
+
     drainPendingJobs(ctx, runtime, runUnderActiveDeadline, (dumped) => {
       throw resolveVmError(dumped);
     });
+
+    if (isDisposed()) {
+      throw new Error('Isolated plugin runtime has been disposed.');
+    }
 
     const state = ctx.getPromiseState(handle);
     if (state.type === 'fulfilled' && state.notAPromise) {
@@ -454,7 +463,7 @@ async function awaitQuickJsResult(
       try {
         return ctx.dump(state.value);
       } finally {
-        state.value.dispose();
+        if (ctx.alive && state.value.alive) state.value.dispose();
       }
     }
     if (state.type === 'rejected') {
@@ -462,16 +471,16 @@ async function awaitQuickJsResult(
       try {
         dumped = ctx.dump(state.error);
       } finally {
-        state.error.dispose();
+        if (ctx.alive && state.error.alive) state.error.dispose();
       }
       throw resolveVmError(dumped);
     }
 
-    if (pendingHostPromises.size === 0) {
-      throw new Error('Isolated plugin returned an unsettled Promise');
-    }
     if (isDisposed()) {
       throw new Error('Isolated plugin runtime has been disposed.');
+    }
+    if (pendingHostPromises.size === 0) {
+      throw new Error('Isolated plugin returned an unsettled Promise');
     }
     const remainingMs = getRemainingDeadlineMs();
     if (remainingMs <= 0) {
@@ -485,7 +494,10 @@ async function awaitQuickJsResult(
       timerId.unref?.();
     });
     try {
-      const winner = await Promise.race([...pendingHostPromises, deadlineTimeoutPromise]);
+      const winner = await Promise.race([...pendingHostPromises, deadlineTimeoutPromise, disposedPromise]);
+      if (isDisposed()) {
+        throw new Error('Isolated plugin runtime has been disposed.');
+      }
       if (winner === timedOut) {
         throw new Error('Isolated plugin execution timed out.');
       }
@@ -513,7 +525,12 @@ export async function loadLimitedPluginInSandbox(
   runtime.setMemoryLimit(LIMITED_PLUGIN_MEMORY_BYTES);
   const ctx: QuickJSContext = runtime.newContext();
 
-  let disposed = false;
+  let disposeRequested = false;
+  let runtimeDisposed = false;
+  let resolveDisposed: (() => void) | undefined;
+  const disposedPromise = new Promise<void>((resolve) => {
+    resolveDisposed = resolve;
+  });
   let deadlineMs = Date.now() + LIMITED_PLUGIN_TIMEOUT_MS;
   let hookSeq = 0;
   let tierRefusalSeq = 0;
@@ -522,12 +539,47 @@ export async function loadLimitedPluginInSandbox(
   const pendingHostPromises = new Set<Promise<void>>();
   const activeDeferreds = new Set<QuickJSDeferredPromise>();
 
-  runtime.setInterruptHandler(() => disposed || Date.now() > deadlineMs);
+  const isDisposed = (): boolean => disposeRequested || runtimeDisposed;
+
+  runtime.setInterruptHandler(() => isDisposed() || Date.now() > deadlineMs);
 
   const retainedHandles = new Set<QuickJSHandle>();
 
+  const safeDisposeHandle = (handle: QuickJSHandle | undefined): void => {
+    if (!handle || runtimeDisposed || !ctx.alive || !handle.alive) return;
+    try {
+      handle.dispose();
+    } catch {
+      /* ignore handle already freed during teardown */
+    }
+  };
+
+  const maybeFinalizeDispose = (): void => {
+    if (!disposeRequested || runtimeDisposed || activeInvocations > 0) return;
+    runtimeDisposed = true;
+    tierRefusals.clear();
+    for (const deferred of [...activeDeferreds]) {
+      activeDeferreds.delete(deferred);
+      if (ctx.alive && deferred.alive) {
+        try { deferred.dispose(); } catch { /* ignore */ }
+      }
+    }
+    for (const handle of [...retainedHandles]) {
+      retainedHandles.delete(handle);
+      if (ctx.alive && handle.alive) {
+        try { handle.dispose(); } catch { /* ignore */ }
+      }
+    }
+    if (ctx.alive) {
+      try { ctx.dispose(); } catch { /* ignore */ }
+    }
+    if (runtime.alive) {
+      try { runtime.dispose(); } catch { /* ignore */ }
+    }
+  };
+
   const assertNotDisposed = (): void => {
-    if (disposed) throw new Error('Isolated plugin runtime has been disposed.');
+    if (isDisposed()) throw new Error('Isolated plugin runtime has been disposed.');
   };
 
   const refreshDeadline = (): void => {
@@ -555,6 +607,7 @@ export async function loadLimitedPluginInSandbox(
       if (activeInvocations === 0 && pendingHostPromises.size === 0) {
         tierRefusals.clear();
       }
+      maybeFinalizeDispose();
     }
   };
 
@@ -568,6 +621,7 @@ export async function loadLimitedPluginInSandbox(
       if (activeInvocations === 0 && pendingHostPromises.size === 0) {
         tierRefusals.clear();
       }
+      maybeFinalizeDispose();
     }
   };
 
@@ -611,36 +665,42 @@ export async function loadLimitedPluginInSandbox(
 
   const bridgeHostPromise = <T>(hostCall: () => Promise<T>): QuickJSHandle => {
     const hostPromise = callHost(hostCall);
+    if (isDisposed() || !ctx.alive) {
+      Promise.resolve(hostPromise).catch(() => {});
+      throw new Error('Isolated plugin runtime has been disposed.');
+    }
     const deferred = ctx.newPromise();
     activeDeferreds.add(deferred);
     const tracked: Promise<void> = Promise.resolve(hostPromise)
       .then(
         (value) => {
           activeDeferreds.delete(deferred);
-          if (disposed || !deferred.alive) return;
+          if (isDisposed() || !ctx.alive || !deferred.alive) return;
           let valueHandle: QuickJSHandle | undefined;
           try {
             valueHandle = toQuickJsValue(ctx, value);
             deferred.resolve(valueHandle);
           } catch (marshalErr) {
-            const errHandle = ctx.newError(formatHostErrorForVm(marshalErr));
-            try {
-              deferred.reject(errHandle);
-            } finally {
-              errHandle.dispose();
+            if (!runtimeDisposed && ctx.alive && deferred.alive) {
+              const errHandle = ctx.newError(formatHostErrorForVm(marshalErr));
+              try {
+                deferred.reject(errHandle);
+              } finally {
+                safeDisposeHandle(errHandle);
+              }
             }
           } finally {
-            valueHandle?.dispose();
+            safeDisposeHandle(valueHandle);
           }
         },
         (err: unknown) => {
           activeDeferreds.delete(deferred);
-          if (disposed || !deferred.alive) return;
+          if (isDisposed() || !ctx.alive || !deferred.alive) return;
           const errHandle = ctx.newError(formatHostErrorForVm(err));
           try {
             deferred.reject(errHandle);
           } finally {
-            errHandle.dispose();
+            safeDisposeHandle(errHandle);
           }
         },
       )
@@ -658,25 +718,37 @@ export async function loadLimitedPluginInSandbox(
       handle,
       runUnderActiveDeadline,
       getRemainingDeadlineMs,
-      () => disposed,
+      isDisposed,
+      disposedPromise,
       pendingHostPromises,
       resolveVmError,
     );
 
   const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
+    if (disposeRequested) return;
+    disposeRequested = true;
     tierRefusals.clear();
     for (const deferred of [...activeDeferreds]) {
       activeDeferreds.delete(deferred);
-      try { deferred.dispose(); } catch { /* ignore */ }
+      if (!runtimeDisposed && ctx.alive && deferred.alive) {
+        let errHandle: QuickJSHandle | undefined;
+        try {
+          errHandle = ctx.newError('Isolated plugin runtime has been disposed.');
+          deferred.reject(errHandle);
+        } catch {
+          /* ignore */
+        } finally {
+          safeDisposeHandle(errHandle);
+        }
+        try {
+          if (deferred.alive) deferred.dispose();
+        } catch {
+          /* ignore */
+        }
+      }
     }
-    for (const handle of [...retainedHandles]) {
-      retainedHandles.delete(handle);
-      try { handle.dispose(); } catch { /* ignore */ }
-    }
-    try { ctx.dispose(); } catch { /* ignore */ }
-    try { runtime.dispose(); } catch { /* ignore */ }
+    resolveDisposed?.();
+    maybeFinalizeDispose();
   };
 
   try {
@@ -697,7 +769,7 @@ export async function loadLimitedPluginInSandbox(
     const evalResult = withDeadline(() => ctx.evalCode(wrapped, entryPath));
     if (evalResult.error) {
       const errObj = ctx.dump(evalResult.error);
-      evalResult.error.dispose();
+      safeDisposeHandle(evalResult.error);
       throw new Error(`Isolated plugin evaluation failed: ${formatVmErrorMessage(errObj)}`);
     }
     const modHandle = evalResult.value;
@@ -767,22 +839,22 @@ export async function loadLimitedPluginInSandbox(
                 try {
                   ctx.setProp(cmdCtxObj, 'print', printFn);
                 } finally {
-                  printFn.dispose();
+                  safeDisposeHandle(printFn);
                 }
                 const call = ctx.callFunction(pinned, ctx.undefined, argHandle, cmdCtxObj);
                 if (call.error) {
                   const dumped = ctx.dump(call.error);
-                  call.error.dispose();
+                  safeDisposeHandle(call.error);
                   throw resolveVmError(dumped);
                 }
                 try {
                   await awaitResult(call.value);
                 } finally {
-                  call.value.dispose();
+                  safeDisposeHandle(call.value);
                 }
               } finally {
-                cmdCtxObj?.dispose();
-                argHandle.dispose();
+                safeDisposeHandle(cmdCtxObj);
+                safeDisposeHandle(argHandle);
               }
             });
           }));
@@ -812,7 +884,7 @@ export async function loadLimitedPluginInSandbox(
                 const call = ctx.callFunction(pinned, ctx.undefined, argHandle);
                 if (call.error) {
                   const dumped = ctx.dump(call.error);
-                  call.error.dispose();
+                  safeDisposeHandle(call.error);
                   return { success: false, error: resolveVmError(dumped).message };
                 }
                 try {
@@ -824,10 +896,10 @@ export async function loadLimitedPluginInSandbox(
                 } catch (err) {
                   return { success: false, error: err instanceof Error ? err.message : String(err) };
                 } finally {
-                  call.value.dispose();
+                  safeDisposeHandle(call.value);
                 }
               } finally {
-                argHandle.dispose();
+                safeDisposeHandle(argHandle);
               }
             });
           }));
@@ -893,7 +965,7 @@ export async function loadLimitedPluginInSandbox(
                 const call = ctx.callFunction(cbHandle, ctx.undefined, evHandle);
                 if (call.error) {
                   const dumped = ctx.dump(call.error);
-                  call.error.dispose();
+                  safeDisposeHandle(call.error);
                   return { ok: false, error: resolveVmError(dumped).message };
                 }
                 try {
@@ -902,10 +974,10 @@ export async function loadLimitedPluginInSandbox(
                 } catch (err) {
                   return { ok: false, error: err instanceof Error ? err.message : String(err) };
                 } finally {
-                  call.value.dispose();
+                  safeDisposeHandle(call.value);
                 }
               } finally {
-                evHandle.dispose();
+                safeDisposeHandle(evHandle);
               }
             });
           },
@@ -944,7 +1016,7 @@ export async function loadLimitedPluginInSandbox(
           id,
           title,
           render: (width: number, height: number): readonly string[] | string => {
-            if (disposed) return [];
+            if (isDisposed()) return [];
             return withDeadline(() => {
               const widthH = ctx.newNumber(width);
               const heightH = ctx.newNumber(height);
@@ -952,7 +1024,7 @@ export async function loadLimitedPluginInSandbox(
                 const call = ctx.callFunction(renderHandle, ctx.undefined, widthH, heightH);
                 if (call.error) {
                   const dumped = ctx.dump(call.error);
-                  call.error.dispose();
+                  safeDisposeHandle(call.error);
                   throw resolveVmError(dumped);
                 }
                 try {
@@ -962,11 +1034,11 @@ export async function loadLimitedPluginInSandbox(
                   if (typeof out === 'string') return out;
                   return '';
                 } finally {
-                  call.value.dispose();
+                  safeDisposeHandle(call.value);
                 }
               } finally {
-                widthH.dispose();
-                heightH.dispose();
+                safeDisposeHandle(widthH);
+                safeDisposeHandle(heightH);
               }
             });
           },
@@ -999,23 +1071,23 @@ export async function loadLimitedPluginInSandbox(
           unsubscribe = callHost(() => api.onEvent(
             eventName as Parameters<PluginAPI['onEvent']>[0],
             async (payload): Promise<void> => {
-              if (disposed) return;
+              if (isDisposed()) return;
               await withAsyncDeadline(async () => {
                 const payloadHandle = toQuickJsValue(ctx, payload);
                 try {
                   const call = ctx.callFunction(pinned, ctx.undefined, payloadHandle);
                   if (call.error) {
                     const dumped = ctx.dump(call.error);
-                    call.error.dispose();
+                    safeDisposeHandle(call.error);
                     throw resolveVmError(dumped);
                   }
                   try {
                     await awaitResult(call.value);
                   } finally {
-                    call.value.dispose();
+                    safeDisposeHandle(call.value);
                   }
                 } finally {
-                  payloadHandle.dispose();
+                  safeDisposeHandle(payloadHandle);
                 }
               });
             },
@@ -1093,13 +1165,17 @@ export async function loadLimitedPluginInSandbox(
       const inputFn = ctx.newFunction('input', (promptH, optsH) => {
         const prompt = promptH ? String(ctx.dump(promptH)) : '';
         const rawOpts = optsH ? ctx.dump(optsH) : undefined;
-        const opts = rawOpts && typeof rawOpts === 'object'
+        const rawOptsRecord = rawOpts && typeof rawOpts === 'object' ? (rawOpts as Record<string, unknown>) : undefined;
+        const opts = rawOptsRecord
           ? {
-              ...(typeof (rawOpts as Record<string, unknown>)['placeholder'] === 'string'
-                ? { placeholder: (rawOpts as Record<string, unknown>)['placeholder'] as string }
+              ...(typeof rawOptsRecord['placeholder'] === 'string'
+                ? { placeholder: rawOptsRecord['placeholder'] }
                 : {}),
-              ...(typeof (rawOpts as Record<string, unknown>)['secret'] === 'boolean'
-                ? { secret: (rawOpts as Record<string, unknown>)['secret'] as boolean }
+              ...(typeof rawOptsRecord['defaultValue'] === 'string'
+                ? { defaultValue: rawOptsRecord['defaultValue'] }
+                : {}),
+              ...(typeof rawOptsRecord['secret'] === 'boolean'
+                ? { secret: rawOptsRecord['secret'] }
                 : {}),
             }
           : undefined;
@@ -1122,16 +1198,16 @@ export async function loadLimitedPluginInSandbox(
             const res = ctx.callFunction(initHandle, modHandle, apiHandle);
             if (res.error) {
               const dumped = ctx.dump(res.error);
-              res.error.dispose();
+              safeDisposeHandle(res.error);
               throw resolveVmError(dumped);
             }
             try {
               await awaitResult(res.value);
             } finally {
-              res.value.dispose();
+              safeDisposeHandle(res.value);
             }
           } finally {
-            apiHandle.dispose();
+            safeDisposeHandle(apiHandle);
           }
         });
       },
@@ -1142,13 +1218,13 @@ export async function loadLimitedPluginInSandbox(
                 const res = ctx.callFunction(activateHandle, modHandle);
                 if (res.error) {
                   const dumped = ctx.dump(res.error);
-                  res.error.dispose();
+                  safeDisposeHandle(res.error);
                   throw resolveVmError(dumped);
                 }
                 try {
                   await awaitResult(res.value);
                 } finally {
-                  res.value.dispose();
+                  safeDisposeHandle(res.value);
                 }
               });
             },
@@ -1157,18 +1233,18 @@ export async function loadLimitedPluginInSandbox(
       ...(hasDeactivate
         ? {
             async deactivate() {
-              if (disposed) return;
+              if (isDisposed()) return;
               await withAsyncDeadline(async () => {
                 const res = ctx.callFunction(deactivateHandle, modHandle);
                 if (res.error) {
                   const dumped = ctx.dump(res.error);
-                  res.error.dispose();
+                  safeDisposeHandle(res.error);
                   throw resolveVmError(dumped);
                 }
                 try {
                   await awaitResult(res.value);
                 } finally {
-                  res.value.dispose();
+                  safeDisposeHandle(res.value);
                 }
               });
             },

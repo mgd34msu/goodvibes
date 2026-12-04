@@ -113,6 +113,7 @@ export class PromptCacheWarmer {
   private activeAbort: AbortController | undefined;
   private unsubscribeSettings: (() => void) | undefined;
   private warmCount = 0;
+  private resetGeneration = 0;
 
   constructor(private readonly options: PromptCacheWarmerOptions) {
     this.lastActivityAt = this.now();
@@ -158,6 +159,7 @@ export class PromptCacheWarmer {
   /** Reset session-scoped warming state (on /clear, /new, /resume, or session switch). */
   reset(options?: { readonly preservePaused?: boolean | undefined }): void {
     if (this.disposed) return;
+    this.resetGeneration += 1;
     this.clearTimer();
     this.activeAbort?.abort();
     this.activeAbort = undefined;
@@ -187,6 +189,7 @@ export class PromptCacheWarmer {
   /** Stop all timers and cancel any in-flight warm ping permanently. */
   dispose(): void {
     this.disposed = true;
+    this.resetGeneration += 1;
     this.unsubscribeSettings?.();
     this.unsubscribeSettings = undefined;
     this.clearTimer();
@@ -220,11 +223,15 @@ export class PromptCacheWarmer {
       return { sent: false, reason: 'budget-exceeded' };
     }
 
+    const gen = this.resetGeneration;
     const controller = new AbortController();
     this.activeAbort = controller;
     this.inFlight = true;
     try {
       const result = await this.options.sendWarmPing(controller.signal);
+      if (gen !== this.resetGeneration || controller.signal.aborted || this.disposed) {
+        return { sent: false, reason: this.disposed ? 'disposed' : 'skipped' };
+      }
       if (result === false) {
         return { sent: false, reason: 'skipped' };
       }
@@ -238,7 +245,9 @@ export class PromptCacheWarmer {
     } finally {
       this.inFlight = false;
       if (this.activeAbort === controller) this.activeAbort = undefined;
-      if (!this.disposed && !this.paused) this.scheduleNext();
+      if (gen === this.resetGeneration && !controller.signal.aborted && !this.disposed && !this.paused) {
+        this.scheduleNext();
+      }
     }
   }
 

@@ -29,7 +29,7 @@ import { factsFor } from '@goodvibes/engine/platform/platform/routing';
  *   - lifecycle.ts: save/shutdown helpers
  */
 import { logger } from '@goodvibes/engine/platform/platform/utils';
-import { firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
+import { combinePreInputHookText, firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
 import type { SessionLiveTurnControls } from '@goodvibes/engine/platform/platform/control-plane';
 import { collectStartupAnnouncements } from '@goodvibes/engine/platform/platform/runtime/feature-announcements';
 import type { PermissionRequestHandler } from '@goodvibes/engine/platform/platform/permissions';
@@ -395,7 +395,7 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
     cancelTurn: (expectedTurnId) => orchestrator.cancelTurn(expectedTurnId),
     cancelToolCall: (callId) => orchestrator.cancelToolCall(callId),
     listQueuedMessages: () => orchestrator.listQueuedMessages(),
-    editQueuedMessage: (id, text) => {
+    editQueuedMessage: async (id, text): Promise<boolean> => {
       if (!text.trim()) return false;
       const exists = orchestrator.listQueuedMessages().some((m) => m.id === id);
       if (!exists) return false;
@@ -404,31 +404,30 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
         if (ok) requestRender();
         return ok;
       }
-      void firePreInputHook(hookDispatcher, runtime.sessionId, {
-        text,
-        surface: 'agent',
-        delivery: 'follow-up',
-      }).then((outcome) => {
+      try {
+        const outcome = await firePreInputHook(hookDispatcher, runtime.sessionId, {
+          text,
+          surface: 'agent',
+          delivery: 'follow-up',
+        });
         if (!outcome.allowed) {
           conversation.addInputNotice(outcome.reason ?? 'Queued message edit blocked by Pre:input:submit hook.', 'warning');
           requestRender();
-          return;
+          return false;
         }
-        const finalText = outcome.additionalContext
-          ? (outcome.text.trim().length > 0
-              ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
-              : `[Pre:input:submit hook] ${outcome.additionalContext}`)
-          : outcome.text;
+        const finalText = combinePreInputHookText(outcome.text, outcome.additionalContext);
         if (!finalText.trim()) {
           conversation.addInputNotice('Queued message edit skipped: Pre:input:submit hook rewrote text to empty.', 'warning');
           requestRender();
-          return;
+          return false;
         }
-        if (orchestrator.editQueuedMessage(id, finalText)) requestRender();
-      }).catch((error: unknown) => {
+        const ok = orchestrator.editQueuedMessage(id, finalText);
+        if (ok) requestRender();
+        return ok;
+      } catch (error: unknown) {
         logger.warn('[agent] Pre:input:submit hook for editQueuedMessage failed', { error: summarizeError(error) });
-      });
-      return true;
+        return false;
+      }
     },
     deleteQueuedMessage: (id) => orchestrator.deleteQueuedMessage(id),
   };

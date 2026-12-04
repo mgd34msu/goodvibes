@@ -156,6 +156,7 @@ export function createOrchestratorPromptCacheWarmer(
       const provider = registry.getForModel(current.registryKey, current.provider);
       if (!provider) return false;
       const sysPrompt = await deps.getSystemPrompt(signal);
+      if (signal.aborted) return false;
       const codemodeEnabled = services.configManager?.get('tools.codemode.enabled') !== false;
       const configuredProfile = services.configManager?.get('tools.profile') === 'codemode-first' && codemodeEnabled
         ? 'codemode-first'
@@ -179,6 +180,7 @@ export function createOrchestratorPromptCacheWarmer(
         maxRetries: 0,
         signal,
       });
+      if (signal.aborted) return false;
       if (response?.usage) {
         const usage = deps.getUsage();
         usage.input += response.usage.inputTokens;

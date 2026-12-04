@@ -14,7 +14,7 @@
  */
 import type { ContentPart } from '@goodvibes/engine/platform/platform/providers';
 import type { NoticeLevel, OrchestratorUserInputOptions } from '@goodvibes/engine/platform/platform/core';
-import { firePreInputHook, firePreShellHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
+import { combinePreInputHookText, firePreInputHook, firePreShellHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { captureNativeConversationInput, type NativeConversationInput, type ProductInputContext } from '@goodvibes/engine/terminal-shell/native';
 import { applyComposerCapture, createShellCommandTracker, readComposerMarker, shouldSendAfterCapture, type ComposerCaptureDeps } from '@goodvibes/engine/terminal-shell/submission-router';
@@ -25,6 +25,7 @@ export interface OwnerTurnHow {
   readonly notSent?: ((text: string) => void) | undefined;
   readonly attachShellOutput?: boolean | undefined;
   readonly preInputChecked?: boolean | undefined;
+  readonly onAccepted?: (() => void) | undefined;
 }
 
 export interface OwnerSubmissionPorts {
@@ -40,8 +41,12 @@ export interface OwnerSubmissionPorts {
   readonly refuseUnsendable: (draft: string, source: NativeConversationInput | undefined, content: readonly ContentPart[] | undefined) => boolean;
   /** Starts the turn (or routes it to the connected host). */
   readonly sendTurn: (text: string, options: ProductInputContext, turnOptions: OrchestratorUserInputOptions | undefined, how: OwnerTurnHow) => Promise<boolean>;
+  /** Optional mid-turn steer handler for an active hosted turn on the connected daemon; returns true if steered. */
+  readonly steerHostedTurn?: ((text: string, onFailed?: () => void, onAccepted?: () => void) => boolean) | undefined;
   /** Optional mid-turn steer handler when a turn is already running locally; returns true if steered live. */
   readonly steerTurn?: ((text: string, turnOptions: OrchestratorUserInputOptions | undefined, onFailed?: () => void) => boolean) | undefined;
+  /** Optional predicate reporting whether a local turn is currently in flight and eligible for local steering. */
+  readonly canSteerLocal?: (() => boolean) | undefined;
   /**
    * Runs a turn that carries an image in this process, with the image (the conversation's image control): the
    * connected host and the native intake take text only.
@@ -135,13 +140,6 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     }
   };
 
-  const combineHookText = (rewritten: string, additionalContext?: string): string => {
-    if (!additionalContext) return rewritten;
-    return rewritten.trim().length > 0
-      ? `${rewritten}\n\n[Pre:input:submit hook] ${additionalContext}`
-      : `[Pre:input:submit hook] ${additionalContext}`;
-  };
-
   const submitComposerText = (text: string, content?: ContentPart[], options: ProductInputContext = {}): void => {
     ports.prepare();
     const draft = options.source?.text ?? text;
@@ -187,17 +185,17 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
         ports.render();
         return;
       }
-      const applyPin = (): void => {
+      const applyPin = (overrideBody?: string): void => {
         if (marker.kind !== 'memory-pin') return;
-        const bodyToPin = (pinBody ?? marker.body).trim() || marker.body;
+        const bodyToPin = (overrideBody ?? pinBody ?? marker.body).trim() || marker.body;
         applyComposerCapture(`!# ${bodyToPin}`, {
           sessionMemoryStore: ports.sessionMemoryStore,
           notify: (message) => ports.notify(message),
         });
       };
       // When local Pre:input:submit already approved (local mode), pin now. When hosted routing
-      // defers Pre:input:submit to the daemon, defer pinning until the turn is accepted so a
-      // daemon hook denial does not leak an unapproved pin and restores the original draft.
+      // defers Pre:input:submit to the daemon, defer pinning until the turn is accepted without
+      // error so a daemon or fallback hook denial never leaks a pin and restores the original draft.
       if (preInputChecked) {
         applyPin();
       }
@@ -207,40 +205,105 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       const turnInputOptions = finalText !== candidateText && options.source
         ? { ...options, source: { ...options.source, text: finalText } }
         : options;
-      if (options.delivery === 'steer' && !content) {
-        shellCommands.afterShellCommands(() => {
-          const steeredText = ports.shellPassthrough.consumeContext
-            ? ports.shellPassthrough.consumeContext(finalText)
-            : finalText;
-          if (ports.steerTurn?.(steeredText, undefined, () => restoreOnRefusal(finalText))) {
-            if (!preInputChecked) applyPin();
-            ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
+      const deferredPin = !preInputChecked && marker.kind === 'memory-pin'
+        ? (overrideBody?: string) => () => {
+            applyPin(overrideBody);
             ports.render();
+          }
+        : undefined;
+      if (options.delivery === 'steer' && !content) {
+        shellCommands.afterShellCommands(async () => {
+          const hostedNow = ports.isHostedRoutingActive?.() === true;
+          if (hostedNow && ports.steerHostedTurn) {
+            const steeredText = ports.shellPassthrough.consumeContext
+              ? ports.shellPassthrough.consumeContext(finalText)
+              : finalText;
+            if (ports.steerHostedTurn(steeredText, () => restoreOnRefusal(finalText), deferredPin?.())) {
+              ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
+              ports.render();
+              return;
+            }
+            const onAccepted = deferredPin?.();
+            await ports.sendTurn(steeredText, turnInputOptions, undefined, {
+              notSent: restoreOnRefusal,
+              attachShellOutput: !ports.shellPassthrough.consumeContext,
+              preInputChecked,
+              ...(onAccepted ? { onAccepted } : {}),
+            });
             return;
           }
-          return ports.sendTurn(steeredText, turnInputOptions, undefined, {
-            notSent: restoreOnRefusal,
-            attachShellOutput: !ports.shellPassthrough.consumeContext,
-            preInputChecked,
-          }).then((accepted) => {
-            if (accepted && !preInputChecked) {
-              applyPin();
+          // Falling back to local steer: if Pre:input:submit was deferred for hosted routing,
+          // run the local hook before steering locally so no steer can bypass Pre:input:submit.
+          let steerText = finalText;
+          let steerPinBody = pinBody;
+          let steerChecked = preInputChecked;
+          const canTryLocalSteer = Boolean(ports.steerTurn) && (ports.canSteerLocal ? ports.canSteerLocal() : true);
+          if (canTryLocalSteer) {
+            if (!steerChecked && ports.hookDispatcher) {
+              const outcome = await firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
+                text: finalText,
+                surface: 'agent',
+                delivery: 'steer',
+                spokenOutput: options.spokenOutput,
+              });
+              if (!outcome.allowed) {
+                ports.notify(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
+                ports.restoreDraft(draft);
+                ports.render();
+                return;
+              }
+              const combined = combinePreInputHookText(outcome.text, outcome.additionalContext);
+              if (!combined.trim()) {
+                ports.notify('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
+                ports.render();
+                return;
+              }
+              steerText = combined;
+              steerPinBody = outcome.text;
+              steerChecked = true;
+            }
+            const steeredText = ports.shellPassthrough.consumeContext
+              ? ports.shellPassthrough.consumeContext(steerText)
+              : steerText;
+            if (ports.steerTurn?.(steeredText, undefined, () => restoreOnRefusal(steerText))) {
+              if (!preInputChecked) applyPin(steerPinBody);
+              ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
+              ports.render();
+              return;
+            }
+            if (steerChecked && !preInputChecked) {
+              applyPin(steerPinBody);
               ports.render();
             }
+            const nextTurnInputOptions = steerText !== candidateText && options.source
+              ? { ...options, source: { ...options.source, text: steerText } }
+              : turnInputOptions;
+            const onAccepted = !steerChecked ? deferredPin?.(steerPinBody) : undefined;
+            await ports.sendTurn(steeredText, nextTurnInputOptions, undefined, {
+              notSent: restoreOnRefusal,
+              attachShellOutput: !ports.shellPassthrough.consumeContext,
+              preInputChecked: steerChecked,
+              ...(onAccepted ? { onAccepted } : {}),
+            });
+            return;
+          }
+          const onAccepted = deferredPin?.();
+          await ports.sendTurn(finalText, turnInputOptions, undefined, {
+            notSent: restoreOnRefusal,
+            attachShellOutput: true,
+            preInputChecked,
+            ...(onAccepted ? { onAccepted } : {}),
           });
         });
         return;
       }
       // The held `!` output goes with this message, once every running command has finished.
+      const onAccepted = deferredPin?.();
       shellCommands.afterShellCommands(() => ports.sendTurn(finalText, turnInputOptions, undefined, {
         notSent: restoreOnRefusal,
         attachShellOutput: true,
         preInputChecked,
-      }).then((accepted) => {
-        if (accepted && !preInputChecked) {
-          applyPin();
-          ports.render();
-        }
+        ...(onAccepted ? { onAccepted } : {}),
       }));
     };
     const routeHosted = ports.isHostedRoutingActive?.() === true;
@@ -258,7 +321,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
           ports.render();
           return;
         }
-        const finalText = combineHookText(outcome.text, outcome.additionalContext);
+        const finalText = combinePreInputHookText(outcome.text, outcome.additionalContext);
         dispatchTurn(finalText, outcome.text, true);
       });
     } else {
@@ -280,7 +343,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
         shellCommands.afterShellCommands(async () => {
           const attachments = finalText.trim() ? await ports.attachImages?.(content).catch(() => undefined) : undefined;
           if (attachments && attachments.length > 0) {
-            await ports.sendTurn(finalText, { source: { ...captureNativeConversationInput(finalText), attachments } }, undefined, { attachShellOutput: true, preInputChecked });
+            await ports.sendTurn(finalText, { source: { ...captureNativeConversationInput(finalText), attachments } }, undefined, { notSent: () => {}, attachShellOutput: true, preInputChecked });
             return;
           }
           ports.sendImageTurn(finalText, content, preInputChecked);
@@ -291,7 +354,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
         ? { ...options, source: { ...options.source, text: finalText } }
         : options;
       if (ports.refuseUnsendable(finalText, nextOptions.source, content)) return;
-      shellCommands.afterShellCommands(() => ports.sendTurn(finalText, nextOptions, undefined, { attachShellOutput: true, preInputChecked }));
+      shellCommands.afterShellCommands(() => ports.sendTurn(finalText, nextOptions, undefined, { notSent: () => {}, attachShellOutput: true, preInputChecked }));
     };
     const routeHosted = ports.isHostedRoutingActive?.() === true;
     if (ports.hookDispatcher && !routeHosted) {
@@ -306,7 +369,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
           ports.render();
           return;
         }
-        dispatchDirectTurn(combineHookText(outcome.text, outcome.additionalContext), true);
+        dispatchDirectTurn(combinePreInputHookText(outcome.text, outcome.additionalContext), true);
       });
     } else {
       dispatchDirectTurn(text, !routeHosted);

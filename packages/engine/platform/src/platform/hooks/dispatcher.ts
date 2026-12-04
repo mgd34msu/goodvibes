@@ -607,7 +607,10 @@ export class HookDispatcher {
     };
 
     for (const { pattern, hook } of matchingEntries) {
-      if (owner?.signal.aborted) break;
+      if (owner?.signal.aborted) {
+        if (failClosed) absorb({ ok: false, error: 'hook dispatch cancelled' });
+        break;
+      }
       // A once hook is claimed before it runs, so a second fire that selected
       // it while this one is still awaiting it does not run it again.
       if (hook.once && !this.claimOnce(pattern, hook)) continue;
@@ -676,7 +679,9 @@ export class HookDispatcher {
     }
 
     // Chains advance on every event, including one no hook matched.
-    if (!owner?.signal.aborted) {
+    if (owner?.signal.aborted) {
+      if (failClosed) absorb({ ok: false, error: 'hook dispatch cancelled' });
+    } else {
       try {
         await this.chainEngine.evaluate(event, async (chain, chainEvent) => {
           if (skipFileHooksForDispatch && this.loadedChains.has(chain)) {
@@ -812,13 +817,15 @@ export class HookDispatcher {
   }
 
   /**
-   * Enable all occurrences of a named hook across every pattern (sets enabled: true).
+   * Enable all occurrences of a named hook across every pattern (sets enabled: true),
+   * skipping mirrored global hooks managed by mirror sync.
    * Returns true if at least one hook was found, false otherwise.
    */
   enableHook(name: string): boolean {
     let changed = false;
     for (const defs of this.hooks.values()) {
       for (const hook of defs) {
+        if (this.hookSources.get(hook) === 'global-mirror') continue;
         if (hook.name === name) {
           hook.enabled = true;
           changed = true;
@@ -829,13 +836,15 @@ export class HookDispatcher {
   }
 
   /**
-   * Disable all occurrences of a named hook across every pattern (sets enabled: false).
+   * Disable all occurrences of a named hook across every pattern (sets enabled: false),
+   * skipping mirrored global hooks managed by mirror sync.
    * Returns true if at least one hook was found, false otherwise.
    */
   disableHook(name: string): boolean {
     let changed = false;
     for (const defs of this.hooks.values()) {
       for (const hook of defs) {
+        if (this.hookSources.get(hook) === 'global-mirror') continue;
         if (hook.name === name) {
           hook.enabled = false;
           changed = true;
@@ -860,14 +869,17 @@ export class HookDispatcher {
   }
 
   /**
-   * Remove all occurrences of a named hook from the registry across every pattern.
+   * Remove all occurrences of a named hook from the registry across every pattern,
+   * skipping mirrored global hooks managed by mirror sync (removed via unregisterExact).
    * Returns true if at least one hook was removed, false if not found.
    */
   unregister(name: string): boolean {
     let removed = false;
     for (const [pattern, defs] of [...this.hooks.entries()]) {
       for (let i = defs.length - 1; i >= 0; i--) {
-        if (defs[i]?.name === name) {
+        const hook = defs[i];
+        if (!hook || this.hookSources.get(hook) === 'global-mirror') continue;
+        if (hook.name === name) {
           defs.splice(i, 1);
           removed = true;
         }

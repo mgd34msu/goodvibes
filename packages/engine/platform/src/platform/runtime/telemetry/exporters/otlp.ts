@@ -356,13 +356,21 @@ export class OtlpExporter implements SpanExporter {
   private _flushTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(config: OtlpConfig) {
+    const tracesEndpoint = (config.endpoint ?? '').trim();
+    const hasTracesEndpoint = tracesEndpoint.length > 0;
+    const explicitMetricsEndpoint = typeof config.metricsEndpoint === 'string' && config.metricsEndpoint.trim().length > 0
+      ? config.metricsEndpoint.trim()
+      : undefined;
     const emitMetrics = config.emitMetrics === false
       ? false
-      : (config.emitMetrics === true || (typeof config.metricsEndpoint === 'string' && config.metricsEndpoint.trim().length > 0));
+      : (config.emitMetrics === true || explicitMetricsEndpoint !== undefined);
+    const metricsEndpoint = emitMetrics
+      ? (explicitMetricsEndpoint ?? (hasTracesEndpoint ? deriveOtlpMetricsEndpoint(tracesEndpoint) : undefined))
+      : undefined;
     this._config = {
-      endpoint: config.endpoint,
-      metricsEndpoint: emitMetrics ? (config.metricsEndpoint?.trim() || deriveOtlpMetricsEndpoint(config.endpoint)) : undefined,
-      emitMetrics,
+      endpoint: tracesEndpoint,
+      metricsEndpoint,
+      emitMetrics: emitMetrics && metricsEndpoint !== undefined,
       batchSize: config.batchSize ?? DEFAULT_OTLP_CONFIG.batchSize,
       timeoutMs: config.timeoutMs ?? DEFAULT_OTLP_CONFIG.timeoutMs,
       flushIntervalMs: config.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS,
@@ -386,9 +394,9 @@ export class OtlpExporter implements SpanExporter {
     );
   }
 
-  /** The collector this exporter sends to. */
+  /** The collector this exporter sends to (falls back to `metricsEndpoint` in metrics-only mode). */
   get endpoint(): string {
-    return this._config.endpoint;
+    return this._config.endpoint || this._config.metricsEndpoint || '';
   }
 
   /** False while the collector is down (the last batch failed after its retries). */
@@ -481,44 +489,51 @@ export class OtlpExporter implements SpanExporter {
    * Called exclusively by the ExportQueue, which records failures and retries.
    */
   private async _httpExport(batch: ReadableSpan[]): Promise<void> {
-    const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(),
-      this._config.timeoutMs,
-    );
-    timer.unref?.();
-
-    try {
-      const body = serialiseSpans(batch);
-      const response = await instrumentedFetch(this._config.endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...this._config.headers,
-        },
-        body,
-        signal: controller.signal,
-      });
+    const hasTracesEndpoint = this._config.endpoint.length > 0;
+    if (hasTracesEndpoint) {
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(),
+        this._config.timeoutMs,
+      );
+      timer.unref?.();
 
       try {
-        if (!response.ok) {
-          throw new Error(
-            `OTLP endpoint returned HTTP ${response.status}: ${response.statusText}`,
-          );
+        const body = serialiseSpans(batch);
+        const response = await instrumentedFetch(this._config.endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...this._config.headers,
+          },
+          body,
+          signal: controller.signal,
+        });
+
+        try {
+          if (!response.ok) {
+            throw new Error(
+              `OTLP endpoint returned HTTP ${response.status}: ${response.statusText}`,
+            );
+          }
+        } finally {
+          await drainResponseBody(response);
         }
       } finally {
-        await drainResponseBody(response);
+        clearTimeout(timer);
       }
-    } finally {
-      clearTimeout(timer);
     }
 
     if (this._config.emitMetrics && this._config.metricsEndpoint) {
-      await this._httpExportMetrics(batch, this._config.metricsEndpoint);
+      await this._httpExportMetrics(batch, this._config.metricsEndpoint, !hasTracesEndpoint);
     }
   }
 
-  private async _httpExportMetrics(batch: ReadableSpan[], metricsEndpoint: string): Promise<void> {
+  private async _httpExportMetrics(
+    batch: ReadableSpan[],
+    metricsEndpoint: string,
+    throwOnError = false,
+  ): Promise<void> {
     const metricsDoc = buildOtlpMetricsDocumentFromSpans(batch);
     const metricEntries = metricsDoc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
     if (metricEntries.length === 0) return;
@@ -542,6 +557,11 @@ export class OtlpExporter implements SpanExporter {
       });
       try {
         if (!metricsRes.ok) {
+          if (throwOnError) {
+            throw new Error(
+              `OTLP metrics endpoint returned HTTP ${metricsRes.status}: ${metricsRes.statusText}`,
+            );
+          }
           logger.warn('[OtlpExporter] OTLP v1/metrics export returned non-OK status', {
             status: metricsRes.status,
             endpoint: metricsEndpoint,
@@ -551,6 +571,9 @@ export class OtlpExporter implements SpanExporter {
         await drainResponseBody(metricsRes);
       }
     } catch (metricsErr: unknown) {
+      if (throwOnError) {
+        throw metricsErr;
+      }
       logger.warn('[OtlpExporter] OTLP v1/metrics export failed', {
         error: summarizeError(metricsErr),
         endpoint: metricsEndpoint,

@@ -171,11 +171,11 @@ export async function handleGenericWebhookSurface(req: Request, context: Generic
     // timeout) finds the message already accepted and starts nothing a second time.
     ...(correlationId ? { providerMessageId: correlationId } : {}),
     signal: req.signal,
-    queueReply: ({ agentId, sessionId }) => {
+    queueReply: ({ agentId, sessionId, submission }) => {
       if (!callbackUrl || !context.surfaceDeliveryEnabled('webhook')) return;
       context.queueWebhookReply({
         agentId,
-        task,
+        task: submission.input.body || task,
         sessionId,
         routeId: binding.id,
         callbackUrl,

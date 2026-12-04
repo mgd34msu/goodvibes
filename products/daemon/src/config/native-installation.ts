@@ -49,10 +49,10 @@ export function resolveDaemonUpdateArtifact(
 ): DaemonUpdateArtifact | undefined {
   const execPath = options.execPath ?? process.execPath;
   const env = options.env ?? process.env;
+  if (hasCustomSelfUpdateCommand(env)) {
+    return { version: options.version ?? VERSION, execPath, customUpdateCommandOnly: true, env };
+  }
   if (detectInstallKind(execPath) !== 'binary') {
-    if (hasCustomSelfUpdateCommand(env)) {
-      return { version: options.version ?? VERSION, execPath, customUpdateCommandOnly: true, env };
-    }
     return undefined;
   }
   return { version: options.version ?? VERSION, execPath };
@@ -68,11 +68,11 @@ export interface ResolveInstalledDaemonUpdateArtifactOptions extends ResolveDaem
   readonly runningExecutableIdentity?: () => string;
   readonly signal?: AbortSignal;
   readonly darwinInstallation?: OriginalDarwinDaemonInstallation;
-  /** Allow non-binary installs to obtain a custom-command-only update artifact when `GOODVIBES_SELF_UPDATE_COMMAND` is set. */
+  /** Allow installations to obtain a custom-command-only update artifact when `GOODVIBES_SELF_UPDATE_COMMAND` is set. */
   readonly allowCustomUpdateCommand?: boolean;
 }
 
-/** Only a compiled daemon owning a complete native installation can self-manage (or a non-binary install opting into `GOODVIBES_SELF_UPDATE_COMMAND`). */
+/** Only a compiled daemon owning a complete native installation can self-manage (or an installation opting into `GOODVIBES_SELF_UPDATE_COMMAND`). */
 export function resolveInstalledDaemonUpdateArtifact(
   ownership: Pick<GoodVibesHomeOwnership, 'isOverridden'>,
   options: ResolveInstalledDaemonUpdateArtifactOptions = {},
@@ -80,10 +80,10 @@ export function resolveInstalledDaemonUpdateArtifact(
   const { execPath = process.execPath, version = COMPILED_VERSION, platform = process.platform, arch = process.arch,
     bundled = isCompiledBunModuleUrl(import.meta.url), signal, env = process.env, allowCustomUpdateCommand = false } = options;
   if (ownership.isOverridden) return undefined;
+  if (allowCustomUpdateCommand && hasCustomSelfUpdateCommand(env)) {
+    return Object.freeze({ version: options.version ?? VERSION, execPath, customUpdateCommandOnly: true as const, env });
+  }
   if (!bundled || detectInstallKind(execPath) !== 'binary') {
-    if (allowCustomUpdateCommand && hasCustomSelfUpdateCommand(env)) {
-      return Object.freeze({ version: options.version ?? VERSION, execPath, customUpdateCommandOnly: true as const, env });
-    }
     return undefined;
   }
   signal?.throwIfAborted();
@@ -116,9 +116,6 @@ export function resolveInstalledDaemonUpdateArtifact(
   }
   const targets = resolveDaemonNativeTargets(execPath, platform, arch);
   if (!targets) {
-    if (allowCustomUpdateCommand && hasCustomSelfUpdateCommand(env)) {
-      return Object.freeze({ version: options.version ?? VERSION, execPath, customUpdateCommandOnly: true as const, env });
-    }
     return undefined;
   }
   const io = captureUpdateFileIo(realUpdateFileIo);

@@ -14,7 +14,7 @@
  */
 import type { ContentPart } from '@goodvibes/engine/platform/platform/providers';
 import type { NoticeLevel, OrchestratorUserInputOptions } from '@goodvibes/engine/platform/platform/core';
-import { firePreInputHook, firePreShellHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
+import { combinePreInputHookText, firePreInputHook, firePreShellHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { captureNativeConversationInput, type ProductInputContext } from '@goodvibes/engine/terminal-shell/native';
 import { createShellCommandTracker, readComposerMarker } from '@goodvibes/engine/terminal-shell/submission-router';
@@ -113,13 +113,6 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     }
   };
 
-  const combineHookText = (rewritten: string, additionalContext?: string): string => {
-    if (!additionalContext) return rewritten;
-    return rewritten.trim().length > 0
-      ? `${rewritten}\n\n[Pre:input:submit hook] ${additionalContext}`
-      : `[Pre:input:submit hook] ${additionalContext}`;
-  };
-
   // `!` / `!!` runs a shell command (typed input only, never speech), `!#` pins and sends, `# ` saves a note without sending.
   const submitCaptured = (text: string, content: ContentPart[] | undefined, options: ProductInputContext): void => {
     const marker = readComposerMarker(text);
@@ -192,7 +185,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
           ports.render();
           return;
         }
-        const finalText = combineHookText(outcome.text, outcome.additionalContext);
+        const finalText = combinePreInputHookText(outcome.text, outcome.additionalContext);
         dispatch(finalText, outcome.text);
       });
     } else {
@@ -234,7 +227,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
           ports.render();
           return;
         }
-        dispatchTurn(combineHookText(outcome.text, outcome.additionalContext));
+        dispatchTurn(combinePreInputHookText(outcome.text, outcome.additionalContext));
       });
     } else {
       dispatchTurn(text);

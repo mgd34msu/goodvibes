@@ -70,8 +70,8 @@ export interface SessionMeta {
    * that is not such a copy (the conversation continued here) carries none.
    */
   mirroredFrom?: OwnerStamp | undefined;
-  /** Active leaf entry id for v3 DAG session trees; absent on v0-v2 files. */
-  activeLeafId?: string | undefined;
+  /** Active leaf entry id for v3 DAG session trees; null when navigated to root; absent on v0-v2 files. */
+  activeLeafId?: string | null | undefined;
 }
 
 /** Options of {@link SessionManager.save}. */
@@ -183,7 +183,11 @@ function metaFromRecord(record: Record<string, unknown>): SessionMeta {
     ...(typeof record.messageCount === 'number' && Number.isSafeInteger(record.messageCount) && record.messageCount >= 0
       ? { messageCount: record.messageCount } : {}),
     ...(readOwnerStamp(record.mirroredFrom) ? { mirroredFrom: readOwnerStamp(record.mirroredFrom) } : {}),
-    ...(typeof record.activeLeafId === 'string' && record.activeLeafId.length > 0 ? { activeLeafId: record.activeLeafId } : {}),
+    ...(record.activeLeafId === null
+      ? { activeLeafId: null }
+      : typeof record.activeLeafId === 'string' && record.activeLeafId.length > 0
+        ? { activeLeafId: record.activeLeafId }
+        : {}),
   };
 }
 
@@ -233,8 +237,8 @@ export interface SessionInfo {
   returnContext?: SessionReturnContextSummary | undefined;
   /** The owner and revision this file copies, when it is a mirror (SessionMeta.mirroredFrom). */
   mirroredFrom?: OwnerStamp | undefined;
-  /** Active leaf entry id for v3 DAG session trees; absent on v0-v2 files. */
-  activeLeafId?: string | undefined;
+  /** Active leaf entry id for v3 DAG session trees; null when navigated to root; absent on v0-v2 files. */
+  activeLeafId?: string | null | undefined;
 }
 
 /**
@@ -596,6 +600,9 @@ export class SessionManager {
     const lines: string[] = [];
 
     // First line: meta record
+    const resolvedActiveLeafId = options.tree !== undefined
+      ? options.tree.activeLeafId
+      : meta.activeLeafId;
     const metaRecord = {
       type: 'meta' as const,
       name: addressedByStem && typeof existingName === 'string' ? existingName : name,
@@ -610,7 +617,11 @@ export class SessionManager {
       ...(meta.conversationId !== undefined ? { conversationId: meta.conversationId } : {}),
       messageCount: messages.filter(message => (message as { removed?: unknown }).removed !== true).length,
       ...(meta.mirroredFrom ? { mirroredFrom: { owner: meta.mirroredFrom.owner, revision: meta.mirroredFrom.revision } } : {}),
-      ...(options.tree?.activeLeafId ? { activeLeafId: options.tree.activeLeafId } : meta.activeLeafId ? { activeLeafId: meta.activeLeafId } : {}),
+      ...(resolvedActiveLeafId === null
+        ? { activeLeafId: null }
+        : typeof resolvedActiveLeafId === 'string' && resolvedActiveLeafId.length > 0
+          ? { activeLeafId: resolvedActiveLeafId }
+          : {}),
     };
     lines.push(JSON.stringify(metaRecord));
 
@@ -755,10 +766,16 @@ export class SessionManager {
     }
 
     if (skipped > 0) logger.warn('Skipped malformed session log lines', { name, skipped });
+    const fallbackLeafId = ((): string | null => {
+      for (let i = treeEntries.length - 1; i >= 0; i--) {
+        if (treeEntries[i]!.type !== 'label') return treeEntries[i]!.id;
+      }
+      return null;
+    })();
     const tree: SessionTreeState = treeEntries.length > 0
       ? {
         entries: treeEntries,
-        activeLeafId: meta.activeLeafId ?? treeEntries[treeEntries.length - 1]!.id,
+        activeLeafId: meta.activeLeafId === undefined ? fallbackLeafId : meta.activeLeafId,
       }
       : SessionTree.migrateFromV2(messages, branches, meta.timestamp || Date.now()).toState();
     return { meta, messages, agentRecords, contracts, ...(branches ? { branches } : {}), tree };

@@ -204,6 +204,23 @@ function hostedInputOptions(ownerTyped: boolean, correlationId: string | undefin
   };
 }
 
+const PRE_INPUT_HOOK_BLOCKED_PREFIX = 'Pre:input:submit blocked: ';
+
+function formatPreInputHookBlockedMessage(reason?: string): string {
+  const detail = reason?.trim() || 'Input blocked by Pre:input:submit hook.';
+  return /^Pre:input:submit\b/i.test(detail) ? detail : `${PRE_INPUT_HOOK_BLOCKED_PREFIX}${detail}`;
+}
+
+/** Deterministic terminal refusal when a Pre:input:submit hook blocks or empties a hosted submission or steer. */
+export class PreInputHookBlockedError extends Error {
+  readonly code = 'PRE_INPUT_HOOK_BLOCKED';
+  readonly retryable = false;
+  constructor(reason?: string) {
+    super(formatPreInputHookBlockedMessage(reason));
+    this.name = 'PreInputHookBlockedError';
+  }
+}
+
 /**
  * A composed hosted session. Everything a caller needs to drive one turn, read
  * its history, and take it apart again.
@@ -239,6 +256,7 @@ export interface HostedSessionRuntime {
   /**
    * Put a message into the turn running now (`sessions.steer` while one runs): it joins that turn before its next
    * request to the model. False when no turn runs: the caller submits it instead, which starts one.
+   * Throws {@link PreInputHookBlockedError} when `Pre:input:submit` blocks or empties the steer.
    */
   steer(text: string, correlationId?: string, options?: HostedSubmitOptions): Promise<boolean>;
   /** Dedicated native delivery; refuses queue acceptance and requires actual completion. */
@@ -657,14 +675,18 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         surface: 'daemon',
         delivery: orchestrator.isTurnInFlight || orchestrator.isThinking ? 'follow-up' : 'turn',
       });
+      if (disposed) {
+        busyEnded();
+        throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
+      }
       if (!inputHook.allowed) {
         busyEnded();
-        throw new Error(inputHook.reason ?? 'Input blocked by Pre:input:submit hook.');
+        throw new PreInputHookBlockedError(inputHook.reason);
       }
       const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
       if (!finalText.trim()) {
         busyEnded();
-        throw new Error('Input rewritten to empty text by Pre:input:submit hook.');
+        throw new PreInputHookBlockedError('Input rewritten to empty text by Pre:input:submit hook.');
       }
       try {
         await withUntrustedContentScope(contentScope, async () => {
@@ -692,17 +714,20 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       });
       if (disposed) return false;
       if (!inputHook.allowed) {
-        conversation.addInputNotice(inputHook.reason ?? 'Steer blocked by Pre:input:submit hook.');
-        return false;
+        const error = new PreInputHookBlockedError(inputHook.reason ?? 'Steer blocked by Pre:input:submit hook.');
+        conversation.addInputNotice(error.message);
+        throw error;
       }
       const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
       if (!finalText.trim()) {
-        conversation.addInputNotice('Steer rewritten to empty text by Pre:input:submit hook.');
-        return false;
+        const error = new PreInputHookBlockedError('Steer rewritten to empty text by Pre:input:submit hook.');
+        conversation.addInputNotice(error.message);
+        throw error;
       }
       return orchestrator.steerRunningTurn(finalText, inputOpts);
     },
     submitNative: async (permit, inputId, correlationId, content): Promise<void> => {
+      if (disposed) throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
       const source = readNativeConversationTurnPermit(permit);
       const before = readNativeConversationTurnStatus(permit);
       // `retryable` is a turn that failed before any effect; it may run again.
@@ -713,28 +738,50 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         surface: 'daemon',
         delivery: 'turn',
       });
+      if (disposed) {
+        busyEnded();
+        throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
+      }
+      const afterHookStatus = readNativeConversationTurnStatus(permit);
+      if (orchestrator.isTurnInFlight || orchestrator.isThinking
+        || (afterHookStatus !== 'unclaimed' && afterHookStatus !== 'retryable')) {
+        busyEnded();
+        throw new Error(`Native turn cannot be queued or replayed: it is ${afterHookStatus}`);
+      }
       if (!inputHook.allowed) {
         busyEnded();
-        throw new Error(inputHook.reason ?? 'Input blocked by Pre:input:submit hook.');
+        throw new PreInputHookBlockedError(inputHook.reason);
       }
       const effectiveHookText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
       if (!effectiveHookText.trim()) {
         busyEnded();
-        throw new Error('Input rewritten to empty text by Pre:input:submit hook.');
+        throw new PreInputHookBlockedError('Input rewritten to empty text by Pre:input:submit hook.');
       }
       const nativeHookNotes: string[] = [];
       if (inputHook.text !== source.text) {
         nativeHookNotes.push(`[Pre:input:submit hook rewrite] Treat the user prompt as rewritten to:\n${inputHook.text}`);
       }
-      if (inputHook.additionalContext) {
-        nativeHookNotes.push(`[Pre:input:submit hook] ${inputHook.additionalContext}`);
+      const trimmedCtx = inputHook.additionalContext?.trim();
+      if (trimmedCtx) {
+        nativeHookNotes.push(`[Pre:input:submit hook] ${trimmedCtx}`);
       }
-      if (nativeHookNotes.length > 0) {
-        // Keep `source.text` intact for native permit identity validation while delivering
-        // the hook rewrite/context via the non-turn-cleared `replay` host instruction slot.
-        conversation.hostInstructions.set('replay', nativeHookNotes.join('\n\n'), { once: true, append: true });
-      }
-      orchestrator.bindNativeConversationProject(source.projectId);
+      const nativeHookNote = nativeHookNotes.length > 0 ? nativeHookNotes.join('\n\n') : undefined;
+      let nativeHookPlaced = false;
+      let nativeHookDelivered = false;
+      const stopNativeHookRequest = nativeHookNote !== undefined
+        ? conversation.onRequest(() => {
+            if (nativeHookPlaced || nativeHookDelivered) return;
+            // Keep `source.text` intact for native permit identity validation while delivering
+            // the hook rewrite/context via the non-turn-cleared `replay` host instruction slot.
+            conversation.hostInstructions.set('replay', nativeHookNote, { once: true, append: true });
+            nativeHookPlaced = true;
+          })
+        : undefined;
+      const stopNativeHookAccepted = nativeHookNote !== undefined
+        ? conversation.onRequestAccepted(() => {
+            if (nativeHookPlaced) nativeHookDelivered = true;
+          })
+        : undefined;
       // The permit proves the owner's own app sent this input and no turn is in
       // flight (checked above), so it starts this session's next
       // untrusted-content turn, as an operator's input does in `submit`. For
@@ -742,12 +789,20 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       // asks the owner about its edits and commands instead of refusing them as
       // input from a surface anyone can write to.
       try {
+        orchestrator.bindNativeConversationProject(source.projectId);
         await withUntrustedContentScope(contentScope, () => {
           ledger.startTurn();
           return withExecutionModeOwner(modeOwner, () => orchestrator.handleUserInput(source.text, content, { nativeConversationTurnPermit: permit, requireImmediateNativeTurn: true,
             origin: { source: 'native-hosted-conversation', surface: 'service', ownerDirect: true, metadata: { inputId, correlationId } } }));
         });
-      } finally { busyEnded(); }
+      } finally {
+        stopNativeHookRequest?.();
+        stopNativeHookAccepted?.();
+        if (nativeHookPlaced && !nativeHookDelivered) {
+          conversation.hostInstructions.clear('replay');
+        }
+        busyEnded();
+      }
       const after = readNativeConversationTurnStatus(permit);
       if (after !== 'settled') throw new Error(after === 'retryable'
         ? 'The model provider failed before the turn changed anything; the same message can be sent again.'

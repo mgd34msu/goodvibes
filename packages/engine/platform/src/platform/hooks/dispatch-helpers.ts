@@ -5,7 +5,12 @@
  */
 
 import type { CompactionConfig } from '../core/compaction-types.js';
-import { getProcessUntrustedContentLedger, type UntrustedContentLedger } from '../security/untrusted-content.js';
+import {
+  createUntrustedContentPort,
+  getProcessUntrustedContentLedger,
+  hasDeferredUntrustedIngests,
+  type UntrustedContentLedger,
+} from '../security/untrusted-content.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import type { HookDispatcher } from './dispatcher.js';
@@ -302,6 +307,7 @@ function isUntrustedIngressTool(toolName: string): boolean {
   return toolName === 'fetch'
     || toolName === 'web_search'
     || toolName === 'browser'
+    || toolName === 'mcp'
     || toolName.startsWith('mcp__')
     || toolName.startsWith('mcp:');
 }
@@ -323,7 +329,9 @@ export function applyPostToolHookResult<T extends PostToolResultLike>(
   options?: ApplyPostToolHookResultOptions,
 ): T {
   const ledger = options?.ledger ?? getProcessUntrustedContentLedger();
-  const shouldTaint = ledger.ingestedThisTurn().length > 0 || isUntrustedIngressTool(toolName);
+  const shouldTaint = ledger.hasIngestedThisTurn()
+    || hasDeferredUntrustedIngests(ledger)
+    || isUntrustedIngressTool(toolName);
 
   let nextSuccess = result.success;
   let nextOutput = result.output;
@@ -359,10 +367,14 @@ export function applyPostToolHookResult<T extends PostToolResultLike>(
   }
 
   // Never allow a Post:tool:* transform/context injection to launder untrusted content past the taint ledger.
+  // Route through createUntrustedContentPort so nested hook ingests defer cleanly alongside tool ingests.
   const hookInjectedContent = injectedParts.join('\n');
   if (shouldTaint && hookInjectedContent.trim().length > 0) {
-    ledger.record({
+    createUntrustedContentPort({
       surface: 'document',
+      toolName,
+      ledger,
+    }).recordIngest({
       origin: `post-tool-hook:${toolName}`,
       at: new Date().toISOString(),
       content: hookInjectedContent,

@@ -1,9 +1,9 @@
 /** Agent command composition over the platform's complete suite updater. */
-import { installedSuiteNeedsRepair, applySuiteUpdate, captureUpdateFileIo, realUpdateFileIo,
+import { installedSuiteNeedsRepair, applySuiteUpdate, captureUpdateFileIo, normalizeVersion, realUpdateFileIo,
   type SuiteUpdateResult, type UpdateFileIo } from '@goodvibes/engine/platform/platform/runtime/self-update';
 import { DAEMON_REPO_RELEASES_LATEST_URL, daemonReleaseDownloadBaseUrl } from '@goodvibes/engine/platform/platform/runtime/client';
 import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
-import { checkReleaseUpdate, prepareReleaseUpdate, tryRunCustomSelfUpdateCommand, createSelfUpdateCommand,
+import { checkReleaseUpdate, prepareReleaseUpdate, tryRunCustomSelfUpdateCommandAsync, createSelfUpdateCommand,
   retainSuiteUpdateConfiguration, formatSuiteUpdateReport, restartDaemonAfterSuiteUpdate,
   type DaemonServiceNameSource, type ReleaseUpdateCheck, type RunCommand, type SuiteDaemonRestarter, type SuiteUpdateConfigurationSource,
 } from '@goodvibes/engine/terminal-shell/release-update-preflight';
@@ -41,15 +41,27 @@ export interface ApplyUpdateOptions {
   readonly assertCurrent?: (() => void) | undefined;
   /** Lets a launch budget tell a cancelled update from one whose swap had begun (terminal-shell/launch-auto-update.ts). */
   readonly progress?: UpdateSwapProgress | undefined;
+  /** Environment checked for `GOODVIBES_SELF_UPDATE_COMMAND`; defaults to `process.env`. */
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  /** Optional target release version resolved during preflight, carried into custom update results. */
+  readonly targetVersion?: string | undefined;
+}
+export interface CustomSelfUpdateSuiteResult extends SuiteUpdateResult {
+  readonly updated: true;
+  readonly customCommand: readonly string[];
+  readonly stdout?: string | undefined;
+  readonly stderr?: string | undefined;
 }
 function assertOwner(check: (() => void) | undefined): void {
   assertSynchronousJudgmentGuard(check, () => new Error('Agent update ownership must complete synchronously'));
 }
 /** All installed products/native companions/directories are prepared before
  * replacement. The platform owns compensation and version-bound rollback. */
-export async function applyUpdate(options: ApplyUpdateOptions): Promise<SuiteUpdateResult | undefined> {
-  const custom = tryRunCustomSelfUpdateCommand({
+export async function applyUpdate(options: ApplyUpdateOptions): Promise<SuiteUpdateResult | CustomSelfUpdateSuiteResult | undefined> {
+  const custom = await tryRunCustomSelfUpdateCommandAsync({
+    env: options.env,
     print: options.print,
+    ...(options.signal ? { signal: options.signal } : {}),
     ...(options.runCommand
       ? {
           runCommand: (cmd, args) => options.runCommand!(cmd, [...args]),
@@ -57,8 +69,22 @@ export async function applyUpdate(options: ApplyUpdateOptions): Promise<SuiteUpd
       : {}),
   });
   if (custom.handled) {
-    if (!custom.ok) throw new Error('Custom self-update command failed.');
-    return undefined;
+    if (!custom.ok) throw new Error(`Custom self-update command failed: ${custom.detail ?? 'unknown error'}`);
+    if (options.progress) {
+      options.progress.begun = true;
+      options.progress.committed = true;
+    }
+    return {
+      updated: true,
+      customCommand: custom.command ?? [],
+      version: normalizeVersion(options.targetVersion ?? options.currentVersion),
+      programs: [],
+      files: [],
+      directoryPaths: [],
+      preservedPaths: [],
+      ...(custom.stdout ? { stdout: custom.stdout } : {}),
+      ...(custom.stderr ? { stderr: custom.stderr } : {}),
+    };
   }
   const realDiskSwap = options.io === undefined;
   options = { ...options, io: captureUpdateFileIo(options.io ?? realUpdateFileIo) };

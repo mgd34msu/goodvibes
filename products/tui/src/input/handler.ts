@@ -73,6 +73,12 @@ import { pasteFromClipboard, pasteImageFromClipboard } from '../utils/clipboard.
 import { saveUndoState, shouldCoalesceUndo } from './handler-prompt-buffer.ts';
 import { KillRing } from './kill-ring.ts';
 import { beginConcealedInputFor, submitConcealedInputFor, cancelConcealedInputFor, type ConcealedInputRequest } from './concealed-input.ts';
+import {
+  beginPlainLineInputFor,
+  submitPlainLineInputFor,
+  cancelPlainLineInputFor,
+  type PlainLineInputRequest,
+} from '@goodvibes/engine/terminal-shell/plain-line-input';
 import { createHandlerModals, ownModal } from './handler-modal-stack.ts';
 import { SelectionModalQueue, attachSelectionModalQueue } from './selection-modal-queue.ts';
 import { type OnboardingWizardSnapshot, type OpenOnboardingWizardOptions } from './handler-ui-state.ts';
@@ -147,9 +153,12 @@ export class InputHandler extends TerminalInputHandlerState implements InputHand
 
   public conversationManager: ConversationManager | null = null;
   public selectionCallback: SelectionModalCallback | null = null;
+  /** Active plain-line input request (echoed, unmasked), mutually exclusive with concealedInput. */
+  public plainLineInput: PlainLineInputRequest | null = null;
   public get waitingForOwner(): boolean {
     return (
       this.concealedInput !== null ||
+      this.plainLineInput !== null ||
       (this.selectionModal.active && this.selectionCallback !== null) ||
       this.surfaceModals.waitingForOwner ||
       (this.configModal.active && this.configModal.hasPendingConfirm()) ||
@@ -496,19 +505,25 @@ export class InputHandler extends TerminalInputHandlerState implements InputHand
 
   /** Begin one line of concealed (masked) composer input. See concealed-input.ts. */
   public beginConcealedInput(request: ConcealedInputRequest): void {
+    cancelPlainLineInputFor(this);
     beginConcealedInputFor(this, request);
+  }
+  /** Begin one line of plain (echoed, unmasked) composer input. See plain-line-input.ts. */
+  public beginPlainInput(request: PlainLineInputRequest): void {
+    cancelConcealedInputFor(this);
+    beginPlainLineInputFor(this, request);
   }
   /** True while a concealed-input request is active. */
   public isConcealedInput(): boolean {
     return this.concealedInput !== null;
   }
-  /** Deliver a concealed submission; returns true when concealed mode consumed it. */
+  /** Deliver a line-prompt submission (concealed first, then plain); returns true when consumed. */
   public submitConcealedInput(value: string): boolean {
-    return submitConcealedInputFor(this, value);
+    return submitConcealedInputFor(this, value) || submitPlainLineInputFor(this, value);
   }
-  /** Cancel an active concealed-input request without submitting (Escape). */
+  /** Cancel an active concealed or plain line-input request without submitting (Escape). */
   public cancelConcealedInput(): boolean {
-    return cancelConcealedInputFor(this);
+    return cancelConcealedInputFor(this) || cancelPlainLineInputFor(this);
   }
 
   // ── Undo / Redo methods ─────────────────────────────────────────────────

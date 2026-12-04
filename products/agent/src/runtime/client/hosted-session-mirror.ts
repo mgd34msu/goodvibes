@@ -24,6 +24,7 @@
  */
 import { logger, summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import type { OwnerStamp } from '@goodvibes/engine/platform/platform/utils';
+import type { SessionTreeState } from '@goodvibes/engine/platform/platform/sessions';
 
 /**
  * The stamp a mirror carries: the hosted session it copies and the host's
@@ -59,6 +60,7 @@ export interface HostedAttachedSession {
 export interface HostedAttachReply {
   readonly session: HostedAttachedSession;
   readonly history: readonly HostedHistoryMessage[];
+  readonly tree?: SessionTreeState | undefined;
 }
 
 export interface HostedSessionMirrorDeps {
@@ -71,7 +73,13 @@ export interface HostedSessionMirrorDeps {
    */
   readonly persist: (
     sessionId: string,
-    snapshot: { messages: Array<Record<string, unknown>>; timestamp?: number; title?: string; mirroredFrom?: OwnerStamp },
+    snapshot: {
+      messages: Array<Record<string, unknown>>;
+      timestamp?: number;
+      title?: string;
+      mirroredFrom?: OwnerStamp;
+      tree?: SessionTreeState | undefined;
+    },
     model: string,
     provider: string,
     title?: string,
@@ -152,8 +160,13 @@ export async function mirrorHostedSessionToStore(
   try {
     deps.persist(
       sessionId,
-      { messages, timestamp: options.timestamp ?? (deps.now ?? Date.now)(), ...(title ? { title } : {}),
-        mirroredFrom: hostedMirrorStamp(sessionId, reply.session?.messageCount ?? history.length) },
+      {
+        messages,
+        timestamp: options.timestamp ?? (deps.now ?? Date.now)(),
+        ...(title ? { title } : {}),
+        ...(reply.tree && reply.tree.entries.length > 0 ? { tree: reply.tree } : {}),
+        mirroredFrom: hostedMirrorStamp(sessionId, reply.session?.messageCount ?? history.length),
+      },
       reply.session?.modelId ?? deps.fallbackModel,
       reply.session?.providerId ?? deps.fallbackProvider,
       title,

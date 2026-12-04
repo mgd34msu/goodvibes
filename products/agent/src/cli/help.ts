@@ -70,6 +70,7 @@ export function renderGoodVibesHelp(binary = 'goodvibes-agent'): string {
     '  workspaces                 Manage which workspaces get automatic checkpoints',
     '  browser                    Drive a real browser from the shell (status|provision|open <url>|read <url>)',
     '  plugin bundles ...         Browse/install/uninstall/list SHA-256-pinned capability bundles',
+    '  remote discover [--json]   Discover SSH (~/.ssh/config) and Tailscale remote nodes',
     "  relay                      Show the connected host's relay registration and pairing (status|pair)",
     "  fleet                      Review and resolve the connected host's best-of-N attempt groups",
     '  auth                       Inspect Agent auth posture and connection token state',
@@ -520,6 +521,11 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
     examples: ['bundle export goodvibes-agent-bundle.json', 'bundle inspect goodvibes-agent-bundle.json'],
   },
   pair: COMMON_COMMAND_HELP['pair'],
+  remote: {
+    usage: ['remote discover [--json]'],
+    summary: 'Discover SSH (~/.ssh/config) and Tailscale remote nodes reachable with --ssh <target>.',
+    examples: ['remote discover', 'remote discover --json'],
+  },
   import: {
     usage: ['import openclaw [path] [--apply] [--apply-permissions]'],
     summary:

@@ -3,6 +3,7 @@ import { isTerminalContractStatus } from '@goodvibes/engine/platform/platform/co
 import type { ContractRunner, ContractStatus } from '@goodvibes/engine/platform/platform/contract';
 import type { ConversationMessageSnapshot, Orchestrator, TurnFailoverMove } from '@goodvibes/engine/platform/platform/core';
 import { describePermissionModeInForce, setRunAnswersEveryQuestion, setRunHoldsForOwner, type PermissionManager, type PermissionRequestHandler } from '@goodvibes/engine/platform/platform/permissions';
+import { firePreInputHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { VERSION } from '@goodvibes/engine/platform/platform/version';
 import { buildPersistedSessionContextFromFacts } from '@goodvibes/engine/platform/platform/runtime/operations';
 import type { RuntimeEventBus } from '@goodvibes/engine/platform/platform/runtime/state';
@@ -32,7 +33,14 @@ export interface HeadlessTurnContext {
    * Where this program's daemon credential is read, to hand a held capability call to the daemon (headless-held-calls.ts);
    * the hooks this run fires, posted to the daemon's one hook trace.
    */
-  readonly services?: { readonly shellPaths: ShellPathService; readonly configManager: ConnectedHostConfigReader; readonly hookActivityTracker?: HookRunsSource | undefined } | undefined;
+  readonly services?: {
+    readonly shellPaths: ShellPathService;
+    readonly configManager: ConnectedHostConfigReader;
+    readonly hookActivityTracker?: HookRunsSource | undefined;
+    readonly hookDispatcher?: HookDispatcherFire | undefined;
+  } | undefined;
+  /** Optional hook dispatcher for Pre:input:submit gating in headless CLI runs. */
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
   /** The gate: calls just-vibes held during this run are reported on the result. */
   readonly permissions?: Pick<PermissionManager, 'listHeldForOwner'> | undefined;
   readonly uiServices: {
@@ -135,8 +143,51 @@ export async function executeHeadlessTurn(
   signal.addEventListener('abort', abort, { once: true });
   try {
     if (signal.aborted) return { exitCode: 130, response: '', stopReason: 'cancelled' };
-    if (typeof input === 'string') await ctx.orchestrator.handleUserInput(input);
-    else await dispatchNativeConversationTurn(input, ctx.orchestrator);
+    let effectiveInput = input;
+    const hookDispatcher = ctx.hookDispatcher ?? ctx.services?.hookDispatcher;
+    const rawInputText = typeof input === 'string'
+      ? input
+      : input.result?.kind === 'turn'
+        ? input.result.text
+        : undefined;
+    if (hookDispatcher && rawInputText !== undefined) {
+      const preInput = await firePreInputHook(hookDispatcher, ctx.runtime.sessionId, {
+        text: rawInputText,
+        surface: daemon?.program ?? 'tui',
+        delivery: 'turn',
+      });
+      if (!preInput.allowed) {
+        return {
+          exitCode: 1,
+          response: '',
+          stopReason: 'input-blocked',
+          error: preInput.reason ?? 'Input blocked by Pre:input:submit hook.',
+        };
+      }
+      const nextText = preInput.additionalContext
+        ? (preInput.text.trim().length > 0
+            ? `${preInput.text}\n\n[Pre:input:submit hook] ${preInput.additionalContext}`
+            : `[Pre:input:submit hook] ${preInput.additionalContext}`)
+        : preInput.text;
+      if (!nextText.trim()) {
+        return {
+          exitCode: 1,
+          response: '',
+          stopReason: 'input-blocked',
+          error: 'Input skipped: Pre:input:submit hook rewrote input to empty.',
+        };
+      }
+      if (typeof input === 'string') {
+        effectiveInput = nextText;
+      } else if (nextText !== rawInputText && input.result?.kind === 'turn') {
+        effectiveInput = {
+          ...input,
+          result: { ...input.result, text: nextText },
+        };
+      }
+    }
+    if (typeof effectiveInput === 'string') await ctx.orchestrator.handleUserInput(effectiveInput);
+    else await dispatchNativeConversationTurn(effectiveInput, ctx.orchestrator);
     // Delegation completes the foreground model turn before the delegated work.
     // Keep this invocation alive so the deliverable, or the failure, is what the run reports.
     const collected = new Set<string>();

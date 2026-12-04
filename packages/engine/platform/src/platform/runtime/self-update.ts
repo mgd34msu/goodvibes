@@ -36,6 +36,7 @@ import { tmpdir } from 'node:os';
 import { captureUpdateFileIo, createOwnedNativeUpdateFile, createUpdateDownloadDirectory, digestUpdateFile, retainNativeUpdateDirectory, observesUpdateFiles, realUpdateFileIo, releaseAbandonedUpdateClaim, updatePayloadBytes, UPDATE_CLAIM_SUFFIX, UPDATE_TRANSIENT_SLOT_SUFFIXES, type OwnedNativeUpdateFile, type NativeUpdateDirectoryOwner, type UpdateFileIo, type UpdatePayload } from './update-file-io.js';
 export { captureUpdateFileIo, realUpdateFileIo, releaseAbandonedUpdateClaim, retainNativeUpdateDirectory, UPDATE_TRANSACTION_SUFFIXES, type NativeUpdateDirectoryOwner, type UpdateFileIo } from './update-file-io.js';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { runProcess } from '../utils/process-runner.js';
 import { formatReceiptTime } from '../daemon/receipts.js';
 import { compareSemanticVersions, parseSemanticVersion } from './semantic-version.js';
 import { assertDaemonNativePayloadPins, createDaemonNativeRenameGuard, inspectDaemonNativeInstallation, parseDaemonCiArtifact, resolveDaemonNativeTargets, retainDaemonNativeFiles, type DaemonNativeTarget, type DaemonNativeRenameGuard, type DaemonPreviousReader, type DaemonInstallationReceipt, type DaemonCiArtifact } from './daemon-native-cohort.js';
@@ -1067,4 +1068,133 @@ export function resolveCustomSelfUpdateCommand(
   if (current.length > 0) tokens.push(current);
   if (tokens.length === 0) return null;
   return tokens;
+}
+
+/** Default timeout (10 minutes) for a custom self-update command run via `GOODVIBES_SELF_UPDATE_COMMAND`. */
+export const DEFAULT_CUSTOM_SELF_UPDATE_TIMEOUT_MS = 10 * 60 * 1000;
+
+export interface CustomSelfUpdateCommandResult {
+  readonly status: number | null;
+  readonly stdout?: string | null | undefined;
+  readonly stderr?: string | null | undefined;
+  readonly error?: Error | undefined;
+  readonly timedOut?: boolean | undefined;
+}
+
+export type CustomSelfUpdateCommandRunner = (
+  command: string,
+  args: readonly string[],
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined },
+) => Promise<CustomSelfUpdateCommandResult> | CustomSelfUpdateCommandResult;
+
+export interface CustomSelfUpdateAsyncOutcome {
+  readonly handled: boolean;
+  readonly ok: boolean;
+  readonly command?: readonly string[] | undefined;
+  readonly stdout?: string | undefined;
+  readonly stderr?: string | undefined;
+  readonly detail?: string | undefined;
+}
+
+export interface RunCustomSelfUpdateCommandAsyncOptions {
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly print?: ((line: string) => void) | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly runCommand?: CustomSelfUpdateCommandRunner | undefined;
+}
+
+/**
+ * Asynchronously execute `GOODVIBES_SELF_UPDATE_COMMAND` when configured, without
+ * blocking the event loop. Works across binary, source, npm/bun-global, Homebrew,
+ * Nix, and distro package-manager installs; respects `AbortSignal` and timeout.
+ *
+ * Returns `{ handled: false, ok: false }` when unset or blank. Throws when
+ * `GOODVIBES_SELF_UPDATE_COMMAND` is malformed or contains shell metacharacters,
+ * or when `signal` is aborted.
+ */
+export async function tryRunCustomSelfUpdateCommandAsync(
+  options: RunCustomSelfUpdateCommandAsyncOptions = {},
+): Promise<CustomSelfUpdateAsyncOutcome> {
+  const argv = resolveCustomSelfUpdateCommand(options.env);
+  if (!argv || argv.length === 0) return { handled: false, ok: false };
+  const [command, ...args] = argv;
+  if (!command) return { handled: false, ok: false };
+  options.signal?.throwIfAborted();
+  options.print?.(`Running custom self-update command (${SELF_UPDATE_COMMAND_ENV}): ${argv.join(' ')}`);
+
+  const timeoutMs = options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? Math.floor(options.timeoutMs)
+    : DEFAULT_CUSTOM_SELF_UPDATE_TIMEOUT_MS;
+
+  let exec: CustomSelfUpdateCommandResult;
+  try {
+    if (options.runCommand) {
+      exec = await options.runCommand(command, args, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        timeoutMs,
+      });
+    } else {
+      let customEnv: Record<string, string> | undefined;
+      if (options.env && options.env !== process.env) {
+        customEnv = {};
+        for (const [key, value] of Object.entries(options.env)) {
+          if (typeof value === 'string') customEnv[key] = value;
+        }
+      }
+      const result = await runProcess({
+        args: [command, ...args],
+        timeoutMs,
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(customEnv ? { env: customEnv } : {}),
+      });
+      exec = {
+        status: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        timedOut: result.timedOut,
+      };
+    }
+  } catch (error: unknown) {
+    if (options.signal?.aborted) throw error;
+    const detail = error instanceof Error ? error.message : String(error);
+    options.print?.(`Custom self-update command failed: ${detail}`);
+    return { handled: true, ok: false, command: argv, detail };
+  }
+
+  const stdout = typeof exec.stdout === 'string' ? exec.stdout.trim() : '';
+  const stderr = typeof exec.stderr === 'string' ? exec.stderr.trim() : '';
+  if (stdout) options.print?.(stdout);
+  if (exec.timedOut) {
+    const detail = `timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s`;
+    options.print?.(`Custom self-update command failed: ${detail}`);
+    return {
+      handled: true,
+      ok: false,
+      command: argv,
+      ...(stdout ? { stdout } : {}),
+      ...(stderr ? { stderr } : {}),
+      detail,
+    };
+  }
+  if (exec.error || exec.status !== 0) {
+    const detail = exec.error?.message || stderr || `exited with code ${exec.status ?? 'unknown'}`;
+    options.print?.(`Custom self-update command failed: ${detail}`);
+    return {
+      handled: true,
+      ok: false,
+      command: argv,
+      ...(stdout ? { stdout } : {}),
+      ...(stderr ? { stderr } : {}),
+      detail,
+    };
+  }
+  options.print?.('Custom self-update command completed.');
+  return {
+    handled: true,
+    ok: true,
+    command: argv,
+    ...(stdout ? { stdout } : {}),
+    ...(stderr ? { stderr } : {}),
+  };
 }

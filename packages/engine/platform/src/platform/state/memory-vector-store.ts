@@ -226,6 +226,7 @@ export class SqliteVecMemoryIndex {
             if (!this.usePureTsFallback) this.db?.run('DROP TABLE IF EXISTS memory_vectors');
             this.db?.run('DROP TABLE IF EXISTS memory_vectors_fallback');
             this.db?.run('DROP TABLE IF EXISTS memory_vector_ids');
+            this.db?.run('DROP TABLE IF EXISTS memory_vector_meta');
             this.createSchema();
           })();
         } }],
@@ -235,6 +236,7 @@ export class SqliteVecMemoryIndex {
         },
       });
       this.createSchema();
+      this.reconcileVectorBackend();
     } catch (err) {
       this.close();
       this.available = false;
@@ -260,7 +262,9 @@ export class SqliteVecMemoryIndex {
     const space = this.space();
     const counts = this.countIndexedRecords(space);
     const error = this.error
-      ?? (!provider && !this.platformLimitReason ? `Active memory embedding provider '${this.embeddingRegistry.getDefaultProviderId()}' is not registered.` : undefined);
+      ?? (!provider && (this.available || !this.platformLimitReason)
+        ? `Active memory embedding provider '${this.embeddingRegistry.getDefaultProviderId()}' is not registered.`
+        : undefined);
     return {
       backend: this.usePureTsFallback ? 'pure-ts-cosine' : 'sqlite-vec',
       enabled: this.enabled,
@@ -465,6 +469,13 @@ export class SqliteVecMemoryIndex {
     }
     if (this.db !== db || this.space() !== space) return [];
     this.clearEmbeddingError();
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS memory_vector_meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    `);
+
     if (this.usePureTsFallback) {
       const fbWhere: string[] = ['space = ?'];
       const fbParams: SQLQueryBindings[] = [space];
@@ -571,6 +582,13 @@ export class SqliteVecMemoryIndex {
       )
     `);
 
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS memory_vector_meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    `);
+
     if (this.usePureTsFallback) {
       this.db.run(`
         CREATE TABLE IF NOT EXISTS memory_vectors_fallback (
@@ -603,6 +621,46 @@ export class SqliteVecMemoryIndex {
         +created_at integer
       )
     `);
+  }
+
+  /**
+   * Detect a backend switch (`sqlite-vec` <-> `pure-ts-cosine`) on an existing database
+   * and clear stale revision metadata so the next sync re-embeds into the active table
+   * instead of silently returning 0 results forever.
+   */
+  private reconcileVectorBackend(): void {
+    const db = this.db;
+    if (!db) return;
+    const activeBackend: 'sqlite-vec' | 'pure-ts-cosine' = this.usePureTsFallback ? 'pure-ts-cosine' : 'sqlite-vec';
+    const storedRow = db.query<{ value: string }, [string]>(
+      'SELECT value FROM memory_vector_meta WHERE key = ? LIMIT 1',
+    ).get('vector_backend');
+    const storedBackend = storedRow?.value ?? null;
+    const activeTable = this.usePureTsFallback ? 'memory_vectors_fallback' : 'memory_vectors';
+    const hasMetadata = db.query<{ one: number }, []>('SELECT 1 AS one FROM memory_vector_ids LIMIT 1').get() !== null;
+    const hasActiveVectors = db.query<{ one: number }, []>(`SELECT 1 AS one FROM ${activeTable} LIMIT 1`).get() !== null;
+    const backendMismatch = (storedBackend !== null && storedBackend !== activeBackend)
+      || (hasMetadata && !hasActiveVectors);
+    if (backendMismatch) {
+      db.transaction(() => {
+        db.run('DELETE FROM memory_vector_ids');
+        db.run(`DELETE FROM ${activeTable}`);
+        if (!this.usePureTsFallback) {
+          db.run('DROP TABLE IF EXISTS memory_vectors_fallback');
+        }
+        db.query(
+          'INSERT INTO memory_vector_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        ).run('vector_backend', activeBackend);
+      })();
+      logger.info('Memory vector index backend changed; cleared stale revisions for re-embedding', {
+        previousBackend: storedBackend ?? 'unknown',
+        activeBackend,
+      });
+    } else if (storedBackend !== activeBackend) {
+      db.query(
+        'INSERT INTO memory_vector_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      ).run('vector_backend', activeBackend);
+    }
   }
 
   /** Indexed rows, and how many of them another space made, in one statement. */

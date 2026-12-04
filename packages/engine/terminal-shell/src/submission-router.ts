@@ -150,7 +150,7 @@ export interface ShellCommandTracker {
      * Records a started command; `run` settles when it has finished and its
      * output is held. The returned promise resolves once it is no longer counted.
      */
-    readonly track: (command: string, run: Promise<unknown>) => Promise<void>;
+    readonly track: (command: string | (() => string), run: Promise<unknown>) => Promise<void>;
     /** How many commands are running. */
     readonly running: () => number;
     /** Resolves once every command started so far, and any started meanwhile, has finished. */
@@ -164,7 +164,7 @@ export function createShellCommandTracker(ports: {
     /** A send that threw after waiting: shown, since nobody awaits it. */
     readonly sendFailed: (error: unknown) => void;
 }): ShellCommandTracker {
-    const running = new Map<Promise<void>, string>();
+    const running = new Map<Promise<void>, string | (() => string)>();
     let waiting: Promise<void> | null = null;
     const settled = async (): Promise<void> => {
         while (running.size > 0)
@@ -184,9 +184,13 @@ export function createShellCommandTracker(ports: {
                 return;
             }
             if (running.size > 0) {
-                const names = [...new Set(running.values())].map((command) => `\`!${command}\``).join(', ');
-                ports.notify(`Waiting for ${names} to finish so ${running.size === 1 ? 'its' : 'their'} output goes with your message; Esc stops ${running.size === 1 ? 'it' : 'them'}.`);
-                ports.render();
+                const names = [...new Set([...running.values()].map((entry) => (typeof entry === 'function' ? entry() : entry)).filter((name) => name.length > 0))]
+                    .map((command) => `\`!${command}\``)
+                    .join(', ');
+                if (names) {
+                    ports.notify(`Waiting for ${names} to finish so ${running.size === 1 ? 'its' : 'their'} output goes with your message; Esc stops ${running.size === 1 ? 'it' : 'them'}.`);
+                    ports.render();
+                }
             }
             const next = (waiting ?? Promise.resolve()).then(settled).then(async () => { await send(); }).catch(ports.sendFailed);
             waiting = next;

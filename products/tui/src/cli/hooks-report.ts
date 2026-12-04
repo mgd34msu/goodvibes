@@ -36,7 +36,7 @@ export interface HooksValidation {
   readonly reason?: string;
   readonly topLevelIssues: readonly string[];
   readonly checks: readonly HookCheck[];
-  readonly chains: { readonly declared: number; readonly accepted: number };
+  readonly chains: { readonly declared: number; readonly accepted: number; readonly refusals?: readonly string[] };
   readonly passCount: number;
   readonly failCount: number;
 }
@@ -75,11 +75,16 @@ function readHookType(def: unknown): string {
   return '(none)';
 }
 
-function readHookName(def: unknown): string {
+function readExplicitHookName(def: unknown): string | undefined {
   if (def && typeof def === 'object' && typeof (def as { name?: unknown }).name === 'string') {
-    return (def as { name: string }).name;
+    const name = (def as { name: string }).name;
+    return name.length > 0 ? name : undefined;
   }
-  return '(unnamed)';
+  return undefined;
+}
+
+function readHookName(def: unknown): string {
+  return readExplicitHookName(def) ?? '(unnamed)';
 }
 
 /**
@@ -112,6 +117,17 @@ export function buildHooksValidation(configManager: Pick<ConfigManager, 'get' | 
   const fileRefusal = hooksFileRefusal(path);
   if (fileRefusal !== null) topLevelIssues.push(`the hooks file is not loaded because ${fileRefusal}.`);
 
+  // Capture chain refusal reasons reported by the real loader so validation surfaces them.
+  const chainRefusals: string[] = [];
+  const chainKeyPrefix = `${path}:chain:`;
+  dispatcher.setLoadRefusalSink((_filePath, refusals) => {
+    for (const refusal of refusals) {
+      if (refusal.key.startsWith(chainKeyPrefix)) {
+        chainRefusals.push(refusal.text);
+      }
+    }
+  });
+
   // Run the real loader once so field-level acceptance mirrors runtime behavior.
   dispatcher.loadFromFile(path);
   const accepted = acceptedMultiset(dispatcher.getHooks());
@@ -127,11 +143,37 @@ export function buildHooksValidation(configManager: Pick<ConfigManager, 'get' | 
           checks.push({ pattern, index: 0, name: '(all)', type: '(none)', ok: false, contract, reason: `the value for "${pattern}" must be an array of hook definitions.` });
           continue;
         }
+        // Track the last valid entry per explicit name under this pattern because
+        // HookDispatcher.register() deduplicates by (pattern, name), letting the last one win.
+        const lastValidIndexByName = new Map<string, number>();
+        if (fileRefusal === null) {
+          defs.forEach((def, index) => {
+            if (hookDefinitionProblem(def, pattern) === null) {
+              const explicitName = readExplicitHookName(def);
+              if (explicitName !== undefined) lastValidIndexByName.set(explicitName, index);
+            }
+          });
+        }
         const counts = accepted.get(pattern);
         defs.forEach((def, index) => {
+          const explicitName = readExplicitHookName(def);
+          const laterIndex = explicitName !== undefined ? lastValidIndexByName.get(explicitName) : undefined;
+          const problem = hookDefinitionProblem(def, pattern);
+          if (problem === null && fileRefusal === null && explicitName !== undefined && laterIndex !== undefined && index < laterIndex) {
+            checks.push({
+              pattern,
+              index,
+              name: explicitName,
+              type: readHookType(def),
+              ok: false,
+              contract,
+              reason: `duplicate hook name "${explicitName}" under "${pattern}": superseded by entry #${laterIndex}; give each hook a unique name`,
+            });
+            return;
+          }
           const loaderAccepted = consumeAccepted(counts, def);
           const ok = loaderAccepted;
-          const reason = loaderAccepted ? undefined : hookDefinitionProblem(def, pattern) ?? fileRefusal ?? LOADER_FIELD_REASON;
+          const reason = loaderAccepted ? undefined : problem ?? fileRefusal ?? LOADER_FIELD_REASON;
           checks.push({ pattern, index, name: readHookName(def), type: readHookType(def), ok, contract, ...(reason ? { reason } : {}) });
         });
       }
@@ -143,8 +185,13 @@ export function buildHooksValidation(configManager: Pick<ConfigManager, 'get' | 
     topLevelIssues.push('the "chains" field must be an array.');
   }
   const acceptedChains = dispatcher.getChains().length;
+  for (const refusal of chainRefusals) {
+    topLevelIssues.push(refusal);
+  }
+  const rejectedChains = Math.max(0, declaredChains - acceptedChains);
+  const unattributedChainRejections = Math.max(0, rejectedChains - chainRefusals.length);
 
-  const failCount = checks.filter((c) => !c.ok).length + topLevelIssues.length;
+  const failCount = checks.filter((c) => !c.ok).length + topLevelIssues.length + unattributedChainRejections;
   const passCount = checks.filter((c) => c.ok).length;
 
   return {
@@ -153,7 +200,11 @@ export function buildHooksValidation(configManager: Pick<ConfigManager, 'get' | 
     valid: failCount === 0,
     topLevelIssues,
     checks,
-    chains: { declared: declaredChains, accepted: acceptedChains },
+    chains: {
+      declared: declaredChains,
+      accepted: acceptedChains,
+      ...(chainRefusals.length > 0 ? { refusals: chainRefusals } : {}),
+    },
     passCount,
     failCount,
   };

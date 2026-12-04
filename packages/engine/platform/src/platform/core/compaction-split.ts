@@ -121,22 +121,92 @@ function estimateMsgTokens(msg: ProviderMessage): number {
 }
 
 /**
+ * True when any `role: 'tool'` message in `slice` lacks a preceding
+ * `role: 'assistant'` message in `slice` declaring its `callId` in `toolCalls`.
+ */
+export function hasOrphanToolResult(slice: readonly ProviderMessage[]): boolean {
+  const declaredCallIds = new Set<string>();
+  for (const msg of slice) {
+    if (msg.role === 'assistant' && msg.toolCalls?.length) {
+      for (const tc of msg.toolCalls) declaredCallIds.add(tc.id);
+    } else if (msg.role === 'tool') {
+      if (!declaredCallIds.has(msg.callId)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Trim oldest atomic message units from the front of `keptTail` until
+ * `[...summaryMessages, ...(assistant bridge if needed), ...tail]` fits within
+ * `maxTotalTokens` and contains no orphaned `role: 'tool'` results.
+ */
+export function trimKeptTailToBudget(
+  summaryMessages: readonly ProviderMessage[],
+  keptTail: readonly ProviderMessage[],
+  maxTotalTokens: number,
+  estimateMessageListTokens: (messages: ProviderMessage[]) => number,
+): ProviderMessage[] {
+  const tail = [...keptTail];
+  const withBridge = (candidate: readonly ProviderMessage[]): ProviderMessage[] => {
+    if (candidate.length === 0) return [...summaryMessages];
+    const first = candidate[0];
+    const bridge: ProviderMessage[] = first && first.role === 'user'
+      ? [{ role: 'assistant', content: 'Understood. Continuing with the active turn context.' }]
+      : [];
+    return [...summaryMessages, ...bridge, ...candidate];
+  };
+
+  while (tail.length > 0 && (tail[0]!.role === 'tool' || hasOrphanToolResult(tail) || estimateMessageListTokens(withBridge(tail)) > maxTotalTokens)) {
+    const first = tail[0]!;
+    let dropCount = 1;
+    if (first.role === 'assistant' && first.toolCalls?.length) {
+      const droppedIds = new Set(first.toolCalls.map((tc) => tc.id));
+      while (dropCount < tail.length) {
+        const next = tail[dropCount]!;
+        if (next.role === 'tool' && droppedIds.has(next.callId)) {
+          dropCount++;
+        } else {
+          break;
+        }
+      }
+    }
+    tail.splice(0, dropCount);
+    while (tail.length > 0 && tail[0]!.role === 'tool') {
+      tail.shift();
+    }
+  }
+
+  return tail;
+}
+
+/**
  * Partition messages for compaction while supporting oversized single-turn splits.
  *
  * If the final turn (starting at the last user message) alone exceeds `keepTailTokens`,
  * split inside that turn on an assistant boundary (never separating an assistant tool_call
- * from its matching tool results) so the earlier turn prefix can be summarized separately
- * from older history while keeping a clean recent tail.
+ * from its matching tool results, and never exceeding `keepTailTokens`) so the earlier
+ * turn prefix can be summarized separately from older history while keeping a clean tail.
  */
 export function splitOversizedTurn(
   messages: readonly ProviderMessage[],
   keepTailTokens: number,
 ): SplitTurnPartition {
+  const effectiveBudget = Math.max(0, keepTailTokens);
   if (messages.length <= 2) {
+    const totalTokens = messages.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+    if (totalTokens <= effectiveBudget && !hasOrphanToolResult(messages)) {
+      return {
+        historyMessages: [],
+        turnPrefixMessages: [],
+        keptTailMessages: [...messages],
+        wasSplit: false,
+      };
+    }
     return {
-      historyMessages: [],
+      historyMessages: [...messages],
       turnPrefixMessages: [],
-      keptTailMessages: [...messages],
+      keptTailMessages: [],
       wasSplit: false,
     };
   }
@@ -162,7 +232,7 @@ export function splitOversizedTurn(
   const lastTurn = messages.slice(lastUserIdx);
   const lastTurnTokens = lastTurn.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
 
-  if (lastTurnTokens <= keepTailTokens || lastTurn.length <= 3) {
+  if (lastTurnTokens <= effectiveBudget && !hasOrphanToolResult(lastTurn)) {
     return {
       historyMessages: messages.slice(0, lastUserIdx),
       turnPrefixMessages: [],
@@ -172,20 +242,41 @@ export function splitOversizedTurn(
   }
 
   // Walk backwards from the end of `lastTurn` collecting complete assistant(+tool) units
-  // until we hit `keepTailTokens`. Never cut between an assistant message and its tool results.
+  // until we hit `effectiveBudget`. Never cut between an assistant message and its tool
+  // results, never keep an orphan tool result, and never exceed `effectiveBudget`.
   let keptTokens = 0;
   let cutIndexInTurn = lastTurn.length;
   let i = lastTurn.length - 1;
   while (i > 0) {
-    // Group trailing tool results with their preceding assistant message.
+    const neededCallIds = new Set<string>();
     let groupStart = i;
-    while (groupStart > 1 && lastTurn[groupStart]!.role === 'tool') {
-      groupStart--;
+    while (groupStart >= 1) {
+      const msg = lastTurn[groupStart]!;
+      if (msg.role === 'tool') {
+        neededCallIds.add(msg.callId);
+        groupStart--;
+        continue;
+      }
+      if (msg.role === 'assistant' && msg.toolCalls?.length) {
+        for (const tc of msg.toolCalls) neededCallIds.delete(tc.id);
+        if (neededCallIds.size === 0) break;
+        groupStart--;
+        continue;
+      }
+      if (neededCallIds.size > 0) {
+        groupStart = -1;
+      }
+      break;
     }
-    const groupTokens = lastTurn
-      .slice(groupStart, i + 1)
-      .reduce((sum, m) => sum + estimateMsgTokens(m), 0);
-    if (keptTokens > 0 && keptTokens + groupTokens > keepTailTokens) {
+    if (neededCallIds.size > 0 || groupStart < 1) {
+      break;
+    }
+    const groupSlice = lastTurn.slice(groupStart, i + 1);
+    if (groupSlice[0]?.role === 'tool' || hasOrphanToolResult(groupSlice)) {
+      break;
+    }
+    const groupTokens = groupSlice.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+    if (keptTokens + groupTokens > effectiveBudget) {
       break;
     }
     keptTokens += groupTokens;
@@ -193,11 +284,18 @@ export function splitOversizedTurn(
     i = groupStart - 1;
   }
 
-  if (cutIndexInTurn <= 1 || cutIndexInTurn >= lastTurn.length) {
+  const keptTailMessages = lastTurn.slice(cutIndexInTurn);
+  if (
+    cutIndexInTurn >= lastTurn.length
+    || keptTailMessages.length === 0
+    || keptTailMessages[0]?.role === 'tool'
+    || hasOrphanToolResult(keptTailMessages)
+    || keptTokens > effectiveBudget
+  ) {
     return {
-      historyMessages: messages.slice(0, lastUserIdx),
+      historyMessages: [...messages],
       turnPrefixMessages: [],
-      keptTailMessages: lastTurn,
+      keptTailMessages: [],
       wasSplit: false,
     };
   }
@@ -205,7 +303,7 @@ export function splitOversizedTurn(
   return {
     historyMessages: messages.slice(0, lastUserIdx),
     turnPrefixMessages: lastTurn.slice(0, cutIndexInTurn),
-    keptTailMessages: lastTurn.slice(cutIndexInTurn),
+    keptTailMessages,
     wasSplit: true,
   };
 }

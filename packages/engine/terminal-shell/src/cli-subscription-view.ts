@@ -112,13 +112,15 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
       if (sub === 'providers') {
         const listed = [
           ...available,
-          {
-            provider: 'github-copilot',
-            source: 'builtin' as const,
-            oauth: {
-              redirectUri: 'https://github.com/login/device (RFC 8628 device flow)',
-            },
-          },
+          ...(available.some((entry) => entry.provider === 'github-copilot')
+            ? []
+            : [{
+                provider: 'github-copilot',
+                source: 'builtin' as const,
+                oauth: {
+                  redirectUri: 'https://github.com/login/device (RFC 8628 device flow)',
+                },
+              }]),
         ];
         return cliCommandDone(formatJsonOrText(runtime.cli)(
           listed,
@@ -174,35 +176,44 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
         const normalizedProvider = provider?.toLowerCase() ?? '';
         if (normalizedProvider === 'github-copilot' || normalizedProvider === 'copilot') {
           const domain = readCommandFlagValue(rest, '--domain');
-          const noWait = hasCommandFlag(rest, '--no-wait');
-          const challenge = await startCopilotDeviceFlow(domain ? { domain } : {});
-          const openResult = runtime.cli.flags.open || hasCommandFlag(rest, '--open') ? openBrowser(challenge.verificationUri) : null;
-          if (noWait) {
-            return cliCommandDone(formatJsonOrText(runtime.cli)(
-              {
-                provider: 'github-copilot',
-                domain: challenge.domain,
-                verificationUri: challenge.verificationUri,
-                userCode: challenge.userCode,
-                expiresIn: challenge.expiresIn,
-                interval: challenge.interval,
-                ...(openResult ? { open: openResult } : {}),
-              },
+          if (hasCommandFlag(rest, '--no-wait')) {
+            const domainFlag = domain ? ` --domain ${domain}` : '';
+            return cliCommandRefusal(
+              runtime.cli,
+              'copilot_device_flow_requires_wait',
+              'GitHub Copilot device-code login polls GitHub interactively and does not support --no-wait (there is no manual PKCE finish step).',
               [
-                `GitHub Copilot device login started${separator}${challenge.domain}`,
-                `  verification URL${separator}${challenge.verificationUri}`,
-                `  user code${separator}${challenge.userCode}`,
-                ...(openResult ? [field('open', String(openResult))] : []),
-                `  expires${separator}${challenge.expiresIn}s`,
-              ].join('\n'),
-            ));
+                `${policy.binary(runtime)} subscription login github-copilot${domainFlag}`,
+                'For non-interactive environments, store COPILOT_GITHUB_TOKEN directly in secrets or the environment.',
+              ],
+            );
           }
+          const challenge = await startCopilotDeviceFlow(domain ? { domain } : {});
+          let verificationOriginValid = false;
+          try {
+            verificationOriginValid = new URL(challenge.verificationUri).origin === `https://${challenge.domain}`;
+          } catch {
+            verificationOriginValid = false;
+          }
+          if (!verificationOriginValid) {
+            return cliCommandRefusal(
+              runtime.cli,
+              'invalid_verification_uri',
+              `Refusing to open or use GitHub Copilot verification URL "${challenge.verificationUri}" because its origin does not match https://${challenge.domain}.`,
+            );
+          }
+          const openResult = runtime.cli.flags.open || hasCommandFlag(rest, '--open') ? openBrowser(challenge.verificationUri) : null;
           // Print the device-code prompt immediately to stderr so interactive terminals show it before polling finishes.
           process.stderr.write(
             `Open ${challenge.verificationUri} and enter code: ${challenge.userCode}\nWaiting for GitHub authorization (${challenge.domain})…\n`,
           );
           const token = await pollCopilotDeviceToken(challenge);
-          await services.secretsManager.set('COPILOT_GITHUB_TOKEN', token.accessToken);
+          // Persist the GHE domain alongside the token inside COPILOT_GITHUB_TOKEN (already classified daemon-needed)
+          // while keeping plain github.com tokens stored verbatim for backward compatibility.
+          const persistedCredential = token.domain !== 'github.com'
+            ? JSON.stringify({ token: token.accessToken, domain: token.domain })
+            : token.accessToken;
+          await services.secretsManager.set('COPILOT_GITHUB_TOKEN', persistedCredential);
           return cliCommandDone(formatJsonOrText(runtime.cli)(
             {
               provider: 'github-copilot',
@@ -210,11 +221,13 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
               tokenType: token.tokenType,
               scope: token.scope,
               stored: true,
+              ...(openResult ? { open: openResult } : {}),
             },
             [
               `GitHub Copilot signed in${separator}${token.domain}`,
               field('tokenType', token.tokenType),
               field('stored', 'COPILOT_GITHUB_TOKEN'),
+              ...(openResult ? [field('open', String(openResult))] : []),
             ].join('\n'),
           ));
         }
@@ -238,6 +251,15 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
       }
       if (sub === 'finish' || (sub === 'login' && rest[1]?.toLowerCase() === 'finish')) {
         const provider = sub === 'finish' ? rest[0] : rest[0];
+        const normalizedFinishProvider = provider?.toLowerCase() ?? '';
+        if (normalizedFinishProvider === 'github-copilot' || normalizedFinishProvider === 'copilot') {
+          return cliCommandRefusal(
+            runtime.cli,
+            'copilot_device_flow_no_finish',
+            'GitHub Copilot uses RFC 8628 device-code polling and completes directly during login rather than via a manual PKCE finish step.',
+            [`${policy.binary(runtime)} subscription login github-copilot`],
+          );
+        }
         const codeInput = sub === 'finish' ? rest[1] : rest[2];
         if (!provider || !codeInput) return usage(`Usage: ${policy.binary(runtime)} subscription login <provider> finish <code-or-url>`);
         const resolved = getSubscriptionProviderConfig(provider, services.serviceRegistry.get(provider));

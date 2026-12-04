@@ -154,6 +154,17 @@ export function toolActivityOf(name: string): ToolActivity | undefined {
   return toolActivityByName.get(name);
 }
 
+/** Tools sent in full under the lean `codemode-first` tool profile. */
+const CODEMODE_FIRST_CORE_TOOLS: ReadonlySet<string> = new Set([
+  'codemode',
+  'read',
+  'write',
+  'edit',
+  'exec',
+  'agent',
+  'query',
+]);
+
 /**
  * ToolRegistry - Central registry for all tools available to the LLM.
  * Manages registration, discovery, and execution of tools.
@@ -223,9 +234,19 @@ export class ToolRegistry {
     return this.toolProfile;
   }
 
-  /** Whether a model request carries this tool's full definition: it is core, or it was loaded. */
-  private sentInFull(definition: ToolDefinition): boolean {
-    return definition.core === true || this.loadedTools.has(definition.name);
+  /** Whether `codemode-first` projection is active for this profile and `codemode` is registered. */
+  private isCodemodeFirstActive(profileOverride?: 'full' | 'codemode-first' | undefined): boolean {
+    const activeProfile = profileOverride ?? this.toolProfile;
+    return activeProfile === 'codemode-first' && this.projectionState.tools.has('codemode');
+  }
+
+  /** Whether a model request carries this tool's full definition: it is core in the active profile, or it was loaded. */
+  private sentInFull(definition: ToolDefinition, profileOverride?: 'full' | 'codemode-first' | undefined): boolean {
+    if (this.loadedTools.has(definition.name)) return true;
+    if (this.isCodemodeFirstActive(profileOverride)) {
+      return CODEMODE_FIRST_CORE_TOOLS.has(definition.name);
+    }
+    return definition.core === true;
   }
 
   /**
@@ -241,23 +262,19 @@ export class ToolRegistry {
   getModelToolDefinitions(profileOverride?: 'full' | 'codemode-first' | undefined): ToolDefinition[] {
     // A tool other tools call nested (nestedOnly) is never offered to the model.
     const definitions = this.getToolDefinitions().filter((definition) => definition.nestedOnly !== true);
-    const activeProfile = profileOverride ?? this.toolProfile;
     const schemaTool = this.projectionState.tools.get(TOOL_SCHEMA_TOOL_NAME);
 
-    if (activeProfile === 'codemode-first' && this.projectionState.tools.has('codemode')) {
-      const leanCoreNames = new Set(['codemode', 'read', 'write', 'edit', 'exec', 'agent', 'query']);
-      const kept = definitions.filter(
-        (definition) => leanCoreNames.has(definition.name) || this.loadedTools.has(definition.name),
-      );
+    if (this.isCodemodeFirstActive(profileOverride)) {
+      const kept = definitions.filter((definition) => this.sentInFull(definition, profileOverride));
       return [
         ...kept,
         ...(schemaTool && !kept.some((d) => d.name === TOOL_SCHEMA_TOOL_NAME) ? [schemaTool.definition] : []),
       ];
     }
 
-    if (definitions.every((definition) => this.sentInFull(definition))) return definitions;
+    if (definitions.every((definition) => this.sentInFull(definition, profileOverride))) return definitions;
     return [
-      ...definitions.map((definition) => this.sentInFull(definition) ? definition : oneLineDefinition(definition)),
+      ...definitions.map((definition) => this.sentInFull(definition, profileOverride) ? definition : oneLineDefinition(definition)),
       ...(schemaTool ? [schemaTool.definition] : []),
     ];
   }

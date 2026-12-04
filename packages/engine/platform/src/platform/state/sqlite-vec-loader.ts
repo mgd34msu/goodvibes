@@ -147,6 +147,7 @@ export function encodeEmbeddingBlob(vector: Float32Array | readonly number[]): U
 /** Decode a packed little-endian Float32 BLOB back into a Float32Array. */
 export function decodeEmbeddingBlob(blob: Uint8Array | ArrayBuffer): Float32Array {
   const bytes = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
+  if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) return new Float32Array(0);
   const aligned = new Uint8Array(bytes.byteLength);
   aligned.set(bytes);
   return new Float32Array(aligned.buffer);
@@ -189,9 +190,11 @@ export function topKCosineSearch<T>(
   for (const candidate of candidates) {
     const sim = cosineSimilarity(query, candidate.embedding);
     const clampedSim = Math.max(0, Math.min(1, sim));
+    // L2-consistent distance on unit vectors (||a - b||_2 = sqrt(2 - 2*cos)), matching vec0 L2 ordering and scale.
+    const distance = Math.sqrt(Math.max(0, 2 - 2 * sim));
     scored.push({
       item: candidate.item,
-      distance: Math.max(0, 1 - sim),
+      distance,
       similarity: clampedSim,
     });
   }

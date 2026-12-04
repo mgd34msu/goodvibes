@@ -1,7 +1,12 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pluginContentDigest, getUserPluginDirectory, validateManifestV2 } from '@goodvibes/engine/platform/platform/plugins';
+import { join, resolve, sep } from 'node:path';
+import {
+  pluginContentDigest,
+  getUserPluginDirectory,
+  validateManifestV2,
+  type PluginManifest,
+} from '@goodvibes/engine/platform/platform/plugins';
 
 export interface GitPluginInstallOptions {
   readonly spec: string;
@@ -16,8 +21,17 @@ export interface GitPluginInstallResult {
   readonly exitCode: number;
 }
 
-const SAFE_GIT_URL = /^(https:\/\/[^\s"'`$;|&<>]+|ssh:\/\/[^\s"'`$;|&<>]+|git@[a-zA-Z0-9._-]+:[^\s"'`$;|&<>]+)$/;
-const SAFE_GIT_REF = /^[a-zA-Z0-9._/@-]{1,128}$/;
+const SAFE_GIT_URL = /^(https:\/\/[^\s"'`$;|&<>\x00-\x1f\x7f]+|ssh:\/\/[^\s"'`$;|&<>\x00-\x1f\x7f]+|git@[a-zA-Z0-9._-]+:[^\s"'`$;|&<>\x00-\x1f\x7f]+)$/;
+const SAFE_GIT_REF = /^[a-zA-Z0-9][a-zA-Z0-9._/@-]{0,127}$/;
+const COMMIT_SHA_REF = /^[0-9a-fA-F]{7,40}$/;
+const GIT_SAFE_CONFIG = ['-c', 'core.symlinks=false', '-c', 'core.hooksPath=/dev/null'] as const;
+
+// Strip ANSI CSI, OSC, DCS/PM/APC/SOS, 2-byte ESC sequences, and C0/C1 control characters.
+const UNTRUSTED_ANSI_AND_CTRL_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|$)|\x1b[@-Z\\-_]|[\x00-\x1f\x7f-\x9f]/g;
+
+function sanitizeUntrustedText(raw: string): string {
+  return raw.replace(UNTRUSTED_ANSI_AND_CTRL_RE, ' ').replace(/\s+/g, ' ').trim();
+}
 
 export function parseGitPluginSpec(spec: string): { readonly url: string; readonly ref?: string | undefined } | null {
   const trimmed = spec.trim();
@@ -36,7 +50,7 @@ export function parseGitPluginSpec(spec: string): { readonly url: string; readon
     ref = body.slice(lastAt + 1);
   }
   if (!SAFE_GIT_URL.test(url)) return null;
-  if (ref !== undefined && !SAFE_GIT_REF.test(ref)) return null;
+  if (ref !== undefined && (!SAFE_GIT_REF.test(ref) || ref.startsWith('-') || ref.includes('..'))) return null;
   return { url, ...(ref ? { ref } : {}) };
 }
 
@@ -48,41 +62,129 @@ export interface PluginUpdateChangelog {
 }
 
 export function formatPluginUpdateChangelog(name: string, changelog: PluginUpdateChangelog): string[] {
+  const safeName = sanitizeUntrustedText(name);
+  const safePrev = changelog.previousVersion ? sanitizeUntrustedText(changelog.previousVersion) : undefined;
+  const safeNext = sanitizeUntrustedText(changelog.nextVersion);
   const lines: string[] = [];
-  if (changelog.previousVersion && changelog.previousVersion !== changelog.nextVersion) {
-    lines.push(`  Upgrade:      v${changelog.previousVersion} -> v${changelog.nextVersion}`);
-  } else if (changelog.previousVersion) {
-    lines.push(`  Reinstall:    v${changelog.nextVersion}`);
+  if (safePrev && safePrev !== safeNext) {
+    lines.push(`  Upgrade:      v${safePrev} -> v${safeNext}`);
+  } else if (safePrev) {
+    lines.push(`  Reinstall:    v${safeNext}`);
   }
   if (changelog.commits.length > 0) {
     lines.push('  Recent changes:');
     for (const commit of changelog.commits.slice(0, 8)) {
-      lines.push(`    - ${commit}`);
+      const clean = sanitizeUntrustedText(commit);
+      if (clean) lines.push(`    - ${clean}`);
     }
   } else if (changelog.changelogExcerpt) {
-    lines.push(`  Changelog:    ${changelog.changelogExcerpt}`);
+    const cleanExcerpt = sanitizeUntrustedText(changelog.changelogExcerpt);
+    if (cleanExcerpt) lines.push(`  Changelog:    ${cleanExcerpt}`);
   }
   if (lines.length > 0) {
-    lines.unshift(`Plugin changelog (${name}):`);
+    lines.unshift(`Plugin changelog (${safeName}):`);
   }
   return lines;
 }
 
 function readGitCommits(repoDir: string): string[] {
   try {
-    const logProc = Bun.spawnSync(['git', '-C', repoDir, 'log', '-n', '10', '--pretty=format:%h %s'], {
+    const logProc = Bun.spawnSync(['git', ...GIT_SAFE_CONFIG, '-C', repoDir, 'log', '-n', '10', '--pretty=format:%h %s'], {
       stdout: 'pipe',
       stderr: 'pipe',
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     });
     if (logProc.exitCode !== 0) return [];
     return new TextDecoder()
       .decode(logProc.stdout)
       .split(/\r?\n/)
-      .map((line) => line.trim())
+      .map((line) => sanitizeUntrustedText(line))
       .filter((line) => line.length > 0);
   } catch {
     return [];
   }
+}
+
+/** Detect committed symlink entries (git mode 120000) before stripping `.git`. */
+function findCommittedGitSymlink(repoDir: string): string | null {
+  try {
+    const proc = Bun.spawnSync(['git', ...GIT_SAFE_CONFIG, '-C', repoDir, 'ls-tree', '-r', 'HEAD'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    if (proc.exitCode !== 0) return null;
+    const text = new TextDecoder().decode(proc.stdout);
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith('120000 ')) {
+        const tabIdx = line.indexOf('\t');
+        return tabIdx >= 0 ? line.slice(tabIdx + 1) : line;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Recursively check a directory tree with `lstatSync` and return the first symlink found, if any. */
+function findFirstSymlink(rootDir: string): string | null {
+  if (lstatSync(rootDir).isSymbolicLink()) return '.';
+  const walk = (dir: string, relPrefix: string): string | null => {
+    for (const entryName of readdirSync(dir)) {
+      const full = join(dir, entryName);
+      const rel = relPrefix ? `${relPrefix}/${entryName}` : entryName;
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) return rel;
+      if (st.isDirectory()) {
+        const nested = walk(full, rel);
+        if (nested !== null) return nested;
+      }
+    }
+    return null;
+  };
+  return walk(rootDir, '');
+}
+
+function cloneGitPluginRepo(url: string, ref: string | undefined, cloneDir: string): { readonly ok: true } | { readonly ok: false; readonly error: string } {
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const argv = ['git', ...GIT_SAFE_CONFIG, 'clone', '--depth', '10'];
+  if (ref) argv.push('--branch', ref);
+  argv.push('--', url, cloneDir);
+  const proc = Bun.spawnSync(argv, {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: gitEnv,
+  });
+  if (proc.exitCode === 0) return { ok: true };
+
+  // `git clone --branch` only resolves branches and tags, not commit SHAs.
+  // When a 7..40 hex SHA ref fails `--branch`, fetch that commit directly.
+  if (ref && COMMIT_SHA_REF.test(ref)) {
+    rmSync(cloneDir, { recursive: true, force: true });
+    mkdirSync(cloneDir, { recursive: true });
+    const steps: readonly (readonly string[])[] = [
+      ['git', ...GIT_SAFE_CONFIG, '-C', cloneDir, 'init', '-q'],
+      ['git', ...GIT_SAFE_CONFIG, '-C', cloneDir, 'remote', 'add', 'origin', '--', url],
+      ['git', ...GIT_SAFE_CONFIG, '-C', cloneDir, 'fetch', '--depth', '10', 'origin', '--', ref],
+      ['git', ...GIT_SAFE_CONFIG, '-C', cloneDir, 'checkout', '--detach', 'FETCH_HEAD'],
+    ];
+    for (const step of steps) {
+      const res = Bun.spawnSync([...step], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: gitEnv,
+      });
+      if (res.exitCode !== 0) {
+        const stderr = sanitizeUntrustedText(new TextDecoder().decode(res.stderr));
+        return { ok: false, error: stderr || `git exited ${res.exitCode}` };
+      }
+    }
+    return { ok: true };
+  }
+
+  const stderr = sanitizeUntrustedText(new TextDecoder().decode(proc.stderr));
+  return { ok: false, error: stderr || `git exited ${proc.exitCode}` };
 }
 
 function readChangelogExcerpt(repoDir: string): string | undefined {
@@ -90,9 +192,11 @@ function readChangelogExcerpt(repoDir: string): string | undefined {
     const full = join(repoDir, candidate);
     if (!existsSync(full)) continue;
     try {
+      const st = lstatSync(full);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
       const lines = readFileSync(full, 'utf-8')
         .split(/\r?\n/)
-        .map((line) => line.trim())
+        .map((line) => sanitizeUntrustedText(line))
         .filter((line) => line.length > 0 && !line.startsWith('#'))
         .slice(0, 5);
       if (lines.length > 0) return lines.join(' | ').slice(0, 320);
@@ -122,28 +226,39 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
   const stagingRoot = mkdtempSync(join(tmpdir(), 'goodvibes-plugin-git-'));
   const cloneDir = join(stagingRoot, 'repo');
   try {
-    const argv = ['git', 'clone', '--depth', '10'];
-    if (parsed.ref) argv.push('--branch', parsed.ref);
-    argv.push('--', parsed.url, cloneDir);
-    const proc = Bun.spawnSync(argv, {
-      stdout: 'pipe',
-      stderr: 'pipe',
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-    });
-    if (proc.exitCode !== 0) {
-      const stderr = new TextDecoder().decode(proc.stderr).trim();
+    const cloned = cloneGitPluginRepo(parsed.url, parsed.ref, cloneDir);
+    if (!cloned.ok) {
       return {
-        output: `Failed to clone ${parsed.url}${parsed.ref ? `@${parsed.ref}` : ''}: ${stderr || `git exited ${proc.exitCode}`}`,
+        output: `Failed to clone ${parsed.url}${parsed.ref ? `@${parsed.ref}` : ''}: ${cloned.error}`,
         exitCode: 1,
       };
     }
 
-    // Capture commit history & CHANGELOG excerpt before stripping .git metadata.
-    const recentCommits = readGitCommits(cloneDir);
-    const changelogExcerpt = readChangelogExcerpt(cloneDir);
+    // Refuse any committed symlink before reading any file from the cloned repository.
+    const committedSymlink = findCommittedGitSymlink(cloneDir);
+    if (committedSymlink !== null) {
+      return {
+        output: `Repository ${parsed.url} contains a symbolic link (${sanitizeUntrustedText(committedSymlink)}); refusing to install for security.`,
+        exitCode: 1,
+      };
+    }
 
-    // Remove .git metadata before hashing and installing so the digest reflects shipped plugin files only.
+    // Capture commit history before stripping .git metadata (reads git objects only, never working-tree files).
+    const recentCommits = readGitCommits(cloneDir);
+
+    // Remove .git metadata before symlink audit, file reads, hashing, and installing.
     rmSync(join(cloneDir, '.git'), { recursive: true, force: true });
+
+    // Recursively refuse any symlink anywhere inside cloneDir before reading manifest.json, CHANGELOG.md, or hashing.
+    const foundSymlink = findFirstSymlink(cloneDir);
+    if (foundSymlink !== null) {
+      return {
+        output: `Repository ${parsed.url} contains a symbolic link (${sanitizeUntrustedText(foundSymlink)}); refusing to install for security.`,
+        exitCode: 1,
+      };
+    }
+
+    const changelogExcerpt = readChangelogExcerpt(cloneDir);
 
     const manifestPath = join(cloneDir, 'manifest.json');
     if (!existsSync(manifestPath)) {
@@ -171,63 +286,63 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
       };
     }
 
-    const manifest = rawManifest as {
-      readonly name: string;
-      readonly version: string;
-      readonly description?: string | undefined;
-      readonly main?: string | undefined;
-      readonly entry?: string | undefined;
-      readonly capabilities?: readonly string[] | undefined;
-    };
+    const manifest = rawManifest as PluginManifest;
+    // Pass the exact parsed manifest object so preview SHA-256 matches loader.ts byte-for-byte.
     const digest = pluginContentDigest({
-      manifest: {
-        name: manifest.name,
-        version: manifest.version,
-        description: manifest.description ?? '',
-        main: manifest.entry ?? manifest.main ?? 'index.ts',
-      },
+      manifest,
       pluginDir: cloneDir,
     });
     if (!digest) {
       return {
-        output: `Unable to compute SHA-256 content digest for plugin "${manifest.name}".`,
+        output: `Unable to compute SHA-256 content digest for plugin "${sanitizeUntrustedText(manifest.name)}".`,
         exitCode: 1,
       };
     }
 
-    const capabilities = manifest.capabilities ?? [];
-    const targetBase = getUserPluginDirectory({
+    const capabilities = (manifest.capabilities ?? []).map((cap) => sanitizeUntrustedText(cap));
+    const targetBase = resolve(getUserPluginDirectory({
       cwd: process.cwd(),
       homeDir: options.homeDirectory ?? homedir(),
-    });
+    }));
     const targetDir = resolve(targetBase, manifest.name);
+    const basePrefix = targetBase.endsWith(sep) ? targetBase : `${targetBase}${sep}`;
+    if (targetDir === targetBase || !targetDir.startsWith(basePrefix)) {
+      return {
+        output: `Plugin name "${sanitizeUntrustedText(manifest.name)}" resolves outside the plugin directory; refusing to install.`,
+        exitCode: 1,
+      };
+    }
+
     let previousVersion: string | undefined;
     const existingManifestPath = join(targetDir, 'manifest.json');
     if (existsSync(existingManifestPath)) {
       try {
         const existing = JSON.parse(readFileSync(existingManifestPath, 'utf-8')) as { readonly version?: unknown };
         if (typeof existing.version === 'string' && existing.version.trim().length > 0) {
-          previousVersion = existing.version.trim();
+          previousVersion = sanitizeUntrustedText(existing.version);
         }
       } catch {
         // Ignore unreadable prior manifest
       }
     }
+    const safeName = sanitizeUntrustedText(manifest.name);
+    const safeVersion = sanitizeUntrustedText(manifest.version);
+    const safeDescription = typeof manifest.description === 'string' ? sanitizeUntrustedText(manifest.description) : undefined;
     const changelog: PluginUpdateChangelog = {
       ...(previousVersion ? { previousVersion } : {}),
-      nextVersion: manifest.version,
+      nextVersion: safeVersion,
       commits: recentCommits,
       ...(changelogExcerpt ? { changelogExcerpt } : {}),
     };
-    const changelogLines = formatPluginUpdateChangelog(manifest.name, changelog);
+    const changelogLines = formatPluginUpdateChangelog(safeName, changelog);
 
     const previewPayload = {
       ok: options.confirmed,
       status: options.confirmed ? (previousVersion ? 'updated' : 'installed') : 'confirmation_required',
-      name: manifest.name,
-      version: manifest.version,
+      name: safeName,
+      version: safeVersion,
       ...(previousVersion ? { previousVersion } : {}),
-      description: manifest.description,
+      description: safeDescription,
       source: parsed.url,
       ...(parsed.ref ? { ref: parsed.ref } : {}),
       sha256: digest,
@@ -238,7 +353,7 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
 
     if (!options.confirmed) {
       const text = [
-        `Plugin preview: ${manifest.name} v${manifest.version}${previousVersion ? ` (updating from v${previousVersion})` : ''}`,
+        `Plugin preview: ${safeName} v${safeVersion}${previousVersion ? ` (updating from v${previousVersion})` : ''}`,
         `  Source:       ${parsed.url}${parsed.ref ? `@${parsed.ref}` : ''}`,
         `  SHA-256:      ${digest}`,
         `  Capabilities: ${capabilities.length > 0 ? capabilities.join(', ') : 'none (untrusted safe subset only)'}`,
@@ -255,18 +370,37 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
     }
 
     mkdirSync(targetBase, { recursive: true });
-    if (existsSync(targetDir)) {
-      rmSync(targetDir, { recursive: true, force: true });
+    // Stage into a sibling temp directory in targetBase so a failed copy never destroys an existing install.
+    const installStageDir = mkdtempSync(join(targetBase, `.${safeName}.stage-`));
+    let backupDir: string | undefined;
+    try {
+      cpSync(cloneDir, installStageDir, { recursive: true });
+      if (existsSync(targetDir)) {
+        backupDir = join(targetBase, `.${safeName}.prev-${process.pid}-${Date.now()}`);
+        renameSync(targetDir, backupDir);
+      }
+      renameSync(installStageDir, targetDir);
+      if (backupDir && existsSync(backupDir)) {
+        rmSync(backupDir, { recursive: true, force: true });
+      }
+    } catch (installErr) {
+      // Roll back previous installation if swap failed after moving it aside.
+      if (backupDir && existsSync(backupDir) && !existsSync(targetDir)) {
+        try { renameSync(backupDir, targetDir); } catch { /* best-effort rollback */ }
+      }
+      if (existsSync(installStageDir)) {
+        rmSync(installStageDir, { recursive: true, force: true });
+      }
+      throw installErr;
     }
-    cpSync(cloneDir, targetDir, { recursive: true });
 
     const doneText = [
       previousVersion
-        ? `Updated plugin ${manifest.name} v${previousVersion} -> v${manifest.version} in ${targetDir}.`
-        : `Installed plugin ${manifest.name} v${manifest.version} to ${targetDir}.`,
+        ? `Updated plugin ${safeName} v${previousVersion} -> v${safeVersion} in ${targetDir}.`
+        : `Installed plugin ${safeName} v${safeVersion} to ${targetDir}.`,
       `  SHA-256: ${digest}`,
       ...changelogLines,
-      `  Trust tier: untrusted (raise tier via '${options.binary} plugin trust ${manifest.name} limited' if needed).`,
+      `  Trust tier: untrusted (raise tier via '${options.binary} plugin trust ${safeName} limited' if needed).`,
     ].join('\n');
     return {
       output: options.json ? JSON.stringify(previewPayload, null, 2) : doneText,

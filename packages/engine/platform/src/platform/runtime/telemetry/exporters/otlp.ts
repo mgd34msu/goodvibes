@@ -87,6 +87,20 @@ function stringAttr(attrs: Readonly<Record<string, unknown>>, ...keys: string[])
   return undefined;
 }
 
+function msToUnixNanoString(ms: number): string {
+  if (!Number.isFinite(ms)) return '0';
+  return (BigInt(Math.max(0, Math.round(ms))) * 1_000_000n).toString();
+}
+
+async function drainResponseBody(response: Response): Promise<void> {
+  if (response.body === null) return;
+  try {
+    await response.body.cancel();
+  } catch {
+    // Ignore stream cancellation errors after the HTTP status has been inspected.
+  }
+}
+
 /**
  * Convert completed spans into a standard OTLP/HTTP JSON `v1/metrics` document
  * covering token usage, USD cost, turn/LLM duration, and tool call counts.
@@ -100,51 +114,143 @@ export function buildOtlpMetricsDocumentFromSpans(
   const durationPoints: OtlpMetricDataPoint[] = [];
   const toolCallPoints: OtlpMetricDataPoint[] = [];
 
-  for (const raw of spans) {
-    const span = sanitizeSpan(raw, 'safe');
+  const sanitizedSpans = spans.map((raw) => sanitizeSpan(raw, 'safe'));
+
+  // Track turn spans that already have an LLM child span carrying token or cost attributes
+  // so `turn.tokens.*` is only used when no `llm.*` child span reported usage for that turn.
+  const turnSpanIdsWithLlmTokens = new Set<string>();
+  const turnIdsWithLlmTokens = new Set<string>();
+  const traceIdsWithUnparentedLlmTokens = new Set<string>();
+  const turnSpanIdsWithLlmCost = new Set<string>();
+  const turnIdsWithLlmCost = new Set<string>();
+
+  for (const span of sanitizedSpans) {
+    if (!span.name.startsWith('llm')) continue;
     const attrs = span.attributes as Readonly<Record<string, unknown>>;
-    const startNs = String(Math.max(0, Math.round(span.startTimeMs * 1_000_000)));
-    const endNs = String(Math.max(0, Math.round(span.endTimeMs * 1_000_000)));
+    const turnId = stringAttr(attrs, 'turn.id');
+    const hasTokens =
+      numericAttr(attrs, 'llm.tokens.input', 'gen_ai.usage.input_tokens', 'llm.input_tokens', 'tokens.input') !== undefined
+      || numericAttr(attrs, 'llm.tokens.output', 'gen_ai.usage.output_tokens', 'llm.output_tokens', 'tokens.output') !== undefined
+      || numericAttr(attrs, 'llm.tokens.cache_read', 'gen_ai.usage.cache_read.input_tokens', 'gen_ai.usage.cache_read_input_tokens') !== undefined
+      || numericAttr(attrs, 'llm.tokens.cache_write', 'gen_ai.usage.cache_creation.input_tokens', 'gen_ai.usage.cache_creation_input_tokens') !== undefined;
+    if (hasTokens) {
+      if (span.parentSpanId) turnSpanIdsWithLlmTokens.add(span.parentSpanId);
+      if (turnId) turnIdsWithLlmTokens.add(turnId);
+      if (!span.parentSpanId && !turnId && span.spanContext.traceId.length > 0) {
+        traceIdsWithUnparentedLlmTokens.add(span.spanContext.traceId);
+      }
+    }
+    const hasCost = numericAttr(attrs, 'goodvibes.cost_usd', 'llm.cost_usd', 'cost_usd') !== undefined;
+    if (hasCost) {
+      if (span.parentSpanId) turnSpanIdsWithLlmCost.add(span.parentSpanId);
+      if (turnId) turnIdsWithLlmCost.add(turnId);
+    }
+  }
+
+  for (const span of sanitizedSpans) {
+    const attrs = span.attributes as Readonly<Record<string, unknown>>;
+    const startNs = msToUnixNanoString(span.startTimeMs);
+    const endNs = msToUnixNanoString(span.endTimeMs);
     const durationMs = Math.max(0, span.endTimeMs - span.startTimeMs);
 
-    const inputTokens = numericAttr(attrs, 'gen_ai.usage.input_tokens', 'llm.input_tokens', 'tokens.input');
-    const outputTokens = numericAttr(attrs, 'gen_ai.usage.output_tokens', 'llm.output_tokens', 'tokens.output');
-    const model = stringAttr(attrs, 'gen_ai.request.model', 'llm.model', 'model');
-    const provider = stringAttr(attrs, 'gen_ai.system', 'llm.provider', 'provider');
+    const isTurnSpan = span.name.startsWith('turn');
+    const turnId = stringAttr(attrs, 'turn.id');
+    const coveredByLlmTokens = isTurnSpan && (
+      turnSpanIdsWithLlmTokens.has(span.spanContext.spanId)
+      || (turnId !== undefined && turnIdsWithLlmTokens.has(turnId))
+      || (turnId === undefined && span.spanContext.traceId.length > 0 && traceIdsWithUnparentedLlmTokens.has(span.spanContext.traceId))
+    );
+    const coveredByLlmCost = isTurnSpan && (
+      turnSpanIdsWithLlmCost.has(span.spanContext.spanId)
+      || (turnId !== undefined && turnIdsWithLlmCost.has(turnId))
+    );
+
+    const model = stringAttr(attrs, 'llm.model', 'gen_ai.request.model', 'model');
+    const provider = stringAttr(attrs, 'llm.provider', 'gen_ai.system', 'provider');
 
     const baseLlmAttrs = [
       ...(provider ? [{ key: 'gen_ai.system', value: { stringValue: provider } }] : []),
       ...(model ? [{ key: 'gen_ai.request.model', value: { stringValue: model } }] : []),
     ];
 
-    if (inputTokens !== undefined && inputTokens > 0) {
-      tokenPoints.push({
-        attributes: [...baseLlmAttrs, { key: 'gen_ai.token.type', value: { stringValue: 'input' } }],
-        startTimeUnixNano: startNs,
-        timeUnixNano: endNs,
-        asInt: String(Math.round(inputTokens)),
-      });
-    }
-    if (outputTokens !== undefined && outputTokens > 0) {
-      tokenPoints.push({
-        attributes: [...baseLlmAttrs, { key: 'gen_ai.token.type', value: { stringValue: 'output' } }],
-        startTimeUnixNano: startNs,
-        timeUnixNano: endNs,
-        asInt: String(Math.round(outputTokens)),
-      });
+    if (!coveredByLlmTokens) {
+      const inputTokens = numericAttr(
+        attrs,
+        'llm.tokens.input',
+        'gen_ai.usage.input_tokens',
+        'llm.input_tokens',
+        'tokens.input',
+        ...(isTurnSpan ? ['turn.tokens.input'] : []),
+      );
+      const outputTokens = numericAttr(
+        attrs,
+        'llm.tokens.output',
+        'gen_ai.usage.output_tokens',
+        'llm.output_tokens',
+        'tokens.output',
+        ...(isTurnSpan ? ['turn.tokens.output'] : []),
+      );
+      const cacheReadTokens = numericAttr(
+        attrs,
+        'llm.tokens.cache_read',
+        'gen_ai.usage.cache_read.input_tokens',
+        'gen_ai.usage.cache_read_input_tokens',
+        ...(isTurnSpan ? ['turn.tokens.cache_read'] : []),
+      );
+      const cacheWriteTokens = numericAttr(
+        attrs,
+        'llm.tokens.cache_write',
+        'gen_ai.usage.cache_creation.input_tokens',
+        'gen_ai.usage.cache_creation_input_tokens',
+      );
+
+      if (inputTokens !== undefined && inputTokens > 0) {
+        tokenPoints.push({
+          attributes: [...baseLlmAttrs, { key: 'gen_ai.token.type', value: { stringValue: 'input' } }],
+          startTimeUnixNano: startNs,
+          timeUnixNano: endNs,
+          asInt: String(Math.round(inputTokens)),
+        });
+      }
+      if (outputTokens !== undefined && outputTokens > 0) {
+        tokenPoints.push({
+          attributes: [...baseLlmAttrs, { key: 'gen_ai.token.type', value: { stringValue: 'output' } }],
+          startTimeUnixNano: startNs,
+          timeUnixNano: endNs,
+          asInt: String(Math.round(outputTokens)),
+        });
+      }
+      if (cacheReadTokens !== undefined && cacheReadTokens > 0) {
+        tokenPoints.push({
+          attributes: [...baseLlmAttrs, { key: 'gen_ai.token.type', value: { stringValue: 'cache_read' } }],
+          startTimeUnixNano: startNs,
+          timeUnixNano: endNs,
+          asInt: String(Math.round(cacheReadTokens)),
+        });
+      }
+      if (cacheWriteTokens !== undefined && cacheWriteTokens > 0) {
+        tokenPoints.push({
+          attributes: [...baseLlmAttrs, { key: 'gen_ai.token.type', value: { stringValue: 'cache_write' } }],
+          startTimeUnixNano: startNs,
+          timeUnixNano: endNs,
+          asInt: String(Math.round(cacheWriteTokens)),
+        });
+      }
     }
 
-    const costUsd = numericAttr(attrs, 'goodvibes.cost_usd', 'llm.cost_usd', 'cost_usd');
-    if (costUsd !== undefined && costUsd > 0) {
-      costPoints.push({
-        attributes: baseLlmAttrs,
-        startTimeUnixNano: startNs,
-        timeUnixNano: endNs,
-        asDouble: costUsd,
-      });
+    if (!coveredByLlmCost) {
+      const costUsd = numericAttr(attrs, 'goodvibes.cost_usd', 'llm.cost_usd', 'cost_usd');
+      if (costUsd !== undefined && costUsd > 0) {
+        costPoints.push({
+          attributes: baseLlmAttrs,
+          startTimeUnixNano: startNs,
+          timeUnixNano: endNs,
+          asDouble: costUsd,
+        });
+      }
     }
 
-    if (span.name.startsWith('turn') || span.name.startsWith('llm')) {
+    if (isTurnSpan || span.name.startsWith('llm')) {
       durationPoints.push({
         attributes: [{ key: 'span.name', value: { stringValue: span.name } }, ...baseLlmAttrs],
         startTimeUnixNano: startNs,
@@ -250,7 +356,9 @@ export class OtlpExporter implements SpanExporter {
   private _flushTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(config: OtlpConfig) {
-    const emitMetrics = config.emitMetrics === true || (typeof config.metricsEndpoint === 'string' && config.metricsEndpoint.trim().length > 0);
+    const emitMetrics = config.emitMetrics === false
+      ? false
+      : (config.emitMetrics === true || (typeof config.metricsEndpoint === 'string' && config.metricsEndpoint.trim().length > 0));
     this._config = {
       endpoint: config.endpoint,
       metricsEndpoint: emitMetrics ? (config.metricsEndpoint?.trim() || deriveOtlpMetricsEndpoint(config.endpoint)) : undefined,
@@ -392,42 +500,63 @@ export class OtlpExporter implements SpanExporter {
         signal: controller.signal,
       });
 
-      if (!response.ok) {
-        throw new Error(
-          `OTLP endpoint returned HTTP ${response.status}: ${response.statusText}`,
-        );
-      }
-
-      if (this._config.emitMetrics && this._config.metricsEndpoint) {
-        const metricsDoc = buildOtlpMetricsDocumentFromSpans(batch);
-        const metricEntries = metricsDoc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
-        if (metricEntries.length > 0) {
-          try {
-            const metricsRes = await instrumentedFetch(this._config.metricsEndpoint, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...this._config.headers,
-              },
-              body: JSON.stringify(metricsDoc),
-              signal: controller.signal,
-            });
-            if (!metricsRes.ok) {
-              logger.warn('[OtlpExporter] OTLP v1/metrics export returned non-OK status', {
-                status: metricsRes.status,
-                endpoint: this._config.metricsEndpoint,
-              });
-            }
-          } catch (metricsErr: unknown) {
-            logger.warn('[OtlpExporter] OTLP v1/metrics export failed', {
-              error: summarizeError(metricsErr),
-              endpoint: this._config.metricsEndpoint,
-            });
-          }
+      try {
+        if (!response.ok) {
+          throw new Error(
+            `OTLP endpoint returned HTTP ${response.status}: ${response.statusText}`,
+          );
         }
+      } finally {
+        await drainResponseBody(response);
       }
     } finally {
       clearTimeout(timer);
+    }
+
+    if (this._config.emitMetrics && this._config.metricsEndpoint) {
+      await this._httpExportMetrics(batch, this._config.metricsEndpoint);
+    }
+  }
+
+  private async _httpExportMetrics(batch: ReadableSpan[], metricsEndpoint: string): Promise<void> {
+    const metricsDoc = buildOtlpMetricsDocumentFromSpans(batch);
+    const metricEntries = metricsDoc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
+    if (metricEntries.length === 0) return;
+
+    const metricsController = new AbortController();
+    const metricsTimer = setTimeout(
+      () => metricsController.abort(),
+      this._config.timeoutMs,
+    );
+    metricsTimer.unref?.();
+
+    try {
+      const metricsRes = await instrumentedFetch(metricsEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...this._config.headers,
+        },
+        body: JSON.stringify(metricsDoc),
+        signal: metricsController.signal,
+      });
+      try {
+        if (!metricsRes.ok) {
+          logger.warn('[OtlpExporter] OTLP v1/metrics export returned non-OK status', {
+            status: metricsRes.status,
+            endpoint: metricsEndpoint,
+          });
+        }
+      } finally {
+        await drainResponseBody(metricsRes);
+      }
+    } catch (metricsErr: unknown) {
+      logger.warn('[OtlpExporter] OTLP v1/metrics export failed', {
+        error: summarizeError(metricsErr),
+        endpoint: metricsEndpoint,
+      });
+    } finally {
+      clearTimeout(metricsTimer);
     }
   }
 }
@@ -467,7 +596,11 @@ export class OtlpMetricsExporter {
         body: JSON.stringify(doc),
         signal: controller.signal,
       });
-      return response.ok;
+      try {
+        return response.ok;
+      } finally {
+        await drainResponseBody(response);
+      }
     } catch (error: unknown) {
       logger.warn('[OtlpMetricsExporter] exportFromSpans failed', { error: summarizeError(error) });
       return false;

@@ -38,6 +38,7 @@ import {
   brokerSandboxEscalation,
   type ExecSandboxRuntime,
   type ExecSandboxPlan,
+  type SandboxEscalationPermit,
 } from './sandbox.js';
 import {
   shouldRerunUnderPty,
@@ -362,31 +363,43 @@ async function runCommand(
   // A turn on someone else's input: its project read-only, none of the owner's writable extras (containment.ts).
   const resolved = await resolveRuntimeSandboxPlan(policy.sandbox, cmdStr, workingDirectory, cwd, { signal, assertCurrent },
     !policy.capturedInput && turnWritesNoFile());
-  const plan = resolved && !policy.capturedInput ? withSandboxRuntimes(resolved, workingDirectory) : resolved;
-  assertCurrent();
-  if (!policy.capturedInput) {
-    const uncontained = containmentRefusal(policy, cmdStr, plan);
-    if (uncontained) return attachSandboxMeta(uncontained, plan);
-    const outside = sandboxWorkspaceRefusal(policy, cmdStr, plan, workingDirectory);
-    if (outside) return attachSandboxMeta(outside, plan);
-  }
-  const escalation = await brokerSandboxEscalation(policy.sandbox, plan, cmdStr, cwd, { signal, assertCurrent });
-  if (escalation && 'deniedEscalations' in escalation) return attachSandboxMeta({
-    cmd: cmdStr, exit_code: null, stdout: '', success: false, denied: true,
-    stderr: `Sandbox escalation denied: ${escalation.deniedEscalations.join('; ')}`,
-  }, plan);
-  const admission = escalation?.admission;
-  let spawned = false;
-  const beforeSpawn = () => {
-    assertCurrent();
-    if (spawned) throw new Error('Exec spawn admission already consumed');
-    admission?.claim();
-    spawned = true;
+  let plan: ExecSandboxPlan | null = resolved;
+  let admission: SandboxEscalationPermit | undefined;
+  let privateTmpHandedOff = false;
+  const deferPrivateTmpCleanup = (completion: Promise<unknown>): void => {
+    const tmpDir = plan?.privateTmpDir;
+    if (!tmpDir) return;
+    privateTmpHandedOff = true;
+    const cleanup = (): void => {
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+    };
+    void completion.then(cleanup, cleanup);
   };
-  const executionSignal = admission ? AbortSignal.any([admission.signal, ...(signal ? [signal] : [])]) : signal;
   try {
+    plan = resolved && !policy.capturedInput ? withSandboxRuntimes(resolved, workingDirectory) : resolved;
+    assertCurrent();
+    if (!policy.capturedInput) {
+      const uncontained = containmentRefusal(policy, cmdStr, plan);
+      if (uncontained) return attachSandboxMeta(uncontained, plan);
+      const outside = sandboxWorkspaceRefusal(policy, cmdStr, plan, workingDirectory);
+      if (outside) return attachSandboxMeta(outside, plan);
+    }
+    const escalation = await brokerSandboxEscalation(policy.sandbox, plan, cmdStr, cwd, { signal, assertCurrent });
+    if (escalation && 'deniedEscalations' in escalation) return attachSandboxMeta({
+      cmd: cmdStr, exit_code: null, stdout: '', success: false, denied: true,
+      stderr: `Sandbox escalation denied: ${escalation.deniedEscalations.join('; ')}`,
+    }, plan);
+    admission = escalation?.admission;
+    let spawned = false;
+    const beforeSpawn = () => {
+      assertCurrent();
+      if (spawned) throw new Error('Exec spawn admission already consumed');
+      admission?.claim();
+      spawned = true;
+    };
+    const executionSignal = admission ? AbortSignal.any([admission.signal, ...(signal ? [signal] : [])]) : signal;
     const started = Date.now();
-    const result = await runAdmittedCommand(processManager, overflowHandler, featureFlags, cmdStr, cmdInput, workingDirectory, globalTimeout, scrub, policy, plan, beforeSpawn, executionSignal, assertCurrent);
+    const result = await runAdmittedCommand(processManager, overflowHandler, featureFlags, cmdStr, cmdInput, workingDirectory, globalTimeout, scrub, policy, plan, beforeSpawn, executionSignal, assertCurrent, deferPrivateTmpCleanup);
     // A piped `sudo`/`doas`/`su` that failed before running anything, only because it needed a terminal,
     // runs once more under the PTY, where its prompt reaches the owner. Any other command is returned
     // with the note to rerun it with interactive: true, never repeated unasked. Not after an escalation:
@@ -394,12 +407,13 @@ async function runCommand(
     // all `beforeSpawn` holds without one). The rerun gets what is left of the command's timeout.
     if (policy.capturedInput || admission || !shouldRerunUnderPty(policy.interaction, cmdInput, result, cmdStr)) return result;
     const remaining = Math.max(1, (cmdInput.timeout_ms ?? globalTimeout) - (Date.now() - started));
-    const rerun = await runAdmittedCommand(processManager, overflowHandler, featureFlags, cmdStr, { ...cmdInput, interactive: true, timeout_ms: remaining }, workingDirectory, globalTimeout, scrub, policy, plan, assertCurrent, executionSignal, assertCurrent);
+    const rerun = await runAdmittedCommand(processManager, overflowHandler, featureFlags, cmdStr, { ...cmdInput, interactive: true, timeout_ms: remaining }, workingDirectory, globalTimeout, scrub, policy, plan, assertCurrent, executionSignal, assertCurrent, deferPrivateTmpCleanup);
     return { ...rerun, warnings: [...(rerun.warnings ?? []), 'The piped run failed because the command needed a terminal, so it was run again under one.'] };
   } finally {
     admission?.close();
-    if (plan?.privateTmpDir) {
-      try { rmSync(plan.privateTmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+    const tmpDir = plan?.privateTmpDir ?? resolved?.privateTmpDir;
+    if (tmpDir && !privateTmpHandedOff) {
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
     }
   }
 }
@@ -418,6 +432,7 @@ async function runAdmittedCommand(
   beforeSpawn: () => void,
   signal?: AbortSignal,
   assertOwnerCurrent?: () => void,
+  deferPrivateTmpCleanup?: (completion: Promise<unknown>) => void,
 ): Promise<ExecCommandResult> {
   if (policy.capturedInput) {
     // Preserve the existing trusted exec policy's network decision. Captured
@@ -457,7 +472,7 @@ async function runAdmittedCommand(
     ...(sandboxPlan?.privateTmpDir ? { TMPDIR: sandboxPlan.privateTmpDir, TEMP: sandboxPlan.privateTmpDir, TMP: sandboxPlan.privateTmpDir } : {}),
     ...cmdInput.env,
   });
-  if (sandboxPlan?.sandboxed && cmdInput.env?.PATH === undefined)
+  if (sandboxPlan?.sandboxed && sandboxPlan.backend === 'bubblewrap' && cmdInput.env?.PATH === undefined)
     mergedEnv.PATH = `${SANDBOX_RUNTIME_BIN}:${mergedEnv.PATH ?? '/usr/bin:/bin'}`;
   const withheldEnv = scrubbed.withheld.filter((name) => !(cmdInput.env && name in cmdInput.env));
   const attachWithheld = (result: ExecCommandResult): ExecCommandResult => {
@@ -480,7 +495,7 @@ async function runAdmittedCommand(
 
   // The reading, isolated matcher and child share this invocation's lifetime.
   if (cmdInput.until) {
-    return attachWithheld(await runUntil(processManager, overflowHandler, cmdStr, cmdInput, cwd, mergedEnv, timeoutMs, startTime, sandboxArgv, beforeSpawn, signal, assertOwnerCurrent ?? policy.assertCurrent));
+    return attachWithheld(await runUntil(processManager, overflowHandler, cmdStr, cmdInput, cwd, mergedEnv, timeoutMs, startTime, sandboxArgv, beforeSpawn, signal, assertOwnerCurrent ?? policy.assertCurrent, deferPrivateTmpCleanup));
   }
 
   const useProgress = cmdInput.progress === true || (cmdInput.progress !== false && (timeoutMs === 0 || timeoutMs > PROGRESS_AUTO_THRESHOLD_MS));
@@ -770,6 +785,7 @@ async function runUntil(
   beforeSpawn?: () => void,
   signal?: AbortSignal,
   assertOwnerCurrent?: () => void,
+  deferPrivateTmpCleanup?: (completion: Promise<unknown>) => void,
 ): Promise<ExecCommandResult> {
   const until = cmdInput.until!;
   const deadline = new AbortController();
@@ -901,6 +917,15 @@ async function runUntil(
         throw error;
       }
       adopted = true;
+      if (deferPrivateTmpCleanup) {
+        let completion: Promise<unknown> = proc.exited;
+        try {
+          completion = processManager.captureProcessLifetime(adoptedJob).completion;
+        } catch {
+          // Fall back to proc.exited if a test ProcessManager stub does not track lifetimes.
+        }
+        deferPrivateTmpCleanup(completion);
+      }
       const stdoutResult = await truncate(overflowHandler, stdoutSink.text, 'stdout');
       const stderrResult = await truncate(overflowHandler, stderrSink.text, 'stderr');
       return { cmd: cmdStr, exit_code: null, stdout: stdoutResult.text, stderr: stderrResult.text,

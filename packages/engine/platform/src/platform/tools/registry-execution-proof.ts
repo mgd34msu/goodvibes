@@ -297,9 +297,10 @@ export async function runRegisteredTool(
     ownersYes,
   );
   const postTransform = await owner.postToolHooks(callId, name, verdict.modifiedArgs ?? hooked.args, result);
-  if (postTransform.output !== undefined || postTransform.error !== undefined) {
+  if (postTransform.output !== undefined || postTransform.error !== undefined || postTransform.success !== undefined) {
     return {
       ...result,
+      ...(postTransform.success !== undefined ? { success: postTransform.success } : {}),
       ...(postTransform.output !== undefined ? { output: postTransform.output } : {}),
       ...(postTransform.error !== undefined ? { error: postTransform.error } : {}),
     };

@@ -23,7 +23,7 @@ import type { MemoryRegistry } from '@goodvibes/engine/platform/platform/state';
 import type { IntegrationHelperService } from '@/runtime/index.ts';
 import type { KnowledgeService } from '@goodvibes/engine/platform/platform/knowledge';
 import type { PluginManager } from '@goodvibes/engine/platform/platform/plugins';
-import type { HookWorkbench } from '@goodvibes/engine/platform/platform/hooks';
+import type { HookWorkbench, HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import type { WorktreeRegistry } from '@/runtime/index.ts';
 import type { SandboxSessionRegistry } from '@/runtime/index.ts';
 import type { UiReadModels } from './ui-read-models.ts';
@@ -97,6 +97,7 @@ export type CreateBootstrapCommandContextOptions = {
   providerOptimizer?: import('@goodvibes/engine/platform/platform/providers').ProviderOptimizer;
   pluginManager?: PluginManager;
   hookWorkbench?: HookWorkbench;
+  hookDispatcher?: HookDispatcherFire;
   agentManager?: ShellAgentManagerService;
   modeManager?: ShellModeManagerService;
   sessionManager?: import('@goodvibes/engine/platform/platform/sessions').SessionManager;

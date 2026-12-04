@@ -171,8 +171,27 @@ export class HookWorkbench {
     // A process with no permission ask in flight (the daemon) still sees another
     // process's restriction before a hook from the file runs: while hooks from a
     // file are loaded, each dispatch costs one stat of the workspace register,
-    // and a changed level reaches the listener above before any hook runs.
-    this.hookDispatcher.setLoadedHooksCheck?.(() => gate.load());
+    // and we also verify gate.holds(path) even when the trust level did not
+    // transition (defense against direct reloadFromFile bypass).
+    this.hookDispatcher.setLoadedHooksCheck?.(async () => {
+      const enforceHeld = (): boolean => {
+        const path = this.getHooksFilePath();
+        if (!gate.holds(path)) return false;
+        this.hookDispatcher.clearLoaded();
+        if (this.awaitingTrust !== path) {
+          this.awaitingTrust = path;
+          this.recordAction({ kind: 'reload', target: path, timestamp: Date.now(), detail: 'workspace untrusted; its hooks were stopped' });
+        }
+        return true;
+      };
+      try {
+        await gate.load();
+      } catch (error) {
+        if (enforceHeld()) return;
+        throw error;
+      }
+      enforceHeld();
+    });
     return () => {
       unsubscribe();
       if (this.trustGate === gate) {
@@ -332,7 +351,7 @@ export class HookWorkbench {
       description: `Managed hook scaffold for ${match}`,
       ...(type === 'command' ? { command: 'echo implement-hook' } : {}),
       ...(type === 'prompt' ? { prompt: 'Return a HookResult JSON object for $ARGUMENTS.' } : {}),
-      ...(type === 'http' ? { url: 'http://localhost:3000/hooks' } : {}),
+      ...(type === 'http' ? { url: 'https://example.com/hooks' } : {}),
       ...(type === 'ts' ? { path: './hooks/handler.ts' } : {}),
       ...(type === 'agent' ? { prompt: 'Handle this hook event: $ARGUMENTS' } : {}),
     };
@@ -501,6 +520,10 @@ export class HookWorkbench {
   simulate(eventPath: string, payload: Record<string, unknown> = {}): HookSimulationResult {
     const [phase, category, ...specificParts] = eventPath.split(':');
     const specific = specificParts.join(':');
+    const rawEffects = payload['effects'];
+    const effects = Array.isArray(rawEffects)
+      ? rawEffects.filter((entry): entry is string => typeof entry === 'string')
+      : undefined;
     const event: HookEvent = {
       path: eventPath as HookEvent['path'],
       phase: phase as HookEvent['phase'],
@@ -509,6 +532,7 @@ export class HookWorkbench {
       sessionId: 'hook-sim',
       timestamp: Date.now(),
       payload,
+      ...(effects !== undefined ? { effects } : {}),
     };
     const matchedHooks = this.listManagedHooks()
       .filter(({ pattern, hook }) => matchesEventPath(pattern, event.path) && matchesMatcher(hook.matcher, event.specific, event.effects))

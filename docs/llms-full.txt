@@ -15866,7 +15866,7 @@ Commands:
   listener                   Test HTTP listener/webhook readiness
   control-plane              Inspect daemon auth, local admin, tokens, and ports
   support-bundle             Move a support snapshot (config + diagnostics + posture)
-  remote|bridge              Inspect remote runner/node posture
+  remote|bridge              Inspect or discover remote SSH/Tailscale nodes
   hooks                      Validate hooks.json against the hook loader schema
   plugin                     Scaffold, validate or trust a plugin, or manage SHA-256-pinned capability bundles
   acp                        Run as an Agent Client Protocol agent over stdio (for editors)
@@ -15979,14 +15979,17 @@ Also answers to: `goodvibes bridge`.
 ```
 GoodVibes remote
 
-Inspect remote runner/node posture and bridge readiness.
+Inspect remote runner/node posture, discover SSH/Tailscale nodes, and check bridge readiness.
 
 Usage:
   goodvibes remote
+  goodvibes remote discover [--json]
   goodvibes bridge
 
 Examples:
   goodvibes remote
+  goodvibes remote discover
+  goodvibes remote discover --json
   goodvibes bridge
 ```
 
@@ -16524,6 +16527,7 @@ Scriptable mirrors:
   workspaces                 Manage which workspaces get automatic checkpoints
   browser                    Drive a real browser from the shell (status|provision|open <url>|read <url>)
   plugin bundles ...         Browse/install/uninstall/list SHA-256-pinned capability bundles
+  remote discover [--json]   Discover SSH (~/.ssh/config) and Tailscale remote nodes
   relay                      Show the connected host's relay registration and pairing (status|pair)
   fleet                      Review and resolve the connected host's best-of-N attempt groups
   auth                       Inspect Agent auth posture and connection token state
@@ -17114,6 +17118,21 @@ Examples:
   goodvibes-agent relay pair "Mike's phone"
   goodvibes-agent relay codes
   goodvibes-agent relay revoke rc_1a2b3c4d5e6f
+```
+
+### `goodvibes-agent remote`
+
+```
+GoodVibes Agent remote
+
+Discover SSH (~/.ssh/config) and Tailscale remote nodes reachable with --ssh <target>.
+
+Usage:
+  goodvibes-agent remote discover [--json]
+
+Examples:
+  goodvibes-agent remote discover
+  goodvibes-agent remote discover --json
 ```
 
 ### `goodvibes-agent run`
@@ -18234,6 +18253,10 @@ Every slash command typed in the terminal app's prompt, in alphabetical order. E
   - `/model list` `See your model and the others you can use`
   - `/model refresh` `Read the list of models again`
   - `/model use` `<model>   Switch this conversation's model`
+- `/panel` `/panel open [<panel id>] | list`: Open or list declarative panels registered by plugins.
+  - Category Tools and extensions; reads only.
+  - `/panel list` `List registered plugin panels`
+  - `/panel open` `[<panel id>]   Open a plugin panel`
 - `/permissions` `/permissions mode | show | rules | never <command...> | add <then> <for> <which...> | revoke <rule>`: See which permission settings are in force, and the rules that decide calls without asking.
   - Category Settings and safety; depends on the subcommand (`mode`, `show`, `rules` only read); not on the first screen of the command list and /help; found as soon as its name is typed.
   - `/permissions add` `<then> <for> <which...>   Add a permission rule: always allow, ask or refuse`
@@ -18399,6 +18422,10 @@ Every slash command typed in Agent's prompt, in alphabetical order, read the sam
   - `/model list` `See your model and the others you can use`
   - `/model refresh` `Read the list of models again`
   - `/model use` `<model>   Switch this conversation's model`
+- `/panel` `/panel open [<panel id>] | list`: Open or list declarative panels registered by plugins.
+  - Reads only.
+  - `/panel list` `List registered plugin panels`
+  - `/panel open` `[<panel id>]   Open a plugin panel`
 - `/permissions` `/permissions mode | show | rules | never <command...> | add <then> <for> <which...> | revoke <rule>`: See which permission settings are in force, and the rules that decide calls without asking.
   - Depends on the subcommand (`mode`, `show`, `rules` only read); not on the first screen of the command list and /help; found as soon as its name is typed.
   - `/permissions add` `<then> <for> <which...>   Add a permission rule: always allow, ask or refuse`
@@ -20804,7 +20831,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `GOODVIBES_RELAY_PORT` | relay server | The port the stand-alone relay server listens on; 8787 when unset. |
 | `GOODVIBES_RELEASE_DIR` | installer | A directory holding a release's files and its `SHA256SUMS.txt`: the installer copies every file from it, checks each against that list as it checks a download, and makes no request to GitHub. `--from-dir DIR` does the same. |
 | `GOODVIBES_RESTART_DAEMON` | installer | `0` leaves running daemons and Agents on their previous program until they are restarted by hand. A program attached to a terminal is never restarted by the installer. |
-| `GOODVIBES_SELF_UPDATE_COMMAND` | goodvibes, goodvibes-agent | Custom self-update command (JSON argv array or space-separated command line, e.g. for Nix, Homebrew, or distro package managers) invoked by `/update` instead of replacing installed release binaries in place. |
+| `GOODVIBES_SELF_UPDATE_COMMAND` | every program | Custom self-update command (JSON argv array or space-separated command line without shell metacharacters, e.g. for Nix, Homebrew, or distro package managers) executed asynchronously by `/update apply`, launch-time auto-update, and the daemon auto-updater instead of replacing installed release binaries in place. |
 | `GOODVIBES_SHADOW_REMOVE` | installer | What to do with an older GoodVibes command found earlier on `PATH`: `1` removes recognised copies without asking; `0` removes none and only names each with the command that removes it; unset (or `ask`) asks "Remove it now? [y/N]" for each on a terminal, and with no terminal to ask on leaves the copy in place and says how to remove it. |
 | `GOODVIBES_SKIP_WAKE_MODEL_DOWNLOAD` | goodvibes-daemon | When set, the daemon does not download the wake-word model files at install or start. The outcome message says how to fetch them later. |
 | `GOODVIBES_SUITE_RUNTIME` | every program | The private Bun and Node a checkout installation ships; its command wrappers set it, and the browser tools use those runtimes before the ones on `PATH`. Set by GoodVibes itself; do not set it by hand. |
@@ -20910,8 +20937,9 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `OPENCODE_GO_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-go` provider reads; read before a secret of the same name in the secret store. |
 | `OPENCODE_ZEN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-zen` provider reads; read before a secret of the same name in the secret store. |
 | `OPENROUTER_API_KEY` | every program | A sign-in value (key, token, profile or project) the `openrouter` provider reads; read before a secret of the same name in the secret store. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | every program | The collector base address; traces go to `<value>/v1/traces` when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is not set. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | every program | The collector base address; traces go to `<value>/v1/traces` when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is not set, and metrics go to `<value>/v1/metrics` when `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is not set. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | every program | Read like `OTEL_EXPORTER_OTLP_TRACES_HEADERS` when that is not set. |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | every program | The OpenTelemetry collector address OTLP/HTTP JSON `v1/metrics` (token and cost counters derived from spans) are exported to when `telemetry.otelMode` is `remote-export`. When unset, metrics go to `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/metrics` if `OTEL_EXPORTER_OTLP_ENDPOINT` is set. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | every program | The OpenTelemetry collector address traces are exported to. |
 | `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | every program | Request headers for the trace collector, as `key=value,key=value` with URL-encoded values. |
 | `PATH` | every program, installer | Where programs are looked up: the daemon program for the service, `git`, `bwrap`, editors, password-manager CLIs and every command the model runs. The installers check whether the command directory is on it and print the line to add when it is not. |
@@ -21969,7 +21997,7 @@ A hook fires on an event path `Phase:Category:Specific`; a pattern may use `*` f
 | `Pre:llm:chat` | Intercept a request of the main conversation before it goes to the model: deny it (`decision: "deny"`, the turn stops with the reason), mutate messages or systemPrompt (`updatedInput: { messages?, systemPrompt? }`), or add a note the model reads with that request (`additionalContext`). | blocking | yes | yes | yes | fail_open |
 | `Post:llm:chat` | Observe successful LLM responses. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
 | `Fail:llm:chat` | Observe failed LLM requests. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
-| `Pre:mcp:call` | Intercept an MCP tool call before invocation. | blocking | yes | no | no | fail_open |
+| `Pre:mcp:call` | Intercept an MCP tool call before invocation. | blocking | yes | no | no | fail_closed |
 | `Post:mcp:call` | Observe a successful MCP tool call. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
 | `Fail:mcp:call` | Observe a failed MCP tool call. Runs beside the turn; nothing waits for it, so it adds no note. | non_blocking | no | no | no | log_only |
 | `Pre:compact:*` | Intercept compaction before it mutates runtime context: deny it (`decision: "deny"`), or override instructions, section budgets, or supply a custom summary (`updatedInput: { customInstructions?, budgetOverrides?, summary? }`). | blocking | yes | yes | no | fail_open |
@@ -22005,7 +22033,7 @@ Each hook runs under its own `timeout` (default 30 s, 60 s for an agent hook), w
 - `prompt` (string, optional): For prompt/agent hooks: the prompt text. $ARGUMENTS replaced with event JSON.
 - `url` (string, optional): For http hooks: URL to POST to.
 - `path` (string, optional): For ts hooks: path to TypeScript file.
-- `handler` (((event: HookEvent) => void | HookResult | Promise<void | HookResult>), optional): For programmatic callback hooks (registered via PluginAPI.registerHook, never loaded from hooks.json).
+- `handler` (((event: HookEvent, execution?: HookExecutionOptions) => void | HookResult | Promise<void | HookResult>), optional): For programmatic callback hooks (registered via PluginAPI.registerHook, never loaded from hooks.json).
 - `headers` (Record<string, string>, optional): For http hooks: custom headers.
 - `model` (string, optional): For prompt/agent hooks: LLM model to use.
 - `timeout` (number, optional): Timeout in seconds (default: 30 for command/prompt/http/ts, 60 for agent). At the deadline the hook is asked to stop; one that has not stopped 2 s later is left running and reported as failed, and the turn goes on. 0 means no deadline and is accepted only for an `async` hook.
@@ -23667,6 +23695,7 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `FLEET_NODE_NOT_FOUND` | 404 | `not_found` | No fleet node <id> on this daemon. List the fleet with fleet.snapshot and use a current id. | no: change the request |
 | `FORBIDDEN` | 403 | `authorization` | Claiming or cancelling an approval needs an admin credential with write:approvals. | no: change the request |
 | `HANDLER_FAILED` | 500 | `service` | The method's handler failed for a reason other than a refusal; the message is its error. | yes, after a wait |
+| `HOOK_DENIED` | 400, 403 | `authorization`, `bad_request` | Input rewritten to empty text by Pre:input:submit hook. | no: change the request |
 | `HOSTED_CLIENT_FORBIDDEN` | 403 | `authorization` | The hosted session belongs to another client (clientId), so this client may not act on it. | no: change the request |
 | `HOSTED_SESSION_NOT_READY` | 503 | `service` | The session exists but is not ready and nothing ran; send the same call again shortly. | yes, after a wait |
 | `HOSTED_SESSION_TERMINATED` | 409 | `bad_request` | The session exists and has ended for good (the message gives the recorded reason); nothing sent to it can run, so start a new session. | never for this session: create a new one |

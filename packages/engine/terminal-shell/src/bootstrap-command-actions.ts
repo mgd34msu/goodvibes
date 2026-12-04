@@ -1,4 +1,5 @@
 import type { PermissionRequestHandler } from '@goodvibes/engine/platform/platform/permissions';
+import type { HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import type { createModelSelectionAction } from './model-selection-action.js';
 import { activeTokens } from './renderer/theme.js';
 /** Initial command actions before the product shell attaches live routes. */
@@ -12,6 +13,7 @@ export function createBootstrapActionBase(
     readonly activatePlan: (planId: string, task: string) => void;
     readonly requestPermission: PermissionRequestHandler;
     readonly loadSystemPrompt: () => string;
+    readonly hookDispatcher?: HookDispatcherFire | undefined;
   },
   policy: {
     readonly unwiredMessage: (name: string) => string;
@@ -48,5 +50,6 @@ export function createBootstrapActionBase(
     exit: () => unwired('exit'),
     reloadSystemPrompt: options.loadSystemPrompt,
     openMcpWorkspace: () => unwired('openMcpWorkspace'),
+    ...(options.hookDispatcher ? { hookDispatcher: options.hookDispatcher } : {}),
   };
 }

@@ -1,7 +1,7 @@
 export { TurnHookOwner, bindTurnHookDispatcher } from './turn-ownership.js';
 export type { HookDispatchOptions, HookWorkAdmission, TurnHookDispatcher } from './turn-ownership.js';
 export type { HookExecutionOptions } from './execution.js';
-export { HookDispatcher, hookDefinitionProblem, hooksFileRefusal } from './dispatcher.js';
+export { HookDispatcher, chainProblem, hookDefinitionProblem, hooksFileRefusal } from './dispatcher.js';
 export type { HookRunnerDeps } from './dispatcher.js';
 export { ChainEngine } from './chain-engine.js';
 export { HookActivityTracker } from './activity.js';
@@ -49,6 +49,7 @@ export {
   firePreShellHook,
   firePreBranchHook,
   firePreCompactManualHook,
+  applyPostToolHookResult,
 } from './dispatch-helpers.js';
 export type {
   HookDispatcherFire,
@@ -56,6 +57,8 @@ export type {
   PreShellHookOutcome,
   PreBranchHookOutcome,
   PreCompactManualHookOutcome,
+  PostToolResultLike,
+  ApplyPostToolHookResultOptions,
 } from './dispatch-helpers.js';
 
 import type { HookActivityTracker } from './activity.js';

@@ -6,6 +6,7 @@ import {
   type MouseRouteState as SharedMouseState,
 } from '@goodvibes/engine/terminal-shell/feed-token-routes';
 import type { CommandContext } from './command-registry.ts';
+import { GOODVIBES_TUI_SURFACE_ROOT } from '../config/surface.ts';
 import type { FooterTarget } from '../renderer/footer-targets.ts';
 import type { KillRing } from './kill-ring.ts';
 export type IndicatorFocusRouteState = SharedIndicatorState & { openAgentsView: () => void };
@@ -29,4 +30,5 @@ export const { handleIndicatorFocusToken, handlePromptTextToken, handlePromptKey
     state.openAgentsView();
   },
   mouseRowOffset: 0,
+  surfaceRoot: GOODVIBES_TUI_SURFACE_ROOT,
 });

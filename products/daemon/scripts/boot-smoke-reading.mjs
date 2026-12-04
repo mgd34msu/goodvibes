@@ -11,9 +11,16 @@ export async function proveNativeMemoryRoundTrip(invoke) {
   const added = await invoke('memory.records.add', { cls: 'fact', scope: 'session', summary });
   assert.equal(typeof added.record?.id, 'string');
   const vector = await invoke('memory.vector.stats');
-  assert.equal(vector.vector?.backend, 'sqlite-vec'); assert.equal(vector.vector?.available, true);
+  assert(
+    vector.vector?.backend === 'sqlite-vec' || vector.vector?.backend === 'pure-ts-cosine',
+    `Expected vector backend 'sqlite-vec' or 'pure-ts-cosine', got ${String(vector.vector?.backend)}`,
+  );
+  assert.equal(vector.vector?.available, true);
   assert.equal(vector.vector?.enabled, true); assert(vector.vector.indexedRecords >= 1);
-  assert.equal(vector.vector.error, undefined); assert.equal(vector.vector.platformLimitReason, undefined);
+  assert.equal(vector.vector.error, undefined);
+  if (vector.vector.backend === 'sqlite-vec') {
+    assert.equal(vector.vector.platformLimitReason, undefined);
+  }
   const searched = await invoke('memory.records.search-semantic', { query: summary });
   assert(Array.isArray(searched.results));
   const found = searched.results.find(result => result.record?.id === added.record.id);

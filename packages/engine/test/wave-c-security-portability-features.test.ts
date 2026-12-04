@@ -10,9 +10,22 @@
 // Red when: 2026-07-28 clients are downgraded or prompts/resources requests fail with method-not-found.
 // Proves: Wave C prompt-cache warming, lean codemode-first tool profile, OSC 7577, Mermaid rendering, custom self-update, plugin changelogs, and OTLP metrics work end-to-end.
 // Red when: Cache warming ignores idle or budget ceilings, codemode-first leaks secondary tool schemas, OSC 7577/Mermaid/self-update/changelog/OTLP-metrics break contract.
+// Proves: QuickJS-WASM limited plugins bundle relative TS modules, resolve async init, tools, and hooks, preserve hook options, drive panels and events, and pass through PluginTierRefusalError.
+// Red when: Limited plugins fail on relative TS imports or Promises, drop matcher or once options, break registerPanel or onEvent, or swallow PluginTierRefusalError.
+// Proves: Seatbelt SBPL emits file-read-metadata, puts sensitive denies last, canonicalizes symlinked TMPDIR, permits Documents workspaces, and blocks unavailable or wildcard egress.
+// Red when: Seatbelt rules misorder denies before allows, leak symlinked paths, block Documents workspaces, or enable network on unavailable provenance or wildcard egressAllowlist.
+// Proves: Pure-TS vector fallback supports authorized code snapshots, schema validation, backend-switch reconciliation, and malformed BLOB safety.
+// Red when: Authorized snapshots query missing vec0 tables, schema rejects pure-ts-cosine, backend switches return empty hits, or malformed BLOBs throw.
+// Proves: Mermaid emits Cell.link hyperlinks through Compositor as OSC 8, handles CJK chained edges, and rejects narrow viewports.
+// Red when: Compositor omits OSC 8 escape sequences for Mermaid click directives, chained CJK edges drop nodes, or sub-20 width renders broken ASCII.
+// Proves: Real startLlmSpan and endLlmSpan telemetry drives OTLP v1/metrics without double-counting parent turn spans and otlpFromEnvironment enables /v1/metrics export.
+// Red when: Real llm.tokens.* spans are dropped or double-counted with turn spans, cost_usd or BigInt timestamps break, or OTEL_EXPORTER_OTLP_ENDPOINT skips /v1/metrics.
+// Proves: Orchestrator PromptCacheWarmer reads live getUsage and sends user-terminated pings, AnthropicCompat skips empty-text cache_control, MCP blocks symlinks and cwd fallback, OSC 7577 quotes metacharacters, and async self-update succeeds.
+// Red when: Cache warmer uses stale usage or assistant-terminated pings, AnthropicCompat caches empty blocks, MCP leaks symlinks or cwd, OSC 7577 leaks shell metacharacters, or async self-update fails.
 
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -26,13 +39,38 @@ import {
   encodeEmbeddingBlob,
   topKCosineSearch,
 } from '../platform/src/platform/state/sqlite-vec-loader.js';
-import { SqliteVecMemoryIndex } from '../platform/src/platform/state/memory-vector-store.js';
+import {
+  MEMORY_VECTOR_DIMS,
+  MEMORY_VECTOR_SCHEMA_VERSION,
+  SqliteVecMemoryIndex,
+} from '../platform/src/platform/state/memory-vector-store.js';
 import { CodeIndexStore } from '../platform/src/platform/state/code-index-store.js';
+import {
+  CODE_INDEX_SCHEMA_VERSION,
+  VECTOR_BACKEND_META_KEY,
+  createCodeIndexSchema,
+  getCodeIndexMeta,
+  setCodeIndexMeta,
+} from '../platform/src/platform/state/code-index-db.js';
+import { prepareAuthorizedCodeSnapshots } from '../platform/src/platform/state/code-index-authorized.js';
 import { ConfigManager } from '../platform/src/platform/config/manager.js';
 import {
   MemoryEmbeddingProviderRegistry,
+  type MemoryEmbeddingProvider,
 } from '../platform/src/platform/state/memory-embeddings.js';
+import { MEMORY_VECTOR_STATS_SCHEMA } from '../platform/src/platform/control-plane/operator-contract-schemas-runtime.js';
+import { validateInvocationInput } from '../platform/src/platform/control-plane/invoke-input-validation.js';
+import type { GatewayMethodDescriptor } from '../platform/src/platform/control-plane/method-catalog-shared.js';
 import { loadLimitedPluginInSandbox } from '../platform/src/platform/plugins/sandbox-worker.js';
+import { PluginTierRefusalError, type PluginAPI, type PluginPanelDefinition } from '../platform/src/platform/plugins/api.js';
+import { createHookDispatcher, firePreInputHook, type HookDefinition } from '../platform/src/platform/hooks/index.js';
+import { ConversationManager } from '../platform/src/platform/core/conversation.js';
+import { createOrchestratorPromptCacheWarmer } from '../platform/src/platform/core/orchestrator-attachments.js';
+import type { OrchestratorUsageTotals } from '../platform/src/platform/core/orchestrator-usage.js';
+import { prepareConfiguredProjectContext } from '../platform/src/platform/knowledge/project-planning/configured-project.js';
+import { RuntimeEventBus } from '../platform/src/platform/runtime/events/index.js';
+import { composeRuntimeServices } from '../platform/src/platform/runtime/services.js';
+import { createRuntimeStore } from '../platform/src/platform/runtime/store/index.js';
 import {
   computeBrierScore,
   computeExpectedCalibrationError,
@@ -54,24 +92,63 @@ import {
   computeStablePromptCacheKey,
   normalizePromptCacheWarmingSettings,
 } from '../platform/src/platform/providers/prompt-cache-warming.js';
+import { AnthropicCompatProvider } from '../platform/src/platform/providers/anthropic-compat.js';
 import { buildCompatChatRequest } from '../platform/src/platform/providers/openai-compat.js';
 import { getCacheCapability } from '../platform/src/platform/providers/cache-capability.js';
+import type { ChatRequest, LLMProvider } from '../platform/src/platform/providers/interface.js';
 import { ToolRegistry } from '../platform/src/platform/tools/registry.js';
+import { createEmptyLine } from '../platform/src/platform/types/grid.js';
 import {
   buildOsc7577ClearSequence,
   buildOsc7577ResumeSequence,
   createTerminalLifecycle,
 } from '../terminal-shell/src/terminal-lifecycle.js';
+import { Compositor } from '../terminal-shell/src/renderer/compositor.js';
 import { renderMermaidAscii, renderMermaidBlock } from '../terminal-shell/src/renderer/mermaid.js';
 import { renderMarkdown } from '../terminal-shell/src/renderer/markdown.js';
-import { resolveCustomSelfUpdateCommand } from '../platform/src/platform/runtime/self-update.js';
+import {
+  resolveCustomSelfUpdateCommand,
+  tryRunCustomSelfUpdateCommandAsync,
+} from '../platform/src/platform/runtime/self-update.js';
 import { tryRunCustomSelfUpdateCommand } from '../terminal-shell/src/release-update-preflight.js';
 import { formatPluginUpdateChangelog } from '../terminal-shell/src/plugin-git-install.js';
 import {
   buildOtlpMetricsDocumentFromSpans,
   deriveOtlpMetricsEndpoint,
+  type OtlpMetricsDocument,
 } from '../platform/src/platform/runtime/telemetry/exporters/otlp.js';
+import {
+  createTelemetryProvider,
+  endLlmSpan,
+  endTurnSpan,
+  startLlmSpan,
+  startTurnSpan,
+} from '../platform/src/platform/runtime/telemetry/index.js';
 import { SpanKind, SpanStatusCode, type ReadableSpan } from '../platform/src/platform/runtime/telemetry/types.js';
+import { seedBenchmarkCache } from './_helpers/benchmark-cache.ts';
+
+function deterministicSemanticVector(text: string, dims: number): Float32Array {
+  const vec = new Float32Array(dims);
+  const words = text.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
+  for (const word of words) {
+    let hash = 2166136261;
+    for (let i = 0; i < word.length; i++) {
+      hash ^= word.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const idx = Math.abs(hash) % dims;
+    vec[idx] = (vec[idx] ?? 0) + 1;
+  }
+  let normSq = 0;
+  for (let i = 0; i < dims; i++) normSq += vec[i]! * vec[i]!;
+  if (normSq > 0) {
+    const inv = 1 / Math.sqrt(normSq);
+    for (let i = 0; i < dims; i++) vec[i] = vec[i]! * inv;
+  } else {
+    vec[0] = 1;
+  }
+  return vec;
+}
 
 describe('Wave C security, portability, judgment, MCP, and late-2026 features', () => {
   test('Seatbelt default-denies $HOME with private TMPDIR and Classic mode honors egressAllowlist', () => {
@@ -171,7 +248,7 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
       expect(ranked[0]?.item).toBe('identical');
       expect(ranked[0]?.similarity).toBeCloseTo(1, 5);
 
-      const configManager = new ConfigManager({ workingDir: dir, homeDir: dir, surfaceRoot: 'goodvibes' });
+      const configManager = new ConfigManager({ workingDir: dir, homeDir: dir, surfaceRoot: 'goodvibes', ownsDaemonTier: true });
       const embeddings = new MemoryEmbeddingProviderRegistry({ configManager });
       const rejectNativeVec = () => {
         throw new SqliteVecPlatformUnsupportedError('Apple SQLite omits loadExtension');
@@ -586,5 +663,861 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
     expect(metricNames).toContain('goodvibes.cost.usd');
     expect(metricNames).toContain('goodvibes.turn.duration_ms');
     expect(metricNames).toContain('goodvibes.tool.calls');
+  });
+
+  test('QuickJS-WASM limited plugin bundles relative TS imports, resolves async init/tools/hooks, preserves matcher/once, drives panels/events, and preserves PluginTierRefusalError', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-wave-c-qjs-e2e-'));
+    const pluginDir = join(dir, 'multi-file-plugin');
+    const refusalDir = join(dir, 'refusal-plugin');
+    mkdirSync(pluginDir, { recursive: true });
+    mkdirSync(refusalDir, { recursive: true });
+
+    writeFileSync(
+      join(pluginDir, 'helper.ts'),
+      [
+        'export async function formatAsync(prefix: string, value: string): Promise<string> {',
+        '  const resolved = await Promise.resolve(`${prefix}:${value}`);',
+        '  return resolved;',
+        '}',
+      ].join('\n'),
+      'utf-8',
+    );
+    writeFileSync(
+      join(pluginDir, 'index.ts'),
+      [
+        'import { formatAsync } from "./helper.ts";',
+        'export async function init(api: {',
+        '  registerTool: (name: string, schema: unknown, handler: (args: { who?: string }) => Promise<unknown>) => void;',
+        '  registerHook: (pattern: string, def: unknown) => () => void;',
+        '  registerPanel: (panel: { id: string; title: string; render: () => string[] }) => () => void;',
+        '  onEvent: (name: string, listener: (payload: { id?: string }) => void) => () => void;',
+        '  log: (level: string, msg: string) => void;',
+        '}) {',
+        '  const bootTag = await formatAsync("boot", "ready");',
+        '  api.log("info", bootTag);',
+        '  api.registerTool(',
+        '    "async_greeter",',
+        '    { description: "Async greeter", parameters: { type: "object", properties: { who: { type: "string" } } } },',
+        '    async (args: { who?: string }) => ({',
+        '      success: true,',
+        '      output: await formatAsync("hello", args.who ?? "anon"),',
+        '    }),',
+        '  );',
+        '  api.registerHook("Pre:input:submit", {',
+        '    name: "once-submit-hook",',
+        '    type: "callback",',
+        '    matcher: "submit",',
+        '    once: true,',
+        '    handler: async (ev: { payload?: { text?: string } }) => ({',
+        '      ok: true,',
+        '      additionalContext: await formatAsync("hook", String(ev.payload?.text ?? "")),',
+        '    }),',
+        '  });',
+        '  api.registerPanel({',
+        '    id: "sandbox-panel",',
+        '    title: "Sandbox Status",',
+        '    render: () => [bootTag, "panel-active"],',
+        '  });',
+        '  api.onEvent("turn.completed", (ev: { id?: string }) => {',
+        '    api.log("info", `event:${String(ev.id ?? "")}`);',
+        '  });',
+        '}',
+      ].join('\n'),
+      'utf-8',
+    );
+
+    writeFileSync(
+      join(refusalDir, 'index.ts'),
+      [
+        'export async function init(api: { registerHook: (pattern: string, def: unknown) => void }) {',
+        '  api.registerHook("Pre:tool:exec", { name: "cmd-disallowed", type: "command", command: "echo nope" });',
+        '}',
+      ].join('\n'),
+      'utf-8',
+    );
+
+    const handle = await loadLimitedPluginInSandbox(join(pluginDir, 'index.ts'), pluginDir);
+    const refusalHandle = await loadLimitedPluginInSandbox(join(refusalDir, 'index.ts'), refusalDir);
+    try {
+      const dispatcher = createHookDispatcher();
+      const recordedHooks: Array<{ readonly pattern: string; readonly def: HookDefinition }> = [];
+      const registeredTools: Array<{ readonly name: string; readonly execute: (args: Record<string, unknown>) => Promise<{ success: boolean; output?: string }> }> = [];
+      const panels: PluginPanelDefinition[] = [];
+      const eventHandlers = new Map<string, Array<(payload: unknown) => void>>();
+      const logs: string[] = [];
+
+      const mkHostApi = (): PluginAPI => ({
+        registerTool: (name, _schema, handler) => {
+          registeredTools.push({ name, execute: (args) => handler(args) });
+        },
+        registerCommand: () => {},
+        registerProvider: async () => {},
+        registerProviderInstance: () => {},
+        registerVirtualModel: () => () => {},
+        registerHook: (pattern, def) => {
+          recordedHooks.push({ pattern, def });
+          dispatcher.register(pattern, def);
+          return () => { dispatcher.unregisterExact(pattern, def); };
+        },
+        registerPanel: (panel) => {
+          panels.push(panel);
+          return () => {};
+        },
+        registerGatewayMethod: () => {},
+        registerChannelPlugin: () => {},
+        registerDeliveryStrategy: () => {},
+        registerMemoryEmbeddingProvider: () => {},
+        registerVoiceProvider: () => {},
+        registerMediaProvider: () => {},
+        registerWebSearchProvider: () => {},
+        onEvent: (eventName, listener) => {
+          const list = eventHandlers.get(eventName) ?? [];
+          list.push((payload) => listener(payload as never));
+          eventHandlers.set(eventName, list);
+          return () => {};
+        },
+        getConfig: () => undefined,
+        log: (_level, message) => {
+          logs.push(message);
+        },
+        ui: {
+          notify: () => {},
+          setStatus: () => {},
+          setWidget: () => {},
+          select: async () => null,
+          confirm: async () => false,
+          input: async () => null,
+        },
+      });
+
+      await handle.entry.init(mkHostApi());
+      expect(logs).toContain('boot:ready');
+
+      // Async tool resolves Promise via executePendingJobs
+      expect(registeredTools.map((t) => t.name)).toEqual(['async_greeter']);
+      const toolOut = await registeredTools[0]!.execute({ who: 'world' });
+      expect(toolOut).toEqual({ success: true, output: 'hello:world' });
+
+      // Hook preserves matcher + once options and runs async callback exactly once
+      expect(recordedHooks).toHaveLength(1);
+      expect(recordedHooks[0]?.def.matcher).toBe('submit');
+      expect(recordedHooks[0]?.def.once).toBe(true);
+      const firstFire = await firePreInputHook(dispatcher, 'sess-qjs', { text: 'ping', surface: 'tui' });
+      expect(firstFire.additionalContext).toBe('hook:ping');
+      const secondFire = await firePreInputHook(dispatcher, 'sess-qjs', { text: 'pong', surface: 'tui' });
+      expect(secondFire.additionalContext).toBeUndefined();
+
+      // Panel callback and event callback both execute inside QuickJS
+      expect(panels).toHaveLength(1);
+      expect(panels[0]?.render(80, 24)).toEqual(['boot:ready', 'panel-active']);
+      for (const listener of eventHandlers.get('turn.completed') ?? []) {
+        listener({ id: 'turn-42' });
+      }
+      expect(logs).toContain('event:turn-42');
+
+      // PluginTierRefusalError is preserved across the VM boundary
+      let refusalErr: unknown;
+      try {
+        await refusalHandle.entry.init(mkHostApi());
+      } catch (err) {
+        refusalErr = err;
+      }
+      expect(refusalErr).toBeInstanceOf(PluginTierRefusalError);
+    } finally {
+      handle.dispose();
+      refusalHandle.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Seatbelt SBPL enforces rule ordering, canonicalized symlink TMPDIR, Documents workspace carve-out, and unavailable/wildcard egress restrictions', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-wave-c-sbpl-order-'));
+    const home = join(dir, 'home');
+    const docsWorkspace = join(home, 'Documents', 'project');
+    const externalWorkspace = join(dir, 'ext-workspace');
+    const realTmp = join(dir, 'real-tmp');
+    const symlinkTmp = join(dir, 'link-tmp');
+    mkdirSync(join(home, '.ssh'), { recursive: true });
+    mkdirSync(join(home, 'Desktop'), { recursive: true });
+    mkdirSync(docsWorkspace, { recursive: true });
+    mkdirSync(externalWorkspace, { recursive: true });
+    mkdirSync(realTmp, { recursive: true });
+    symlinkSync(realTmp, symlinkTmp);
+
+    try {
+      const canonicalHome = realpathSync(home);
+      const canonicalTmp = realpathSync(realTmp);
+      const canonicalDocsWs = realpathSync(docsWorkspace);
+
+      // 1. Metadata rule, symlink canonicalization, and last-rule-wins ordering for sensitive denies
+      const profile = buildSeatbeltProfile({
+        workspaceDir: externalWorkspace,
+        maskHomeDir: home,
+        networkEnabled: false,
+        privateTmpDir: symlinkTmp,
+        writableExtras: [],
+      });
+      const lines = profile.split('\n');
+      expect(lines).toContain('(allow file-read-metadata)');
+      expect(profile).toContain(`(allow file-write* (subpath "${canonicalTmp}"))`);
+
+      let lastAllowWriteIdx = -1;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i]!.startsWith('(allow file-write*')) lastAllowWriteIdx = i;
+      }
+      const sshDenyWriteIdx = lines.indexOf(`(deny file-write* (subpath "${join(canonicalHome, '.ssh')}"))`);
+      expect(lastAllowWriteIdx).toBeGreaterThan(-1);
+      expect(sshDenyWriteIdx).toBeGreaterThan(lastAllowWriteIdx);
+
+      // 2. Workspace inside ~/Documents/project remains readable without a later Documents deny overriding it, while ~/.ssh and ~/Desktop stay denied
+      const docsProfile = buildSeatbeltProfile({
+        workspaceDir: docsWorkspace,
+        maskHomeDir: home,
+        networkEnabled: false,
+        privateTmpDir: realTmp,
+        writableExtras: [],
+      });
+      expect(docsProfile).toContain(`(allow file-read* (subpath "${canonicalDocsWs}"))`);
+      expect(docsProfile).not.toContain(`(deny file-read* (subpath "${join(canonicalHome, 'Documents')}"))`);
+      expect(docsProfile).toContain(`(deny file-read* (subpath "${join(canonicalHome, '.ssh')}"))`);
+      expect(docsProfile).toContain(`(deny file-read* (subpath "${join(canonicalHome, 'Desktop')}"))`);
+
+      // 3. provenance: 'unavailable' stays network-disabled even if binary is allowlisted; wildcard '*' does NOT open network in Classic mode
+      const seatbeltAvail = {
+        available: true,
+        backend: 'seatbelt' as const,
+        seatbeltPath: '/usr/bin/sandbox-exec',
+        reason: 'macOS Seatbelt ready',
+        networkIsolationGuaranteed: true,
+      };
+      const unavailablePlan = resolveExecSandboxPlan({
+        command: 'curl https://api.example.com/status',
+        workspaceDir: externalWorkspace,
+        cwd: externalWorkspace,
+        homeDir: home,
+        featureEnabled: true,
+        config: { enabled: true, egressAllowlist: ['curl'], workspaceWritable: [] },
+        needs: { needsNetwork: null, needsPrivilege: null, provenance: 'unavailable' },
+        availability: seatbeltAvail,
+      });
+      expect(unavailablePlan.sandboxed).toBe(true);
+      expect(unavailablePlan.network).toBe('disabled');
+
+      const wildcardClassicPlan = resolveExecSandboxPlan({
+        command: 'curl https://api.example.com/status',
+        workspaceDir: externalWorkspace,
+        cwd: externalWorkspace,
+        homeDir: home,
+        featureEnabled: true,
+        config: { enabled: true, egressAllowlist: ['*'], workspaceWritable: [] },
+        needs: { needsNetwork: null, needsPrivilege: null, provenance: 'classic' },
+        availability: seatbeltAvail,
+      });
+      expect(wildcardClassicPlan.sandboxed).toBe(true);
+      expect(wildcardClassicPlan.network).toBe('disabled');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('pure-TS vector fallback supports authorized code snapshots, MEMORY_VECTOR_STATS_SCHEMA, backend-switch rebuilds, and malformed BLOB safety', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-wave-c-vec-e2e-'));
+    try {
+      // 1. Malformed BLOB (not a multiple of 4 bytes) returns empty Float32Array(0) without throwing
+      const malformed = decodeEmbeddingBlob(new Uint8Array([1, 2, 3]));
+      expect(malformed).toBeInstanceOf(Float32Array);
+      expect(malformed.length).toBe(0);
+
+      // 2. MEMORY_VECTOR_STATS_SCHEMA accepts backend: 'pure-ts-cosine'
+      const statsDescriptor: GatewayMethodDescriptor = {
+        id: 'memory.vector.stats.test',
+        title: 'Memory vector stats test',
+        description: 'Test memory vector stats validation',
+        category: 'memory',
+        source: 'builtin',
+        access: 'authenticated',
+        transport: ['internal'],
+        scopes: ['read'],
+        inputSchema: MEMORY_VECTOR_STATS_SCHEMA,
+        outputSchema: { type: 'object' },
+      };
+      const schemaValidation = validateInvocationInput(statsDescriptor, {
+        backend: 'pure-ts-cosine',
+        enabled: true,
+        available: true,
+        path: join(dir, 'mem.sqlite'),
+        dimensions: MEMORY_VECTOR_DIMS,
+        indexedRecords: 2,
+        embeddingProviderId: 'test-semantic',
+        embeddingProviderLabel: 'Test Semantic',
+        embeddingSpace: `test-semantic:v1:${MEMORY_VECTOR_DIMS}`,
+        awaitingReembed: 0,
+      });
+      expect(schemaValidation).toBeNull();
+
+      // 3. prepareAuthorizedCodeSnapshots works with usePureTsFallback = true (no vec0 code_vectors table)
+      const configManager = new ConfigManager({ workingDir: dir, homeDir: dir, surfaceRoot: 'goodvibes', ownsDaemonTier: true });
+      const registry = new MemoryEmbeddingProviderRegistry({ configManager });
+      const semanticProvider: MemoryEmbeddingProvider = {
+        id: 'test-semantic-fallback',
+        label: 'Test Semantic Fallback',
+        dimensions: MEMORY_VECTOR_DIMS,
+        capturedInputAdmission: 'per-attempt',
+        deterministic: true,
+        local: true,
+        model: () => 'v1',
+        async embed(request) {
+          await request.beforeAttempt?.();
+          request.signal?.throwIfAborted();
+          return {
+            vector: deterministicSemanticVector(request.text, request.dimensions),
+            dimensions: request.dimensions,
+            modelId: 'v1',
+          };
+        },
+        embedSync(request) {
+          return {
+            vector: deterministicSemanticVector(request.text, request.dimensions),
+            dimensions: request.dimensions,
+            modelId: 'v1',
+          };
+        },
+      };
+      registry.register(semanticProvider, { replace: true, makeDefault: true });
+      const registeredSemanticProvider = registry.getDefaultProvider();
+
+      const authDb = new Database(':memory:');
+      try {
+        createCodeIndexSchema(authDb, true);
+        const authorized = await prepareAuthorizedCodeSnapshots(
+          {
+            snapshots: [
+              {
+                path: 'src/auth.ts',
+                content: 'export function verifySessionSignature(token: string) { return token.length > 0; }\n',
+                mtimeMs: 1_700_000_000,
+              },
+              {
+                path: 'src/bake.ts',
+                content: 'export function bakeBrioche(minutes: number) { return minutes * 60; }\n',
+                mtimeMs: 1_700_000_000,
+              },
+            ],
+            provider: registeredSemanticProvider,
+            signal: new AbortController().signal,
+            guard: async () => {},
+          },
+          registry,
+          authDb,
+          {
+            detectLanguage: () => 'typescript',
+            async getSymbols() { return []; },
+          },
+          () => {},
+          true,
+        );
+        expect((await authorized.stats()).backend).toBe('pure-ts-cosine');
+        const authHits = await authorized.search('verifySessionSignature token', { limit: 1 });
+        expect(authHits).toHaveLength(1);
+        expect(authHits[0]?.chunk.path).toBe('src/auth.ts');
+      } finally {
+        authDb.close();
+      }
+
+      // 4. Switching a SqliteVecMemoryIndex DB with stale sqlite-vec metadata to pure-ts-cosine reconciles and returns live hits
+      const rejectNativeVec = () => {
+        throw new SqliteVecPlatformUnsupportedError('Apple SQLite omits loadExtension');
+      };
+      const switchedMemDbPath = join(dir, 'switched-mem.sqlite');
+      const seedMemDb = new Database(switchedMemDbPath);
+      try {
+        seedMemDb.run(`PRAGMA user_version = ${MEMORY_VECTOR_SCHEMA_VERSION}`);
+        seedMemDb.run(`
+          CREATE TABLE memory_vector_ids (
+            rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+            record_id TEXT NOT NULL UNIQUE,
+            source_revision TEXT NOT NULL DEFAULT '',
+            space_id TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            indexed_at INTEGER NOT NULL DEFAULT 0
+          )
+        `);
+        seedMemDb.run('CREATE TABLE memory_vector_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+        seedMemDb.query('INSERT INTO memory_vector_meta (key, value) VALUES (?, ?)').run('vector_backend', 'sqlite-vec');
+        seedMemDb.query(
+          'INSERT INTO memory_vector_ids (record_id, source_revision, space_id, updated_at, indexed_at) VALUES (?, ?, ?, ?, ?)',
+        ).run('mem-reconciled', 'rev-1', 'stale-space', 1000, 1000);
+      } finally {
+        seedMemDb.close();
+      }
+
+      const memIndex = new SqliteVecMemoryIndex(
+        switchedMemDbPath,
+        MEMORY_VECTOR_DIMS,
+        registry,
+        undefined,
+        rejectNativeVec,
+      );
+      try {
+        await memIndex.init();
+        const now = Date.now();
+        await memIndex.syncAsync([
+          {
+            record: {
+              id: 'mem-reconciled',
+              cls: 'decision',
+              scope: 'project',
+              summary: 'Reconciled vector backend switch memory entry',
+              tags: ['reconciled', 'vector'],
+              provenance: [],
+              reviewState: 'fresh',
+              confidence: 95,
+              createdAt: now,
+              updatedAt: now,
+            },
+            revision: 'rev-1',
+          },
+        ]);
+        const memHits = await memIndex.search('Reconciled vector backend switch', { limit: 1 });
+        expect(memHits.map((h) => h.id)).toEqual(['mem-reconciled']);
+        expect(memIndex.stats().backend).toBe('pure-ts-cosine');
+      } finally {
+        memIndex.close();
+      }
+
+      // 5. Switching a CodeIndexStore DB with stale sqlite-vec metadata to pure-ts-cosine reconciles and returns live hits
+      const switchedRepo = join(dir, 'switched-repo');
+      mkdirSync(join(switchedRepo, 'src'), { recursive: true });
+      writeFileSync(
+        join(switchedRepo, 'src', 'reconciled.ts'),
+        'export function reconciledBackendSwitchHandler() { return "live-hit"; }\n',
+        'utf-8',
+      );
+      const switchedCodeDbPath = join(dir, 'switched-code.sqlite');
+      const seedCodeDb = new Database(switchedCodeDbPath);
+      try {
+        seedCodeDb.run(`PRAGMA user_version = ${CODE_INDEX_SCHEMA_VERSION}`);
+        createCodeIndexSchema(seedCodeDb, true);
+        setCodeIndexMeta(seedCodeDb, VECTOR_BACKEND_META_KEY, 'sqlite-vec');
+        seedCodeDb.query(
+          `INSERT INTO code_chunks (chunk_id, path, lang, symbol, kind, start_line, end_line, mtime, file_revision)
+           VALUES ('src/reconciled.ts#0', 'src/reconciled.ts', 'typescript', 'reconciledBackendSwitchHandler', 'function', 1, 1, 9999999999999, 'stale-rev')`,
+        ).run();
+      } finally {
+        seedCodeDb.close();
+      }
+
+      const codeStore = new CodeIndexStore(switchedRepo, switchedCodeDbPath, registry, {
+        loadVectorExtension: rejectNativeVec,
+      });
+      try {
+        await codeStore.init();
+        await codeStore.buildFull();
+        const hits = await codeStore.search('reconciledBackendSwitchHandler', { limit: 2 });
+        expect(hits.length).toBeGreaterThan(0);
+        expect(hits[0]?.chunk.path).toBe('src/reconciled.ts');
+        expect(codeStore.stats().backend).toBe('pure-ts-cosine');
+      } finally {
+        codeStore.close();
+      }
+
+      const verifyDb = new Database(switchedCodeDbPath, { readonly: true });
+      try {
+        expect(getCodeIndexMeta(verifyDb, VECTOR_BACKEND_META_KEY)).toBe('pure-ts-cosine');
+      } finally {
+        verifyDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Mermaid emits Cell.link through Compositor as OSC 8, parses CJK chained edges, and returns null below width 20', () => {
+    // 1. renderMermaidBlock emits Cell.link and Compositor writes real OSC 8 escape sequences
+    const grid = renderMermaidBlock(
+      ['flowchart TD', 'A[Input] --> B[Gate]', 'click A "https://example.com/input"'],
+      80,
+    );
+    expect(grid).not.toBeNull();
+    const linkedCells = grid!.flat().filter((cell) => cell.link === 'https://example.com/input');
+    expect(linkedCells.length).toBeGreaterThan(0);
+
+    const prevNoColor = process.env['NO_COLOR'];
+    const prevTerm = process.env['TERM'];
+    delete process.env['NO_COLOR'];
+    process.env['TERM'] = 'xterm-256color';
+    try {
+      const outputs: string[] = [];
+      const fakeStdout = {
+        getColorDepth: () => 24,
+        write: (chunk: string | Uint8Array) => {
+          outputs.push(String(chunk));
+          return true;
+        },
+      } as unknown as NodeJS.WriteStream;
+      const compositor = new Compositor(fakeStdout);
+      compositor.composite({
+        width: 80,
+        height: grid!.length + 2,
+        header: [createEmptyLine(80)],
+        viewport: grid!,
+        footer: [createEmptyLine(80)],
+      });
+      const frame = outputs.join('');
+      expect(frame).toContain('\x1b]8;;https://example.com/input\x1b\\');
+      expect(frame).toContain('\x1b]8;;\x1b\\');
+    } finally {
+      if (prevNoColor === undefined) delete process.env['NO_COLOR'];
+      else process.env['NO_COLOR'] = prevNoColor;
+      if (prevTerm === undefined) delete process.env['TERM'];
+      else process.env['TERM'] = prevTerm;
+    }
+
+    // 2. Chained CJK edges parse all 3 nodes and both connecting edges
+    const chained = renderMermaidAscii('flowchart LR\nA[開始] --> B[処理] --> C[終了]', 80);
+    expect(chained).not.toBeNull();
+    expect(chained?.kind).toBe('flowchart');
+    const rendered = chained!.lines.join('\n');
+    expect(rendered).toContain('開始');
+    expect(rendered).toContain('処理');
+    expect(rendered).toContain('終了');
+    const arrowMatches = rendered.match(/▶/g) ?? [];
+    expect(arrowMatches.length).toBe(2);
+
+    // 3. Width < 20 returns null for graceful fallback
+    expect(renderMermaidAscii('flowchart LR\nA[開始] --> B[処理] --> C[終了]', 15)).toBeNull();
+  });
+
+  test('real startLlmSpan/endLlmSpan and otlpFromEnvironment export OTLP v1/metrics without double-counting parent turn spans', async () => {
+    const receivedByPath = new Map<string, string[]>();
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = await req.text();
+        const existing = receivedByPath.get(url.pathname) ?? [];
+        existing.push(body);
+        receivedByPath.set(url.pathname, existing);
+        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      },
+    });
+
+    const prevEndpoint = process.env['OTEL_EXPORTER_OTLP_ENDPOINT'];
+    const prevTraces = process.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'];
+    const prevMetrics = process.env['OTEL_EXPORTER_OTLP_METRICS_ENDPOINT'];
+    process.env['OTEL_EXPORTER_OTLP_ENDPOINT'] = `http://127.0.0.1:${server.port}`;
+    delete process.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'];
+    delete process.env['OTEL_EXPORTER_OTLP_METRICS_ENDPOINT'];
+
+    try {
+      const { tracer } = createTelemetryProvider(undefined, {
+        featureFlags: {
+          isEnabled: (flag) => flag === 'otel-foundation' || flag === 'otel-remote-export',
+        },
+      });
+
+      // Record a real parent turn span (emitting turn.tokens.input) and child LLM span (emitting llm.tokens.* + goodvibes.cost_usd)
+      const turnSpan = startTurnSpan(tracer, {
+        turnId: 'turn-otlp-e2e',
+        traceId: '0123456789abcdef0123456789abcdef',
+        sessionId: 'sess-otlp-e2e',
+        prompt: 'Compute metrics',
+      });
+      const llmSpan = startLlmSpan(tracer, {
+        turnId: 'turn-otlp-e2e',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        traceId: turnSpan.spanContext.traceId,
+        parentSpanId: turnSpan.spanContext.spanId,
+      });
+      endLlmSpan(llmSpan, {
+        success: true,
+        tokens: { inputTokens: 800, outputTokens: 200 },
+        costUsd: 0.009,
+      });
+      endTurnSpan(turnSpan, {
+        outcome: 'completed',
+        tokens: { input: 800, output: 200 },
+      });
+
+      await tracer.shutdown();
+
+      // otlpFromEnvironment() enabled BOTH /v1/traces and /v1/metrics export on the loopback collector
+      const traceBodies = receivedByPath.get('/v1/traces') ?? [];
+      const metricBodies = receivedByPath.get('/v1/metrics') ?? [];
+      expect(traceBodies.length).toBeGreaterThanOrEqual(1);
+      expect(metricBodies.length).toBe(1);
+
+      const metricsDoc = JSON.parse(metricBodies[0]!) as OtlpMetricsDocument;
+      const metrics = metricsDoc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
+      const tokenMetric = metrics.find((m) => m.name === 'gen_ai.client.token.usage');
+      expect(tokenMetric).toBeDefined();
+      const tokenPoints = tokenMetric?.sum?.dataPoints ?? [];
+      const inputPoints = tokenPoints.filter((dp) =>
+        dp.attributes.some((a) => a.key === 'gen_ai.token.type' && a.value.stringValue === 'input'),
+      );
+      const outputPoints = tokenPoints.filter((dp) =>
+        dp.attributes.some((a) => a.key === 'gen_ai.token.type' && a.value.stringValue === 'output'),
+      );
+      // Strictly NOT double-counted with parent turn.tokens.input / turn.tokens.output
+      expect(inputPoints).toHaveLength(1);
+      expect(inputPoints[0]?.asInt).toBe('800');
+      expect(outputPoints).toHaveLength(1);
+      expect(outputPoints[0]?.asInt).toBe('200');
+
+      const costMetric = metrics.find((m) => m.name === 'goodvibes.cost.usd');
+      expect(costMetric?.sum?.dataPoints).toHaveLength(1);
+      expect(costMetric?.sum?.dataPoints[0]?.asDouble).toBeCloseTo(0.009, 6);
+
+      // Exact BigInt nanosecond timestamps (ms * 1_000_000n, preserving exact integer precision)
+      const startNs = inputPoints[0]!.startTimeUnixNano;
+      const endNs = inputPoints[0]!.timeUnixNano;
+      expect(startNs).toMatch(/^\d+000000$/);
+      expect(endNs).toMatch(/^\d+000000$/);
+      expect(BigInt(endNs) >= BigInt(startNs)).toBe(true);
+    } finally {
+      if (prevEndpoint === undefined) delete process.env['OTEL_EXPORTER_OTLP_ENDPOINT'];
+      else process.env['OTEL_EXPORTER_OTLP_ENDPOINT'] = prevEndpoint;
+      if (prevTraces === undefined) delete process.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'];
+      else process.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'] = prevTraces;
+      if (prevMetrics === undefined) delete process.env['OTEL_EXPORTER_OTLP_METRICS_ENDPOINT'];
+      else process.env['OTEL_EXPORTER_OTLP_METRICS_ENDPOINT'] = prevMetrics;
+      server.stop(true);
+    }
+  });
+
+  test('Orchestrator PromptCacheWarmer live getUsage, AnthropicCompat empty-text guard, MCP symlink/cwd defense, OSC 7577 quoting, and async self-update hold end-to-end', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-wave-c-tail-e2e-'));
+    const workingDir = join(dir, 'workspace');
+    const homeDirectory = join(dir, 'home');
+    const outsideDir = join(dir, 'outside');
+    const emptyHome = join(dir, 'empty-home');
+    mkdirSync(workingDir, { recursive: true });
+    mkdirSync(homeDirectory, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(join(emptyHome, '.goodvibes', 'templates'), { recursive: true });
+    seedBenchmarkCache(homeDirectory, 'goodvibes');
+
+    const configManager = new ConfigManager({ workingDir, homeDir: homeDirectory, surfaceRoot: 'goodvibes-test', ownsDaemonTier: true });
+    await prepareConfiguredProjectContext(configManager, workingDir, undefined, { activate: true });
+    configManager.set('provider.promptCacheWarming.enabled', true);
+    configManager.set('behavior.budgetAlertUsd', 1.0);
+
+    const runtimeOpts = {
+      configManager,
+      runtimeBus: new RuntimeEventBus(),
+      runtimeStore: createRuntimeStore(),
+      surfaceRoot: 'goodvibes',
+      workingDir,
+      homeDirectory,
+    };
+    const services = composeRuntimeServices({
+      surface: 'daemon',
+      roots: runtimeOpts,
+      hostSeams: runtimeOpts,
+      memoryStore: 'home',
+      workspaceTrust: 'surface',
+      permissionHost: {},
+    });
+
+    const capturedAnthropicBodies: Array<Record<string, unknown>> = [];
+    const anthropicServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const parsed = (await req.json()) as Record<string, unknown>;
+        capturedAnthropicBodies.push(parsed);
+        const sse = [
+          'event: message_start',
+          'data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}',
+          '',
+          'event: content_block_start',
+          'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+          '',
+          'event: content_block_delta',
+          'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}',
+          '',
+          'event: message_delta',
+          'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}',
+          '',
+          'event: message_stop',
+          'data: {"type":"message_stop"}',
+          '',
+        ].join('\n');
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      },
+    });
+
+    const warmerRequests: ChatRequest[] = [];
+    let liveUsage: OrchestratorUsageTotals = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      costUsd: 0.1,
+    };
+
+    const warmProvider: LLMProvider = {
+      name: 'warm-test',
+      models: ['warm-model'],
+      credentialAuthority: 'anonymous',
+      async chat(request: ChatRequest) {
+        warmerRequests.push(request);
+        return {
+          content: '',
+          toolCalls: [],
+          usage: { inputTokens: 60, outputTokens: 1, cacheReadTokens: 45, cacheWriteTokens: 5 },
+          stopReason: 'completed',
+        };
+      },
+    };
+    services.providerRegistry.registerRuntimeProvider({
+      provider: warmProvider,
+      models: [
+        {
+          id: 'warm-model',
+          provider: 'warm-test',
+          registryKey: 'warm-test:warm-model',
+          displayName: 'Warm Test Model',
+          description: 'Warm test model',
+          contextWindow: 32_000,
+          tier: 'standard',
+          selectable: true,
+          capabilities: { toolCalling: true, codeEditing: true, reasoning: false, multimodal: false },
+        },
+      ],
+      replace: true,
+    });
+    services.providerRegistry.setCurrentModel('warm-test:warm-model');
+
+    const conv = new ConversationManager();
+    conv.addUserMessage('Earlier question');
+    conv.addAssistantMessage('Earlier assistant answer');
+
+    const warmer = createOrchestratorPromptCacheWarmer({
+      conversation: conv,
+      toolRegistry: new ToolRegistry(),
+      getUsage: () => liveUsage,
+      getCoreServices: () => ({
+        configManager,
+        providerRegistry: services.providerRegistry,
+      }),
+      getSystemPrompt: () => 'Warming system prompt',
+    });
+
+    try {
+      // 1. PromptCacheWarmer builds user-terminated messages, records usage, and reads live getUsage() after object replacement
+      const firstTick = await warmer.tick();
+      expect(firstTick.sent).toBe(true);
+      expect(warmerRequests).toHaveLength(1);
+      const sentMsgs = warmerRequests[0]!.messages;
+      expect(sentMsgs[sentMsgs.length - 1]?.role).toBe('user');
+      expect(liveUsage.input).toBe(60);
+      expect(liveUsage.output).toBe(1);
+      expect(liveUsage.cacheRead).toBe(45);
+      expect(liveUsage.cacheWrite).toBe(5);
+
+      // Replacing the usage object (as /resume or /clear does) is observed immediately by getUsage()
+      liveUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 1.25 };
+      const overBudgetTick = await warmer.tick();
+      expect(overBudgetTick.sent).toBe(false);
+      expect(overBudgetTick.reason).toBe('budget-exceeded');
+      expect(warmerRequests).toHaveLength(1);
+
+      // 2. AnthropicCompatProvider skips cache_control on empty/whitespace text blocks
+      const anthropicProvider = new AnthropicCompatProvider({
+        name: 'test-anthropic-compat',
+        baseURL: `http://127.0.0.1:${anthropicServer.port}/v1`,
+        apiKey: 'local-loopback-auth',
+        defaultModel: 'claude-compat-test',
+        enablePromptCaching: true,
+        modelListing: 'none',
+        retryConfig: { maxRetries: 0 },
+      });
+      await anthropicProvider.chat({
+        model: 'claude-compat-test',
+        messages: [
+          { role: 'user', content: 'Substantive context to cache' },
+          { role: 'assistant', content: '   ' },
+          { role: 'user', content: 'Latest user question' },
+        ],
+      });
+      expect(capturedAnthropicBodies).toHaveLength(1);
+      const wireMessages = capturedAnthropicBodies[0]!['messages'] as Array<{
+        role: string;
+        content: Array<{ type: string; text?: string; cache_control?: unknown }>;
+      }>;
+      const whitespaceAssistant = wireMessages.find((m) => m.role === 'assistant');
+      expect(whitespaceAssistant).toBeDefined();
+      for (const block of whitespaceAssistant!.content) {
+        expect(block.cache_control).toBeUndefined();
+      }
+      const firstUser = wireMessages[0];
+      expect(firstUser?.content.some((b) => b.cache_control !== undefined)).toBe(true);
+
+      // 3. OperatorMcpServer refuses symlink escapes with JSON-RPC -32002 and prompt provider does not fall back to process.cwd()
+      writeFileSync(join(outsideDir, 'secret.txt'), 'TOP-SECRET-OUTSIDE', 'utf-8');
+      writeFileSync(join(workingDir, 'README.md'), '# Safe README\n', 'utf-8');
+      symlinkSync(join(outsideDir, 'secret.txt'), join(workingDir, 'escape.txt'));
+      symlinkSync(join(outsideDir, 'secret.txt'), join(workingDir, 'AGENTS.md'));
+      writeFileSync(join(emptyHome, '.goodvibes', 'templates', 'global-only.md'), 'Global template body', 'utf-8');
+
+      const emptyToolSet: OperatorMcpToolSet = { tools: [], methodIdByToolName: new Map() };
+      const workspaceServer = new OperatorMcpServer({
+        toolSet: emptyToolSet,
+        invoke: () => ({ ok: true }),
+        resources: createWorkspaceMcpResourceProvider({ workingDirectory: workingDir }),
+      });
+      const escapeRead = await workspaceServer.handleRequest({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'resources/read',
+        params: { uri: 'goodvibes://workspace/escape.txt' },
+      });
+      expect(escapeRead?.error?.code).toBe(-32002);
+
+      const symlinkAllowlistedRead = await workspaceServer.handleRequest({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'resources/read',
+        params: { uri: 'goodvibes://workspace/AGENTS.md' },
+      });
+      expect(symlinkAllowlistedRead?.error?.code).toBe(-32002);
+
+      const globalOnlyServer = new OperatorMcpServer({
+        toolSet: emptyToolSet,
+        invoke: () => ({ ok: true }),
+        prompts: createWorkspaceMcpPromptProvider({ homeDirectory: emptyHome }),
+        resources: createWorkspaceMcpResourceProvider({ homeDirectory: emptyHome }),
+      });
+      const globalPrompts = await globalOnlyServer.handleRequest({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'prompts/list',
+      });
+      const promptNames = (globalPrompts?.result as { prompts: Array<{ name: string }> }).prompts.map((p) => p.name);
+      expect(promptNames).toEqual(['template:global-only']);
+
+      // 4. OSC 7577 safely single-quotes shell metacharacters
+      const quotedOsc = buildOsc7577ResumeSequence(['goodvibes', '--resume', 'a;rm -rf /|cat&$(id)']);
+      expect(quotedOsc).toBe("\x1b]7577;goodvibes --resume 'a;rm -rf /|cat&$(id)'\x07");
+
+      // 5. tryRunCustomSelfUpdateCommandAsync runs asynchronously and returns { handled: true, ok: true }
+      const asyncLines: string[] = [];
+      const asyncOutcome = await tryRunCustomSelfUpdateCommandAsync({
+        env: { GOODVIBES_SELF_UPDATE_COMMAND: '["/bin/echo","goodvibes-updated-async"]' },
+        print: (line) => { asyncLines.push(line); },
+      });
+      expect(asyncOutcome.handled).toBe(true);
+      expect(asyncOutcome.ok).toBe(true);
+      expect(asyncOutcome.stdout).toContain('goodvibes-updated-async');
+      expect(asyncLines.join('\n')).toContain('goodvibes-updated-async');
+    } finally {
+      warmer.dispose();
+      anthropicServer.stop(true);
+      await services.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

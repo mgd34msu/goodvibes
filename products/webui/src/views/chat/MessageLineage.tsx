@@ -3,7 +3,7 @@ import { useCallback, useState } from 'react';
 import type { ChatMessage } from './types';
 import type { BranchChoice, SupersededReason } from './lineage';
 import { IconButton } from '../../components/ui/IconButton';
-import { retainedHistoryLabel, sortByCreatedAt, supersededReason as reasonOf } from './lineage';
+import { otherBranchVersions, retainedHistoryLabel, sortByCreatedAt, supersededReason as reasonOf } from './lineage';
 import { MarkdownMessage } from '../../components/MarkdownMessage';
 import { attachmentLabel, bestId, messageAttachments, messageText, messageTone } from './message-utils';
 import { BranchCompareDrawer } from './BranchCompareDrawer';
@@ -17,7 +17,7 @@ interface MessageLineageProps {
   reason?: SupersededReason;
   /** Present when this message replaced an edited one (labels it "Edited" even with no run). */
   revisionOf?: string;
-  /** Explicit branch-switch callback passed to the comparison drawer. */
+  /** Retained for caller prop compatibility; unlinked retained runs are read-only and never switchable. */
   onSwitchBranch?: ((messageId: string) => void) | undefined;
 }
 
@@ -55,7 +55,7 @@ function RetainedMessage({ message }: { message: ChatMessage }) {
  * state coupling that the retained history introduces. Renders nothing when there is no
  * retained history and the message is not an edit replacement.
  */
-export function MessageLineage({ currentMessage, priorMessages, reason, revisionOf, onSwitchBranch }: MessageLineageProps) {
+export function MessageLineage({ currentMessage, priorMessages, reason, revisionOf }: MessageLineageProps) {
   const [showRetained, setShowRetained] = useState(false);
   const [showCompare, setShowCompare] = useState(false);
   const toggleRetained = useCallback(() => setShowRetained((current) => !current), []);
@@ -103,7 +103,6 @@ export function MessageLineage({ currentMessage, priorMessages, reason, revision
         <BranchCompareDrawer
           currentMessage={currentMessage}
           priorMessages={retained}
-          onSwitchBranch={onSwitchBranch}
           onClose={() => setShowCompare(false)}
         />
       )}
@@ -138,11 +137,7 @@ export function BranchSwitcher({ choice, currentMessage, disabled = false, onSwi
 }) {
   const { previousId, nextId } = choice;
   const [showCompare, setShowCompare] = useState(false);
-  const currentId = currentMessage ? bestId(currentMessage) : '';
-  const otherVersions = (choice.versions ?? []).filter((msg) => {
-    const id = bestId(msg);
-    return id !== '' && id !== currentId;
-  });
+  const otherVersions = otherBranchVersions(choice, currentMessage);
   const canCompare = Boolean(currentMessage) && otherVersions.length > 0;
   return (
     <div>
@@ -180,7 +175,10 @@ export function BranchSwitcher({ choice, currentMessage, disabled = false, onSwi
       {showCompare && currentMessage && otherVersions.length > 0 && (
         <BranchCompareDrawer
           currentMessage={currentMessage}
-          priorMessages={otherVersions}
+          priorMessages={otherVersions.map((entry) => entry.message)}
+          priorVersionNumbers={otherVersions.map((entry) => entry.versionNumber)}
+          currentVersionNumber={choice.position}
+          disabled={disabled}
           onSwitchBranch={onSwitch}
           onClose={() => setShowCompare(false)}
         />

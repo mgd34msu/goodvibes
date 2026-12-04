@@ -294,10 +294,10 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
     examples: [],
   },
   remote: {
-    usage: ['remote', 'bridge'],
-    summary: 'Inspect remote runner/node posture and bridge readiness.',
-    line: 'Inspect remote runner/node posture',
-    examples: ['remote', 'bridge'],
+    usage: ['remote', 'remote discover [--json]', 'bridge'],
+    summary: 'Inspect remote runner/node posture, discover SSH/Tailscale nodes, and check bridge readiness.',
+    line: 'Inspect or discover remote SSH/Tailscale nodes',
+    examples: ['remote', 'remote discover', 'remote discover --json', 'bridge'],
   },
   hooks: {
     usage: ['hooks validate'],

@@ -638,7 +638,7 @@ export async function handlePostTurnContextMaintenance(
             deps.conversation,
             async (lifetime): Promise<CompactionReceipt> => {
               lifetime.assertCurrent();
-              const compactedMsgs = compactSmallWindow(currentMsgs, SMALL_WINDOW_KEEP_RECENT);
+              const compactedMsgs = compactSmallWindow(currentMsgs, SMALL_WINDOW_KEEP_RECENT, autoHookOverrides);
               lifetime.assertCurrent();
               const tokensBefore = estimateConversationTokens(currentMsgs);
               const tokensAfter = estimateConversationTokens(compactedMsgs);
@@ -682,6 +682,28 @@ export async function handlePostTurnContextMaintenance(
           deps.setLastWarningBracket(0);
           if (smallWindowReceipt) emitReceipt(deps, turnId, smallWindowReceipt);
           deps.requestRender();
+          if (deps.hookDispatcher && smallWindowReceipt) {
+            deps.hookDispatcher.fire({
+              path: 'Post:compact:auto',
+              phase: 'Post',
+              category: 'compact',
+              specific: 'auto',
+              sessionId: deps.sessionId,
+              timestamp: Date.now(),
+              payload: {
+                trigger: 'auto',
+                strategy: 'small-window',
+                usagePct,
+                totalTokens,
+                maxTokens,
+                thresholdPercent: autoDecision.thresholdPercent,
+                thresholdTokens: autoDecision.thresholdTokens,
+                remainingTokens: autoDecision.remainingTokens,
+                safetyBufferTokens: autoDecision.safetyBufferTokens,
+                reason: forcedByModelWarning ? 'model-warning' : autoDecision.reason,
+              },
+            }).catch((err: unknown) => { logger.warn('Post:compact:auto hook error', { error: summarizeError(err) }); });
+          }
         } catch (err: unknown) {
           deps.setIsCompacting(false);
           deps.signal?.throwIfAborted();
@@ -689,6 +711,29 @@ export async function handlePostTurnContextMaintenance(
           logger.error('Orchestrator: small-window auto-compact failed', { error: msg });
           reportCompactionFailure(deps, turnId, err, 'auto', 'small-window', 'Use /compact to retry manually', 'error');
           deps.requestRender();
+          if (deps.hookDispatcher) {
+            deps.hookDispatcher.fire({
+              path: 'Fail:compact:auto',
+              phase: 'Fail',
+              category: 'compact',
+              specific: 'auto',
+              sessionId: deps.sessionId,
+              timestamp: Date.now(),
+              payload: {
+                trigger: 'auto',
+                strategy: 'small-window',
+                usagePct,
+                totalTokens,
+                maxTokens,
+                thresholdPercent: autoDecision.thresholdPercent,
+                thresholdTokens: autoDecision.thresholdTokens,
+                remainingTokens: autoDecision.remainingTokens,
+                safetyBufferTokens: autoDecision.safetyBufferTokens,
+                reason: forcedByModelWarning ? 'model-warning' : autoDecision.reason,
+                error: msg,
+              },
+            }).catch((hookErr: unknown) => { logger.warn('Fail:compact:auto hook error', { error: summarizeError(hookErr) }); });
+          }
         }
       } else if (!skipAutoCompact) {
         const compactionCtx = await buildAutoCompactionContext(deps, {
@@ -793,9 +838,32 @@ export async function handlePostTurnContextMaintenance(
       }
       // Nothing to gain by compacting is not a failure: an automatic compaction says nothing.
       if (compactErr instanceof NothingToCompactError) { logger.info('Auto-compaction had nothing to gain', { reason: compactErr.message }); deps.requestRender(); return; }
-      logger.error('Auto-compact failed', { error: String(compactErr) });
+      const compactErrMsg = summarizeError(compactErr);
+      logger.error('Auto-compact failed', { error: compactErrMsg });
       reportCompactionFailure(deps, turnId, compactErr, 'auto', 'structured', 'Use /compact to retry manually', 'error');
       deps.requestRender();
+      if (deps.hookDispatcher) {
+        deps.hookDispatcher.fire({
+          path: 'Fail:compact:auto',
+          phase: 'Fail',
+          category: 'compact',
+          specific: 'auto',
+          sessionId: deps.sessionId,
+          timestamp: Date.now(),
+          payload: {
+            trigger: 'auto',
+            usagePct,
+            totalTokens,
+            maxTokens,
+            thresholdPercent: autoDecision.thresholdPercent,
+            thresholdTokens: autoDecision.thresholdTokens,
+            remainingTokens: autoDecision.remainingTokens,
+            safetyBufferTokens: autoDecision.safetyBufferTokens,
+            reason: forcedByModelWarning ? 'model-warning' : autoDecision.reason,
+            error: compactErrMsg,
+          },
+        }).catch((hookErr: unknown) => { logger.warn('Fail:compact:auto hook error', { error: summarizeError(hookErr) }); });
+      }
     }
   } else if (
     warningsEnabled &&

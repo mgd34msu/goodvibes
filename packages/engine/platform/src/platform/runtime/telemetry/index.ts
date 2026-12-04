@@ -23,7 +23,7 @@ import { RuntimeTracer } from './tracer.js';
 import { RuntimeMeter } from './meter.js';
 import type { TelemetryProviderConfig } from './types.js';
 import type { FeatureFlagManager } from '../feature-flags/index.js';
-import { OtlpExporter } from './exporters/index.js';
+import { OtlpExporter, deriveOtlpMetricsEndpoint } from './exporters/index.js';
 import type { OtlpConfig } from './exporters/index.js';
 import { logger } from '../../utils/logger.js';
 import { installPlatformTracer, platformTracer } from '../metrics.js';
@@ -170,22 +170,37 @@ export interface TelemetryProviderOptions {
  * than inventing a second place to say the same thing. The traces-specific
  * variable wins over the general one, which is the order the OTel specification
  * defines; the general one gets the conventional `/v1/traces` path appended.
+ * Metrics export is enabled automatically whenever `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
+ * or `OTEL_EXPORTER_OTLP_ENDPOINT` is set (deriving `/v1/metrics` from the
+ * general collector URL when no metrics-specific endpoint is configured).
  *
- * Returns undefined when neither is set, in which case remote-export records
- * spans in-process and says so once at construction, instead of silently
- * behaving like the mode below it.
+ * Returns undefined when no traces endpoint is set, in which case remote-export
+ * records spans in-process and says so once at construction, instead of
+ * silently behaving like the mode below it.
  */
 function otlpFromEnvironment(): OtlpConfig | undefined {
-  const specific = process.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT']?.trim();
+  const specificTraces = process.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT']?.trim();
+  const specificMetrics = process.env['OTEL_EXPORTER_OTLP_METRICS_ENDPOINT']?.trim();
   const general = process.env['OTEL_EXPORTER_OTLP_ENDPOINT']?.trim();
-  const endpoint = specific && specific.length > 0
-    ? specific
+  const endpoint = specificTraces && specificTraces.length > 0
+    ? specificTraces
     : general && general.length > 0
       ? `${general.replace(/\/+$/, '')}/v1/traces`
       : undefined;
   if (endpoint === undefined) return undefined;
+  const metricsEndpoint = specificMetrics && specificMetrics.length > 0
+    ? specificMetrics
+    : general && general.length > 0
+      ? deriveOtlpMetricsEndpoint(general)
+      : undefined;
   const headers = otlpHeadersFromEnvironment();
-  return { endpoint, batchSize: 512, timeoutMs: 10_000, ...(headers ? { headers } : {}) };
+  return {
+    endpoint,
+    batchSize: 512,
+    timeoutMs: 10_000,
+    ...(metricsEndpoint !== undefined ? { emitMetrics: true, metricsEndpoint } : {}),
+    ...(headers ? { headers } : {}),
+  };
 }
 
 /**

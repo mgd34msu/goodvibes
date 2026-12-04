@@ -6,6 +6,7 @@ import { bindJudgmentPortAuthority, installJudgmentPort, restoreJudgmentPort } f
 import { createJudgmentSourceLifetime } from './judgment-source-lifetime.js';
 import { claimJudgmentRuntimeScope } from './judgment-runtime-scope.js';
 import {
+  CALIBRATION_SITE,
   createSystemOnePort,
   assertSynchronousJudgmentGuard,
   computeStatisticalDrift,
@@ -20,6 +21,7 @@ import {
   type JudgmentResult,
   type Questions,
   type SqliteDecisionLog,
+  type StatisticalDriftFinding,
   type StatisticalDriftOptions,
   type StatisticalDriftReport,
 } from '@goodvibes/judgment';
@@ -367,6 +369,126 @@ export async function storeDecisionModelKey(
 /** Ports whose composition has been disposed; never reinstalled. */
 const retired = new WeakSet<JudgmentPort>();
 
+/** Query and threshold options for online statistical drift evaluation. */
+export interface StatisticalDriftQueryOptions extends StatisticalDriftOptions {
+  /** Maximum number of recent decision log entries to inspect. Default 500. */
+  readonly limit?: number | undefined;
+  /** Include calibration-site rows (`CALIBRATION_SITE`); excluded by default so production drift is measured cleanly. */
+  readonly includeCalibration?: boolean | undefined;
+}
+
+/** Configuration for {@link startStatisticalDriftMonitor}. */
+export interface StatisticalDriftMonitorOptions {
+  /** Poll interval in milliseconds. Default 15 minutes (900_000 ms). */
+  readonly intervalMs?: number | undefined;
+  /** Query and threshold options forwarded to each drift evaluation. */
+  readonly drift?: StatisticalDriftQueryOptions | undefined;
+  /** Invoked once per distinct set of drift findings (deduplicated by stable finding fingerprint). */
+  readonly onDrift?: ((report: StatisticalDriftReport, fingerprint: string) => void) | undefined;
+  /** Invoked when evaluating drift or delivering a notification throws. */
+  readonly onError?: ((error: unknown) => void) | undefined;
+}
+
+/** Periodic online statistical drift monitor handle. */
+export interface StatisticalDriftMonitorHandle {
+  /** Evaluate drift now (respecting finding-fingerprint deduplication) and return the latest report. */
+  check(): StatisticalDriftReport | undefined;
+  /** The most recent evaluated report, or undefined before the first successful check. */
+  latest(): StatisticalDriftReport | undefined;
+  /** The stable fingerprint of the last notified finding set, or undefined when steady. */
+  lastFingerprint(): string | undefined;
+  /** Stop the periodic monitor timer. Idempotent. */
+  dispose(): void;
+  [Symbol.dispose](): void;
+}
+
+const DEFAULT_DRIFT_MONITOR_INTERVAL_MS = 15 * 60_000;
+const MIN_DRIFT_MONITOR_INTERVAL_MS = 1_000;
+
+/**
+ * Compute a stable, order-independent fingerprint for a set of statistical drift findings
+ * so identical ongoing findings are not re-emitted on every periodic check.
+ */
+function statisticalDriftFingerprint(findings: readonly StatisticalDriftFinding[]): string {
+  return findings
+    .map((finding) => JSON.stringify([
+      finding.battery,
+      finding.kind,
+      finding.severity,
+      finding.threshold ?? null,
+      finding.observedModels ? [...finding.observedModels].sort() : null,
+    ]))
+    .sort()
+    .join('|');
+}
+
+/**
+ * Start a periodic statistical drift monitor over an evaluation callback.
+ * Uses an `.unref()` interval so it never keeps a short-lived process alive,
+ * deduplicates notifications by stable finding fingerprint (re-arming when
+ * drift clears), and retains the latest {@link StatisticalDriftReport}.
+ */
+export function startStatisticalDriftMonitor(
+  evaluate: (options?: StatisticalDriftQueryOptions) => StatisticalDriftReport,
+  options: StatisticalDriftMonitorOptions = {},
+): StatisticalDriftMonitorHandle {
+  const rawInterval = options.intervalMs ?? DEFAULT_DRIFT_MONITOR_INTERVAL_MS;
+  const intervalMs = Number.isFinite(rawInterval)
+    ? Math.max(MIN_DRIFT_MONITOR_INTERVAL_MS, Math.floor(rawInterval))
+    : DEFAULT_DRIFT_MONITOR_INTERVAL_MS;
+  let disposed = false;
+  let checking = false;
+  let latestReport: StatisticalDriftReport | undefined;
+  let lastReportedFingerprint: string | undefined;
+
+  const check = (): StatisticalDriftReport | undefined => {
+    if (disposed || checking) return latestReport;
+    checking = true;
+    try {
+      const report = evaluate(options.drift);
+      if (disposed) return latestReport;
+      latestReport = report;
+      if (!report.drifted || report.findings.length === 0) {
+        lastReportedFingerprint = undefined;
+        return report;
+      }
+      const fingerprint = statisticalDriftFingerprint(report.findings);
+      if (fingerprint !== lastReportedFingerprint) {
+        lastReportedFingerprint = fingerprint;
+        try {
+          options.onDrift?.(report, fingerprint);
+        } catch (notifyError: unknown) {
+          lastReportedFingerprint = undefined;
+          options.onError?.(notifyError);
+        }
+      }
+      return report;
+    } catch (error: unknown) {
+      options.onError?.(error);
+      return latestReport;
+    } finally {
+      checking = false;
+    }
+  };
+
+  const timer = setInterval(check, intervalMs);
+  timer.unref?.();
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    clearInterval(timer);
+  };
+
+  return {
+    check,
+    latest: () => latestReport,
+    lastFingerprint: () => lastReportedFingerprint,
+    dispose,
+    [Symbol.dispose]: dispose,
+  };
+}
+
 export interface JudgmentServices {
   /** The installed port: settings-driven, recording to the decision log. */
   readonly port: JudgmentPort;
@@ -394,8 +516,10 @@ export interface JudgmentServices {
   readonly unrecordedNotes?: () => number;
   /** The call-volume monitor's last alert (budget breach, unreadable log), for status reads; the log line stays too. */
   readonly volumeMonitor: JudgmentVolumeMonitorHandle;
-  /** Online statistical calibration drift summary over recent decision log entries (ECE, Brier, rolling accuracy, model-alias shifts). */
-  readonly statisticalDrift?: (options?: StatisticalDriftOptions & { readonly limit?: number }) => StatisticalDriftReport;
+  /** Online statistical calibration drift summary over recent decision log entries (ECE, Brier, rolling accuracy, model-alias shifts). Excludes calibration rows by default. */
+  readonly statisticalDrift?: (options?: StatisticalDriftQueryOptions) => StatisticalDriftReport;
+  /** Periodic online statistical drift monitor bound to this composition's disposal lifecycle. */
+  readonly driftMonitor?: StatisticalDriftMonitorHandle;
 }
 
 export interface JudgmentServicesInput extends JudgmentSettingsSource {
@@ -539,12 +663,36 @@ export function composeJudgment(input: JudgmentServicesInput): JudgmentServices 
     return Promise.allSettled([...active]).then(() => { decisionLog[Symbol.dispose](); });
   });
   const volumeMonitor = composeJudgmentVolumeMonitor(decisionLog, input.env, input.disposal, input.config);
-  const statisticalDrift = (options?: StatisticalDriftOptions & { readonly limit?: number }): StatisticalDriftReport => {
+  const statisticalDrift = (options?: StatisticalDriftQueryOptions): StatisticalDriftReport => {
     const limit = options?.limit ?? 500;
-    const entries = decisionLog.query({ limit });
+    const entries = decisionLog.query({
+      limit,
+      ...(options?.includeCalibration === true ? {} : { excludeSite: CALIBRATION_SITE }),
+    });
     return computeStatisticalDrift(entries, options);
   };
-  return { port, browserPort, decisionLog, volumeMonitor, statisticalDrift, unrecordedNotes: () => unrecordedNotes,
+  const driftMonitor = startStatisticalDriftMonitor(statisticalDrift, {
+    onDrift: (report, fingerprint) => {
+      const summary = report.findings
+        .slice(0, 3)
+        .map((finding) => `${finding.battery}: ${finding.message}`)
+        .join('; ');
+      logger.warn('[judgment] statistical calibration drift detected', {
+        findingCount: report.findings.length,
+        fingerprint,
+        summary,
+      });
+    },
+    onError: (error) => {
+      logger.warn('[judgment] failed to evaluate statistical drift', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
+  });
+  input.disposal.add('judgment statistical drift monitor', () => {
+    driftMonitor.dispose();
+  });
+  return { port, browserPort, decisionLog, volumeMonitor, statisticalDrift, driftMonitor, unrecordedNotes: () => unrecordedNotes,
     decisionLogCarriedForward: carriedForward.promise,
     primaryEndpoint: () => requestedDecisionEndpoint(input.config.get('judgment.endpoint'), input.env),
     ...(decisionLogNotice === undefined ? {} : { decisionLogNotice }) };

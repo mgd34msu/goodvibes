@@ -12,12 +12,26 @@ import { detectInstallKind } from '@goodvibes/engine/platform/platform/runtime/i
 import type { InstallKind } from '@goodvibes/engine/platform/platform/runtime/operations';
 import {
   compareVersions,
+  DEFAULT_CUSTOM_SELF_UPDATE_TIMEOUT_MS,
   normalizeVersion,
   resolveCustomSelfUpdateCommand,
   resolveLatestReleaseTag,
   SELF_UPDATE_COMMAND_ENV,
+  tryRunCustomSelfUpdateCommandAsync,
+  type CustomSelfUpdateAsyncOutcome,
+  type CustomSelfUpdateCommandResult,
+  type CustomSelfUpdateCommandRunner,
+  type RunCustomSelfUpdateCommandAsyncOptions,
   type UpdateFetchLike,
 } from '@goodvibes/engine/platform/platform/runtime/self-update';
+export {
+  DEFAULT_CUSTOM_SELF_UPDATE_TIMEOUT_MS,
+  tryRunCustomSelfUpdateCommandAsync,
+  type CustomSelfUpdateAsyncOutcome,
+  type CustomSelfUpdateCommandResult,
+  type CustomSelfUpdateCommandRunner,
+  type RunCustomSelfUpdateCommandAsyncOptions,
+};
 export interface ReleaseUpdateCheck {
   readonly latestTag: string;
   readonly isCurrent: boolean;
@@ -70,7 +84,9 @@ export function requireBinaryUpdateInstall(
   print: (line: string) => void,
   fallback: (kind: Exclude<InstallKind, 'binary'>) => string,
   rollback = false,
+  env: NodeJS.ProcessEnv = process.env,
 ): boolean {
+  if (!rollback && env[SELF_UPDATE_COMMAND_ENV]?.trim()) return true;
   const kind = detectInstallKind(execPath);
   if (kind === 'binary') return true;
   const detected = kind === 'bun-global-package' ? 'bun/npm package install' : 'running from source';
@@ -92,6 +108,7 @@ export async function prepareReleaseUpdate<Asset extends object | string>(
     readonly currentVersion: string;
     readonly print: (line: string) => void;
     readonly signal?: AbortSignal | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
   },
   policy: {
     readonly latestUrl: string;
@@ -104,7 +121,7 @@ export async function prepareReleaseUpdate<Asset extends object | string>(
     readonly repairRequired?: ((tag: string) => boolean) | undefined;
   },
 ): Promise<{ readonly latestTag: string; readonly asset: Asset; readonly baseUrl: string } | null> {
-  if (!requireBinaryUpdateInstall(options.execPath, options.print, policy.fallback)) return null;
+  if (!requireBinaryUpdateInstall(options.execPath, options.print, policy.fallback, false, options.env)) return null;
   policy.assertActive?.();
   const latestTag = await resolveLatestReleaseTag(options.fetchImpl, policy.latestUrl, options.signal ? { signal: options.signal } : {});
   policy.assertActive?.();

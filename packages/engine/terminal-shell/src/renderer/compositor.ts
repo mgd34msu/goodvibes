@@ -62,6 +62,8 @@ export class Compositor {
      * front buffer alone cannot do.
      */
     private fullRepaintPending = false;
+    /** Tracks whether the previous frame left the hardware IME cursor visible (`\x1b[?25h`). */
+    private hardwareCursorVisible = false;
     constructor(private stdout: NodeJS.WriteStream) {
         // Probe terminal capabilities once at construction time.
         this.caps = probeTermCaps(stdout);
@@ -193,9 +195,16 @@ export class Compositor {
         if (fullRepaint)
             this.diffEngine.reset();
         const diff = this.diffEngine.diff(fullRepaint ? null : this.frontBuffer, newBuffer);
-        const cursorSeq = params.hardwareCursor
-            ? placeHardwareCursor(params.hardwareCursor.y, params.hardwareCursor.x)
-            : '';
+        let cursorSeq = '';
+        if (params.hardwareCursor) {
+            cursorSeq = placeHardwareCursor(params.hardwareCursor.y, params.hardwareCursor.x);
+            this.hardwareCursorVisible = true;
+        }
+        else if (this.hardwareCursorVisible) {
+            // Re-hide the hardware cursor when focus leaves the composer (e.g. a modal opens).
+            cursorSeq = '\x1b[?25l';
+            this.hardwareCursorVisible = false;
+        }
         const payload = `${fullRepaint ? `\x1b[H\x1b[2J${diff}` : diff}${cursorSeq}`;
         if (payload) {
             allowTerminalWrite(() => this.stdout.write(payload));

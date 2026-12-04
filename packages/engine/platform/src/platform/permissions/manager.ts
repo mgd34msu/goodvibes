@@ -12,6 +12,7 @@ import { currentTurnAuthoritySurface } from '../security/turn-boundary.js';
 import { getProcessUntrustedContentLedger } from '../security/untrusted-content.js';
 import type { PreparedToolCall, ToolExecutionEffect, ToolRegistry } from '../tools/registry.js';
 import type { ToolDefinition } from '../types/tools.js';
+import { summarizeError } from '../utils/error-display.js';
 import { analyzePermissionRequest } from './analysis.js';
 import { AutonomousChoiceProjectionOwner, type AutonomousChoiceProjection } from './autonomous-input-projection.js';
 import type { AutonomousToolSource } from './autonomous.js';
@@ -252,7 +253,17 @@ export class PermissionManager {
     preparedArgs: Record<string, unknown>,
     options: AutonomousPermissionOptions,
   ): Promise<AutonomousPermissionAdmission> {
-    return runAdmitAutonomous(this, this.deps, this.state, sourceId, toolName, preparedArgs, options);
+    try {
+      return await runAdmitAutonomous(this, this.deps, this.state, sourceId, toolName, preparedArgs, options);
+    } catch (error) {
+      void firePermissionHook(this.deps, 'Fail:permission:request', 'Fail', 'permission', 'request', {
+        callId: sourceId,
+        toolName,
+        category: this.getCategory(toolName, preparedArgs),
+        error: summarizeError(error),
+      }, options.hookOwner);
+      throw error;
+    }
   }
 
   /** Resolves to true when the gate approves the call. */
@@ -398,42 +409,52 @@ export class PermissionManager {
       if (!sameModeInForce(this.state, mode, () => this.getMode()) || owner?.getRevision() !== ownerRevision) throw new Error('Execution mode or owner changed while deciding');
     };
     await firePermissionHook(this.deps, 'Pre:permission:request', 'Pre', 'permission', 'request', { callId, toolName, category, analysis }, hookOwner);
-    assertCurrent();
-    this.deps.policyRuntimeState.recordPermissionRequest({ callId, tool: toolName, category, analysis, project: directoryHere(this.deps.configReader) ?? undefined });
-    // The owner's never-run rules decide first, in every mode: nothing below may run what they forbid.
-    const neverRun = await neverRunMatch(this.deps, callShellTexts(toolName, args, definition), directory ?? undefined, signal);
-    if (neverRun) {
+    try {
       assertCurrent();
-      return emitAndReturn(this.deps, callId, toolName, category, neverRunResult(neverRun, analysis), hookOwner);
+      this.deps.policyRuntimeState.recordPermissionRequest({ callId, tool: toolName, category, analysis, project: directoryHere(this.deps.configReader) ?? undefined });
+      // The owner's never-run rules decide first, in every mode: nothing below may run what they forbid.
+      const neverRun = await neverRunMatch(this.deps, callShellTexts(toolName, args, definition), directory ?? undefined, signal);
+      if (neverRun) {
+        assertCurrent();
+        return emitAndReturn(this.deps, callId, toolName, category, neverRunResult(neverRun, analysis), hookOwner);
+      }
+      const ownerFacts = ownerOnlyFacts(this.deps.configReader, this.state, toolName, args, definition, category, directory ?? undefined);
+      const cause = ownerOnlyCause(toolName, args, definition, ownerFacts, directory ?? undefined);
+      const ownerOnly = cause?.kind;
+      const rule = await ruleFactOf(this.deps, this.state, {
+        toolName, args, category, mode, tools: config.permissions?.tools, ownerOnly, subjects: callSubjects(args, definition),
+        policyEnabled: this.deps.featureFlags?.isEnabled('permissions-policy-engine') === true, options: { signal, assertCurrent },
+      });
+      const decided = askedByOwnerRule(classifyCall(mode, buildCallFacts(this.deps, {
+        toolName, args, category, mode, surface, definition, ownerOnly, ownerOnlyBecause: cause?.because,
+        directory, rule,
+        untrustedRead: (this.deps.gate.ledger ?? getProcessUntrustedContentLedger()).hasIngestedThisTurn(),
+      })), ownerAsk);
+      const policyResult = policyResultOf(decided, withOwnerAsk(baseAnalysis, ownerAsk, decided));
+      const safety = await assessExecutionSafety(this.deps, this.state, {
+        callId, sourceId: callId, toolName, args, category, policyResult, decided, mode, signal, assertCurrent,
+        workingDirectory: directory ?? undefined, authorityRevision, authoritySnapshot: captureJsonEntry({ ...config, directory }),
+        actionRevision: callId, attribution, recipients: ownerFacts.recipients,
+        outsideFolder: hostDecidesCall(args, definition) || outsideFolderCall(args, definition),
+      });
+      assertCurrent();
+      // The owner's yes, after a wait, never outweighs a refusal put in force meanwhile (refusedSinceAsked).
+      const answeredYes = safety.result.approved && safety.result.sourceLayer === 'user_prompt';
+      const result = (answeredYes ? await refusedSinceAsked(this.deps, this.state, {
+        toolName, args, definition, category, mode, ownerOnly,
+        directory: directory ?? undefined, analysis: policyResult.analysis, signal,
+      }) : undefined) ?? safety.result;
+      noteJevDecision(this.deps, toolName, args, category, result);
+      return emitAndReturn(this.deps, callId, toolName, category, result, hookOwner);
+    } catch (error) {
+      void firePermissionHook(this.deps, 'Fail:permission:request', 'Fail', 'permission', 'request', {
+        callId,
+        toolName,
+        category,
+        error: summarizeError(error),
+      }, hookOwner);
+      throw error;
     }
-    const ownerFacts = ownerOnlyFacts(this.deps.configReader, this.state, toolName, args, definition, category, directory ?? undefined);
-    const cause = ownerOnlyCause(toolName, args, definition, ownerFacts, directory ?? undefined);
-    const ownerOnly = cause?.kind;
-    const rule = await ruleFactOf(this.deps, this.state, {
-      toolName, args, category, mode, tools: config.permissions?.tools, ownerOnly, subjects: callSubjects(args, definition),
-      policyEnabled: this.deps.featureFlags?.isEnabled('permissions-policy-engine') === true, options: { signal, assertCurrent },
-    });
-    const decided = askedByOwnerRule(classifyCall(mode, buildCallFacts(this.deps, {
-      toolName, args, category, mode, surface, definition, ownerOnly, ownerOnlyBecause: cause?.because,
-      directory, rule,
-      untrustedRead: (this.deps.gate.ledger ?? getProcessUntrustedContentLedger()).hasIngestedThisTurn(),
-    })), ownerAsk);
-    const policyResult = policyResultOf(decided, withOwnerAsk(baseAnalysis, ownerAsk, decided));
-    const safety = await assessExecutionSafety(this.deps, this.state, {
-      callId, sourceId: callId, toolName, args, category, policyResult, decided, mode, signal, assertCurrent,
-      workingDirectory: directory ?? undefined, authorityRevision, authoritySnapshot: captureJsonEntry({ ...config, directory }),
-      actionRevision: callId, attribution, recipients: ownerFacts.recipients,
-      outsideFolder: hostDecidesCall(args, definition) || outsideFolderCall(args, definition),
-    });
-    assertCurrent();
-    // The owner's yes, after a wait, never outweighs a refusal put in force meanwhile (refusedSinceAsked).
-    const answeredYes = safety.result.approved && safety.result.sourceLayer === 'user_prompt';
-    const result = (answeredYes ? await refusedSinceAsked(this.deps, this.state, {
-      toolName, args, definition, category, mode, ownerOnly,
-      directory: directory ?? undefined, analysis: policyResult.analysis, signal,
-    }) : undefined) ?? safety.result;
-    noteJevDecision(this.deps, toolName, args, category, result);
-    return emitAndReturn(this.deps, callId, toolName, category, result, hookOwner);
   }
 
   /**
@@ -445,7 +466,10 @@ export class PermissionManager {
    * fired when no hook dispatcher is wired.
    */
   async preToolHooks(callId: string, toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<{
-    readonly args: Record<string, unknown>; readonly refusal?: string; readonly ask?: string;
+    readonly args: Record<string, unknown>;
+    readonly refusal?: string;
+    readonly ask?: string;
+    readonly additionalContext?: string | undefined;
   }> {
     return runPreToolHooks(this.deps, callId, toolName, args, signal);
   }
@@ -453,14 +477,18 @@ export class PermissionManager {
   /**
    * Run Post:tool:<name> or Fail:tool:<name> hooks after a nested tool call settles.
    * Mirrors top-level tool hook coverage so nested calls (e.g. from codemode) never
-   * bypass Post/Fail hook observability or opt-in output transforms.
+   * bypass Post/Fail hook observability, opt-in output transforms, or taint tracking.
    */
   async postToolHooks(
     callId: string,
     toolName: string,
     args: Record<string, unknown>,
     result: { readonly success: boolean; readonly output?: string | undefined; readonly error?: string | undefined },
-  ): Promise<{ readonly output?: string | undefined; readonly error?: string | undefined }> {
+  ): Promise<{
+    readonly success?: boolean | undefined;
+    readonly output?: string | undefined;
+    readonly error?: string | undefined;
+  }> {
     return runPostToolHooks(this.deps, callId, toolName, args, result);
   }
 

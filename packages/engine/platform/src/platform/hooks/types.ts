@@ -1,3 +1,5 @@
+import type { HookExecutionOptions } from './execution.js';
+
 /** The 5 lifecycle phases */
 export type HookPhase = 'Pre' | 'Post' | 'Fail' | 'Change' | 'Lifecycle';
 
@@ -82,7 +84,7 @@ export interface HookDefinition {
   /** For ts hooks: path to TypeScript file */
   path?: string | undefined;
   /** For programmatic callback hooks (registered via PluginAPI.registerHook, never loaded from hooks.json). */
-  handler?: ((event: HookEvent) => Promise<HookResult | void | undefined> | HookResult | void | undefined) | undefined;
+  handler?: ((event: HookEvent, execution?: HookExecutionOptions) => Promise<HookResult | void | undefined> | HookResult | void | undefined) | undefined;
   /** For http hooks: custom headers */
   headers?: Record<string, string> | undefined;
   /** For prompt/agent hooks: LLM model to use */

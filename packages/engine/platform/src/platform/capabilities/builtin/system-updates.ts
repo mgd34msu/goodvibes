@@ -17,7 +17,16 @@ import { dirname } from 'node:path';
 import { readCallerJson, unreadableFile } from '../path-inputs.js';
 import { atomicWriteFileSync } from '../../config/atomic-write.js';
 import { detectInstallKind, type InstallKind } from '../../runtime/install-kind.js';
-import { compareVersions, normalizeVersion, PREVIOUS_FILE_SUFFIX, resolveArtifactNames, resolveLatestReleaseTag, type UpdateFetchLike } from '../../runtime/self-update.js';
+import {
+  compareVersions,
+  normalizeVersion,
+  PREVIOUS_FILE_SUFFIX,
+  resolveArtifactNames,
+  resolveLatestReleaseTag,
+  SELF_UPDATE_COMMAND_ENV,
+  tryRunCustomSelfUpdateCommandAsync,
+  type UpdateFetchLike,
+} from '../../runtime/self-update.js';
 import { applySuiteUpdate, retainSuiteUpdateConfiguration, rollbackSuiteUpdate, type SuiteUpdateResult } from '../../runtime/suite-update.js';
 import { DAEMON_RELEASES_LATEST_URL } from '../../config/schema-domain-update.js';
 import { listBuiltinSubscriptionProviders } from '../../config/subscription-providers.js';
@@ -244,6 +253,39 @@ export const UPDATE_APPLY: Def = {
   riskDone: 'Every GoodVibes program here is replaced by the new release; the version replaced is kept, and Go back puts it back.',
   undoneBy: 'rollback', ownerOnly: REPLACES, effects: ['control-plane.administer', 'model.refused'], example: {},
   async run(_values, services, caller) {
+    if (process.env[SELF_UPDATE_COMMAND_ENV]?.trim()) {
+      let custom: Awaited<ReturnType<typeof tryRunCustomSelfUpdateCommandAsync>>;
+      try {
+        custom = await tryRunCustomSelfUpdateCommandAsync({ env: process.env });
+      } catch (error) {
+        throw new CapabilityRefusal(`The custom self-update command could not run: ${errorText(error)}.`);
+      }
+      if (custom.handled) {
+        if (!custom.ok) {
+          const detailParts = [
+            custom.detail ?? 'unknown error',
+            ...(custom.stdout ? [`stdout: ${custom.stdout}`] : []),
+            ...(custom.stderr && custom.stderr !== custom.detail ? [`stderr: ${custom.stderr}`] : []),
+          ];
+          throw new CapabilityRefusal(`The custom self-update command (${SELF_UPDATE_COMMAND_ENV}) failed: ${detailParts.join('\n')}`);
+        }
+        const summaryLines = [
+          `Updated GoodVibes using ${SELF_UPDATE_COMMAND_ENV} (${custom.command?.join(' ') ?? ''}).`,
+          ...(custom.stdout ? [`stdout:\n${custom.stdout}`] : []),
+          ...(custom.stderr ? [`stderr:\n${custom.stderr}`] : []),
+          'Restart running GoodVibes programs and the daemon to use the updated release.',
+        ];
+        return {
+          text: summaryLines.join('\n'),
+          data: {
+            updated: true,
+            customCommand: custom.command ?? [],
+            ...(custom.stdout ? { stdout: custom.stdout } : {}),
+            ...(custom.stderr ? { stderr: custom.stderr } : {}),
+          },
+        };
+      }
+    }
     const install = await installOf(caller);
     // The daemon's own update path when its loop is on: the same check that installs what it finds and restarts into it.
     if (install.status.armed === true) {

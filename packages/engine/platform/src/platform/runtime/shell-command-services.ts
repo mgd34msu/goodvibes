@@ -1,6 +1,7 @@
 import type { ForensicsRegistry } from './forensics/index.js';
 import type { IntegrationHelperService } from './integration/helpers.js';
 import type { HookWorkbench } from '../hooks/workbench.js';
+import type { HookDispatcherFire } from '../hooks/dispatch-helpers.js';
 import type { KnowledgeService } from '../knowledge/index.js';
 import type { PluginManager } from '../plugins/manager.js';
 import type { PolicyRuntimeState } from './permissions/policy-runtime.js';
@@ -31,6 +32,7 @@ export interface BootstrapCommandShellServices {
   readonly platform: CommandPlatformShellServices;
   readonly ops: CommandOpsShellServices;
   readonly extensions: CommandExtensionShellServices;
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
 }
 
 export interface CreateBootstrapCommandShellServicesOptions {
@@ -58,6 +60,7 @@ export interface CreateBootstrapCommandShellServicesOptions {
   readonly knowledgeService?: KnowledgeService | undefined;
   readonly pluginManager?: PluginManager | undefined;
   readonly hookWorkbench?: HookWorkbench | undefined;
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
 }
 
 /**
@@ -100,5 +103,11 @@ export function createBootstrapCommandShellServices(
     pluginManager: options.pluginManager,
     hookWorkbench: options.hookWorkbench,
   };
-  return { workspace, platform, ops, extensions };
+  return {
+    workspace,
+    platform,
+    ops,
+    extensions,
+    ...(options.hookDispatcher ? { hookDispatcher: options.hookDispatcher } : {}),
+  };
 }

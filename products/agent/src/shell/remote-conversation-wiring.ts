@@ -39,13 +39,15 @@ export interface RemoteConversationWiringOptions {
    * the activity feed. Without it those lines go to `notify`.
    */
   readonly record?: ((message: string) => void) | undefined;
+  /** When true (e.g. `--ssh` remote tool shim mode), keep turns local so the local SSH-overridden ToolRegistry executes them. */
+  readonly disableHostedRouting?: boolean | undefined;
 }
 
 export interface RemoteConversationWiring {
   /** Request cancellation while retaining observation until terminal settlement. */
   cancelHostedTurn(): boolean;
   /** Steer an active daemon-hosted turn mid-flight via `sessions.steer`; false when no hosted turn is running. */
-  steerHostedTurn(text: string): boolean;
+  steerHostedTurn(text: string, onFailed?: () => void): boolean;
   /**
    * The tool a hosted turn is running right now, for the shell's tool preview
    * and Activity modal, both of which otherwise read a local snapshot that
@@ -279,7 +281,8 @@ export function installRemoteConversationRouting(
 
   const unbindExecutionMode = bindActiveExecutionMode(ctx.services.configManager, {
     hostedSessionId: () => router.hostedSessionId(),
-    hasHostedOwner: () => ctx.services.configManager.get('hostedSessions.routeConversationTurns') !== false
+    hasHostedOwner: () => options.disableHostedRouting !== true
+      && ctx.services.configManager.get('hostedSessions.routeConversationTurns') !== false
       && (nativePending !== undefined || nativeOwnerUnconfirmed || router.hostedSessionId() !== null),
     executionMode: () => router.executionMode(),
     executionModeDifference: () => router.executionModeDifference?.(),
@@ -365,6 +368,7 @@ export function installRemoteConversationRouting(
     observeNative,
     routeNativeOrExplain: async (source, intake, onNotSent, onUncertain) => {
       if (disposed) return detachedHandle();
+      if (options.disableHostedRouting === true) return null;
       if (ctx.services.configManager.get('hostedSessions.routeConversationTurns') === false) return null;
       if (nativePending) {
         options.notify('A native input is already pending, so this message was not sent and no second submission was created.');
@@ -471,7 +475,7 @@ export function installRemoteConversationRouting(
       }
       return false;
     },
-    steerHostedTurn: (text: string) => {
+    steerHostedTurn: (text: string, onFailed?: () => void) => {
       const hostedSessionId = router.hostedSessionId();
       if (!hostedSessionId || !activity.isActive()) return false;
       void ctx.services.daemonVerbs.invoke<unknown>('sessions.steer', {
@@ -480,7 +484,8 @@ export function installRemoteConversationRouting(
         surfaceKind: 'agent',
       }).catch((error: unknown) => {
         logger.debug('[remote-conversation] steering hosted turn failed', { hostedSessionId, error: String(error) });
-        options.notify(`Could not steer hosted turn: ${error instanceof Error ? error.message : String(error)}`);
+        options.notify(`Could not steer hosted turn: ${error instanceof Error ? error.message : String(error)}; prompt restored to composer.`);
+        onFailed?.();
         options.render();
       });
       return true;

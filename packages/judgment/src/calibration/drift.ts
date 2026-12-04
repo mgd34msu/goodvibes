@@ -67,6 +67,20 @@ function clamp01(value: number): number {
   return value < 0 ? 0 : value > 1 ? 1 : value;
 }
 
+function compareTimestamps(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  const aValid = Number.isFinite(ta);
+  const bValid = Number.isFinite(tb);
+  if (aValid && bValid) {
+    if (ta !== tb) return ta - tb;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  if (aValid) return -1;
+  if (bValid) return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function resolveFloor(
   floors: ReadonlyMap<string, number> | Readonly<Record<string, number>> | undefined,
   battery: string,
@@ -135,8 +149,9 @@ export function computeStatisticalDrift(
     ? new Set(options.expectedModels)
     : undefined;
 
-  // Sort chronologically oldest-first so rolling splits compare earlier vs recent accurately.
-  const ordered = [...entries].sort((a, b) => a.at.localeCompare(b.at));
+  // Sort chronologically oldest-first using parsed epoch time (with deterministic lexical fallback)
+  // so rolling splits compare earlier vs recent accurately across timezone offsets and fractional seconds.
+  const ordered = [...entries].sort((a, b) => compareTimestamps(a.at, b.at));
 
   interface BatteryAccumulator {
     calls: number;
@@ -184,7 +199,7 @@ export function computeStatisticalDrift(
   const batteries: BatteryStatisticalDrift[] = [];
   const allFindings: StatisticalDriftFinding[] = [];
 
-  for (const [battery, acc] of [...byBattery.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [battery, acc] of [...byBattery.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const checks = acc.checks;
     const truthChecks = checks.length;
     const rollingAccuracy = truthChecks === 0

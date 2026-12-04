@@ -24,6 +24,8 @@ export interface AutocompleteRegistry<Command extends AutocompleteCommand> {
 export interface AutocompleteListSource {
   readonly context: () => unknown;
   readonly rowsArrived: () => void;
+  /** Optional product surface folder so `/skill:<name>` completion includes surface-scoped skills. */
+  readonly surfaceRoot?: string | undefined;
 }
 /**
  * AutocompleteResult - A ranked match from the command registry.
@@ -77,6 +79,8 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
   /** Cached dynamic prompt templates and skills for this open dropdown; cleared on reset(). */
   private dynamicEntries: readonly AutocompleteCommand[] | null = null;
   private skillEntries: readonly AutocompleteCommand[] | 'loading' | null = null;
+  /** Monotonic generation incremented on reset() so stale async skill/list loads cannot overwrite newer dropdown state. */
+  private loadGeneration = 0;
   /** True only after the user explicitly pressed Up/Down on the current query. */
   private userNavigated = false;
 
@@ -84,6 +88,7 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
     private readonly registry: AutocompleteRegistry<Command>,
     private readonly commonNames: ReadonlySet<string> = new Set(),
     private readonly lists?: AutocompleteListSource | undefined,
+    private readonly surfaceRoot = '',
   ) {}
 
   private resolveShellPaths(): { readonly workingDirectory: string; readonly homeDirectory: string } | null {
@@ -114,11 +119,15 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
     if (this.skillEntries === null && this.lists) {
       this.skillEntries = 'loading';
       const source = this.lists;
+      const generation = this.loadGeneration;
+      const surfaceRoot = this.surfaceRoot || source.surfaceRoot || '';
       void listAvailableSkills({
         workingDirectory: shellPaths.workingDirectory,
         homeDirectory: shellPaths.homeDirectory,
+        ...(surfaceRoot ? { surfaceRoot } : {}),
       }).then(
         (skills) => {
+          if (this.loadGeneration !== generation) return;
           this.skillEntries = skills.map((skill) => ({
             name: `skill:${skill.name}`,
             description: `Skill: ${skill.description}`,
@@ -129,6 +138,7 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
           }
         },
         () => {
+          if (this.loadGeneration !== generation) return;
           this.skillEntries = [];
         },
       );
@@ -170,14 +180,21 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
     if (held) return held;
     if (!this.lists) return [];
     const source = this.lists;
+    const generation = this.loadGeneration;
     // A read lands in the map of the dropdown it was started for; once that dropdown is reset, nothing reads it.
     const rowsMap = this.listRows;
     rowsMap.set(key, 'reading');
     void readList(list, source.context(), earlier).then(
-      (rows) => { rowsMap.set(key, rows); },
-      () => { rowsMap.set(key, []); },
+      (rows) => {
+        if (this.loadGeneration !== generation || this.listRows !== rowsMap) return;
+        rowsMap.set(key, rows);
+      },
+      () => {
+        if (this.loadGeneration !== generation || this.listRows !== rowsMap) return;
+        rowsMap.set(key, []);
+      },
     ).then(() => {
-      if (this.listRows !== rowsMap) return;
+      if (this.loadGeneration !== generation || this.listRows !== rowsMap) return;
       if (!this.state.active || !this.state.argument) return;
       this.update(this.state.query);
       source.rowsArrived();
@@ -299,6 +316,7 @@ export class AutocompleteEngine<Command extends AutocompleteCommand = Autocomple
 
   /** Reset autocomplete to inactive state. */
   reset(): void {
+    this.loadGeneration += 1;
     this.listRows = new Map();
     this.dynamicEntries = null;
     this.skillEntries = null;

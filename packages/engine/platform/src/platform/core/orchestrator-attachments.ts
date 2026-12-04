@@ -6,6 +6,8 @@ import { isClassicOperation } from '../runtime/decision-policy.js';
 import type { ConversationManager } from './conversation.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import { PromptCacheWarmer, normalizePromptCacheWarmingSettings } from '../providers/prompt-cache-warming.js';
+import { computeUsageCostUsdCents } from '../providers/model-pricing.js';
+import { estimateConversationTokens } from './context-compaction.js';
 import type { PermissionManager } from '../permissions/manager.js';
 import { appendPlanModeInstruction } from '../permissions/plan-mode-instructions.js';
 import type { AcpManager } from '../acp/manager.js';
@@ -30,7 +32,8 @@ export interface OrchestratorFollowUpWiringDeps {
 export interface OrchestratorPromptCacheWarmerDeps {
   readonly conversation: ConversationManager;
   readonly toolRegistry: ToolRegistry;
-  readonly usage: OrchestratorUsageTotals;
+  readonly getUsage: () => OrchestratorUsageTotals;
+  readonly getLastInputTokens?: (() => number) | undefined;
   readonly getCoreServices: () => OrchestratorCoreServices;
   readonly getSystemPrompt: (signal?: AbortSignal) => string | Promise<string>;
 }
@@ -95,18 +98,23 @@ export function createOrchestratorPromptCacheWarmer(
       });
     },
     getSessionSpendUsd: () => {
+      const usage = deps.getUsage();
+      if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd > 0) {
+        return usage.costUsd;
+      }
       const registry = deps.getCoreServices().providerRegistry;
       if (!registry) return 0;
       try {
         const current = registry.getCurrentModel();
         const pricing = registry.resolveModelPricing(current.id, current.provider);
         if (pricing.status !== 'priced') return 0;
+        const ratio = registry.cacheRatios(current.provider);
         const { inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok } = pricing.rates;
         return (
-          (deps.usage.input * inputPerMTok)
-          + (deps.usage.output * outputPerMTok)
-          + (deps.usage.cacheRead * (cacheReadPerMTok ?? inputPerMTok * 0.1))
-          + (deps.usage.cacheWrite * (cacheWritePerMTok ?? inputPerMTok * 1.25))
+          (usage.input * inputPerMTok)
+          + (usage.output * outputPerMTok)
+          + (usage.cacheRead * (cacheReadPerMTok ?? inputPerMTok * (ratio?.read ?? 0.1)))
+          + (usage.cacheWrite * (cacheWritePerMTok ?? inputPerMTok * (ratio?.write ?? 1.25)))
         ) / 1_000_000;
       } catch {
         return 0;
@@ -116,27 +124,70 @@ export function createOrchestratorPromptCacheWarmer(
       const val = deps.getCoreServices().configManager?.get('behavior.budgetAlertUsd');
       return typeof val === 'number' && Number.isFinite(val) ? val : 0;
     },
+    estimatePingCostUsd: () => {
+      const registry = deps.getCoreServices().providerRegistry;
+      if (!registry) return 0.005;
+      try {
+        const current = registry.getCurrentModel();
+        const pricing = registry.resolveModelPricing(current.id, current.provider);
+        if (pricing.status === 'subscription') return 0;
+        if (pricing.status !== 'priced') return 0.005;
+        const liveTokens = deps.getLastInputTokens?.() ?? 0;
+        const contextTokens = liveTokens > 0
+          ? liveTokens
+          : estimateConversationTokens(deps.conversation.getMessagesForLLM()) + 500;
+        const ratio = registry.cacheRatios(current.provider);
+        const cacheReadPerMTok = pricing.rates.cacheReadPerMTok ?? (pricing.rates.inputPerMTok * (ratio?.read ?? 0.1));
+        return (Math.max(1, contextTokens) * cacheReadPerMTok + pricing.rates.outputPerMTok) / 1_000_000;
+      } catch {
+        return 0.005;
+      }
+    },
     sendWarmPing: async (signal) => {
       const services = deps.getCoreServices();
       const registry = services.providerRegistry;
       if (!registry) return;
+      const historyMessages = deps.conversation.getMessagesForLLM();
+      if (historyMessages.length === 0) return;
+      // Never warm-ping right after an assistant tool_calls turn whose tool results have not been recorded.
+      const lastHistory = historyMessages[historyMessages.length - 1];
+      if (lastHistory?.role === 'assistant' && lastHistory.toolCalls && lastHistory.toolCalls.length > 0) return;
       const current = registry.getCurrentModel();
       const provider = registry.getForModel(current.registryKey, current.provider);
       const sysPrompt = await deps.getSystemPrompt(signal);
-      const configuredProfile = services.configManager?.get('tools.profile') === 'codemode-first'
+      const codemodeEnabled = services.configManager?.get('tools.codemode.enabled') !== false;
+      const configuredProfile = services.configManager?.get('tools.profile') === 'codemode-first' && codemodeEnabled
         ? 'codemode-first'
         : 'full';
       const tools = deps.toolRegistry.getModelToolDefinitions(configuredProfile);
-      const messages = deps.conversation.getMessagesForLLM();
-      if (messages.length === 0) return;
-      await provider.chat({
+      const requestMessages = deps.conversation.getMessagesForRequest();
+      if (requestMessages.length === 0) return;
+      // Anthropic and Gemini reject trailing `role: 'assistant'` turns; ensure the keepalive request ends with `role: 'user'`.
+      const lastRequestMsg = requestMessages[requestMessages.length - 1];
+      const warmMessages = lastRequestMsg?.role === 'user'
+        ? requestMessages
+        : [...requestMessages, { role: 'user' as const, content: '[cache-keepalive]' }];
+      const response = await provider.chat({
         model: current.id,
-        messages,
+        messages: warmMessages,
         ...(sysPrompt ? { systemPrompt: sysPrompt } : {}),
         ...(tools.length > 0 ? { tools } : {}),
         maxTokens: 1,
+        maxRetries: 0,
         signal,
       });
+      if (response?.usage) {
+        const usage = deps.getUsage();
+        usage.input += response.usage.inputTokens;
+        usage.output += response.usage.outputTokens;
+        usage.cacheRead += response.usage.cacheReadTokens ?? 0;
+        usage.cacheWrite += response.usage.cacheWriteTokens ?? 0;
+        const pricing = registry.resolveModelPricing(current.id, current.provider, response.signInRoute?.route ?? null);
+        const costUsdCents = computeUsageCostUsdCents(pricing, response.usage, current.provider, registry.cacheRatios(current.provider));
+        if (costUsdCents !== null) {
+          usage.costUsd = (usage.costUsd ?? 0) + costUsdCents / 100;
+        }
+      }
     },
   });
 }

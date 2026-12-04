@@ -29,6 +29,7 @@ import { instrumentedLlmCall } from '../runtime/llm-observability.js';
 import {
   toAnthropicTools,
   toAnthropicMessages,
+  type AnthropicContentBlock,
 } from './tool-formats.js';
 import { toProviderError } from '../utils/error-display.js';
 import { createAnthropicSSEState, readAnthropicSSEStream, assembleAnthropicContentBlocks } from './anthropic-sse-assembler.js';
@@ -110,6 +111,15 @@ export interface AnthropicCompatOptions {
   modelsAsOf?: string | undefined;
   /** On-disk cache path for live-discovered model lists (TTL cached). */
   modelsCachePath?: string | undefined;
+}
+
+function isCacheableAnthropicBlock(block: AnthropicContentBlock | undefined): block is AnthropicContentBlock {
+  if (!block) return false;
+  if (block.type === 'thinking' || block.type === 'redacted_thinking') return false;
+  if (block.type === 'text') return block.text.trim().length > 0;
+  if (block.type === 'tool_result') return block.content.trim().length > 0;
+  if (block.type === 'image') return block.source.data.length > 0;
+  return true;
 }
 
 /**
@@ -318,7 +328,7 @@ export class AnthropicCompatProvider implements LLMProvider {
       };
 
       if (systemPrompt) {
-        body['system'] = this.enablePromptCaching
+        body['system'] = this.enablePromptCaching && systemPrompt.trim().length > 0
           ? [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }]
           : systemPrompt;
       }
@@ -333,14 +343,14 @@ export class AnthropicCompatProvider implements LLMProvider {
       }
 
       if (this.enablePromptCaching && anthropicMessages.length >= 2) {
-        // Place conversation-prefix breakpoint on the last non-thinking block before the newest message,
-        // preserving thinking-level cache stability (Anthropic forbids cache_control on thinking blocks).
+        // Place conversation-prefix breakpoint on the last non-thinking, non-empty block before the
+        // newest message (Anthropic returns HTTP 400 on thinking blocks and empty text/content blocks).
         outer: for (let mIdx = anthropicMessages.length - 2; mIdx >= 0; mIdx--) {
           const msg = anthropicMessages[mIdx];
           if (!msg || !Array.isArray(msg.content)) continue;
           for (let bIdx = msg.content.length - 1; bIdx >= 0; bIdx--) {
             const block = msg.content[bIdx];
-            if (!block || block.type === 'thinking' || block.type === 'redacted_thinking') continue;
+            if (!isCacheableAnthropicBlock(block)) continue;
             block.cache_control = { type: 'ephemeral' };
             break outer;
           }
@@ -481,9 +491,12 @@ export class AnthropicCompatProvider implements LLMProvider {
         streaming: true,
         toolCalling: true,
         parallelTools: true,
-        // This wrapper sends no cache_control blocks, so it does not claim caching.
-        promptCaching: false,
-        notes: ['Thinking controls are surfaced through the compat wrapper; prompt-cache breakpoints are not sent.'],
+        promptCaching: this.enablePromptCaching,
+        notes: [
+          this.enablePromptCaching
+            ? 'Thinking controls and ephemeral prompt-cache breakpoints are enabled through the compat wrapper.'
+            : 'Thinking controls are surfaced through the compat wrapper; prompt-cache breakpoints are not sent.',
+        ],
       },
       policy: {
         local: false,

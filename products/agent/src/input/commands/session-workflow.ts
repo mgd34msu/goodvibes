@@ -62,7 +62,7 @@ async function printSessionExport(
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const target = output.path
     ? paths.resolveWorkspacePath(output.path)
-    : join(paths.homeDirectory, 'goodvibes-exports', `session-${sessionId}-${stamp}.${format === 'text' ? 'txt' : 'md'}`);
+    : join(paths.homeDirectory, 'goodvibes-exports', `session-${sessionId}-${stamp}.${format === 'text' ? 'txt' : format === 'html' ? 'html' : 'md'}`);
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, redacted, { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
   // The path on its own line: a screen that shows a short answer keeps the first.
@@ -142,6 +142,7 @@ export async function resumeSavedSession(ctx: CommandContext, input: { readonly 
         const loaded = await loadSavedSessionIntoLive(ctx, sm, found.name, { force });
         const { meta } = loaded;
         const restoredAnchorCount = loaded.restoredAnchorCount;
+        ctx.emitResumeToken?.();
         ctx.renderRequest();
         ctx.print(
           [

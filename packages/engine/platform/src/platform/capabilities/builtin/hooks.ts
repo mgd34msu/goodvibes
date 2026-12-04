@@ -112,7 +112,7 @@ async function written<T>(caller: CapabilityCaller, work: () => Promise<T>): Pro
 const pointWords = (problem: string): string => problem.replace(/;?\s*the Hook points tab of Tools and extensions lists them\.?$/, '').replace(/\.$/, '');
 
 /** What a hook of each kind does, for a sentence. */
-const HOOK_KIND_WORDS: Readonly<Record<string, string>> = { command: 'runs a command', prompt: 'asks a model', agent: 'starts an agent', http: 'calls an address', ts: 'runs a script' };
+const HOOK_KIND_WORDS: Readonly<Record<string, string>> = { command: 'runs a command', prompt: 'asks a model', agent: 'starts an agent', http: 'calls an address', ts: 'runs a script', callback: 'runs a plugin callback' };
 const HELD_WORDS =' This folder is not trusted yet, so its hooks run nothing until you trust it (Permissions and safety, Trust this folder).';
 
 export const HOOKS_CONTRACTS: CapabilityDefinition<HooksCapabilityServices> = {
@@ -218,7 +218,7 @@ export const HOOKS_CHAIN: CapabilityDefinition<HooksCapabilityServices> = {
   ],
   sentence: 'A managed chain {name} over {events} is added to the hooks file until you change it.', done: '',
   // A chain runs its action by itself when its hook points fire in order: it loosens a protection.
-  touches: 'this-machine', lasts: 'kept', risk: 'loosens-a-protection', undoneBy: 'remove', example: { name: 'review-then-commit', events: 'Post:turn:end,Pre:tool:exec' },
+  touches: 'this-machine', lasts: 'kept', risk: 'loosens-a-protection', undoneBy: 'remove', example: { name: 'review-then-commit', events: 'Post:llm:chat,Pre:tool:exec' },
   async run(values, services, caller) {
     const api = services.hooks.forProject(caller.workingDirectory);
     const name = values.name!.trim();

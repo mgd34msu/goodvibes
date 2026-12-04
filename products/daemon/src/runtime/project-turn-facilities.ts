@@ -18,7 +18,7 @@
 import { isAbsolute, join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { checkCallerProject, holdProjectIdentity, projectIdentityOf } from '@goodvibes/engine/platform/platform/workspace';
-import { HookActivityTracker, HookDispatcher, type HookRunnerDeps } from '@goodvibes/engine/platform/platform/hooks';
+import { HookActivityTracker, HookDispatcher, type HookDefinition, type HookRunnerDeps } from '@goodvibes/engine/platform/platform/hooks';
 import type { OverflowHandlerConfig } from '@goodvibes/engine/platform/platform/tools';
 import {
   CODE_INDEX_ENABLED_CONFIG_KEY, createCodeIndexServices, createProjectEnvironment, createProjectToolServers, repositoryFileGate,
@@ -34,6 +34,7 @@ import { logger, outsideEveryCall, summarizeError } from '@goodvibes/engine/plat
 import type { RuntimeEventBus, ShellPathService } from './index.js';
 import type { DaemonWorkspaceCheckpoints } from './workspace-checkpointing.js';
 import { GOODVIBES_DAEMON_SURFACE_ROOT } from '../config/surface.js';
+import { subscribeDaemonHookChanges } from './plugin-composition.js';
 
 type HookEvent = Parameters<HookDispatcher['fire']>[0];
 type HookResult = Awaited<ReturnType<HookDispatcher['fire']>>;
@@ -52,6 +53,8 @@ export interface ProjectTurnFacilitiesOptions {
   readonly agentManager?: HookRunnerDeps['agentManager'];
   /** The daemon's hook-action runner (a hook's `command` action), as a program's dispatcher has its own. */
   readonly hookActions?: Parameters<HookDispatcher['setHookActions']>[0] | undefined;
+  /** The daemon's global hook dispatcher (holding daemon-loaded plugin hooks), mirrored safely into each project's dispatcher. */
+  readonly globalHookDispatcher?: HookDispatcher | undefined;
   readonly featureFlags?: OverflowHandlerConfig['featureFlags'];
   /** Tool servers: the daemon's settings (the shared `sandbox.*` containment), its sandboxes, bus and permission owner. */
   readonly tools?: {
@@ -145,9 +148,84 @@ export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOption
     const tracker = new HookActivityTracker();
     // Built as a program builds its own (runtime/client-services.ts): agent hooks spawn, command actions run, under
     // the same command guard. The action runner is the daemon's one; its detach is the daemon's at shutdown.
-    const dispatcher = new HookDispatcher({ ...(options.toolLLM ? { toolLLM: options.toolLLM } : {}),
+    const baseDispatcher = new HookDispatcher({ ...(options.toolLLM ? { toolLLM: options.toolLLM } : {}),
       ...(options.agentManager ? { agentManager: options.agentManager } : {}), projectRoot: key }, tracker);
-    if (options.hookActions) void dispatcher.setHookActions(options.hookActions, options.featureFlags ?? undefined);
+    if (options.hookActions) void baseDispatcher.setHookActions(options.hookActions, options.featureFlags ?? undefined);
+    let released = false;
+    // Mirror daemon-wide plugin hooks into this project's dispatcher without ever mutating global HookDefinitions:
+    // each mirrored entry is a shallow copy tracked by source reference so updates/unloads stay in sync and project
+    // teardown cleanly removes only its own mirrored copies.
+    const mirroredGlobalHooks = new Map<string, Map<HookDefinition, { readonly copy: HookDefinition; lastGlobalEnabled: boolean | undefined }>>();
+    const globalHookDispatcher = options.globalHookDispatcher;
+    const syncGlobalHooks = (): void => {
+      if (!globalHookDispatcher || released) return;
+      const globalEntries = globalHookDispatcher.listHooks();
+      const presentByPattern = new Map<string, Set<HookDefinition>>();
+      for (const { pattern, hook } of globalEntries) {
+        let set = presentByPattern.get(pattern);
+        if (!set) {
+          set = new Set();
+          presentByPattern.set(pattern, set);
+        }
+        set.add(hook);
+      }
+      for (const [pattern, bySource] of [...mirroredGlobalHooks.entries()]) {
+        const present = presentByPattern.get(pattern);
+        for (const [sourceHook, entry] of [...bySource.entries()]) {
+          if (!present?.has(sourceHook)) {
+            baseDispatcher.unregisterExact(pattern, entry.copy);
+            bySource.delete(sourceHook);
+          }
+        }
+        if (bySource.size === 0) mirroredGlobalHooks.delete(pattern);
+      }
+      for (const { pattern, hook } of globalEntries) {
+        let bySource = mirroredGlobalHooks.get(pattern);
+        if (!bySource) {
+          bySource = new Map();
+          mirroredGlobalHooks.set(pattern, bySource);
+        }
+        const existing = bySource.get(hook);
+        if (existing) {
+          if (hook.enabled !== existing.lastGlobalEnabled) {
+            if (hook.enabled === undefined) delete existing.copy.enabled;
+            else existing.copy.enabled = hook.enabled;
+            existing.lastGlobalEnabled = hook.enabled;
+          }
+          continue;
+        }
+        const copy: HookDefinition = { ...hook };
+        try {
+          baseDispatcher.register(pattern, copy);
+          bySource.set(hook, { copy, lastGlobalEnabled: hook.enabled });
+        } catch (error: unknown) {
+          logger.warn('[daemon] failed to mirror global hook into project dispatcher', {
+            project: key,
+            pattern,
+            hook: hook.name,
+            error: summarizeError(error),
+          });
+        }
+      }
+    };
+    syncGlobalHooks();
+    const unsubGlobalHooks = globalHookDispatcher ? subscribeDaemonHookChanges(globalHookDispatcher, syncGlobalHooks) : undefined;
+    const MIRROR_SYNC_READ_METHODS: ReadonlySet<PropertyKey> = new Set(['fire', 'listHooks', 'getHooks']);
+    const dispatcher: HookDispatcher = globalHookDispatcher
+      ? new Proxy(baseDispatcher, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (typeof value !== 'function') return value;
+            if (MIRROR_SYNC_READ_METHODS.has(prop)) {
+              return (...args: unknown[]): unknown => {
+                syncGlobalHooks();
+                return Reflect.apply(value, target, args);
+              };
+            }
+            return value.bind(target);
+          },
+        })
+      : baseDispatcher;
     const trust = options.trustFor(key);
     traceProjectHookRuns(options.shellPaths, key, tracker);
     // Every tool call fires its hooks here first: the call waits for the project's hooks file and its checkpoint
@@ -179,7 +257,6 @@ export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOption
 
     const workPlans = options.workPlans;
     const planServices: ProjectPlanningService[] = [];
-    let released = false;
     // Made on a turn's first use: in the process's own context, as the rest of the project's facilities.
     const workPlan = workPlans ? lazyWorkPlan(() => outsideEveryCall(async () => {
       const projectId = await workPlans.projectIdOf(key);
@@ -295,6 +372,13 @@ export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOption
       } } : {}),
       release: async () => {
         released = true;
+        unsubGlobalHooks?.();
+        for (const [pattern, bySource] of mirroredGlobalHooks.entries()) {
+          for (const entry of bySource.values()) {
+            baseDispatcher.unregisterExact(pattern, entry.copy);
+          }
+        }
+        mirroredGlobalHooks.clear();
         for (const service of planServices.splice(0)) service.dispose();
         if (codeIndex) {
           try { codeIndex.codeIndexReindexScheduler.dispose(); codeIndex.codeIndexStore.close(); } catch { /* closed with the daemon */ }

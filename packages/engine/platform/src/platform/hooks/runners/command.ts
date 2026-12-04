@@ -19,17 +19,68 @@ import { summarizeError } from '../../utils/error-display.js';
 import { hookTimeoutSeconds, type HookExecutionOptions } from '../execution.js';
 import { OwnedProcessGroupUnsupportedError, runProcess } from '../../utils/process-runner.js';
 
+const VALID_HOOK_DECISIONS: ReadonlySet<string> = new Set(['allow', 'deny', 'ask']);
+
+/**
+ * Parse a hook runner's text output (stdout, HTTP body, or prompt response) as HookResult JSON.
+ * Empty output always succeeds with `{ ok: true }`.
+ * When `strictJson` is true (fail-closed or decision points), non-empty output that is not valid
+ * JSON, does not parse to a plain object, carries an unrecognized `decision` value, or has a
+ * non-boolean `ok` field fails closed with `{ ok: false, error: 'invalid hook JSON response' }`.
+ */
+export function parseHookJsonResponse(raw: string, strictJson: boolean): HookResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return strictJson ? { ok: false, error: 'invalid hook JSON response' } : { ok: true };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return strictJson ? { ok: false, error: 'invalid hook JSON response' } : { ok: true };
+  }
+  const record = parsed as Record<string, unknown>;
+  const decisionInvalid = record['decision'] !== undefined
+    && (typeof record['decision'] !== 'string' || !VALID_HOOK_DECISIONS.has(record['decision']));
+  if (decisionInvalid && strictJson) {
+    return { ok: false, error: 'invalid hook JSON response' };
+  }
+  if (record['ok'] !== undefined && typeof record['ok'] !== 'boolean' && strictJson) {
+    return { ok: false, error: 'invalid hook JSON response' };
+  }
+  const result = parsed as HookResult;
+  const normalized: HookResult = {
+    ...result,
+    ok: typeof record['ok'] === 'boolean' ? record['ok'] : true,
+  };
+  if (decisionInvalid) {
+    delete normalized.decision;
+  }
+  return normalized;
+}
+
 /**
  * Run a shell command hook.
  * The event JSON is written to stdin; stdout is parsed as HookResult JSON.
- * If stdout is not valid JSON, returns { ok: true } (fire-and-forget semantics).
+ * When `strictJson` is false and stdout is not valid JSON, returns { ok: true } (fire-and-forget semantics).
+ * When `strictJson` is true, non-empty invalid JSON or unrecognized decisions fail closed.
  */
-export async function run(hook: HookDefinition, event: HookEvent, options?: HookExecutionOptions, cwd?: string): Promise<HookResult> {
+export async function run(
+  hook: HookDefinition,
+  event: HookEvent,
+  options?: HookExecutionOptions & { readonly strictJson?: boolean | undefined },
+  cwd?: string,
+  strictJson?: boolean,
+): Promise<HookResult> {
   const command = hook.command;
   if (!command) {
     return { ok: false, error: 'command hook missing "command" field' };
   }
 
+  const strict = strictJson ?? options?.strictJson ?? false;
   const timeoutSeconds = hookTimeoutSeconds(hook, 'command');
   const timeoutMs = timeoutSeconds * 1000;
   const eventJson = JSON.stringify(event);
@@ -53,12 +104,7 @@ export async function run(hook: HookDefinition, event: HookEvent, options?: Hook
           error: `command exited with code ${result.exitCode}${result.stderr ? ': ' + result.stderr.slice(0, 200) : ''}`,
         };
       }
-      try {
-        const parsed = JSON.parse(result.stdout.trim()) as HookResult;
-        return { ...parsed, ok: parsed.ok ?? true };
-      } catch {
-        return { ok: true };
-      }
+      return parseHookJsonResponse(result.stdout, strict);
     }
     // Its own process group, so a deadline stops the shell and anything it
     // started, which would otherwise keep the output pipes open.
@@ -126,19 +172,7 @@ export async function run(hook: HookDefinition, event: HookEvent, options?: Hook
       };
     }
 
-    const trimmed = stdout.trim();
-    if (!trimmed) {
-      return { ok: true };
-    }
-
-    try {
-      const result = JSON.parse(trimmed) as HookResult;
-      // Use the parsed ok value if present, default to true otherwise
-      return { ...result, ok: result.ok ?? true };
-    } catch {
-      // Non-JSON output is acceptable; treat as success
-      return { ok: true };
-    }
+    return parseHookJsonResponse(stdout, strict);
   } catch (err) {
     const message = summarizeError(err);
     const code = err instanceof OwnedProcessGroupUnsupportedError ? err.code : undefined;

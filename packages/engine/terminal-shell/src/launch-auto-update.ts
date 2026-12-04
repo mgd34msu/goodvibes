@@ -11,6 +11,7 @@
  * outcome is printed when it settles.
  */
 import {
+  SELF_UPDATE_COMMAND_ENV,
   SuiteUpdateRecoveryError,
   UpdateTransactionError,
   normalizeVersion,
@@ -74,10 +75,23 @@ export type LaunchAutoUpdateOutcome =
   | { readonly action: 'restart'; readonly latestTag: string }
   | { readonly action: 'halt'; readonly error: unknown };
 
+/** Outcome returned when `GOODVIBES_SELF_UPDATE_COMMAND` succeeds at launch. */
+export interface CustomLaunchUpdateResult {
+  readonly updated: true;
+  readonly customCommand: readonly string[];
+  readonly version?: string | undefined;
+  readonly stdout?: string | undefined;
+  readonly stderr?: string | undefined;
+}
+
+export type LaunchApplyResult = SuiteUpdateResult | CustomLaunchUpdateResult;
+
 /** What one launch installs with: the product's own installer, given the budget's signal and the progress it reports. */
 export interface LaunchApplyRequest {
   readonly signal: AbortSignal;
   readonly progress: UpdateSwapProgress;
+  /** The release tag resolved during preflight, when available. */
+  readonly latestTag?: string | undefined;
 }
 
 export interface LaunchAutoUpdateInput {
@@ -106,8 +120,8 @@ export interface LaunchAutoUpdateProduct {
   /** The one line an install that cannot be swapped says, or nothing. */
   readonly unswappable: (kind: Exclude<InstallKind, 'binary'>) => string | undefined;
   readonly repairRequired?: ((version: string) => boolean) | undefined;
-  /** Install the release; resolves the suite actually installed, or nothing when there was nothing newer after all. */
-  readonly apply: (request: LaunchApplyRequest) => Promise<SuiteUpdateResult | void>;
+  /** Install the release; resolves the suite or custom update actually installed, or nothing when there was nothing newer after all. */
+  readonly apply: (request: LaunchApplyRequest) => Promise<LaunchApplyResult | void>;
   /** True when `apply` is the product's own suite installer, whose empty result means "nothing to install". */
   readonly applyReportsInstalled: boolean;
   /** Runs once an install is in place, before the restart (a durable receipt). */
@@ -133,18 +147,21 @@ export async function runLaunchAutoUpdate(input: LaunchAutoUpdateInput, product:
   const check = preflight.check;
 
   const applyTimeoutMs = input.applyTimeoutMs ?? input.settings.applyTimeoutMs ?? LAUNCH_APPLY_TIMEOUT_MS;
-  input.print(`downloading ${check.latestTag}…`);
+  const hasCustomSelfUpdate = Boolean(input.env[SELF_UPDATE_COMMAND_ENV]?.trim());
+  input.print(hasCustomSelfUpdate ? `running custom self-update for ${check.latestTag}…` : `downloading ${check.latestTag}…`);
   // Cancelled only when this process ends; no clock cancels the install.
   const controller = new AbortController();
   const progress = createUpdateSwapProgress();
   try {
-    const applyPromise = product.apply({ signal: controller.signal, progress });
+    const applyPromise = product.apply({ signal: controller.signal, progress, latestTag: check.latestTag });
     // When the launch stops waiting, the install keeps running and its late
     // outcome is reported, because the launch has told the user to expect it.
     let reportLateOutcome = false;
     applyPromise.then(
       (late) => {
-        if (reportLateOutcome && late) input.print(`background update finished: v${late.version} is installed; restart to use it`);
+        if (!reportLateOutcome || !late) return;
+        const version = late.version ? `v${normalizeVersion(late.version)}` : check.latestTag;
+        input.print(`background update finished: ${version} is installed; restart to use it`);
       },
       (error) => {
         if (!reportLateOutcome) return;
@@ -164,9 +181,9 @@ export async function runLaunchAutoUpdate(input: LaunchAutoUpdateInput, product:
       input.print(`update still ${progress.begun ? 'finishing' : 'downloading'} in background; restart to use v${normalizeVersion(progress.targetTag ?? check.latestTag)} once it completes`);
       return { action: 'continue', reason: 'update-in-background' };
     }
-    // The release may move between preflight and apply: report only what the suite transaction installed.
+    // The release may move between preflight and apply: report only what the suite or custom transaction installed.
     if (applyResult === undefined && product.applyReportsInstalled) return { action: 'continue', reason: 'already-current' };
-    const installedTag = applyResult ? `v${normalizeVersion(applyResult.version)}` : check.latestTag;
+    const installedTag = applyResult?.version ? `v${normalizeVersion(applyResult.version)}` : check.latestTag;
     product.installed?.(installedTag);
     input.print(`auto-update: ${installedTag} installed; restarting onto the new version`);
     return { action: 'restart', latestTag: installedTag };

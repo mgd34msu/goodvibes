@@ -717,7 +717,7 @@ const MEMORY_EMBEDDING_DOCTOR_REPORT_SCHEMA = objectSchema({
 }, ['activeProviderId', 'providers', 'asyncProviders', 'syncProviders', 'warnings']);
 
 export const MEMORY_VECTOR_STATS_SCHEMA = objectSchema({
-  backend: enumSchema(['sqlite-vec']),
+  backend: enumSchema(['sqlite-vec', 'pure-ts-cosine']),
   enabled: BOOLEAN_SCHEMA,
   available: BOOLEAN_SCHEMA,
   path: STRING_SCHEMA,

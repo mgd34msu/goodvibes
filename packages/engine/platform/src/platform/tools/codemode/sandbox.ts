@@ -180,6 +180,15 @@ export async function executeCodemodeScript(
   }
 
   const module = await loadQuickJSModule();
+  if (signal?.aborted) {
+    return {
+      success: false,
+      output: '',
+      error: 'Codemode execution aborted before start.',
+      images: [],
+      toolCallsInvoked: 0,
+    };
+  }
   const runtime = module.newRuntime();
   const memoryBytes = Math.max(16, Math.min(1024, Math.floor(options.maxMemoryMb))) * 1024 * 1024;
   runtime.setMemoryLimit(memoryBytes);
@@ -238,7 +247,12 @@ export async function executeCodemodeScript(
       interruptedReason = `Codemode execution exceeded timeout of ${options.timeoutMs}ms.`;
       reject(new Error(interruptedReason));
     }, Math.max(1000, options.timeoutMs));
+    if (typeof (timeoutTimer as { unref?: () => void }).unref === 'function') {
+      (timeoutTimer as { unref: () => void }).unref();
+    }
   });
+  // Prevent unhandledRejection if the script fails/returns early or signal aborts before Promise.race.
+  abortPromise.catch(() => {});
 
   try {
     // 1. console.{log,info,warn,error}
@@ -495,6 +509,15 @@ export async function executeCodemodeScript(
     bootstrapResult.value.dispose();
 
     // 8. Evaluate transpiled script and await top-level promise
+    if (signal?.aborted) {
+      return {
+        success: false,
+        output: [...consoleLines, ...textOutputs].join('\n'),
+        error: interruptedReason ?? 'Codemode execution aborted.',
+        images,
+        toolCallsInvoked,
+      };
+    }
     const evalResult = ctx.evalCode(jsCode, 'codemode.ts');
     if (evalResult.error) {
       const errText = formatQuickJSError(ctx.dump(evalResult.error));

@@ -4,6 +4,7 @@
 import { readJsonFileOrQuarantine, writeJsonFileAtomicSafe } from '../utils/atomic-json-store.js';
 import { logger } from '../utils/logger.js';
 import { ProviderAttemptDeniedError } from './attempt-guard.js';
+import { normalizeGitHubDomain } from './github-copilot-device-auth.js';
 import { VERSION } from '../version.js';
 
 /**
@@ -12,6 +13,7 @@ import { VERSION } from '../version.js';
  * never presented to the Copilot token endpoint.
  */
 export const COPILOT_TOKEN_ENV_VARS = ['COPILOT_GITHUB_TOKEN'] as const;
+const DEFAULT_GITHUB_DOMAIN = 'github.com';
 const TOKEN_URL = 'https://api.github.com/copilot_internal/v2/token';
 const ACCOUNT_URL = 'https://api.github.com/copilot_internal/user';
 const DEFAULT_API_BASE_URL = 'https://api.individual.githubcopilot.com';
@@ -35,9 +37,17 @@ export interface CopilotSession {
 }
 /** Opaque native identity. It carries cancellation, never a source/session token. */
 export interface CopilotCredentialOwner { readonly signal: AbortSignal }
+interface ParsedSourceCredential {
+  readonly raw: string;
+  readonly token: string;
+  readonly domain: string;
+}
+
 interface OwnedCredential {
   readonly owner: CopilotCredentialOwner;
+  readonly rawSource: string;
   readonly source: string;
+  readonly domain: string;
   readonly abort: AbortController;
   session?: CopilotSession;
   pending?: Promise<CopilotSession>;
@@ -50,19 +60,78 @@ interface SessionOptions {
   readonly fetchFn?: typeof fetch | undefined;
   /** A Copilot token the registry resolved (environment, then the secrets store); read before the environment. */
   readonly token?: string | undefined;
+  /** Optional explicit GitHub Enterprise domain override (defaults to github.com or the domain persisted with the token). */
+  readonly domain?: string | undefined;
 }
 function changed(): ProviderAttemptDeniedError {
   return new ProviderAttemptDeniedError(new Error('The original GitHub Copilot credential changed. Retry with the currently selected account.'));
 }
-function sourceToken(env: NodeJS.ProcessEnv, injected?: string): string | null {
-  if (injected?.trim()) return injected.trim();
+function parseSourceCredential(raw: string, explicitDomain?: string): ParsedSourceCredential | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const fallbackDomain = explicitDomain?.trim() ? normalizeGitHubDomain(explicitDomain) : DEFAULT_GITHUB_DOMAIN;
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { raw: `${fallbackDomain}\0${trimmed}`, token: trimmed, domain: fallbackDomain };
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      const token = typeof record['token'] === 'string' ? record['token'].trim() : '';
+      if (!token) return null;
+      const persistedDomain = typeof record['domain'] === 'string' && record['domain'].trim()
+        ? normalizeGitHubDomain(record['domain'])
+        : fallbackDomain;
+      const domain = explicitDomain?.trim() ? fallbackDomain : persistedDomain;
+      return { raw: `${domain}\0${token}`, token, domain };
+    }
+  }
+  return { raw: `${fallbackDomain}\0${trimmed}`, token: trimmed, domain: fallbackDomain };
+}
+function sourceCredential(env: NodeJS.ProcessEnv, injected?: string, explicitDomain?: string): ParsedSourceCredential | null {
+  if (injected?.trim()) return parseSourceCredential(injected, explicitDomain);
   for (const key of COPILOT_TOKEN_ENV_VARS) {
     const value = env[key];
-    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'string' && value.trim()) return parseSourceCredential(value, explicitDomain);
   }
   return null;
 }
-function parseSession(value: unknown): CopilotSession {
+function copilotEndpointsForDomain(domain: string): {
+  readonly tokenUrl: string;
+  readonly accountUrl: string;
+  readonly defaultApiBaseUrl: string;
+} {
+  if (domain === DEFAULT_GITHUB_DOMAIN) {
+    return {
+      tokenUrl: TOKEN_URL,
+      accountUrl: ACCOUNT_URL,
+      defaultApiBaseUrl: DEFAULT_API_BASE_URL,
+    };
+  }
+  // GitHub Enterprise Cloud with data residency (*.ghe.com) uses api.<domain>;
+  // self-hosted GitHub Enterprise Server exposes REST under https://<domain>/api/v3.
+  if (domain.endsWith('.ghe.com')) {
+    return {
+      tokenUrl: `https://api.${domain}/copilot_internal/v2/token`,
+      accountUrl: `https://api.${domain}/copilot_internal/user`,
+      defaultApiBaseUrl: `https://copilot-api.${domain}`,
+    };
+  }
+  return {
+    tokenUrl: `https://${domain}/api/v3/copilot_internal/v2/token`,
+    accountUrl: `https://${domain}/api/v3/copilot_internal/user`,
+    defaultApiBaseUrl: `https://copilot-api.${domain}`,
+  };
+}
+function isAllowedCopilotApiHost(hostname: string, domain: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower === 'githubcopilot.com' || lower.endsWith('.githubcopilot.com')) return true;
+  if (domain !== DEFAULT_GITHUB_DOMAIN && (lower === domain || lower.endsWith(`.${domain}`))) return true;
+  return false;
+}
+function parseSession(value: unknown, domain: string): CopilotSession {
   if (!value || typeof value !== 'object') throw new Error('Invalid Copilot session response');
   const record = value as Record<string, unknown>;
   const token = typeof record['token'] === 'string' ? record['token'].trim() : '';
@@ -71,11 +140,14 @@ function parseSession(value: unknown): CopilotSession {
   const expiresAt = expiry < 100_000_000_000 ? expiry * 1000 : expiry;
   if (!token || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw new Error('Invalid Copilot session response');
   const endpoint = token.match(/(?:^|;)\s*proxy-ep=([^;\s]+)/i)?.[1];
-  let baseUrl = DEFAULT_API_BASE_URL;
+  let baseUrl = copilotEndpointsForDomain(domain).defaultApiBaseUrl;
   if (endpoint) {
     try {
       const parsed = new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`);
-      baseUrl = `https://${parsed.hostname.replace(/^proxy\./i, 'api.')}`;
+      const candidateHost = parsed.hostname.replace(/^proxy\./i, 'api.');
+      if (parsed.protocol === 'https:' && isAllowedCopilotApiHost(candidateHost, domain)) {
+        baseUrl = `https://${candidateHost}`;
+      }
     } catch { /* An absent/invalid optional endpoint uses the standard Copilot API. */ }
   }
   return Object.freeze({ token, expiresAt, baseUrl });
@@ -102,12 +174,14 @@ export class CopilotSessions {
   constructor(options: SessionOptions) { this.#options = { ...options }; }
 
   capture(): CopilotCredentialOwner | null {
-    const source = sourceToken(this.#options.env ?? process.env, this.#options.token);
-    if (source === null && this.#credential === null) return null;
-    if (source !== null && this.#credential?.source === source) return this.#credential.owner;
+    const parsed = sourceCredential(this.#options.env ?? process.env, this.#options.token, this.#options.domain);
+    if (parsed === null && this.#credential === null) return null;
+    if (parsed !== null && this.#credential?.rawSource === parsed.raw) return this.#credential.owner;
     const previous = this.#credential;
     const abort = new AbortController();
-    this.#credential = source === null ? null : { source, abort, owner: Object.freeze({ signal: abort.signal }) };
+    this.#credential = parsed === null
+      ? null
+      : { rawSource: parsed.raw, source: parsed.token, domain: parsed.domain, abort, owner: Object.freeze({ signal: abort.signal }) };
     // Publish the replacement first: synchronous abort listeners cannot recover
     // the retired owner or revive its session when the old value is restored.
     previous?.abort.abort(changed());
@@ -181,23 +255,25 @@ export class CopilotSessions {
     const credential = this.#credential;
     if (!credential || credential.owner !== owner) throw changed();
     const source = credential.source;
+    const domain = credential.domain;
+    const endpoints = copilotEndpointsForDomain(domain);
     // A token the exchange already refused is used as it is; it is not offered to the exchange again.
-    if (credential.direct) return this.directSession(owner, source, signal, null);
+    if (credential.direct) return this.directSession(owner, source, domain, signal, null);
     let response: Response;
     try {
-      response = await (this.#options.fetchFn ?? fetch)(TOKEN_URL, {
+      response = await (this.#options.fetchFn ?? fetch)(endpoints.tokenUrl, {
         method: 'GET', signal, redirect: 'error',
         headers: { Accept: 'application/json', Authorization: `Bearer ${source}`, ...copilotIdeHeaders(true) },
       });
     } catch {
       this.assertCurrent(owner); signal.throwIfAborted();
-      throw new Error('GitHub Copilot session exchange could not reach GitHub. Check the configured account and connection.');
+      throw new Error(`GitHub Copilot session exchange could not reach ${domain}. Check the configured account and connection.`);
     }
     try {
       this.assertCurrent(owner); signal.throwIfAborted();
       if (DIRECT_TOKEN_STATUSES.has(response.status)) {
         await response.body?.cancel().catch(() => {});
-        const session = await this.directSession(owner, source, signal, response.status);
+        const session = await this.directSession(owner, source, domain, signal, response.status);
         credential.direct = true;
         return session;
       }
@@ -206,7 +282,7 @@ export class CopilotSessions {
       try { raw = await response.json(); }
       catch { this.assertCurrent(owner); signal.throwIfAborted(); throw new Error('Invalid Copilot session response'); }
       this.assertCurrent(owner); signal.throwIfAborted();
-      return parseSession(raw);
+      return parseSession(raw, domain);
     } finally {
       if (!response.bodyUsed) await response.body?.cancel().catch(() => {});
     }
@@ -217,20 +293,21 @@ export class CopilotSessions {
    * the exchange (HTTP 403, whatever the client identity) but is accepted by
    * the Copilot API itself as the bearer (checked live on 2026-11-17). The
    * account's Copilot API host is read from GitHub, and the token is sent only
-   * to a `githubcopilot.com` host.
+   * to a `githubcopilot.com` (or configured GHE domain) host.
    * One account read per session window; the exchange is not asked again.
    */
-  private async directSession(owner: CopilotCredentialOwner, source: string, signal: AbortSignal, exchangeStatus: number | null): Promise<CopilotSession> {
+  private async directSession(owner: CopilotCredentialOwner, source: string, domain: string, signal: AbortSignal, exchangeStatus: number | null): Promise<CopilotSession> {
     const refused = exchangeStatus === null ? '' : `Copilot token exchange failed: HTTP ${exchangeStatus}, and `;
+    const endpoints = copilotEndpointsForDomain(domain);
     let response: Response;
     try {
-      response = await (this.#options.fetchFn ?? fetch)(ACCOUNT_URL, {
+      response = await (this.#options.fetchFn ?? fetch)(endpoints.accountUrl, {
         method: 'GET', signal, redirect: 'error',
         headers: { Accept: 'application/json', Authorization: `Bearer ${source}`, ...copilotIdeHeaders(true) },
       });
     } catch {
       this.assertCurrent(owner); signal.throwIfAborted();
-      throw new Error(`${refused}the GitHub Copilot account could not be read. Check the configured account and connection.`);
+      throw new Error(`${refused}the GitHub Copilot account could not be read from ${domain}. Check the configured account and connection.`);
     }
     try {
       this.assertCurrent(owner); signal.throwIfAborted();
@@ -239,13 +316,13 @@ export class CopilotSessions {
       try { raw = await response.json(); }
       catch { this.assertCurrent(owner); signal.throwIfAborted(); throw new Error(`${refused}the GitHub Copilot account answer was not JSON.`); }
       this.assertCurrent(owner); signal.throwIfAborted();
-      const endpoints = raw && typeof raw === 'object' ? (raw as Record<string, unknown>)['endpoints'] : undefined;
-      const api = endpoints && typeof endpoints === 'object' ? (endpoints as Record<string, unknown>)['api'] : undefined;
-      let baseUrl = DEFAULT_API_BASE_URL;
+      const rawEndpoints = raw && typeof raw === 'object' ? (raw as Record<string, unknown>)['endpoints'] : undefined;
+      const api = rawEndpoints && typeof rawEndpoints === 'object' ? (rawEndpoints as Record<string, unknown>)['api'] : undefined;
+      let baseUrl = endpoints.defaultApiBaseUrl;
       if (typeof api === 'string') {
         try {
           const parsed = new URL(api);
-          if (parsed.protocol === 'https:' && (parsed.hostname === 'githubcopilot.com' || parsed.hostname.endsWith('.githubcopilot.com'))) baseUrl = `https://${parsed.hostname}`;
+          if (parsed.protocol === 'https:' && isAllowedCopilotApiHost(parsed.hostname, domain)) baseUrl = `https://${parsed.hostname}`;
         } catch { /* An absent or foreign endpoint uses the standard Copilot API. */ }
       }
       return Object.freeze({ token: source, baseUrl, expiresAt: Date.now() + DIRECT_SESSION_WINDOW_MS });

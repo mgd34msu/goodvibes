@@ -87,6 +87,7 @@ import {
   getCodeIndexMeta,
   getFileRevision,
   listIndexedPaths,
+  reconcileCodeIndexVectorBackend,
   rowToChunk,
   searchCodeVectorsFallback,
   setCodeIndexMeta,
@@ -265,6 +266,13 @@ export class CodeIndexStore {
         migrations: [{ toVersion: CODE_INDEX_SCHEMA_VERSION, up: (targetDb) => migrateCodeIndexSchema(targetDb, fallback) }],
       });
       createCodeIndexSchema(opened, fallback);
+      const backendCheck = reconcileCodeIndexVectorBackend(opened, fallback);
+      if (backendCheck.cleared) {
+        logger.info('Code index vector backend changed; cleared stale chunks for rebuild', {
+          previousBackend: backendCheck.previousBackend ?? 'unknown',
+          activeBackend: backendCheck.activeBackend,
+        });
+      }
     } catch (err) {
       this.close();
       this.available = false;
@@ -413,10 +421,11 @@ export class CodeIndexStore {
     for (const row of rows) {
       const chunk = getChunkByRowId(db, Number(row.rowid));
       if (!chunk) continue;
+      const distance = Number(row.distance);
       results.push({
         chunk,
-        distance: Number(row.distance),
-        similarity: distanceToSimilarity(Number(row.distance)),
+        distance,
+        similarity: row.similarity !== undefined ? row.similarity : distanceToSimilarity(distance),
         label,
       });
     }
@@ -458,7 +467,7 @@ export class CodeIndexStore {
     checkLifecycle();
     await this.ensureIntelligenceReady();
     checkLifecycle();
-    const authorized = await prepareAuthorizedCodeSnapshots(input, this.embeddingRegistry, db, this.intelligence, checkLifecycle);
+    const authorized = await prepareAuthorizedCodeSnapshots(input, this.embeddingRegistry, db, this.intelligence, checkLifecycle, this.usePureTsFallback);
     input.signal.throwIfAborted();
     checkLifecycle();
     this.authorizedIndex = authorized;

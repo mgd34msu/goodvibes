@@ -131998,7 +131998,8 @@
                 "backend": {
                   "type": "string",
                   "enum": [
-                    "sqlite-vec"
+                    "sqlite-vec",
+                    "pure-ts-cosine"
                   ]
                 },
                 "enabled": {
@@ -132209,7 +132210,8 @@
                 "backend": {
                   "type": "string",
                   "enum": [
-                    "sqlite-vec"
+                    "sqlite-vec",
+                    "pure-ts-cosine"
                   ]
                 },
                 "enabled": {
@@ -135215,7 +135217,8 @@
                 "backend": {
                   "type": "string",
                   "enum": [
-                    "sqlite-vec"
+                    "sqlite-vec",
+                    "pure-ts-cosine"
                   ]
                 },
                 "enabled": {
@@ -135314,7 +135317,8 @@
                 "backend": {
                   "type": "string",
                   "enum": [
-                    "sqlite-vec"
+                    "sqlite-vec",
+                    "pure-ts-cosine"
                   ]
                 },
                 "enabled": {

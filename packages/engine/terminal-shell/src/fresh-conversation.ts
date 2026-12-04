@@ -37,6 +37,8 @@ export interface FreshConversationContext {
    * starts a fresh one instead of continuing the conversation that was cleared.
    */
   readonly abandonHostedSession?: (() => void) | undefined;
+  /** Re-advertise the terminal multiplexer OSC 7577 resume token after the conversation resets. */
+  readonly emitResumeToken?: (() => void) | undefined;
 }
 
 import { saveWorkTreeFolds } from './work-tree-fold-store.js';
@@ -161,5 +163,6 @@ export function startFreshConversation(ctx: FreshConversationContext, surface?: 
   // Token counters and context usage come from the transcript: now empty.
   ctx.session.hydrateSessionUsage?.();
   conversation.rebuildHistory();
+  ctx.emitResumeToken?.();
   return { savedAs };
 }

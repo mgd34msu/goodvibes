@@ -33,13 +33,14 @@ import { callWithFailover, failoverTargetOf, type FailoverTarget } from '../prov
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import type { CompactionContext, CompactionResult, CompactionEvent } from './compaction-types.js';
-import { estimateTokens } from './compaction-types.js';
+import { compactionConfigForWindow, estimateTokens } from './compaction-types.js';
 import { estimateConversationTokens } from './context-compaction.js';
 import {
   extractCumulativeTrackedFiles,
   formatTrackedFilesSection,
   splitOversizedTurn,
   summarizeSplitTurnPrefix,
+  trimKeptTailToBudget,
 } from './compaction-split.js';
 import {
   buildHandoffHeader,
@@ -182,8 +183,67 @@ export async function distillConversation(
 ): Promise<CompactionResult> {
   const work = new OwnedJudgmentWork(ctx);
   work.assertCurrent();
+  const baseConfig = compactionConfigForWindow(ctx.contextWindow);
+  const config = ctx.budgetOverrides ? { ...baseConfig, ...ctx.budgetOverrides } : baseConfig;
   const tokensBeforeEstimate = estimateConversationTokens(ctx.messages);
-  const fullTranscript = buildTranscript(ctx.messages);
+
+  // Honor Pre:compact:* hook summaryOverride identically to structured compaction.
+  if (ctx.summaryOverride && ctx.summaryOverride.trim().length > 0) {
+    const header = buildHandoffHeader();
+    const reinjected = buildReinjectedInstructions(ctx.instructionChain, ctx.activeSkillFrontmatter);
+    const trackedText = formatTrackedFilesSection(extractCumulativeTrackedFiles(ctx.messages, ctx.trackedFiles));
+    const overrideParts = [header.content];
+    if (reinjected) overrideParts.push(reinjected.header, reinjected.content);
+    overrideParts.push(ctx.summaryOverride.trim());
+    if (trackedText) overrideParts.push('## Tracked Files', trackedText);
+    const compactedText = overrideParts.join('\n\n');
+    const newMessages: ProviderMessage[] = [{ role: 'user', content: compactedText }];
+    const tokensAfterEstimate = estimateConversationTokens(newMessages);
+    const overrideEvent: CompactionEvent = {
+      timestamp: Date.now(),
+      messagesBeforeCompaction: ctx.messages.length,
+      messagesAfterCompaction: newMessages.length,
+      tokensBeforeEstimate,
+      tokensAfterEstimate,
+      modelId: ctx.extractionModelId,
+      trigger: ctx.trigger,
+      ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
+      sectionsIncluded: [
+        'handoff-header',
+        ...(reinjected ? ['reinjected-instructions'] : []),
+        'hook-summary-override',
+        ...(trackedText ? ['tracked-files'] : []),
+      ],
+      validationPassed: true,
+      instructionsReinjected: reinjected !== null,
+    };
+    return {
+      messages: newMessages,
+      summary: compactedText,
+      tokensBeforeEstimate,
+      tokensAfterEstimate,
+      event: overrideEvent,
+      sections: [header, ...(reinjected ? [reinjected] : [])],
+      validationWarnings: [],
+    };
+  }
+
+  // Partition oversized active turn BEFORE building the transcript so kept tail messages
+  // are never duplicated inside the distilled continuation brief.
+  const maxTailForWindow = ctx.contextWindow > 0
+    ? Math.max(500, Math.floor(ctx.contextWindow * 0.4))
+    : config.totalCeiling;
+  const requestedTailBudget = ctx.budgetOverrides?.recentConversationBudget !== undefined
+    ? Math.max(0, config.recentConversationBudget)
+    : Math.min(4_000, Math.max(2_000, config.recentConversationBudget));
+  const keepTailTokens = Math.min(requestedTailBudget, maxTailForWindow);
+  const turnSplit = splitOversizedTurn(ctx.messages, keepTailTokens);
+  const sourceForTranscript = turnSplit.wasSplit
+    ? [...turnSplit.historyMessages, ...turnSplit.turnPrefixMessages]
+    : ctx.messages;
+  const fullTranscript = buildTranscript(sourceForTranscript).trim()
+    ? buildTranscript(sourceForTranscript)
+    : buildTranscript(ctx.messages);
   if (!fullTranscript.trim()) {
     throw new DistillerUnavailableError('No distillable conversation content.');
   }
@@ -198,9 +258,12 @@ export async function distillConversation(
 
   // The extraction model may have a smaller window than the conversation being
   // distilled; feed it what fits (newest first) rather than a call that fails.
+  const transcriptMessages = buildTranscript(sourceForTranscript).trim()
+    ? sourceForTranscript
+    : ctx.messages;
   const transcript = resolved.contextWindow === null
     ? fullTranscript
-    : buildTranscript(ctx.messages, Math.max(
+    : buildTranscript(transcriptMessages, Math.max(
       CHARS_PER_TOKEN * 1_000,
       (resolved.contextWindow - Math.min(DISTILLER_RESERVED_TOKENS, Math.floor(resolved.contextWindow / 2))) * CHARS_PER_TOKEN,
     ));
@@ -245,16 +308,18 @@ export async function distillConversation(
   const header = buildHandoffHeader();
   const reinjected = buildReinjectedInstructions(ctx.instructionChain, ctx.activeSkillFrontmatter);
   const instructionsReinjected = reinjected !== null;
+  const reinjectedTokens = reinjected?.tokens ?? 0;
 
   const parts: string[] = [header.content, ''];
   if (reinjected) {
     parts.push(reinjected.header, reinjected.content, '');
   }
   parts.push('## Continuation Brief (distilled)', '', brief);
-  const turnSplit = splitOversizedTurn(ctx.messages, 4_000);
+  let includedSplitPrefix = false;
   if (turnSplit.wasSplit && turnSplit.turnPrefixMessages.length > 0) {
     const prefixSummary = summarizeSplitTurnPrefix(turnSplit.turnPrefixMessages);
     parts.push('', '## Active Turn Prefix', '', prefixSummary);
+    includedSplitPrefix = true;
   }
   const trackedText = formatTrackedFilesSection(extractCumulativeTrackedFiles(ctx.messages, ctx.trackedFiles));
   if (trackedText) {
@@ -262,20 +327,53 @@ export async function distillConversation(
   }
   const compactedText = parts.join('\n').trimEnd();
 
-  const newMessages: ProviderMessage[] = [{ role: 'user', content: compactedText }];
+  const summaryMessages: ProviderMessage[] = [{ role: 'user', content: compactedText }];
+  const summaryTokens = estimateConversationTokens(summaryMessages);
+  const ceilingCap = ctx.budgetOverrides?.totalCeiling !== undefined
+    ? config.totalCeiling + reinjectedTokens
+    : (ctx.contextWindow > 0
+      ? Math.min(Math.floor(ctx.contextWindow * 0.8), config.totalCeiling + keepTailTokens + reinjectedTokens)
+      : config.totalCeiling + keepTailTokens + reinjectedTokens);
+  const maxTotalTokens = tokensBeforeEstimate > summaryTokens
+    ? Math.min(ceilingCap, Math.max(summaryTokens, tokensBeforeEstimate - 1))
+    : ceilingCap;
+
+  const newMessages: ProviderMessage[] = [...summaryMessages];
   if (turnSplit.wasSplit && turnSplit.keptTailMessages.length > 0) {
-    const firstTail = turnSplit.keptTailMessages[0];
-    if (firstTail && firstTail.role === 'user') {
-      newMessages.push({ role: 'assistant', content: 'Understood. Continuing with the active turn context.' });
+    const trimmedTail = trimKeptTailToBudget(
+      summaryMessages,
+      turnSplit.keptTailMessages,
+      maxTotalTokens,
+      estimateConversationTokens,
+    );
+    if (trimmedTail.length > 0) {
+      const firstTail = trimmedTail[0];
+      if (firstTail && firstTail.role === 'user') {
+        newMessages.push({ role: 'assistant', content: 'Understood. Continuing with the active turn context.' });
+      }
+      newMessages.push(...trimmedTail);
     }
-    newMessages.push(...turnSplit.keptTailMessages);
   }
   const tokensAfterEstimate = estimateConversationTokens(newMessages);
+
+  const validationWarnings: string[] = [];
+  if (ctx.contextWindow > 0 && tokensAfterEstimate > ctx.contextWindow) {
+    validationWarnings.push(
+      `WARNING: compacted conversation (${tokensAfterEstimate} tokens) exceeds context window (${ctx.contextWindow})`,
+    );
+  }
+  if (ctx.budgetOverrides?.totalCeiling !== undefined && (tokensAfterEstimate - reinjectedTokens) > config.totalCeiling) {
+    validationWarnings.push(
+      `WARNING: compacted conversation (${tokensAfterEstimate - reinjectedTokens} tokens) exceeds overridden ceiling (${config.totalCeiling})`,
+    );
+  }
 
   const sectionsIncluded = [
     'handoff-header',
     ...(instructionsReinjected ? ['reinjected-instructions'] : []),
     'continuation-brief',
+    ...(includedSplitPrefix ? ['split-turn-prefix'] : []),
+    ...(trackedText ? ['tracked-files'] : []),
   ];
 
   const event: CompactionEvent = {
@@ -288,7 +386,7 @@ export async function distillConversation(
     trigger: ctx.trigger,
     ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
     sectionsIncluded,
-    validationPassed: true,
+    validationPassed: validationWarnings.length === 0,
     instructionsReinjected,
   };
 
@@ -319,6 +417,6 @@ export async function distillConversation(
         tokens: estimateTokens(brief),
       },
     ],
-    validationWarnings: [],
+    validationWarnings,
   };
 }

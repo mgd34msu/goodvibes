@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, resolve, sep } from 'node:path';
 import { resolveSkillRoots, listSkills, listSkillIndex } from '../../skills/index.js';
 import { TemplateManager, parseTemplateFrontmatter } from '../../templates/manager.js';
 import type {
@@ -46,9 +47,16 @@ function extractTemplateArguments(rawContent: string): McpPromptArgument[] {
  * and discovered skills (`resolveSkillRoots` including `.agents/skills`) as MCP prompts.
  */
 export function createWorkspaceMcpPromptProvider(options: WorkspaceMcpProviderOptions): OperatorMcpPromptProvider {
-  const projectRoot = options.workingDirectory ? resolve(options.workingDirectory) : process.cwd();
-  const homeDirectory = options.homeDirectory ? resolve(options.homeDirectory) : (process.env.HOME ?? projectRoot);
-  const templates = new TemplateManager({ projectRoot, homeDirectory });
+  const workingDirectory = options.workingDirectory ? resolve(options.workingDirectory) : undefined;
+  const homeDirectory = options.homeDirectory
+    ? resolve(options.homeDirectory)
+    : (process.env['HOME'] ? resolve(process.env['HOME']) : homedir());
+  // When workingDirectory is undefined, never fall back to process.cwd(); point both roots at
+  // homeDirectory so TemplateManager only lists and loads global templates.
+  const templates = new TemplateManager({
+    projectRoot: workingDirectory ?? homeDirectory,
+    homeDirectory,
+  });
 
   return {
     async listPrompts(): Promise<McpPromptDefinition[]> {
@@ -57,15 +65,16 @@ export function createWorkspaceMcpPromptProvider(options: WorkspaceMcpProviderOp
         const raw = templates.load(entry.name) ?? '';
         const parsed = parseTemplateFrontmatter(raw);
         const args = extractTemplateArguments(raw);
+        const scopeLabel = workingDirectory ? entry.scope : 'global';
         prompts.push({
           name: `template:${entry.name}`,
-          description: parsed.description ?? (entry.preview || `Prompt template "${entry.name}" (${entry.scope})`),
+          description: parsed.description ?? (entry.preview || `Prompt template "${entry.name}" (${scopeLabel})`),
           ...(args.length > 0 ? { arguments: args } : {}),
         });
       }
 
       const roots = resolveSkillRoots(
-        { workingDirectory: options.workingDirectory, homeDirectory },
+        { workingDirectory, homeDirectory },
         'goodvibes',
       );
       const skills = await listSkillIndex(roots);
@@ -108,7 +117,7 @@ export function createWorkspaceMcpPromptProvider(options: WorkspaceMcpProviderOp
       if (name.startsWith('skill:')) {
         const skillName = name.slice('skill:'.length).toLowerCase();
         const roots = resolveSkillRoots(
-          { workingDirectory: options.workingDirectory, homeDirectory },
+          { workingDirectory, homeDirectory },
           'goodvibes',
         );
         const skills = await listSkills(roots);
@@ -148,6 +157,36 @@ const READONLY_WORKSPACE_FILES: readonly Omit<WorkspaceStaticResource, 'uri'>[] 
   { name: 'package.json', description: 'Workspace package manifest', mimeType: 'application/json', relativePath: 'package.json' },
 ];
 
+function isPathWithinRoot(candidate: string, root: string): boolean {
+  if (candidate === root) return true;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return candidate.startsWith(prefix);
+}
+
+/**
+ * Resolve a relative allowlisted file strictly inside `root`, refusing symbolic links
+ * (`lstatSync`) and verifying canonical `realpathSync` containment on both root and target.
+ */
+function resolveSafeWorkspaceFile(root: string, relativePath: string): { readonly realPath: string; readonly size: number } | null {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return null;
+  }
+  const abs = resolve(root, relativePath);
+  if (!isPathWithinRoot(abs, root)) return null;
+  try {
+    const lst = lstatSync(abs);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_RESOURCE_BYTES) return null;
+    const realAbs = realpathSync(abs);
+    if (!isPathWithinRoot(realAbs, realRoot)) return null;
+    return { realPath: realAbs, size: lst.size };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Exposes strictly read-only workspace metadata & top-level project documentation
  * resources (`goodvibes://workspace/*`) with explicit allowlist & byte cap.
@@ -167,22 +206,14 @@ export function createWorkspaceMcpResourceProvider(options: WorkspaceMcpProvider
     if (!root) return items;
     for (const file of READONLY_WORKSPACE_FILES) {
       if (!file.relativePath) continue;
-      const abs = join(root, file.relativePath);
-      if (existsSync(abs)) {
-        try {
-          const st = statSync(abs);
-          if (st.isFile() && st.size <= MAX_RESOURCE_BYTES) {
-            items.push({
-              uri: `goodvibes://workspace/${file.relativePath}`,
-              name: file.name,
-              description: file.description,
-              mimeType: file.mimeType,
-              relativePath: file.relativePath,
-            });
-          }
-        } catch {
-          // Ignore unreadable entries
-        }
+      if (resolveSafeWorkspaceFile(root, file.relativePath) !== null) {
+        items.push({
+          uri: `goodvibes://workspace/${file.relativePath}`,
+          name: file.name,
+          description: file.description,
+          mimeType: file.mimeType,
+          relativePath: file.relativePath,
+        });
       }
     }
     return items;
@@ -217,15 +248,13 @@ export function createWorkspaceMcpResourceProvider(options: WorkspaceMcpProvider
         };
       }
       if (!root || !entry.relativePath) return null;
-      const abs = resolve(root, entry.relativePath);
-      if (!abs.startsWith(`${root}/`) && abs !== root) return null;
+      const safeFile = resolveSafeWorkspaceFile(root, entry.relativePath);
+      if (!safeFile) return null;
       try {
-        const st = statSync(abs);
-        if (!st.isFile() || st.size > MAX_RESOURCE_BYTES) return null;
         return {
           uri,
           mimeType: entry.mimeType,
-          text: readFileSync(abs, 'utf-8'),
+          text: readFileSync(safeFile.realPath, 'utf-8'),
         };
       } catch {
         return null;

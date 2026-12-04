@@ -226,9 +226,11 @@ export function registerBuiltinProviders(
       apiKey: openRouterKey,
       fetchLiveModels: async () => {
         const liveKey = apiKey('openrouter') || openRouterKey || process.env['OPENROUTER_API_KEY'] || '';
+        // runLiveModelRefresh owns OpenRouter's disk TTL cache; force live network checks here
+        // so explicit force refreshes are never masked by a second cache and failures propagate cleanly.
         const res = await fetchOpenRouterUserModelIds(liveKey, {
           baseURL: 'https://openrouter.ai/api/v1',
-          cachePath: modelsCachePath('openrouter-user'),
+          force: true,
         });
         return [...res.modelIds];
       },

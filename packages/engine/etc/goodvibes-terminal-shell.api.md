@@ -1010,6 +1010,8 @@ export interface MermaidRenderResult {
     // (undocumented)
     readonly lines: readonly string[];
     readonly links: ReadonlyMap<string, string>;
+    // Warning: (ae-forgotten-export) The symbol "MermaidRenderedRow" needs to be exported by the entry point index.d.ts
+    readonly rows?: readonly MermaidRenderedRow[] | undefined;
 }
 
 // @public
@@ -1686,6 +1688,7 @@ export interface TerminalLifecycleDeps {
     readonly escapes?: TerminalSequenceSet;
     readonly getResumeArgv?: (() => readonly string[] | undefined) | undefined;
     readonly guardedWrite?: (write: () => void) => void;
+    readonly inlineMode?: boolean | undefined;
     readonly mouseCapture?: boolean | undefined;
     readonly noAltScreen: boolean;
     readonly setRawMode?: (enabled: boolean) => void;

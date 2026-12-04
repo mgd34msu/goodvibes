@@ -374,7 +374,7 @@ export async function loadPlugin(
   try {
     let entry: PluginEntryPoint;
     if (useIsolatedSandbox) {
-      const sandboxed = await loadLimitedPluginInSandbox(entryPath);
+      const sandboxed = await loadLimitedPluginInSandbox(entryPath, pluginDir);
       loaded.cleanup.push(sandboxed.dispose);
       entry = sandboxed.entry;
     } else {
@@ -454,8 +454,8 @@ export async function loadPlugin(
         logger.warn(`[plugins] ${manifest.name}: deactivate after failed start threw, ${summarizeError(deactivateError)}`);
       }
     }
-    // Run cleanup for anything that was registered before the error
-    for (const fn of loaded.cleanup) {
+    // Run cleanup in LIFO order so tool/command/hook/panel unregisters run before sandbox VM disposal.
+    for (const fn of [...loaded.cleanup].reverse()) {
       try {
         fn();
       } catch (cleanupError) {
@@ -488,7 +488,8 @@ export async function unloadPlugin(plugin: LoadedPlugin, options: PluginCleanupO
     logger.warn(`[plugins] ${plugin.manifest.name}: deactivate threw, ${summarizeError(err)}`);
   }
 
-  for (const fn of plugin.cleanup) {
+  // Run cleanup in LIFO order so registrations unregister before sandbox VM disposal.
+  for (const fn of [...plugin.cleanup].reverse()) {
     try {
       fn();
     } catch (err) {

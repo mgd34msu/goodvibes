@@ -4,6 +4,7 @@ import type { SlashCommand } from './command-registry.ts';
 import { forkCommand, resumeCommand, treeCommand } from './commands/session.ts';
 import { createReloadCommand } from '@goodvibes/engine/terminal-shell/reload-command';
 import { createBugCommand } from '@goodvibes/engine/terminal-shell/bug-command';
+import { createPluginPanelCommand } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { VERSION as TUI_VERSION } from '@goodvibes/engine/platform/platform/version';
 import { memoryCommand } from './commands/memory.ts';
 import { registerShellCoreCommands } from './commands/shell-core.ts';
@@ -114,6 +115,7 @@ export const BUILTIN_COMMAND_GROUPS: readonly BuiltinCommandGroup[] = [
   { category: TASK.sessions, register: (registry) => registry.register(forkCommand) },
   { category: TASK.sessions, register: (registry) => registry.register(treeCommand) },
   { category: TASK.tools, register: (registry) => registry.register(createReloadCommand<CommandContext>()) },
+  { category: TASK.tools, register: (registry) => registry.register(createPluginPanelCommand<CommandContext>()) },
   { category: TASK.check, register: (registry) => registry.register(createBugCommand<CommandContext>('goodvibes', TUI_VERSION)) },
   { category: TASK.knowledge, register: (registry) => registry.register(memoryCommand) },
   // Memory and knowledge is the daemon's (capabilities/builtin/knowledge.ts, profile.ts, templates.ts): no slash command but /memory; its lists reach the daemon with this binding.

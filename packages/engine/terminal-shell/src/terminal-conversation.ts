@@ -879,6 +879,40 @@ export class TerminalConversationManager extends PlatformConversationManager {
         return this.blockRegistry;
     }
     /**
+     * Number of leading history lines that are finalized and immutable right now.
+     * While streaming or while an active turn's tool/work-tree blocks are mutating,
+     * lines from the first mutable block onward stay outside this prefix so inline
+     * renderers (`--inline` / `--accessible`) keep them in the mutable inline area
+     * instead of permanently committing truncated lines to native scrollback.
+     */
+    public getImmutableHistoryLineCount(): number {
+        const total = this.history.getLineCount();
+        let limit = total;
+        if (this.streamingStartLine >= 0 && this.streamingStartLine < limit) {
+            limit = this.streamingStartLine;
+        }
+        if (this.workTreeSources.turnActive?.()) {
+            const count = this.getMessageCount();
+            let lastUserIdx = -1;
+            for (let i = count - 1; i >= 0; i--) {
+                if (this.getMessageAt(i)?.role === 'user') {
+                    lastUserIdx = i;
+                    break;
+                }
+            }
+            if (lastUserIdx >= 0) {
+                for (let i = lastUserIdx + 1; i < count; i++) {
+                    const lineStart = this.messageLineRegistry[i];
+                    if (lineStart !== undefined && lineStart >= 0 && lineStart < limit) {
+                        limit = lineStart;
+                        break;
+                    }
+                }
+            }
+        }
+        return Math.max(0, limit);
+    }
+    /**
      * getErrorLines - Returns line indices in the rendered history buffer for
      * system messages whose kind is navigable (see NAVIGABLE_KINDS in
      * conversation-rendering.ts: 'system' and 'wrfc'). Operational messages

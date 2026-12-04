@@ -2349,6 +2349,60 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
       ]
     },
     {
+      "name": "panel",
+      "title": "Plugin panels",
+      "summary": "Open or list declarative panels registered by plugins.",
+      "group": "Tools",
+      "report": "panel.open",
+      "actions": [
+        {
+          "id": "panel.open",
+          "label": "Open a plugin panel",
+          "word": "open",
+          "line": "/panel open [<panel id>]",
+          "sentence": "Open plugin panel {id} {lasts}.",
+          "done": "Opened plugin panel {id} {lasts}.",
+          "touches": "reads",
+          "lasts": "not-a-change",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "Plugin panels belong to the active terminal program."
+          },
+          "inputs": [
+            {
+              "id": "id",
+              "label": "Panel ID",
+              "help": "The identifier of the plugin panel to open.",
+              "kind": "text",
+              "freeTextReason": "Plugin panel identifiers are defined by installed plugins.",
+              "required": {
+                "default": "",
+                "defaultMeans": "the first registered plugin panel"
+              },
+              "typed": {
+                "position": 1
+              }
+            }
+          ]
+        },
+        {
+          "id": "panel.list",
+          "label": "List registered plugin panels",
+          "word": "list",
+          "line": "/panel list",
+          "sentence": "List every declarative panel currently registered by plugins.",
+          "done": "Listed registered plugin panels.",
+          "touches": "reads",
+          "lasts": "not-a-change",
+          "risk": "none",
+          "operator": {
+            "terminalOnly": "Plugin panels belong to the active terminal program."
+          },
+          "inputs": []
+        }
+      ]
+    },
+    {
       "name": "permissions",
       "title": "Permissions",
       "summary": "See which permission settings are in force, and the rules that decide calls without asking",

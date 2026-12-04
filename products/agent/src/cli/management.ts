@@ -43,6 +43,7 @@ import { handleWorkspacesCommand } from './workspaces-command.ts';
 import { handleBrowserCommand } from './browser-command.ts';
 import { handlePluginBundlesCommand } from '@goodvibes/engine/terminal-shell/plugin-bundles-command';
 import { installPluginFromGitSpec } from '@goodvibes/engine/terminal-shell/plugin-git-install';
+import { discoverRemoteNodes, readLocalTailscaleStatusJson } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { handleRelayCommand } from './relay-command.ts';
 import { handleFleetCommand } from './fleet-command.ts';
 import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/daemon/lifecycle-marker';
@@ -290,6 +291,41 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
         const result = await handleWorkspacesCommand(runtime);
         console.log(result.output);
         return { handled: true, exitCode: result.exitCode };
+      }
+      case 'remote': {
+        const sub = runtime.cli.commandArgs[0]?.toLowerCase();
+        if (sub === 'discover') {
+          const tailscaleStatusJson = readLocalTailscaleStatusJson();
+          const nodes = discoverRemoteNodes({
+            ...(tailscaleStatusJson ? { tailscaleStatusJson } : {}),
+          });
+          const output = formatJsonOrText(runtime.cli)(
+            { nodes },
+            nodes.length === 0
+              ? 'No remote SSH or Tailscale nodes discovered (checked ~/.ssh/config and tailscale status).'
+              : [
+                  `Discovered remote nodes (${nodes.length})`,
+                  ...nodes.map((node) => {
+                    const userPart = node.user ? `${node.user}@` : '';
+                    const portPart = node.port ? `:${node.port}` : '';
+                    const state = node.online ? 'online' : 'offline';
+                    return `  ${node.label}  [${node.source}, ${state}]  ${userPart}${node.address}${portPart}`;
+                  }),
+                ].join('\n'),
+          );
+          console.log(output);
+          return { handled: true, exitCode: 0 };
+        }
+        const refusal = cliCommandRefusal(
+          runtime.cli,
+          'usage',
+          `Usage: ${runtime.cli.binary} remote discover [--json]`,
+          [
+            `Run "${runtime.cli.binary} remote discover" to list SSH (~/.ssh/config) and Tailscale nodes, or connect directly with "${runtime.cli.binary} --ssh <user@host>".`,
+          ],
+        );
+        console.log(refusal.output);
+        return { handled: true, exitCode: 2 };
       }
       case 'relay': {
         const result = await handleRelayCommand(runtime);

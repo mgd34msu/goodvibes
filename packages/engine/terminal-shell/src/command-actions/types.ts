@@ -13,7 +13,8 @@ import type { ConcealedInputRequest } from '../concealed-input.js';
 import type { PlainLineInputRequest } from '../plain-line-input.js';
 import type { SurfaceModal } from '../surface-modal-host.js';
 
-import type { ActionRisk, ActionLasts, ActionTouches, ActionValues, CapabilityDeclaration, CapabilitySentenceWhen, CapabilityTightensWhen, InputDescription } from '@goodvibes/engine/platform/platform/capabilities';
+import type { ActionLasts, ActionRisk, ActionTouches, ActionValues, CapabilityDeclaration, CapabilitySentenceWhen, CapabilityTightensWhen, InputDescription } from '@goodvibes/engine/platform/platform/capabilities';
+import type { HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 
 /**
  * An action IS a capability: the input shapes, risk, lifetime and touch words
@@ -205,6 +206,7 @@ export interface CommandActionContext extends ConfirmationHost {
   readonly openSelection?: OpenSelection | undefined;
   readonly beginConcealedInput?: ((request: ConcealedInputRequest) => void) | undefined;
   readonly beginPlainInput?: ((request: PlainLineInputRequest) => void) | undefined;
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
   readonly renderRequest?: (() => void) | undefined;
   /** Push a kit modal on the surface's modal stack (the guided panel draws there). */
   readonly pushSurfaceModal?: ((modal: SurfaceModal) => void) | undefined;

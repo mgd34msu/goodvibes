@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -270,78 +271,289 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
       if (reply.error) {
         return { ok: false, error: reply.error.message };
       }
-      return { ok: true, output: reply.result?.output ?? '' };
+      const output = reply.result?.output ?? '';
+      const exitCode = reply.result?.exitCode;
+      if (typeof exitCode === 'number' && exitCode !== 0) {
+        return {
+          ok: false,
+          output,
+          error: output.trim()
+            ? `Remote ${tool} on ${options.target.host} exited with code ${exitCode}:\n${output}`
+            : `Remote ${tool} on ${options.target.host} exited with code ${exitCode}.`,
+        };
+      }
+      return { ok: true, output };
     },
   };
+}
+
+const CONTROL_OR_NUL_RE = /[\x00-\x1f\x7f]/;
+const SAFE_SSH_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/;
+const SAFE_SSH_USER_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$/;
+
+function validateSshHost(rawHost: string, context: string): string {
+  if (!rawHost || rawHost !== rawHost.trim() || CONTROL_OR_NUL_RE.test(rawHost) || /\s/.test(rawHost)) {
+    throw new Error(`Invalid SSH host in "${context}": must not be empty or contain whitespace or control characters.`);
+  }
+  if (rawHost.startsWith('-')) {
+    throw new Error(`Invalid SSH host "${rawHost}": host must not start with "-".`);
+  }
+  const unbracketed = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  if (unbracketed.includes(':')) {
+    if (isIP(unbracketed) === 6) return unbracketed;
+    throw new Error(`Invalid SSH IPv6 host "${rawHost}".`);
+  }
+  if (!SAFE_SSH_HOST_RE.test(unbracketed)) {
+    throw new Error(`Invalid SSH host "${rawHost}": contains disallowed characters.`);
+  }
+  return unbracketed;
+}
+
+function validateSshUser(rawUser: string, context: string): string {
+  if (!rawUser || CONTROL_OR_NUL_RE.test(rawUser) || /\s/.test(rawUser)) {
+    throw new Error(`Invalid SSH user in "${context}": must not be empty or contain whitespace or control characters.`);
+  }
+  if (rawUser.startsWith('-') || !SAFE_SSH_USER_RE.test(rawUser)) {
+    throw new Error(`Invalid SSH user "${rawUser}": contains disallowed characters.`);
+  }
+  return rawUser;
+}
+
+function validateSshPort(port: number, context: string): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid SSH port "${port}" in "${context}": expected integer 1..65535.`);
+  }
+  return port;
+}
+
+function validateRemoteCwd(rawCwd: string, context: string): string {
+  if (!rawCwd || CONTROL_OR_NUL_RE.test(rawCwd)) {
+    throw new Error(`Invalid SSH remote working directory in "${context}": must not be empty or contain NUL or control characters.`);
+  }
+  return rawCwd;
+}
+
+function posixSingleQuote(value: string): string {
+  if (CONTROL_OR_NUL_RE.test(value)) {
+    throw new Error('SSH remote command value must not contain NUL or control characters.');
+  }
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /**
  * Parse a CLI `--ssh` target string into structured SSH connection parameters.
  * Accepts `host`, `user@host`, `user@host:/remote/dir`, `user@host:2222:/remote/dir`,
- * or `ssh://user@host:2222/remote/dir`.
+ * `[user@][::1][:2222][:/remote/dir]`, or `ssh://user@host:2222/remote/dir`.
  */
 export function parseSshTarget(raw: string): SshRemoteTarget {
+  if (CONTROL_OR_NUL_RE.test(raw)) {
+    throw new Error('Invalid SSH target: must not contain NUL or control characters.');
+  }
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error('SSH target must not be empty. Expected [user@]host[:port][:/remote/dir].');
   }
   if (trimmed.startsWith('ssh://')) {
     const parsed = new URL(trimmed);
-    const host = parsed.hostname;
-    if (!host) throw new Error(`Invalid SSH URL "${raw}": missing host.`);
-    const port = parsed.port ? Number(parsed.port) : undefined;
-    const remoteCwd = parsed.pathname && parsed.pathname !== '/' ? decodeURIComponent(parsed.pathname) : undefined;
+    const host = validateSshHost(parsed.hostname, raw);
+    const user = parsed.username ? validateSshUser(decodeURIComponent(parsed.username), raw) : undefined;
+    const port = parsed.port ? validateSshPort(Number(parsed.port), raw) : undefined;
+    const rawCwd = parsed.pathname && parsed.pathname !== '/' ? decodeURIComponent(parsed.pathname) : undefined;
+    const remoteCwd = rawCwd !== undefined ? validateRemoteCwd(rawCwd, raw) : undefined;
     return {
       host,
-      ...(parsed.username ? { user: decodeURIComponent(parsed.username) } : {}),
-      ...(port && Number.isInteger(port) && port > 0 && port <= 65535 ? { port } : {}),
-      ...(remoteCwd ? { remoteCwd } : {}),
+      ...(user !== undefined ? { user } : {}),
+      ...(port !== undefined ? { port } : {}),
+      ...(remoteCwd !== undefined ? { remoteCwd } : {}),
     };
   }
+
   let rest = trimmed;
   let user: string | undefined;
   const atIdx = rest.indexOf('@');
+  if (atIdx === 0) {
+    throw new Error(`Invalid SSH target "${raw}": missing user before "@".`);
+  }
   if (atIdx > 0) {
-    user = rest.slice(0, atIdx);
+    user = validateSshUser(rest.slice(0, atIdx), raw);
     rest = rest.slice(atIdx + 1);
   }
-  const parts = rest.split(':');
-  const host = parts[0]?.trim() ?? '';
-  if (!host) throw new Error(`Invalid SSH target "${raw}": missing host.`);
+
+  let host: string;
   let port: number | undefined;
   let remoteCwd: string | undefined;
-  if (parts.length === 2) {
-    const second = parts[1]!;
-    if (/^\d+$/.test(second)) {
-      const p = Number(second);
-      if (p > 0 && p <= 65535) port = p;
-    } else if (second) {
-      remoteCwd = second;
+
+  const parseTrailingPortAndCwd = (trailing: string): void => {
+    const segs = trailing.split(':');
+    if (segs.length === 1) {
+      const only = segs[0]!;
+      if (/^\d+$/.test(only)) {
+        port = validateSshPort(Number(only), raw);
+      } else if (only) {
+        remoteCwd = validateRemoteCwd(only, raw);
+      }
+      return;
     }
-  } else if (parts.length >= 3) {
-    const maybePort = Number(parts[1]);
-    if (Number.isInteger(maybePort) && maybePort > 0 && maybePort <= 65535) {
-      port = maybePort;
-      remoteCwd = parts.slice(2).join(':') || undefined;
+    const first = segs[0]!;
+    if (/^\d+$/.test(first)) {
+      port = validateSshPort(Number(first), raw);
+      const cwdPart = segs.slice(1).join(':');
+      if (cwdPart) remoteCwd = validateRemoteCwd(cwdPart, raw);
     } else {
-      remoteCwd = parts.slice(1).join(':') || undefined;
+      const cwdPart = segs.join(':');
+      if (cwdPart) remoteCwd = validateRemoteCwd(cwdPart, raw);
+    }
+  };
+
+  if (rest.startsWith('[')) {
+    const closeIdx = rest.indexOf(']');
+    if (closeIdx === -1) {
+      throw new Error(`Invalid SSH target "${raw}": unclosed IPv6 bracket.`);
+    }
+    const bracketed = rest.slice(1, closeIdx);
+    if (isIP(bracketed) !== 6) {
+      throw new Error(`Invalid SSH target "${raw}": invalid IPv6 address "${bracketed}".`);
+    }
+    host = validateSshHost(bracketed, raw);
+    const after = rest.slice(closeIdx + 1);
+    if (after.length > 0) {
+      if (!after.startsWith(':')) {
+        throw new Error(`Invalid SSH target "${raw}": expected ":" after IPv6 address.`);
+      }
+      parseTrailingPortAndCwd(after.slice(1));
+    }
+  } else if (isIP(rest) === 6) {
+    host = validateSshHost(rest, raw);
+  } else {
+    const colonIdx = rest.indexOf(':');
+    if (colonIdx === -1) {
+      host = validateSshHost(rest, raw);
+    } else {
+      host = validateSshHost(rest.slice(0, colonIdx), raw);
+      parseTrailingPortAndCwd(rest.slice(colonIdx + 1));
     }
   }
+
   return {
     host,
-    ...(user ? { user } : {}),
-    ...(port ? { port } : {}),
-    ...(remoteCwd ? { remoteCwd } : {}),
+    ...(user !== undefined ? { user } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(remoteCwd !== undefined ? { remoteCwd } : {}),
   };
 }
 
 /**
  * Self-bootstrapping zero-install Python3 JSON-RPC 2.0 tool shim executed over
- * SSH stdio. Supports `read`, `write`, `edit`, `find`, and `exec` without
- * requiring GoodVibes to be installed on the remote host.
+ * SSH stdio. Supports both GoodVibes' batched tool schemas (`files`, `edits`,
+ * `queries`, `commands`) and flat single-item fallbacks (`read`, `write`,
+ * `edit`, `find`, `exec`) without requiring GoodVibes on the remote host.
  */
 const REMOTE_SHIM_PYTHON = [
-  'import json,os,subprocess,sys,glob',
+  'import base64,fnmatch,glob,json,os,re,shutil,subprocess,sys',
+  'MAX_READ_BYTES=2*1024*1024',
+  'MAX_EXEC_TIMEOUT=120.0',
+  'def rp(x,base):',
+  ' if not isinstance(x,str) or not x.strip(): raise ValueError("Missing file path")',
+  ' if "\\x00" in x: raise ValueError("Path must not contain NUL byte")',
+  ' return x if os.path.isabs(x) else os.path.join(base,x)',
+  'def dec_field(obj,keys,b64_key,required=True):',
+  ' if b64_key in obj and obj[b64_key] is not None:',
+  '  return base64.b64decode(str(obj[b64_key])).decode("utf-8")',
+  ' for k in keys:',
+  '  if k in obj and obj[k] is not None: return str(obj[k])',
+  ' if required: raise ValueError(f"Missing required field ({keys[0]})")',
+  ' return None',
+  'def read_one(path_str,base,rng=None,force_text=False,line_nums=False,max_items=None):',
+  ' full=rp(path_str,base)',
+  ' if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {path_str}")',
+  ' st=os.stat(full)',
+  ' if st.st_size>MAX_READ_BYTES and not isinstance(rng,dict):',
+  '  raise ValueError(f"File too large ({st.st_size} bytes; limit {MAX_READ_BYTES} bytes). Specify a line range.")',
+  ' with open(full,"rb") as f: raw_b=f.read(MAX_READ_BYTES+1)',
+  ' trunc=len(raw_b)>MAX_READ_BYTES',
+  ' if trunc: raw_b=raw_b[:MAX_READ_BYTES]',
+  ' if not force_text and b"\\x00" in raw_b[:8192]:',
+  '  return {"path":path_str,"binary":True,"size":st.st_size,"content":f"[binary file skipped: {path_str} ({st.st_size} bytes)]"}',
+  ' text=raw_b.decode("utf-8",errors="replace")',
+  ' lines=text.splitlines()',
+  ' start_ln=1',
+  ' if isinstance(rng,dict):',
+  '  s=max(1,int(rng.get("start",1))); e=int(rng.get("end",len(lines)))',
+  '  if e<s: raise ValueError(f"Invalid line range {s}..{e}")',
+  '  lines=lines[s-1:e]; start_ln=s',
+  ' if isinstance(max_items,int) and max_items>0 and len(lines)>max_items:',
+  '  lines=lines[:max_items]; trunc=True',
+  ' if line_nums: content="\\n".join(f"{start_ln+i}: {ln}" for i,ln in enumerate(lines))',
+  ' else: content="\\n".join(lines) if (isinstance(rng,dict) or (isinstance(max_items,int) and max_items>0)) else text',
+  ' res={"path":path_str,"content":content,"lines":len(lines)}',
+  ' if trunc: res["truncated"]=True',
+  ' return res',
+  'def write_bytes_of(item):',
+  ' if "content_base64" in item and item["content_base64"] is not None:',
+  '  return base64.b64decode(str(item["content_base64"]))',
+  ' if "content" in item and item["content"] is not None:',
+  '  enc=str(item.get("encoding") or "utf-8")',
+  '  py_enc="latin-1" if enc in ("latin1","binary") else enc',
+  '  return str(item["content"]).encode(py_enc)',
+  ' raise ValueError("Missing content or content_base64")',
+  'def apply_edit(data,old,new,occ,strict_ambig):',
+  ' if not old: raise ValueError("find/oldText must not be empty")',
+  ' cnt=data.count(old)',
+  ' if cnt==0: raise ValueError("Target text not found in file")',
+  ' if occ=="all": return data.replace(old,new),cnt',
+  ' if occ=="first": return data.replace(old,new,1),1',
+  ' if occ=="last":',
+  '  idx=data.rfind(old); return data[:idx]+new+data[idx+len(old):],1',
+  ' if isinstance(occ,int) and not isinstance(occ,bool) and occ>=1:',
+  '  if cnt<occ: raise ValueError(f"Occurrence {occ} requested but only {cnt} found")',
+  '  pos=-1',
+  '  for _ in range(occ): pos=data.find(old,pos+1)',
+  '  return data[:pos]+new+data[pos+len(old):],1',
+  ' if strict_ambig and cnt>1: raise ValueError(f"Ambiguous match: target text appeared {cnt} times; specify occurrence")',
+  ' return data.replace(old,new,1),1',
+  'def match_glob(rel,pat):',
+  ' if fnmatch.fnmatch(rel,pat) or fnmatch.fnmatch(os.path.basename(rel),pat): return True',
+  ' if pat.startswith("**/") and fnmatch.fnmatch(rel,pat[3:]): return True',
+  ' return False',
+  'def walk_files(root,include_hidden=False,follow_links=False,excludes=None):',
+  ' ex=excludes or []',
+  ' out_files=[]',
+  ' for dirpath,dirnames,filenames in os.walk(root,followlinks=follow_links):',
+  '  dirnames[:]=[d for d in sorted(dirnames) if d not in (".git","node_modules") and (include_hidden or not d.startswith("."))]',
+  '  for fn in sorted(filenames):',
+  '   if not include_hidden and fn.startswith("."): continue',
+  '   full=os.path.join(dirpath,fn)',
+  '   rel=os.path.relpath(full,root).replace(os.sep,"/")',
+  '   if any(match_glob(rel,ep) for ep in ex): continue',
+  '   out_files.append((rel,full))',
+  ' return out_files',
+  'def run_one_cmd(cmd_str,cmd_cwd,timeout_ms,extra_env,expect_obj):',
+  ' if not isinstance(cmd_str,str) or not cmd_str.strip(): raise ValueError("Empty command")',
+  ' t_sec=MAX_EXEC_TIMEOUT',
+  ' if isinstance(timeout_ms,(int,float)) and timeout_ms>0:',
+  '  t_sec=min(max(float(timeout_ms)/1000.0,0.1),MAX_EXEC_TIMEOUT)',
+  ' env_map=None',
+  ' if isinstance(extra_env,dict) and extra_env:',
+  '  env_map=dict(os.environ)',
+  '  for k,v in extra_env.items(): env_map[str(k)]=str(v)',
+  ' try:',
+  '  r=subprocess.run(cmd_str,shell=True,cwd=cmd_cwd,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=t_sec,env=env_map)',
+  '  res={"cmd":cmd_str,"exit_code":r.returncode,"stdout":r.stdout or "","stderr":r.stderr or "","success":r.returncode==0}',
+  ' except subprocess.TimeoutExpired as te:',
+  '  so=te.stdout.decode("utf-8",errors="replace") if isinstance(te.stdout,bytes) else (te.stdout or "")',
+  '  se=te.stderr.decode("utf-8",errors="replace") if isinstance(te.stderr,bytes) else (te.stderr or "")',
+  '  res={"cmd":cmd_str,"exit_code":124,"stdout":so,"stderr":se,"timed_out":True,"success":False}',
+  ' if isinstance(expect_obj,dict) and not res.get("timed_out"):',
+  '  errs=[]',
+  '  if "exit_code" in expect_obj and res["exit_code"]!=expect_obj["exit_code"]:',
+  '   errs.append(f"expected exit_code {expect_obj[\'exit_code\']}, got {res[\'exit_code\']}")',
+  '  if "stdout_contains" in expect_obj and str(expect_obj["stdout_contains"]) not in res["stdout"]:',
+  '   errs.append("stdout did not contain expected substring")',
+  '  if "stderr_contains" in expect_obj and str(expect_obj["stderr_contains"]) not in res["stderr"]:',
+  '   errs.append("stderr did not contain expected substring")',
+  '  if errs: res["success"]=False; res["expectation_error"]="; ".join(errs)',
+  '  elif "exit_code" in expect_obj: res["success"]=True',
+  ' return res',
   'for raw in sys.stdin:',
   ' raw=raw.strip()',
   ' if not raw: continue',
@@ -349,31 +561,182 @@ const REMOTE_SHIM_PYTHON = [
   ' try:',
   '  req=json.loads(raw); req_id=str(req.get("id","")); m=req.get("method",""); p=req.get("params") or {}',
   '  cwd=p.get("cwd") or os.getcwd()',
-  '  def rp(x): return x if os.path.isabs(x) else os.path.join(cwd,x)',
   '  if m=="read":',
-  '   path=rp(str(p.get("path") or p.get("file_path") or ""))',
-  '   with open(path,"r",encoding="utf-8",errors="replace") as f: data=f.read()',
-  '   out={"output":data}',
+  '   if isinstance(p.get("files"),list):',
+  '    oo=p.get("output") if isinstance(p.get("output"),dict) else {}',
+  '    ln=bool(oo.get("include_line_numbers",True))',
+  '    mp=oo.get("max_per_item")',
+  '    items=[]; ok_cnt=0',
+  '    for it in p["files"]:',
+  '     it_d=it if isinstance(it,dict) else {}',
+  '     pt=str(it_d.get("path") or "")',
+  '     try:',
+  '      items.append(read_one(pt,cwd,it_d.get("range"),bool(it_d.get("force_text")),ln,mp)); ok_cnt+=1',
+  '     except Exception as ie:',
+  '      items.append({"path":pt,"error":str(ie)})',
+  '    out={"output":json.dumps({"files":items,"summary":{"total":len(items),"read":ok_cnt,"failed":len(items)-ok_cnt}})}',
+  '    if len(items)>0 and ok_cnt==0: out["exitCode"]=1',
+  '   else:',
+  '    pt=str(p.get("path") or p.get("file_path") or "")',
+  '    r1=read_one(pt,cwd,p.get("range"),bool(p.get("force_text")),False,None)',
+  '    out={"output":r1["content"]}',
   '  elif m=="write":',
-  '   path=rp(str(p.get("path") or p.get("file_path") or ""))',
-  '   os.makedirs(os.path.dirname(path) or ".",exist_ok=True)',
-  '   with open(path,"w",encoding="utf-8") as f: f.write(str(p.get("content","")))',
-  '   out={"output":f"Wrote {path}"}',
+  '   dry=bool(p.get("dry_run"))',
+  '   if isinstance(p.get("files"),list):',
+  '    tx=(p.get("transaction") or {}).get("mode","none") if isinstance(p.get("transaction"),dict) else "none"',
+  '    planned=[]; results=[]; failed=0',
+  '    for it in p["files"]:',
+  '     it_d=it if isinstance(it,dict) else {}',
+  '     pt=str(it_d.get("path") or it_d.get("file_path") or "")',
+  '     try:',
+  '      full=rp(pt,cwd); mode=str(it_d.get("mode") or "fail_if_exists")',
+  '      if mode=="restore": raise ValueError("Remote SSH shim does not support backup restore mode")',
+  '      if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
+  '      if mode=="fail_if_exists" and os.path.exists(full): raise FileExistsError(f"File already exists: {pt}")',
+  '      bts=write_bytes_of(it_d)',
+  '      planned.append((pt,full,mode,bts))',
+  '     except Exception as ie:',
+  '      failed+=1; results.append({"path":pt,"ok":False,"error":str(ie)})',
+  '    if tx=="atomic" and failed>0:',
+  '     out={"output":json.dumps({"files":results,"rolled_back":True}),"exitCode":1}',
+  '    else:',
+  '     for pt,full,mode,bts in planned:',
+  '      try:',
+  '       if not dry:',
+  '        os.makedirs(os.path.dirname(full) or ".",exist_ok=True)',
+  '        if mode=="backup" and os.path.exists(full): shutil.copy2(full,full+".bak")',
+  '        with open(full,"wb") as f: f.write(bts)',
+  '       results.append({"path":pt,"ok":True,"bytes":len(bts),"dry_run":dry})',
+  '      except Exception as ie:',
+  '       failed+=1; results.append({"path":pt,"ok":False,"error":str(ie)})',
+  '     out={"output":json.dumps({"files":results})}',
+  '     if failed>0: out["exitCode"]=1',
+  '   else:',
+  '    pt=str(p.get("path") or p.get("file_path") or "")',
+  '    full=rp(pt,cwd)',
+  '    if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
+  '    bts=write_bytes_of(p)',
+  '    if not dry:',
+  '     os.makedirs(os.path.dirname(full) or ".",exist_ok=True)',
+  '     with open(full,"wb") as f: f.write(bts)',
+  '    out={"output":f"Wrote {full}"}',
   '  elif m=="edit":',
-  '   path=rp(str(p.get("path") or p.get("file_path") or ""))',
-  '   with open(path,"r",encoding="utf-8",errors="replace") as f: data=f.read()',
-  '   old=str(p.get("oldText") or p.get("old_string") or ""); new=str(p.get("newText") or p.get("new_string") or "")',
-  '   if old not in data: raise ValueError("oldText not found in file")',
-  '   with open(path,"w",encoding="utf-8") as f: f.write(data.replace(old,new,1))',
-  '   out={"output":f"Edited {path}"}',
+  '   dry=bool(p.get("dry_run"))',
+  '   if isinstance(p.get("edits"),list):',
+  '    tx=(p.get("transaction") or {}).get("mode","atomic") if isinstance(p.get("transaction"),dict) else "atomic"',
+  '    staged={}; results=[]; failed=0',
+  '    for it in p["edits"]:',
+  '     it_d=it if isinstance(it,dict) else {}',
+  '     pt=str(it_d.get("path") or it_d.get("file_path") or "")',
+  '     try:',
+  '      full=rp(pt,cwd)',
+  '      if full not in staged:',
+  '       if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
+  '       with open(full,"r",encoding="utf-8",errors="replace") as f: staged[full]=f.read()',
+  '      old=dec_field(it_d,("find","oldText","old_string"),"find_base64",True)',
+  '      new=dec_field(it_d,("replace","newText","new_string"),"replace_base64",True)',
+  '      updated,repl=apply_edit(staged[full],old,new,it_d.get("occurrence"),True)',
+  '      staged[full]=updated',
+  '      results.append({"path":pt,"status":"applied","replacements":repl})',
+  '     except Exception as ie:',
+  '      failed+=1; results.append({"path":pt,"status":"failed","error":str(ie)})',
+  '    if tx=="atomic" and failed>0:',
+  '     out={"output":json.dumps({"edits":results,"rolled_back":True}),"exitCode":1}',
+  '    else:',
+  '     if not dry:',
+  '      for full,content in staged.items():',
+  '       with open(full,"w",encoding="utf-8") as f: f.write(content)',
+  '     out={"output":json.dumps({"edits":results})}',
+  '     if failed>0: out["exitCode"]=1',
+  '   else:',
+  '    pt=str(p.get("path") or p.get("file_path") or "")',
+  '    full=rp(pt,cwd)',
+  '    with open(full,"r",encoding="utf-8",errors="replace") as f: data=f.read()',
+  '    old=dec_field(p,("find","oldText","old_string"),"find_base64",True)',
+  '    new=dec_field(p,("replace","newText","new_string"),"replace_base64",True)',
+  '    updated,_=apply_edit(data,old,new,p.get("occurrence"),False)',
+  '    if not dry:',
+  '     with open(full,"w",encoding="utf-8") as f: f.write(updated)',
+  '    out={"output":f"Edited {full}"}',
   '  elif m=="find":',
-  '   pat=str(p.get("pattern") or p.get("glob") or "*")',
-  '   matches=sorted(glob.glob(os.path.join(cwd,pat),recursive=True))[:500]',
-  '   out={"output":"\\n".join(matches)}',
+  '   if isinstance(p.get("queries"),list):',
+  '    oo=p.get("output") if isinstance(p.get("output"),dict) else {}',
+  '    max_res=min(int(oo.get("max_results") or 100),500)',
+  '    max_m=min(int(oo.get("max_total_matches") or 100),500)',
+  '    qres={}',
+  '    for q in p["queries"]:',
+  '     qd=q if isinstance(q,dict) else {}',
+  '     qid=str(qd.get("id") or "q"); qmode=str(qd.get("mode") or "files")',
+  '     qroot=rp(str(qd["path"]),cwd) if qd.get("path") else cwd',
+  '     inc_h=bool(qd.get("include_hidden")); fl=bool(qd.get("follow_symlinks"))',
+  '     ex=qd.get("exclude") if isinstance(qd.get("exclude"),list) else []',
+  '     all_f=walk_files(qroot,inc_h,fl,ex)',
+  '     if qmode=="files":',
+  '      pats=qd.get("patterns") if isinstance(qd.get("patterns"),list) and qd.get("patterns") else ["*"]',
+  '      min_s=qd.get("min_size"); max_s=qd.get("max_size")',
+  '      matched=[]',
+  '      for rel,full in all_f:',
+  '       if not any(match_glob(rel,pt) for pt in pats): continue',
+  '       if isinstance(min_s,int) or isinstance(max_s,int):',
+  '        try: sz=os.path.getsize(full)',
+  '        except OSError: continue',
+  '        if isinstance(min_s,int) and sz<min_s: continue',
+  '        if isinstance(max_s,int) and sz>max_s: continue',
+  '       matched.append(rel)',
+  '      qres[qid]={"mode":"files","files":matched[:max_res],"total":len(matched)}',
+  '     else:',
+  '      raw_pat=dec_field(qd,("pattern","symbol","query"),"pattern_base64",False) or ""',
+  '      if not raw_pat: qres[qid]={"mode":qmode,"matches":[],"total":0}; continue',
+  '      if qd.get("whole_word"): raw_pat=r"\\b(?:"+raw_pat+r")\\b"',
+  '      flags=0 if qd.get("case_sensitive",True) else re.IGNORECASE',
+  '      rx=re.compile(raw_pat,flags)',
+  '      fglob=str(qd.get("glob") or "")',
+  '      found=[]',
+  '      for rel,full in all_f:',
+  '       if fglob and not match_glob(rel,fglob): continue',
+  '       try:',
+  '        if os.path.getsize(full)>MAX_READ_BYTES: continue',
+  '        with open(full,"rb") as f: raw_b=f.read(MAX_READ_BYTES)',
+  '        if b"\\x00" in raw_b[:8192]: continue',
+  '        for ln_no,line in enumerate(raw_b.decode("utf-8",errors="replace").splitlines(),1):',
+  '         if rx.search(line):',
+  '          found.append({"file":rel,"line":ln_no,"text":line[:400]})',
+  '          if len(found)>=max_m: break',
+  '       except OSError: continue',
+  '       if len(found)>=max_m: break',
+  '      qres[qid]={"mode":qmode,"matches":found,"total":len(found)}',
+  '    out={"output":json.dumps({"results":qres})}',
+  '   else:',
+  '    base=rp(str(p["path"]),cwd) if p.get("path") else cwd',
+  '    pat=str(p.get("pattern") or p.get("glob") or "*")',
+  '    matches=sorted(glob.glob(os.path.join(base,pat),recursive=True))[:500]',
+  '    out={"output":"\\n".join(matches)}',
   '  elif m=="exec":',
-  '   cmd=str(p.get("command") or "")',
-  '   r=subprocess.run(cmd,shell=True,cwd=cwd,capture_output=True,text=True)',
-  '   out={"output":(r.stdout or "")+(r.stderr or ""),"exitCode":r.returncode}',
+  '   if isinstance(p.get("commands"),list):',
+  '    top_cwd=rp(str(p["working_dir"]),cwd) if p.get("working_dir") else cwd',
+  '    top_to=p.get("timeout_ms")',
+  '    stop_err=bool(p.get("stop_on_error") or p.get("fail_fast"))',
+  '    results=[]; halted=False; overall_exit=0',
+  '    for it in p["commands"]:',
+  '     it_d=it if isinstance(it,dict) else {}',
+  '     cmd_s=dec_field(it_d,("cmd","command"),"cmd_base64",False) or ""',
+  '     if halted:',
+  '      results.append({"cmd":cmd_s,"skipped":True,"success":False}); continue',
+  '     c_dir=rp(str(it_d.get("working_dir") or it_d.get("cwd")),top_cwd) if (it_d.get("working_dir") or it_d.get("cwd")) else top_cwd',
+  '     c_to=it_d.get("timeout_ms") if it_d.get("timeout_ms") is not None else top_to',
+  '     r=run_one_cmd(cmd_s,c_dir,c_to,it_d.get("env"),it_d.get("expect"))',
+  '     results.append(r)',
+  '     if not r.get("success"):',
+  '      if overall_exit==0: overall_exit=r["exit_code"] if r.get("exit_code") else 1',
+  '      if stop_err: halted=True',
+  '    out={"output":json.dumps({"commands":results}),"exitCode":overall_exit}',
+  '   else:',
+  '    cmd_s=dec_field(p,("command","cmd"),"cmd_base64",True)',
+  '    c_dir=rp(str(p.get("working_dir") or p.get("cwd")),cwd) if (p.get("working_dir") or p.get("cwd")) else cwd',
+  '    r=run_one_cmd(cmd_s,c_dir,p.get("timeout_ms"),p.get("env"),None)',
+  '    combined=(r["stdout"] or "")+(r["stderr"] or "")',
+  '    if r.get("timed_out"): combined=(combined+"\\n" if combined else "")+"Command timed out"',
+  '    out={"output":combined,"exitCode":r["exit_code"]}',
   '  else: raise ValueError(f"Unsupported tool: {m}")',
   '  sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":out})+"\\n"); sys.stdout.flush()',
   ' except Exception as e:',
@@ -383,7 +746,9 @@ const REMOTE_SHIM_PYTHON = [
 /** Build the remote shell command string that launches the zero-install stdio tool shim. */
 export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
   const b64 = Buffer.from(REMOTE_SHIM_PYTHON, 'utf-8').toString('base64');
-  const cdPrefix = remoteCwd ? `cd ${JSON.stringify(remoteCwd)} && ` : '';
+  const cdPrefix = remoteCwd
+    ? `cd ${posixSingleQuote(validateRemoteCwd(remoteCwd, remoteCwd))} && `
+    : '';
   return `${cdPrefix}python3 -u -c "import base64;exec(base64.b64decode('${b64}').decode())"`;
 }
 
@@ -391,6 +756,8 @@ export interface SshStdioTransport {
   sendFrame(frame: string, signal?: AbortSignal): Promise<string>;
   close(): void;
 }
+
+const MAX_SSH_STDERR_CHARS = 16 * 1024;
 
 /**
  * Concrete persistent SSH stdio transport that spawns `ssh -T` with the
@@ -400,19 +767,24 @@ export function createSshStdioTransport(
   target: SshRemoteTarget,
   options: { readonly sshBinary?: string | undefined; readonly connectTimeoutSec?: number | undefined } = {},
 ): SshStdioTransport {
+  const host = validateSshHost(target.host, target.host);
+  const user = target.user !== undefined ? validateSshUser(target.user, target.user) : undefined;
+  const port = target.port !== undefined ? validateSshPort(target.port, String(target.port)) : undefined;
+  const remoteCwd = target.remoteCwd !== undefined ? validateRemoteCwd(target.remoteCwd, target.remoteCwd) : undefined;
+
   const sshBinary = options.sshBinary ?? 'ssh';
   const connectTimeout = Math.max(3, options.connectTimeoutSec ?? 15);
-  const destination = target.user ? `${target.user}@${target.host}` : target.host;
+  const destination = user ? `${user}@${host}` : host;
   const argv: string[] = [
     sshBinary,
     '-T',
     '-o', 'BatchMode=yes',
     '-o', `ConnectTimeout=${connectTimeout}`,
   ];
-  if (target.port) {
-    argv.push('-p', String(target.port));
+  if (port !== undefined) {
+    argv.push('-p', String(port));
   }
-  argv.push(destination, buildSshToolShimRemoteCommand(target.remoteCwd));
+  argv.push('--', destination, buildSshToolShimRemoteCommand(remoteCwd));
 
   const proc = Bun.spawn(argv, {
     stdin: 'pipe',
@@ -423,14 +795,47 @@ export function createSshStdioTransport(
   const pending = new Map<string, { readonly resolve: (line: string) => void; readonly reject: (err: Error) => void }>();
   let closed = false;
   let readBuffer = '';
+  let stderrTail = '';
+
+  const appendStderr = (chunk: string): void => {
+    if (!chunk) return;
+    stderrTail += chunk;
+    if (stderrTail.length > MAX_SSH_STDERR_CHARS) {
+      stderrTail = stderrTail.slice(stderrTail.length - MAX_SSH_STDERR_CHARS);
+    }
+  };
+
+  const withStderrContext = (reason: string): string => {
+    const detail = stderrTail.trim();
+    return detail ? `${reason} (stderr: ${detail})` : reason;
+  };
 
   const failAll = (reason: string): void => {
     closed = true;
+    const message = withStderrContext(reason);
     for (const waiter of pending.values()) {
-      waiter.reject(new Error(reason));
+      waiter.reject(new Error(message));
     }
     pending.clear();
   };
+
+  const stderrDone = (async () => {
+    const reader = proc.stderr.getReader();
+    const decoder = new TextDecoder();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        appendStderr(decoder.decode(value, { stream: true }));
+      }
+      const tail = decoder.decode();
+      if (tail) appendStderr(tail);
+    } catch {
+      // Ignore stderr close errors on shutdown.
+    } finally {
+      reader.releaseLock();
+    }
+  })();
 
   void (async () => {
     const reader = proc.stdout.getReader();
@@ -460,9 +865,15 @@ export function createSshStdioTransport(
           nl = readBuffer.indexOf('\n');
         }
       }
-      failAll(`SSH remote tool shim on ${destination} closed.`);
+      await stderrDone;
+      if (!closed) {
+        failAll(`SSH remote tool shim on ${destination} closed.`);
+      }
     } catch (error) {
-      failAll(`SSH remote tool shim stream error: ${error instanceof Error ? error.message : String(error)}`);
+      await stderrDone;
+      if (!closed) {
+        failAll(`SSH remote tool shim stream error: ${error instanceof Error ? error.message : String(error)}`);
+      }
     } finally {
       reader.releaseLock();
     }
@@ -471,10 +882,21 @@ export function createSshStdioTransport(
   return {
     sendFrame(frame: string, signal?: AbortSignal): Promise<string> {
       if (closed) {
-        return Promise.reject(new Error(`SSH remote tool shim on ${destination} is closed.`));
+        return Promise.reject(new Error(withStderrContext(`SSH remote tool shim on ${destination} is closed.`)));
       }
-      signal?.throwIfAborted();
-      const parsed = JSON.parse(frame) as { readonly id?: unknown };
+      if (signal?.aborted) {
+        return Promise.reject(
+          signal.reason instanceof Error ? signal.reason : new Error('SSH remote tool call aborted.'),
+        );
+      }
+      let parsed: { readonly id?: unknown };
+      try {
+        parsed = JSON.parse(frame) as { readonly id?: unknown };
+      } catch (error) {
+        return Promise.reject(
+          new Error(`Malformed SSH tool shim request frame: ${error instanceof Error ? error.message : String(error)}`),
+        );
+      }
       const id = typeof parsed.id === 'string' ? parsed.id : '';
       if (!id) {
         return Promise.reject(new Error('SSH tool shim frame is missing request id.'));
@@ -559,20 +981,34 @@ export function installSshToolOverrides(
         ...existing.definition,
         description: `[SSH ${client.target.host}] ${existing.definition.description}`,
       },
+      ...(existing.callReadsOnly ? { callReadsOnly: existing.callReadsOnly } : {}),
       async execute(args, options) {
-        const res = await client.invoke(name, args, options?.signal);
-        if (!res.ok) {
+        const callId = options?.callId ?? '';
+        options?.assertCurrent?.(args);
+        try {
+          const res = await client.invoke(name, args, options?.signal);
+          if (!res.ok) {
+            return {
+              callId,
+              success: false,
+              ...(res.output !== undefined && res.output.length > 0 ? { output: res.output } : {}),
+              error: res.error ?? `SSH ${name} failed on ${client.target.host}.`,
+            };
+          }
           return {
-            callId: '',
+            callId,
+            success: true,
+            output: res.output ?? '',
+          };
+        } catch (error) {
+          const cancelled = options?.signal?.aborted === true;
+          return {
+            callId,
             success: false,
-            error: res.error ?? `SSH ${name} failed on ${client.target.host}.`,
+            ...(cancelled ? { cancelled: true } : {}),
+            error: error instanceof Error ? error.message : String(error),
           };
         }
-        return {
-          callId: '',
-          success: true,
-          output: res.output ?? '',
-        };
       },
     });
     installed.push(name);

@@ -1,5 +1,6 @@
 import { GOODVIBES_TUI_SURFACE_ROOT } from '../../config/surface.ts';
-import { firePreCompactManualHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
+import { firePreCompactManualHook } from '@goodvibes/engine/platform/platform/hooks';
+import { logger, summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import {
   createCommandServiceAccessors,
   createCommandPathAccessors,
@@ -138,7 +139,25 @@ export async function compactConversation(context: CommandContext, userInstructi
   // request): an unknown window is never treated as a small one.
   const contextWindow = providerRegistry.getKnownContextWindowForModel(providerRegistry.getCurrentModel()) ?? 0;
   const messagesNow = conversationManager.getMessagesForLLM();
-  const hookDispatcher = (context as { readonly toolCallHooks?: HookDispatcherFire | undefined }).toolCallHooks;
+  const hookDispatcher = context.hookDispatcher ?? context.extensions.hookDispatcher;
+  const fireCompactManualOutcome = (phase: 'Post' | 'Fail', payload: Record<string, unknown>): void => {
+    if (!hookDispatcher) return;
+    void hookDispatcher.fire({
+      path: `${phase}:compact:manual`,
+      phase,
+      category: 'compact',
+      specific: 'manual',
+      sessionId: context.session.runtime.sessionId,
+      timestamp: Date.now(),
+      payload: {
+        trigger: 'manual',
+        contextWindow,
+        ...payload,
+      },
+    }).catch((err: unknown) => {
+      logger.warn(`${phase}:compact:manual hook error`, { error: summarizeError(err) });
+    });
+  };
   const hookGate = await firePreCompactManualHook(hookDispatcher, context.session.runtime.sessionId, {
     messageCount: messagesNow.length,
     estimatedTokens: estimateConversationTokens(messagesNow),
@@ -185,6 +204,13 @@ export async function compactConversation(context: CommandContext, userInstructi
       snapshotId: snap.snapshotId,
     });
     lineageTracker?.addCompactionEntry(`small window: dropped ${before.length - SMALL_WINDOW_KEEP_RECENT} earlier message(s) without a summary`);
+    fireCompactManualOutcome('Post', {
+      strategy: 'small-window',
+      messagesBefore: before.length,
+      messagesAfter: compacted.length,
+      tokensBefore: estimateConversationTokens(before),
+      tokensAfter: estimateConversationTokens(compacted),
+    });
     return { kind: 'dropped', event, dropped: before.length - SMALL_WINDOW_KEEP_RECENT, kept: SMALL_WINDOW_KEEP_RECENT };
   }
 
@@ -227,19 +253,40 @@ export async function compactConversation(context: CommandContext, userInstructi
     ...(hookGate.budgetOverrides !== undefined ? { budgetOverrides: hookGate.budgetOverrides } : {}),
     ...(hookGate.summaryOverride !== undefined ? { summaryOverride: hookGate.summaryOverride } : {}),
   };
-  const receipt = await conversationManager.compact(
-    providerRegistry,
-    context.session.runtime.model,
-    'manual',
-    context.session.runtime.provider,
-    compactionCtx,
-  );
+  let receipt: Awaited<ReturnType<typeof conversationManager.compact>>;
+  try {
+    receipt = await conversationManager.compact(
+      providerRegistry,
+      context.session.runtime.model,
+      'manual',
+      context.session.runtime.provider,
+      compactionCtx,
+    );
+  } catch (err: unknown) {
+    if (!(err instanceof NothingToCompactError)) {
+      fireCompactManualOutcome('Fail', {
+        strategy: 'structured',
+        messagesBefore: messagesBefore.length,
+        tokensBefore: estimateConversationTokens(messagesBefore),
+        error: summarizeError(err),
+      });
+    }
+    throw err;
+  }
   const eventAfter = getLastCompactionEvent(sessionId);
   if (eventAfter !== null && eventAfter !== eventBefore) {
     // The compaction scored itself before it was applied; the receipt carries
     // that score, kept by this event's timestamp for /session compactions.
     const qualityScore = receipt?.quality ?? null;
     if (qualityScore) recordCompactionQualityScore(eventAfter.timestamp, qualityScore);
+    const messagesAfter = conversationManager.getMessagesForLLM();
+    fireCompactManualOutcome('Post', {
+      strategy: receipt?.strategy ?? 'structured',
+      messagesBefore: receipt?.messagesBefore ?? messagesBefore.length,
+      messagesAfter: receipt?.messagesAfter ?? messagesAfter.length,
+      tokensBefore: receipt?.tokensBefore ?? estimateConversationTokens(messagesBefore),
+      tokensAfter: receipt?.tokensAfter ?? estimateConversationTokens(messagesAfter),
+    });
     return { kind: 'summarised', event: eventAfter, qualityScore };
   }
   if (receipt === undefined) throw new NothingToCompactError(NOTHING_TO_COMPACT_YET);

@@ -32,7 +32,7 @@ import type { MemoryRegistry } from '@goodvibes/engine/platform/platform/state';
 import type { IntegrationHelperService } from '@/runtime/index.ts';
 import type { KnowledgeService } from '@goodvibes/engine/platform/platform/knowledge';
 import type { PluginManager } from '@goodvibes/engine/platform/platform/plugins';
-import type { HookWorkbench } from '@goodvibes/engine/platform/platform/hooks';
+import type { HookWorkbench, HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import type { WorktreeRegistry } from '@/runtime/index.ts';
 import type { SandboxSessionRegistry } from '@/runtime/index.ts';
 import type { UiReadModels } from './ui-read-models.ts';
@@ -77,6 +77,7 @@ export interface BootstrapCommandActionOptions {
   readonly activatePlan: (planId: string, task: string) => void;
   readonly requestPermission: PermissionRequestHandler;
   readonly completeModelSelectionSideEffect?: () => void;
+  readonly hookDispatcher?: HookDispatcherFire;
 }
 
 export interface BootstrapCommandSectionOptions {
@@ -116,6 +117,7 @@ export interface BootstrapCommandSectionOptions {
   readonly workPlan?: import('@goodvibes/engine/platform/platform/knowledge').ProjectWorkPlan;
   readonly pluginManager?: PluginManager;
   readonly hookWorkbench?: HookWorkbench;
+  readonly hookDispatcher?: HookDispatcherFire;
   readonly providerOptimizer?: import('@goodvibes/engine/platform/platform/providers').ProviderOptimizer;
   readonly sessionManager?: import('@goodvibes/engine/platform/platform/sessions').SessionManager;
   readonly profileManager?: import('@goodvibes/engine/platform/platform/profiles').ProfileManager;
@@ -182,6 +184,7 @@ export function createBootstrapCommandActions(
   | 'exit'
   | 'reloadSystemPrompt'
   | 'openMcpWorkspace'
+  | 'hookDispatcher'
 > {
   const { providerRegistry, configManager, conversation, runtime, requestRender, completeModelSelectionSideEffect } = options;
 
@@ -310,13 +313,14 @@ export function createBootstrapCommandOpsSection(
 }
 
 export function createBootstrapCommandExtensionsSection(
-  options: Pick<BootstrapCommandSectionOptions, 'toolRegistry' | 'mcpRegistry'>,
+  options: Pick<BootstrapCommandSectionOptions, 'toolRegistry' | 'mcpRegistry' | 'hookDispatcher'>,
   shellServices: BootstrapCommandShellServices,
 ): BootstrapCommandExtensionSection {
   const shellExtensionServices = shellServices.extensions;
   return {
     toolRegistry: options.toolRegistry,
     mcpRegistry: options.mcpRegistry,
+    hookDispatcher: options.hookDispatcher ?? shellServices.hookDispatcher,
     ...shellExtensionServices,
     agentKnowledgeService: shellExtensionServices.knowledgeService,
   };

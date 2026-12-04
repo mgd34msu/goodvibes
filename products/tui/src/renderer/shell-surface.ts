@@ -127,11 +127,14 @@ export interface ShellFooterBuildOptions {
    * absent at the bottom.
    */
   readonly backToBottom?: BackToBottomState | null;
+  readonly belowEditorLines?: readonly Line[];
+  readonly footerWidgetLines?: readonly Line[];
 }
 
 export interface ShellFooterBuildResult {
   readonly lines: Line[];
   readonly height: number;
+  readonly composerTextStartRow: number;
 }
 
 /** The status line under the composer. */

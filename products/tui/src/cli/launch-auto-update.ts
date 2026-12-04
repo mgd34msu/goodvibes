@@ -1,5 +1,6 @@
 import {
   runLaunchAutoUpdate as runSharedLaunchAutoUpdate,
+  type LaunchApplyResult,
   type LaunchAutoUpdateInput,
   type LaunchAutoUpdateOutcome,
 } from '@goodvibes/engine/terminal-shell/launch-auto-update';
@@ -48,7 +49,7 @@ import { IS_WORKSPACE_DISTRIBUTION } from '../runtime/workspace-update-policy.ts
  */
 import { detectInstallKind, type UpdateFetchLike } from '../runtime/update-check.ts';
 import { applyUpdate, checkForUpdate, type ApplyUpdateOptions } from '../input/commands/update-runtime.ts';
-import { configuredSuiteWebuiDirectory, installedSuiteNeedsRepair, type SuiteUpdateResult } from '@goodvibes/engine/platform/platform/runtime/self-update';
+import { configuredSuiteWebuiDirectory, installedSuiteNeedsRepair, SELF_UPDATE_COMMAND_ENV } from '@goodvibes/engine/platform/platform/runtime/self-update';
 import { readUpdateSettings, type UpdateSettings } from '../config/tui-extension-settings.ts';
 import { runDaemonHandover, type DaemonHandoverOutcome } from '@goodvibes/engine/platform/platform/runtime/client';
 import { resolveGoodVibesDaemonExecutable } from './service-posture.ts';
@@ -79,7 +80,7 @@ export interface RunLaunchAutoUpdateOptions extends LaunchAutoUpdateInput {
   readonly settings: UpdateSettings;
   readonly configManager: { get(key: string): unknown };
   /** Injectable so tests observe the install step instead of swapping real files. */
-  readonly apply?: (options: ApplyUpdateOptions) => Promise<SuiteUpdateResult | void>;
+  readonly apply?: (options: ApplyUpdateOptions) => Promise<LaunchApplyResult | void>;
   readonly repairRequired?: ((version: string) => boolean) | undefined;
 }
 
@@ -89,13 +90,21 @@ export interface RunLaunchAutoUpdateOptions extends LaunchAutoUpdateInput {
  * release check and restart marker. Never throws.
  */
 export function runLaunchAutoUpdate(options: RunLaunchAutoUpdateOptions): Promise<LaunchAutoUpdateOutcome> {
+  const hasCustomSelfUpdate = Boolean(options.env[SELF_UPDATE_COMMAND_ENV]?.trim());
   return runSharedLaunchAutoUpdate(options, {
     updatedFromKey: LAUNCH_UPDATED_FROM_ENV,
     check: checkForUpdate,
     unswappable: () => undefined,
-    repairRequired: version => options.repairRequired?.(version) ?? (options.apply === undefined && installedSuiteNeedsRepair({ execPath: options.execPath, platform: options.platform, arch: options.arch, version,
-      webuiDirectory: configuredSuiteWebuiDirectory(options.configManager) })),
-    apply: ({ signal, progress }) => (options.apply ?? applyUpdate)({
+    repairRequired: version => options.repairRequired?.(version) ?? (
+      options.apply === undefined
+      && !hasCustomSelfUpdate
+      && detectInstallKind(options.execPath) === 'binary'
+      && installedSuiteNeedsRepair({
+        execPath: options.execPath, platform: options.platform, arch: options.arch, version,
+        webuiDirectory: configuredSuiteWebuiDirectory(options.configManager),
+      })
+    ),
+    apply: ({ signal, progress, latestTag }) => (options.apply ?? applyUpdate)({
       fetchImpl: options.fetchImpl,
       execPath: options.execPath,
       platform: options.platform,
@@ -103,6 +112,8 @@ export function runLaunchAutoUpdate(options: RunLaunchAutoUpdateOptions): Promis
       currentVersion: options.currentVersion,
       print: options.print,
       configManager: options.configManager,
+      env: options.env,
+      ...(latestTag ? { targetVersion: latestTag } : {}),
       signal,
       progress,
     }),
@@ -126,8 +137,8 @@ export interface SelfUpdateAtLaunchParams {
  * stdout copies written here are wiped by the TUI's alternate screen.
  */
 export async function selfUpdateAtLaunch(params: SelfUpdateAtLaunchParams): Promise<readonly string[]> {
-  // A copy run from its source folder does not update itself; /update says how to update it. Launch says nothing.
-  if (IS_WORKSPACE_DISTRIBUTION) return [];
+  // A copy run from its source folder does not update itself unless GOODVIBES_SELF_UPDATE_COMMAND is configured.
+  if (IS_WORKSPACE_DISTRIBUTION && !process.env[SELF_UPDATE_COMMAND_ENV]?.trim()) return [];
   const lines: string[] = [];
   const print = (line: string): void => {
     lines.push(line);
@@ -148,10 +159,11 @@ export async function selfUpdateAtLaunch(params: SelfUpdateAtLaunchParams): Prom
   });
   if (outcome.action === 'halt') throw outcome.error;
   if (outcome.action === 'restart') {
+    const restartArgv = detectInstallKind(process.execPath) === 'binary' ? process.argv.slice(2) : process.argv.slice(1);
     process.exit(
       restartOntoUpdatedBinary({
         execPath: process.execPath,
-        argv: process.argv.slice(2),
+        argv: restartArgv,
         env: process.env,
         fromVersion: VERSION,
       }),
@@ -192,7 +204,7 @@ export async function handDaemonOverAtLaunch(params: HandDaemonOverAtLaunchParam
   if (!(params.settings.autoUpdateAtLaunch ?? true)) {
     return { action: 'skipped', reason: 'disabled' };
   }
-  if (detectInstallKind(process.execPath) !== 'binary') {
+  if (process.env[SELF_UPDATE_COMMAND_ENV]?.trim() || detectInstallKind(process.execPath) !== 'binary') {
     return { action: 'skipped', reason: 'not-swappable-install' };
   }
   const resolved = resolveGoodVibesDaemonExecutable();

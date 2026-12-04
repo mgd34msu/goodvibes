@@ -35,6 +35,8 @@ export interface OwnerSubmissionPorts {
   readonly sendTurn: (text: string, content: ContentPart[] | undefined, inputOptions: OrchestratorUserInputOptions | undefined) => void;
   /** Optional mid-turn steer handler when a turn is already running; returns true if steered live. */
   readonly steerTurn?: ((text: string, inputOptions: OrchestratorUserInputOptions | undefined) => boolean) | undefined;
+  /** Optional draft restoration when input is refused or blocked by a Pre:input:submit hook. */
+  readonly restoreDraft?: ((text: string) => void) | undefined;
   readonly notify: (message: string, level?: NoticeLevel) => void;
   /** A `!` command's output, drawn in the transcript where it ran. */
   readonly showShellOutput: (result: ShellRunResult) => void;
@@ -74,6 +76,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       ports.render();
       return;
     }
+    let trackedCommand = command;
     const executeShell = async (): Promise<void> => {
       const sessionId = ports.getSessionId?.() ?? '';
       const gate = await firePreShellHook(ports.hookDispatcher, sessionId, {
@@ -82,11 +85,19 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
         workingDir: ports.workingDir,
       });
       if (!gate.allowed) {
+        trackedCommand = '';
         ports.notify(`[Shell] Blocked by Pre:shell:run hook: ${gate.reason ?? 'denied'}`, 'warning');
         ports.render();
         return;
       }
-      const effectiveCommand = gate.command;
+      const effectiveCommand = gate.command.trim();
+      if (!effectiveCommand) {
+        trackedCommand = '';
+        ports.notify('[Shell] Skipped: Pre:shell:run hook rewrote command to empty.', 'warning');
+        ports.render();
+        return;
+      }
+      trackedCommand = effectiveCommand;
       ports.notify(includeContext ? `[Shell] $ ${effectiveCommand}` : `[Shell (no-context)] $ ${effectiveCommand}`);
       ports.render();
       const result = await ports.shellPassthrough.run(effectiveCommand, ports.workingDir, { includeContext });
@@ -96,10 +107,17 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       ports.notify(`[Shell] Failed to run: ${summarizeError(error)}`, 'error');
     });
     if (includeContext) {
-      void shellCommands.track(command, run).then(() => ports.render());
+      void shellCommands.track(() => trackedCommand, run).then(() => ports.render());
     } else {
       void run.then(() => ports.render());
     }
+  };
+
+  const combineHookText = (rewritten: string, additionalContext?: string): string => {
+    if (!additionalContext) return rewritten;
+    return rewritten.trim().length > 0
+      ? `${rewritten}\n\n[Pre:input:submit hook] ${additionalContext}`
+      : `[Pre:input:submit hook] ${additionalContext}`;
   };
 
   // `!` / `!!` runs a shell command (typed input only, never speech), `!#` pins and sends, `# ` saves a note without sending.
@@ -109,14 +127,44 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       runShellCommand(marker.body, marker.includeContext);
       return;
     }
-    const capture = applyComposerCapture(text, {
-      sessionMemoryStore: ports.sessionMemoryStore,
-      notify: (message) => ports.notify(message),
-    });
-    if (shouldSendAfterCapture(capture, Boolean(content))) {
-      const inputOptions = options.spokenOutput ? createSpokenTurnInputOptions() : undefined;
-      const dispatch = (finalText: string): void => {
-        if (options.delivery === 'steer' && !content) {
+    if (marker.kind === 'note') {
+      applyComposerCapture(text, {
+        sessionMemoryStore: ports.sessionMemoryStore,
+        notify: (message) => ports.notify(message),
+      });
+      ports.render();
+      return;
+    }
+    if (marker.kind === 'memory-pin' && !marker.body) {
+      applyComposerCapture(text, {
+        sessionMemoryStore: ports.sessionMemoryStore,
+        notify: (message) => ports.notify(message),
+      });
+      ports.render();
+      return;
+    }
+    const candidateText = marker.kind === 'memory-pin' ? marker.body : text;
+    const draft = options.source?.text ?? text;
+    if (!shouldSendAfterCapture({ text: candidateText, captured: marker.kind === 'memory-pin' }, Boolean(content))) {
+      ports.render();
+      return;
+    }
+    const inputOptions = options.spokenOutput ? createSpokenTurnInputOptions() : undefined;
+    const dispatch = (finalText: string, pinBody?: string): void => {
+      if (!finalText.trim() && !content) {
+        ports.notify('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
+        ports.render();
+        return;
+      }
+      if (marker.kind === 'memory-pin') {
+        const bodyToPin = (pinBody ?? marker.body).trim() || marker.body;
+        applyComposerCapture(`!# ${bodyToPin}`, {
+          sessionMemoryStore: ports.sessionMemoryStore,
+          notify: (message) => ports.notify(message),
+        });
+      }
+      if (options.delivery === 'steer' && !content) {
+        shellCommands.afterShellCommands(() => {
           const steeredText = ports.shellPassthrough.consumeContext(finalText);
           if (ports.steerTurn?.(steeredText, inputOptions)) {
             ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
@@ -124,34 +172,31 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
             return;
           }
           // Fall through if steer wasn't accepted; pass steeredText directly so consumed context isn't lost.
-          shellCommands.afterShellCommands(() => ports.sendTurn(steeredText, content, inputOptions));
+          ports.sendTurn(steeredText, content, inputOptions);
+        });
+        return;
+      }
+      // The output of `!` commands run since the last message goes with this one.
+      shellCommands.afterShellCommands(() => ports.sendTurn(ports.shellPassthrough.consumeContext(finalText), content, inputOptions));
+    };
+    if (ports.hookDispatcher) {
+      void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
+        text: candidateText,
+        surface: 'tui',
+        delivery: options.delivery ?? 'turn',
+        spokenOutput: options.spokenOutput,
+      }).then((outcome) => {
+        if (!outcome.allowed) {
+          ports.notify(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
+          ports.restoreDraft?.(draft);
+          ports.render();
           return;
         }
-        // The output of `!` commands run since the last message goes with this one.
-        shellCommands.afterShellCommands(() => ports.sendTurn(ports.shellPassthrough.consumeContext(finalText), content, inputOptions));
-      };
-      if (ports.hookDispatcher) {
-        void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
-          text: capture.text,
-          surface: 'tui',
-          delivery: options.delivery === 'steer' ? 'steer' : 'turn',
-          spokenOutput: options.spokenOutput,
-        }).then((outcome) => {
-          if (!outcome.allowed) {
-            ports.notify(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
-            ports.render();
-            return;
-          }
-          const finalText = outcome.additionalContext
-            ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
-            : outcome.text;
-          dispatch(finalText);
-        });
-      } else {
-        dispatch(capture.text);
-      }
+        const finalText = combineHookText(outcome.text, outcome.additionalContext);
+        dispatch(finalText, outcome.text);
+      });
     } else {
-      ports.render();
+      dispatch(candidateText, candidateText);
     }
   };
 
@@ -167,8 +212,33 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
 
   const submitTurn = (text: string, content?: ContentPart[], options: ProductInputContext = {}): void => {
     ports.begin();
-    // The output of `!` commands run since the last message goes with this one.
-    shellCommands.afterShellCommands(() => ports.sendTurn(ports.shellPassthrough.consumeContext(text), content, options.spokenOutput ? createSpokenTurnInputOptions() : undefined));
+    const inputOptions = options.spokenOutput ? createSpokenTurnInputOptions() : undefined;
+    const dispatchTurn = (finalText: string): void => {
+      if (!finalText.trim() && !content) {
+        ports.notify('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
+        ports.render();
+        return;
+      }
+      // The output of `!` commands run since the last message goes with this one.
+      shellCommands.afterShellCommands(() => ports.sendTurn(ports.shellPassthrough.consumeContext(finalText), content, inputOptions));
+    };
+    if (ports.hookDispatcher) {
+      void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
+        text,
+        surface: 'tui',
+        delivery: options.delivery ?? 'turn',
+        spokenOutput: options.spokenOutput,
+      }).then((outcome) => {
+        if (!outcome.allowed) {
+          ports.notify(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
+          ports.render();
+          return;
+        }
+        dispatchTurn(combineHookText(outcome.text, outcome.additionalContext));
+      });
+    } else {
+      dispatchTurn(text);
+    }
   };
 
   return {

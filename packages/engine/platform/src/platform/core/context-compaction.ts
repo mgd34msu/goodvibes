@@ -41,8 +41,10 @@ import { compactionConfigForWindow, IMAGE_TOKEN_ESTIMATE, estimateTokens } from 
 import {
   extractCumulativeTrackedFiles,
   formatTrackedFilesSection,
+  hasOrphanToolResult,
   splitOversizedTurn,
   summarizeSplitTurnPrefix,
+  trimKeptTailToBudget,
 } from './compaction-split.js';
 import {
   buildHandoffHeader,
@@ -259,26 +261,89 @@ export function shouldAutoCompact(opts: AutoCompactOptions): boolean {
 // Small-window simplified compaction
 // ---------------------------------------------------------------------------
 
+export interface SmallWindowCompactionOptions {
+  /** Complete summary supplied by a Pre:compact hook override. */
+  readonly summaryOverride?: string | undefined;
+  /** Optional budget overrides from a Pre:compact hook (caps kept recent messages). */
+  readonly budgetOverrides?: Partial<CompactionConfig> | undefined;
+  /** Optional custom instructions note from a Pre:compact hook or manual /compact. */
+  readonly customInstructions?: string | undefined;
+}
+
 /**
  * Simplified compaction for context windows smaller than SMALL_WINDOW_THRESHOLD (12k).
  * There isn't enough room for LLM extraction calls, so we just keep the last
  * `keepRecent` messages and add a note that says the rest was dropped, not summarised.
  *
+ * Honors `Pre:compact:*` `summaryOverride` and `budgetOverrides`, and never starts the
+ * retained slice with an orphaned `role: 'tool'` result.
+ *
  * @param messages - Full conversation message array
  * @param keepRecent - Number of recent messages to keep verbatim (default: 10)
+ * @param options - Optional hook overrides (summaryOverride, budgetOverrides, customInstructions)
  * @returns Truncated message array with a notice pair prepended
  */
 export function compactSmallWindow(
   messages: ProviderMessage[],
   keepRecent = SMALL_WINDOW_KEEP_RECENT,
+  options?: SmallWindowCompactionOptions,
 ): ProviderMessage[] {
-  if (messages.length <= keepRecent) return messages;
-  const recentMessages = messages.slice(-keepRecent);
-  const omittedCount = messages.length - keepRecent;
+  if (options?.summaryOverride && options.summaryOverride.trim().length > 0) {
+    const trackedText = formatTrackedFilesSection(extractCumulativeTrackedFiles(messages));
+    const parts = [options.summaryOverride.trim()];
+    if (trackedText) parts.push(`## Tracked Files\n${trackedText}`);
+    return [{ role: 'user' as const, content: parts.join('\n\n') }];
+  }
+
+  const keepCount = Math.max(0, keepRecent);
+  const maxTailTokens = options?.budgetOverrides
+    ? Math.min(
+        options.budgetOverrides.recentConversationBudget ?? Number.POSITIVE_INFINITY,
+        options.budgetOverrides.totalCeiling ?? Number.POSITIVE_INFINITY,
+      )
+    : Number.POSITIVE_INFINITY;
+
+  if (messages.length <= keepCount && !Number.isFinite(maxTailTokens)) {
+    return messages;
+  }
+
+  let recentMessages = keepCount > 0 ? messages.slice(-keepCount) : [];
+  // Drop any leading orphaned tool results whose matching assistant tool_call was omitted.
+  while (recentMessages.length > 0 && (recentMessages[0]!.role === 'tool' || hasOrphanToolResult(recentMessages))) {
+    const first = recentMessages[0]!;
+    if (first.role === 'tool') {
+      recentMessages.shift();
+      continue;
+    }
+    let dropCount = 1;
+    if (first.role === 'assistant' && first.toolCalls?.length) {
+      const ids = new Set(first.toolCalls.map((tc) => tc.id));
+      while (dropCount < recentMessages.length) {
+        const next = recentMessages[dropCount]!;
+        if (next.role === 'tool' && ids.has(next.callId)) dropCount++;
+        else break;
+      }
+    }
+    recentMessages.splice(0, dropCount);
+  }
+
+  if (Number.isFinite(maxTailTokens) && recentMessages.length > 0) {
+    recentMessages = trimKeptTailToBudget([], recentMessages, Math.max(0, maxTailTokens), estimateConversationTokens);
+  }
+
+  const omittedCount = messages.length - recentMessages.length;
+  if (omittedCount <= 0) return messages;
+
+  const focusNote = options?.customInstructions?.trim()
+    ? ` Focus note: ${options.customInstructions.trim()}`
+    : '';
   const summaryMsg: ProviderMessage = {
     role: 'user' as const,
-    content: `[Context compacted, small window mode: ${omittedCount} earlier message${omittedCount === 1 ? ' was' : 's were'} dropped, not summarised, to fit the context window. Their tool results are gone: re-read any file you still need.]`,
+    content: `[Context compacted, small window mode: ${omittedCount} earlier message${omittedCount === 1 ? ' was' : 's were'} dropped, not summarised, to fit the context window. Their tool results are gone: re-read any file you still need.${focusNote}]`,
   };
+  if (recentMessages[0]?.role === 'assistant') {
+    return [summaryMsg, ...recentMessages];
+  }
   const summaryReply: ProviderMessage = {
     role: 'assistant' as const,
     content: `[${omittedCount} earlier messages omitted to fit context window. Continuing from recent conversation.]`,
@@ -635,10 +700,26 @@ async function runCompaction(
   if (activitySection) sections.push(activitySection);
 
   // ---------------------------------------------------------------------------
+  // Partition oversized active turn BEFORE summarization so kept tail messages
+  // are never duplicated inside the generated summary.
+  // ---------------------------------------------------------------------------
+  const maxTailForWindow = ctx.contextWindow > 0
+    ? Math.max(500, Math.floor(ctx.contextWindow * 0.4))
+    : config.totalCeiling;
+  const requestedTailBudget = ctx.budgetOverrides?.recentConversationBudget !== undefined
+    ? Math.max(0, config.recentConversationBudget)
+    : Math.max(2_000, config.recentConversationBudget);
+  const keepTailTokens = Math.min(requestedTailBudget, maxTailForWindow);
+  const turnSplit = splitOversizedTurn(messages, keepTailTokens);
+  const messagesToSummarize: ProviderMessage[] = turnSplit.wasSplit
+    ? [...turnSplit.historyMessages, ...turnSplit.turnPrefixMessages]
+    : messages;
+
+  // ---------------------------------------------------------------------------
   // Prepare canonical source selection and the older-work prose prompt
   // ---------------------------------------------------------------------------
   const gatheredMessages = gatherRecentConversation(
-    messages,
+    messagesToSummarize,
     config.recentConversationBudget,
   );
   const olderPrompt = remainingContracts.length > 0
@@ -646,7 +727,8 @@ async function runCompaction(
     : '';
   const [selected, olderSummary] = await Promise.all([
     readCompactionSections({
-      messages, gathered: gatheredMessages,
+      messages: messagesToSummarize,
+      gathered: gatheredMessages,
       conversationBudget: config.recentConversationBudget,
       toolBudget: config.toolResultsBudget,
       problemsBudget: config.resolvedProblemsBudget,
@@ -708,7 +790,6 @@ async function runCompaction(
 
   // Split-turn awareness: when a single active turn dominates the context window,
   // record a concise summary of the turn's earlier prefix before the kept tail.
-  const turnSplit = splitOversizedTurn(messages, Math.max(2_000, config.recentConversationBudget));
   if (turnSplit.wasSplit && turnSplit.turnPrefixMessages.length > 0) {
     const prefixSummary = summarizeSplitTurnPrefix(turnSplit.turnPrefixMessages);
     sections.push({
@@ -740,9 +821,47 @@ async function runCompaction(
   if (lineageSection) sections.push(lineageSection);
 
   // ---------------------------------------------------------------------------
-  // Assemble and validate
+  // Assemble, append & budget-trim split-turn tail, then validate final size
   // ---------------------------------------------------------------------------
   const compactedText = assembleSections(sections);
+  const reinjectedTokens = reinjectedSection?.tokens ?? 0;
+  // Build the new message list: compacted summary followed by budget-validated split-turn tail
+  const summaryMessages: ProviderMessage[] = [
+    {
+      role: 'user',
+      content: compactedText,
+    },
+  ];
+  const summaryTokens = estimateConversationTokens(summaryMessages);
+  const ceilingCap = ctx.budgetOverrides?.totalCeiling !== undefined
+    ? config.totalCeiling + reinjectedTokens
+    : (ctx.contextWindow > 0
+      ? Math.min(Math.floor(ctx.contextWindow * 0.8), config.totalCeiling + keepTailTokens + reinjectedTokens)
+      : config.totalCeiling + keepTailTokens + reinjectedTokens);
+  const maxTotalTokens = tokensBeforeEstimate > summaryTokens
+    ? Math.min(ceilingCap, Math.max(summaryTokens, tokensBeforeEstimate - 1))
+    : ceilingCap;
+
+  const newMessages: ProviderMessage[] = [...summaryMessages];
+  if (turnSplit.wasSplit && turnSplit.keptTailMessages.length > 0) {
+    const trimmedTail = trimKeptTailToBudget(
+      summaryMessages,
+      turnSplit.keptTailMessages,
+      maxTotalTokens,
+      estimateConversationTokens,
+    );
+    if (trimmedTail.length > 0) {
+      const firstTail = trimmedTail[0];
+      if (firstTail && firstTail.role === 'user') {
+        // Keep alternating role order valid when the retained tail starts with a user message.
+        newMessages.push({ role: 'assistant', content: 'Understood. Continuing with the active turn context.' });
+      }
+      newMessages.push(...trimmedTail);
+    }
+  }
+
+  const tokensAfterEstimate = estimateConversationTokens(newMessages);
+
   // The re-injected standing-instruction block is mandatory content, not
   // summarized history, so it is excluded from the summary token-ceiling check
   // (it must never be dropped to fit the budget).
@@ -750,28 +869,20 @@ async function runCompaction(
     .filter((s) => s.id !== 'reinjected-instructions')
     .reduce((sum, s) => sum + s.tokens, 0);
   const validationWarnings = validateCompaction(sections, ctx, ceilingTokens, config);
+  if (ctx.contextWindow > 0 && tokensAfterEstimate > ctx.contextWindow) {
+    validationWarnings.push(
+      `WARNING: compacted conversation (${tokensAfterEstimate} tokens) exceeds context window (${ctx.contextWindow})`,
+    );
+  }
+  if (ctx.budgetOverrides?.totalCeiling !== undefined && (tokensAfterEstimate - reinjectedTokens) > config.totalCeiling) {
+    validationWarnings.push(
+      `WARNING: compacted conversation (${tokensAfterEstimate - reinjectedTokens} tokens) exceeds overridden ceiling (${config.totalCeiling})`,
+    );
+  }
 
   if (validationWarnings.length > 0) {
     logger.warn('Context compaction: validation warnings', { warnings: validationWarnings });
   }
-
-  // Build the new message list: compacted summary followed by any preserved split-turn tail
-  const newMessages: ProviderMessage[] = [
-    {
-      role: 'user',
-      content: compactedText,
-    },
-  ];
-  if (turnSplit.wasSplit && turnSplit.keptTailMessages.length > 0) {
-    const firstTail = turnSplit.keptTailMessages[0];
-    if (firstTail && firstTail.role === 'user') {
-      // Keep alternating role order valid when the retained tail starts with a user message.
-      newMessages.push({ role: 'assistant', content: 'Understood. Continuing with the active turn context.' });
-    }
-    newMessages.push(...turnSplit.keptTailMessages);
-  }
-
-  const tokensAfterEstimate = estimateConversationTokens(newMessages);
 
   const event: CompactionEvent = {
     timestamp: Date.now(),

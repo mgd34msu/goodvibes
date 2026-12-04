@@ -42,6 +42,8 @@ export interface LlmSpanEndContext {
   readonly stopReason?: string | undefined;
   /** Token usage if available. */
   readonly tokens?: LlmTokenUsage | undefined;
+  /** Estimated USD cost of the call if available. */
+  readonly costUsd?: number | undefined;
   /** Error message if success is false. */
   readonly error?: string | undefined;
   /** HTTP status code if available (for remote provider calls). */
@@ -114,6 +116,10 @@ export function endLlmSpan(span: Span, ctx: LlmSpanEndContext): void {
       'llm.tokens.cache_read': ctx.tokens.cacheReadTokens ?? 0,
       'llm.tokens.cache_write': ctx.tokens.cacheWriteTokens ?? 0,
     });
+  }
+
+  if (ctx.costUsd !== undefined && Number.isFinite(ctx.costUsd) && ctx.costUsd >= 0) {
+    span.setAttribute('goodvibes.cost_usd', ctx.costUsd);
   }
 
   if (ctx.success) {

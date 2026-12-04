@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { RefusalError, refusal } from '@goodvibes/engine/errors';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
+import { firePreInputHook, type HookDispatcherFire } from '../hooks/dispatch-helpers.js';
 import type {
   BranchSwitchCompanionChatOutput,
   CancelCompanionChatTurnInput,
@@ -65,6 +66,7 @@ import type { CompanionChatTurnRunner } from './companion-chat-turn-runner.js';
 export interface CompanionChatMessagingDeps {
   readonly store: CompanionChatSessionStore;
   readonly turnRunner: CompanionChatTurnRunner;
+  readonly hookDispatcher?: HookDispatcherFire | null | undefined;
   readonly resolveDefaultRoute?: CompanionChatManagerConfig['resolveDefaultRoute'];
   readonly rateLimiter?: CompanionChatManagerConfig['rateLimiter'];
 }
@@ -72,6 +74,7 @@ export interface CompanionChatMessagingDeps {
 export class CompanionChatMessaging {
   private readonly store: CompanionChatSessionStore;
   private readonly turnRunner: CompanionChatTurnRunner;
+  private readonly hookDispatcher: HookDispatcherFire | null;
   private readonly resolveDefaultRoute: CompanionChatManagerConfig['resolveDefaultRoute'];
   private readonly rateLimiter: CompanionChatRateLimiter | null;
   /** Sends being prepared and saved, by client: counted as waiting until they join a chat's queue. */
@@ -80,12 +83,19 @@ export class CompanionChatMessaging {
   constructor(deps: CompanionChatMessagingDeps) {
     this.store = deps.store;
     this.turnRunner = deps.turnRunner;
+    this.hookDispatcher = deps.hookDispatcher ?? null;
     this.resolveDefaultRoute = deps.resolveDefaultRoute;
     // How many messages may wait to be answered, per chat and per client (no clock: companion-chat-rate-limiter.ts).
     this.rateLimiter =
       deps.rateLimiter === false
         ? null
         : new CompanionChatRateLimiter(deps.rateLimiter ?? {});
+  }
+
+  private getHookDispatcher(): HookDispatcherFire | null {
+    return this.hookDispatcher
+      ?? (this.turnRunner as unknown as { readonly hookDispatcher?: HookDispatcherFire | null | undefined }).hookDispatcher
+      ?? null;
   }
 
   /**
@@ -223,6 +233,36 @@ export class CompanionChatMessaging {
       throw Object.assign(new Error('content or attachments are required'), { code: 'INVALID_ARGUMENT', status: 400 });
     }
 
+    const dispatcher = this.getHookDispatcher();
+    let effectiveContent = content;
+    if (dispatcher) {
+      const delivery: 'steer' | 'follow-up' | 'turn' = options.steer === true
+        ? 'steer'
+        : session.activeTurn != null
+          ? 'follow-up'
+          : 'turn';
+      const inputHook = await firePreInputHook(dispatcher, sessionId, {
+        text: content,
+        surface: 'daemon',
+        delivery,
+      });
+      if (!inputHook.allowed) {
+        throw Object.assign(new Error(inputHook.reason ?? 'Input blocked by Pre:input:submit hook.'), {
+          code: 'HOOK_DENIED',
+          status: 403,
+        });
+      }
+      effectiveContent = inputHook.additionalContext
+        ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
+        : inputHook.text;
+      if (!effectiveContent.trim() && attachments.length === 0) {
+        throw Object.assign(new Error('Input rewritten to empty text by Pre:input:submit hook.'), {
+          code: 'HOOK_DENIED',
+          status: 400,
+        });
+      }
+    }
+
     const messageId = randomUUID();
 
     // Provider-ready content is built at post time but committed to the
@@ -237,7 +277,7 @@ export class CompanionChatMessaging {
     let accepting = true;
     const doneAccepting = (): void => { if (accepting) { accepting = false; session.acceptingSends = (session.acceptingSends ?? 1) - 1; } };
     try {
-      return await this.acceptPreparedMessage(session, sessionId, content, options, attachments, route, messageId, stopsAtEntry, doneAccepting, clientId);
+      return await this.acceptPreparedMessage(session, sessionId, effectiveContent, options, attachments, route, messageId, stopsAtEntry, doneAccepting, clientId);
     } finally {
       doneAccepting();
     }
@@ -494,14 +534,40 @@ export class CompanionChatMessaging {
     const messages = this.store.transcript(session);
     const at = messages.findIndex((message) => message.id === messageId);
     if (at < 0) return false;
-    const entry = queue[index]!;
-    const content = entry.providerContent;
-    const providerContent = typeof content === 'string' ? text
-      : [{ type: 'text' as const, text }, ...content.filter((part) => part.type !== 'text')];
-    queue[index] = { ...entry, providerContent };
-    const edited = this.store.normalizeMessage({ ...messages[at]!, content: text });
-    messages[at] = edited;
-    this.store.saveInBackground(session, [edited], false);
+    const applyEdit = (finalText: string): boolean => {
+      const liveSession = this.store.sessions.get(sessionId);
+      const liveQueue = liveSession?.pendingTurns;
+      const liveIndex = liveQueue?.findIndex((entry) => entry.userMessageId === messageId) ?? -1;
+      if (!liveSession || !liveQueue || liveIndex < 0) return false;
+      const liveMessages = this.store.transcript(liveSession);
+      const liveAt = liveMessages.findIndex((message) => message.id === messageId);
+      if (liveAt < 0) return false;
+      const entry = liveQueue[liveIndex]!;
+      const content = entry.providerContent;
+      const providerContent = typeof content === 'string' ? finalText
+        : [{ type: 'text' as const, text: finalText }, ...content.filter((part) => part.type !== 'text')];
+      liveQueue[liveIndex] = { ...entry, providerContent };
+      const edited = this.store.normalizeMessage({ ...liveMessages[liveAt]!, content: finalText });
+      liveMessages[liveAt] = edited;
+      this.store.saveInBackground(liveSession, [edited], false);
+      return true;
+    };
+    const dispatcher = this.getHookDispatcher();
+    if (!dispatcher) return applyEdit(text);
+    void firePreInputHook(dispatcher, sessionId, {
+      text,
+      surface: 'daemon',
+      delivery: 'follow-up',
+    }).then((inputHook) => {
+      if (!inputHook.allowed) return;
+      const finalText = inputHook.additionalContext
+        ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
+        : inputHook.text;
+      if (!finalText.trim()) return;
+      applyEdit(finalText);
+    }).catch((error: unknown) => {
+      logger.warn('[companion-chat] Pre:input:submit hook for editQueuedMessage failed', { sessionId, error: summarizeError(error) });
+    });
     return true;
   }
 

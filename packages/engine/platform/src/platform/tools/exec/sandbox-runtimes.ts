@@ -54,7 +54,7 @@ function npmPackage(node: string): string | undefined {
  * components; never mount a PATH directory, a version manager or a user's home.
  * Captured execution retains its separate construction-owned runtime inputs. */
 export function withSandboxRuntimes(plan: ExecSandboxPlan, workspace: string): ExecSandboxPlan {
-  if (!plan.sandboxed) return plan;
+  if (!plan.sandboxed || plan.backend !== 'bubblewrap') return plan;
   const root = resolve(workspace), runtimeRoot = dirname(SANDBOX_RUNTIME_BIN);
   // A workspace that holds the runtime folder (`/`, `/run`) would get its mount points created in it.
   const covers = (parent: string, child: string): boolean =>

@@ -26,11 +26,15 @@ export {
   type CodemodeSandboxHost,
 } from './sandbox.js';
 
+export type CodemodeImageGenerationRequest = MediaGenerationRequest & {
+  readonly providerId?: string | undefined;
+};
+
 export interface CodemodeToolDeps {
   readonly registry: ToolRegistry;
   readonly configManager?: Pick<ConfigManager, 'get'> | undefined;
   readonly resolveConversation?: (() => ConversationManager | undefined) | undefined;
-  readonly generateImage?: ((request: MediaGenerationRequest, lifetime?: { readonly signal?: AbortSignal | undefined }) => Promise<MediaGenerationResult>) | undefined;
+  readonly generateImage?: ((request: CodemodeImageGenerationRequest, lifetime?: { readonly signal?: AbortSignal | undefined }) => Promise<MediaGenerationResult>) | undefined;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -79,13 +83,14 @@ function readCodemodeSettings(configManager?: Pick<ConfigManager, 'get'>): {
  */
 export function createCodemodeImageGenerator(
   mediaProviders: Pick<MediaProviderRegistry, 'resolveProvider'>,
-): (request: MediaGenerationRequest, lifetime?: { readonly signal?: AbortSignal | undefined }) => Promise<MediaGenerationResult> {
+): (request: CodemodeImageGenerationRequest, lifetime?: { readonly signal?: AbortSignal | undefined }) => Promise<MediaGenerationResult> {
   return async (request, lifetime) => {
-    const provider = await mediaProviders.resolveProvider('generate', undefined, { output: 'image' });
+    const provider = await mediaProviders.resolveProvider('generate', request.providerId, { output: 'image' });
     if (!provider || typeof provider.generate !== 'function') {
       throw new Error('No image-generation media provider is configured. Configure a media provider first.');
     }
-    return provider.generate(request, lifetime);
+    const { providerId: _providerId, ...generationRequest } = request;
+    return provider.generate(generationRequest, lifetime);
   };
 }
 
@@ -200,13 +205,26 @@ export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
           ? {
               async generateImages(prompt: string, genOpts?: Record<string, unknown>, signal?: AbortSignal) {
                 const generateImage = deps.generateImage!;
+                const requestedProvider = typeof genOpts?.['providerId'] === 'string'
+                  ? genOpts['providerId']
+                  : typeof genOpts?.['provider'] === 'string'
+                    ? genOpts['provider']
+                    : undefined;
+                const requestedModel = typeof genOpts?.['modelId'] === 'string'
+                  ? genOpts['modelId']
+                  : typeof genOpts?.['model'] === 'string'
+                    ? genOpts['model']
+                    : undefined;
+                const extraOptions: Record<string, unknown> = {
+                  ...(typeof genOpts?.['size'] === 'string' ? { size: genOpts['size'] } : {}),
+                  ...(typeof genOpts?.['aspectRatio'] === 'string' ? { aspectRatio: genOpts['aspectRatio'] } : {}),
+                };
                 const generated = await generateImage(
                   {
                     prompt,
-                    ...(typeof genOpts?.['provider'] === 'string' ? { providerId: genOpts['provider'] } : {}),
-                    ...(typeof genOpts?.['model'] === 'string' ? { model: genOpts['model'] } : {}),
-                    ...(typeof genOpts?.['size'] === 'string' ? { size: genOpts['size'] } : {}),
-                    ...(typeof genOpts?.['aspectRatio'] === 'string' ? { aspectRatio: genOpts['aspectRatio'] } : {}),
+                    ...(requestedProvider ? { providerId: requestedProvider } : {}),
+                    ...(requestedModel ? { modelId: requestedModel } : {}),
+                    ...(Object.keys(extraOptions).length > 0 ? { options: extraOptions } : {}),
                   },
                   signal ? { signal } : {},
                 );

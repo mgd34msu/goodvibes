@@ -123,7 +123,14 @@ export class Orchestrator {
   public set isThinking(value: boolean) { this.phase = value ? phaseWithThinking(this.phase) : phaseWithoutThinking(this.phase); }
   public completionActivity: { readonly phase: 'checking' | 'waiting'; readonly startedAtMs: number } | null = null;
   public thinkingFrame = 0;
-  public usage: OrchestratorUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  private _usage: OrchestratorUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  public get usage(): OrchestratorUsageTotals {
+    return this._usage;
+  }
+  public set usage(value: OrchestratorUsageTotals) {
+    this._usage = value;
+    this.promptCacheWarmer?.reset();
+  }
   /**
    * Input tokens from the most recent LLM response (incl. cache read/write),
    * current context-window usage; 0 before the first response.
@@ -219,6 +226,7 @@ export class Orchestrator {
   private systemMessageRouter: LowPrioritySystemMessageSink | null = null;
   private readonly followUpRuntime: OrchestratorFollowUpRuntime;
   private readonly promptCacheWarmer: PromptCacheWarmer;
+  private readonly unsubscribeConversationReset: () => void;
 
   private conversation: ConversationManager;
   private getViewportHeight: () => number;
@@ -284,10 +292,14 @@ export class Orchestrator {
     this.promptCacheWarmer = createOrchestratorPromptCacheWarmer({
       conversation: this.conversation,
       toolRegistry: this.toolRegistry,
-      usage: this.usage,
+      getUsage: () => this.usage,
+      getLastInputTokens: () => this.lastInputTokens,
       getCoreServices: () => this.coreServices,
       getSystemPrompt: (signal) => this.getSystemPrompt(signal),
     });
+    this.unsubscribeConversationReset = typeof this.conversation.onReset === 'function'
+      ? this.conversation.onReset(() => this.promptCacheWarmer.reset())
+      : () => {};
   }
 
   /** This session's CompactionManager, or null when composed without a runtime bus or capability gates. */
@@ -302,6 +314,7 @@ export class Orchestrator {
         () => this.coreServices.providerRegistry,
       );
       this.compactionSessionId = sessionId;
+      this.promptCacheWarmer.reset();
     }
     return this.compactionManager;
   }
@@ -311,6 +324,21 @@ export class Orchestrator {
       ...this.coreServices,
       ...services,
     };
+    const cfg = this.coreServices.configManager as (
+      OrchestratorCoreServices['configManager']
+      & Partial<Pick<import('../config/manager.js').ConfigManager, 'subscribe'>>
+    ) | undefined;
+    if (cfg && typeof cfg.subscribe === 'function') {
+      const unsubs = [
+        cfg.subscribe('provider.promptCacheWarming.enabled', () => this.promptCacheWarmer.refreshSettings()),
+        cfg.subscribe('provider.promptCacheWarming.maxIdleWindowMinutes', () => this.promptCacheWarmer.refreshSettings()),
+        cfg.subscribe('provider.promptCacheWarming.intervalMinutes', () => this.promptCacheWarmer.refreshSettings()),
+        cfg.subscribe('behavior.budgetAlertUsd', () => this.promptCacheWarmer.refreshSettings()),
+      ];
+      this.promptCacheWarmer.bindSettingsSubscription(() => {
+        for (const unsub of unsubs) unsub();
+      });
+    }
     // Bind this orchestrator as the daemon's live-turn control target so remote
     // surfaces can cancel one in-flight tool call and manage the queued-message
     // list over the operator wire. dispose() unbinds.
@@ -438,6 +466,7 @@ export class Orchestrator {
     this.phase = phaseWithStreaming(this.phase, false);
     this.streamingInputTokens = 0;
     this.streamingOutputTokens = 0;
+    this.unsubscribeConversationReset();
     this.followUpRuntime.dispose();
     this.promptCacheWarmer.dispose();
     this.compactionManager?.dispose();

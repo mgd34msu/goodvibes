@@ -158,7 +158,9 @@ import { registerThemeRefresh, setActiveThemeName } from './renderer/theme.ts';
 import { VERSION } from './version.ts';
 import { GOODVIBES_TUI_SURFACE_ROOT } from './config/surface.ts';
 import { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
+import { createPluginPanelsModal } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { detectInlineImageProtocol, emitToolResultImages } from '@goodvibes/engine/terminal-shell/inline-images';
+import { firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
 import {
   createSshRemoteToolClient,
   createSshStdioTransport,
@@ -499,11 +501,18 @@ async function main(prepared: PreparedShellCliRuntime) {
       },
     );
   }));
+  const inlineMode = Boolean(cli.flags.inline || cli.flags.accessible);
+  const inlineFrameController = inlineMode
+    ? createInlineFrameController(stdout, { accessible: cli.flags.accessible })
+    : null;
+  let inlineWasSuspended = false;
   const lifecycle = installProcessLifecycle({
     stdin,
     stdout,
     ctx,
     noAltScreen: cli.flags.noAltScreen,
+    inlineMode,
+    onResize: () => inlineFrameController?.onResize(),
     ansi: { CLEAR_SCREEN, ALT_SCREEN_EXIT, PASTE_DISABLE, KEYBOARD_EXT_DISABLE, MOUSE_DISABLE, CURSOR_SHOW, FOCUS_DISABLE },
     getInput: () => input,
     render: () => renderScheduler.flushNow(), // resize: synchronous immediate path
@@ -528,6 +537,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     exitListener,
   } = lifecycle;
   commandContext.exit = exitApp;
+  commandContext.emitResumeToken = () => lifecycle.emitResumeToken();
   const commandReadings = new CommandReadings(
     () => runtime.sessionId,
     () => !lifecycle.isTerminalRestored(),
@@ -620,6 +630,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     switchModels: (models, rest, content, options) => { void switchThenSubmit(models, rest, content, options); },
     sendTurn: (text, content, inputOptions) => sendOwnerTurn(text, content, inputOptions),
     steerTurn: (text, inputOptions) => orchestrator.steerRunningTurn(text, inputOptions),
+    restoreDraft: (text) => commandContext.restoreDraft?.(text),
     notify: (message, level) => systemMessageRouter.high(message, level),
     showShellOutput: (result) => conversation.addShellOutput(result.display, result.failed),
     render: () => render(),
@@ -763,6 +774,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     surfaceRoot: GOODVIBES_TUI_SURFACE_ROOT,
     hooksFilePath: (configManager.get('tools.hooksFile') as string | undefined) || undefined,
     pluginManager: ctx.services.pluginManager,
+    hookWorkbench: ctx.services.hookWorkbench,
     hookDispatcher: ctx.hookDispatcher,
     onThemesReloaded: () => {
       setActiveThemeName(configManager.get('display.theme'));
@@ -780,25 +792,62 @@ async function main(prepared: PreparedShellCliRuntime) {
   ctx.pluginUiHost.bindInteractive({
     openSelection: () => commandContext.openSelection,
     beginConcealedInput: () => commandContext.beginConcealedInput,
-    beginPlainInput: () => commandContext.beginConcealedInput,
+    beginPlainInput: () => commandContext.beginPlainInput,
   });
-  const inlineFrameController = (cli.flags.inline || cli.flags.accessible)
-    ? createInlineFrameController(stdout, { accessible: cli.flags.accessible })
-    : null;
+  commandContext.listPluginPanels = () => ctx.pluginUiHost.listPanels();
+  commandContext.openPluginPanels = (panelId) => {
+    const panels = ctx.pluginUiHost.listPanels();
+    if (panels.length === 0) return false;
+    input.surfaceModals.push(createPluginPanelsModal(() => ctx.pluginUiHost.listPanels(), panelId));
+    render();
+    return true;
+  };
   if (cli.flags.ssh) {
     try {
       const sshTarget = parseSshTarget(cli.flags.ssh);
       const sshTransport = createSshStdioTransport(sshTarget);
       unsubs.push(() => sshTransport.close());
+      let gatedByOrchestrator = 0;
+      let activeSshSignal: AbortSignal | undefined;
       const sshClient = createSshRemoteToolClient({
         target: sshTarget,
         authorize: async (tool, params) => {
-          const allowed = await ctx.permissions.check(tool, params);
+          // Avoid double-prompting when the orchestrator's PermissionManager already gated this call.
+          if (gatedByOrchestrator > 0) return { allowed: true };
+          const allowed = await ctx.permissions.check(
+            tool,
+            params,
+            undefined,
+            activeSshSignal ? { signal: activeSshSignal } : undefined,
+          );
           return allowed ? { allowed: true } : { allowed: false, reason: `Local permission gate denied remote ${tool} on ${sshTarget.host}.` };
         },
-        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal),
+        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal ?? activeSshSignal),
       });
       const overridden = installSshToolOverrides(ctx.toolRegistry, sshClient);
+      const overriddenSet = new Set<string>(overridden);
+      for (const wrapped of ctx.toolRegistry.list()) {
+        const name = wrapped.definition.name;
+        if (!overriddenSet.has(name)) continue;
+        const regOpts = ctx.toolRegistry.registrationOptionsFor(name);
+        const innerExecute = wrapped.execute.bind(wrapped);
+        ctx.toolRegistry.unregister(name);
+        ctx.toolRegistry.register({
+          ...wrapped,
+          async execute(args, options) {
+            const hasOrchestratorGate = Boolean(options?.callId);
+            const prevSignal = activeSshSignal;
+            activeSshSignal = options?.signal;
+            if (hasOrchestratorGate) gatedByOrchestrator += 1;
+            try {
+              return await innerExecute(args, options);
+            } finally {
+              if (hasOrchestratorGate) gatedByOrchestrator -= 1;
+              activeSshSignal = prevSignal;
+            }
+          },
+        }, regOpts);
+      }
       systemMessageRouter.high(
         `[SSH] Remote tool shim active for ${sshTarget.user ? `${sshTarget.user}@` : ''}${sshTarget.host} (${overridden.join(', ')}). Credentials and permission gate stay local.`,
         'info',
@@ -808,18 +857,34 @@ async function main(prepared: PreparedShellCliRuntime) {
     }
   }
   let renderedInlineImageCount = 0;
-  const emitPendingInlineImages = (): void => {
+  let lastImageCheckRevision = -1;
+  let lastImageSessionId = runtime.sessionId;
+  let lastImageMessageCount = 0;
+  const emitPendingInlineImages = (inInlineMode: boolean): void => {
+    if (!inInlineMode) return;
     if (detectInlineImageProtocol() === 'none') return;
-    const snapshots = conversation.getMessageSnapshot();
+    const messageCount = conversation.getMessageCount();
+    if (runtime.sessionId !== lastImageSessionId || messageCount < lastImageMessageCount) {
+      renderedInlineImageCount = 0;
+      lastImageCheckRevision = -1;
+      lastImageSessionId = runtime.sessionId;
+    }
+    const currentRevision = conversation.revisionSource.revision();
+    if (currentRevision === lastImageCheckRevision) return;
+    lastImageCheckRevision = currentRevision;
+    lastImageMessageCount = messageCount;
     const images: { base64: string; mediaType: string }[] = [];
-    for (const msg of snapshots) {
-      if (Array.isArray(msg.content)) {
+    for (let i = 0; i < messageCount; i++) {
+      const msg = conversation.getMessageAt(i);
+      if (msg && Array.isArray(msg.content)) {
         for (const part of msg.content) {
           if (part.type === 'image') images.push({ base64: part.data, mediaType: part.mediaType });
         }
       }
     }
-    if (images.length > renderedInlineImageCount) {
+    if (images.length < renderedInlineImageCount) {
+      renderedInlineImageCount = images.length;
+    } else if (images.length > renderedInlineImageCount) {
       emitToolResultImages(images.slice(renderedInlineImageCount), stdout);
       renderedInlineImageCount = images.length;
     }
@@ -836,6 +901,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     render();
   };
   commandContext.beginConcealedInput = (req) => input.beginConcealedInput(req);
+  commandContext.beginPlainInput = (req) => input.beginPlainInput(req);
   permissionPromptRef.requestPermission = wrapRequestPermissionWithAlert(
     // The broker aborts the signal when the ask is cancelled, expires or is decided elsewhere: a waiting ask
     // leaves the queue, its card comes down if it is on screen, and the call settles as a denial.
@@ -1019,7 +1085,12 @@ async function main(prepared: PreparedShellCliRuntime) {
     commandPaletteKey: ctx.services.keybindingsManager.getComboLabel('command-palette'),
   };
 
+  let lastResumeTokenSessionId = runtime.sessionId;
   const renderFrame = () => {
+    if (runtime.sessionId !== lastResumeTokenSessionId) {
+      lastResumeTokenSessionId = runtime.sessionId;
+      lifecycle.emitResumeToken();
+    }
     uiEvents.observe(readUiFrame(input, views.focus.current));
     const width = stdout.columns || 80;
     const height = stdout.rows || 24;
@@ -1170,7 +1241,13 @@ async function main(prepared: PreparedShellCliRuntime) {
     });
     setModelPickerGroupKey(ctx.services.keybindingsManager.getComboLabel('model-picker-group'));
     setMemoryProvenanceKey(ctx.services.keybindingsManager.getComboLabel('toggle-memory-provenance'));
-    const footerLines = buildShellFooter({
+    const belowEditorWidgetRows = viewFrame
+      ? []
+      : ctx.pluginUiHost.getWidgetLines('below-editor').map((line) => stringToLine(line, width));
+    const footerWidgetRows = viewFrame
+      ? []
+      : ctx.pluginUiHost.getWidgetLines('footer').map((line) => stringToLine(line, width));
+    const footerResult = buildShellFooter({
       width,
       promptText: promptInfo.visibleLines.join('\n'),
       promptLineCount: promptInfo.visibleLines.length,
@@ -1206,7 +1283,14 @@ async function main(prepared: PreparedShellCliRuntime) {
       contextStatusHint,
       submissionStatus,
       retryHint: actionHint(actionOffers),
-      scriptableStatusLine: [scriptableStatusline.current(), ctx.pluginUiHost.getStatusSummary()].filter(Boolean).join(' · ') || undefined,
+      scriptableStatusLine: [
+        scriptableStatusline.current(),
+        ctx.pluginUiHost.getStatusSummary(),
+        (() => {
+          const panelCount = ctx.pluginUiHost.listPanels().length;
+          return panelCount > 0 ? `${panelCount} panel${panelCount === 1 ? '' : 's'} (/panel)` : undefined;
+        })(),
+      ].filter(Boolean).join(' · ') || undefined,
       // behavior.autoCompactThreshold is stored as a percent integer (e.g. 80);
       // the bar expects a fraction [0..1]. Clamp to [0,1] to guard nonsense values.
       compactThreshold: Math.min(1, Math.max(0, (configManager.get('behavior.autoCompactThreshold') as number) / 100)),
@@ -1231,7 +1315,10 @@ async function main(prepared: PreparedShellCliRuntime) {
       throbber,
       turnRunning: turnActive,
       backToBottom,
-    }).lines;
+      belowEditorLines: belowEditorWidgetRows,
+      footerWidgetLines: footerWidgetRows,
+    });
+    const footerLines = footerResult.lines;
 
     const onboardingOwnsScreen = input.onboardingWizard.active;
     // The main screen keeps one empty row under the header; a view's body starts with its own.
@@ -1294,24 +1381,26 @@ async function main(prepared: PreparedShellCliRuntime) {
         ? drawSplashAdditions(centerViewportContent(conversationViewport!.viewport, conversationViewport!.effectiveHeight, conversationWidth), conversationViewport!.effectiveHeight, conversationWidth, { modeKey: keycapLabel(ctx.services.keybindingsManager.getComboLabel('cycle-permission-mode')) })
         : conversationViewport!.viewport;
 
+    const extraInlineRows: ReturnType<typeof stringToLine>[] = [];
     if (orchestrator.isThinking && !viewFrame) {
       // The spinner and phrase are the throbber's (above the input area); the
       // opt-in partial tool preview keeps its own faint row under the transcript.
       const partialToolPreview = (configManager.get('display.showToolPreview') as boolean) ? sessionSnapshot.streamToolPreview : undefined;
-      if (partialToolPreview) viewport.push(UIFactory.createToolPreviewRow(conversationWidth, partialToolPreview));
+      if (partialToolPreview) {
+        const previewRow = UIFactory.createToolPreviewRow(conversationWidth, partialToolPreview);
+        viewport.push(previewRow);
+        extraInlineRows.push(previewRow);
+      }
     }
 
     if (!viewFrame) {
-      const pluginWidgetRows = [
-        ...ctx.pluginUiHost.getWidgetLines('above-editor'),
-        ...ctx.pluginUiHost.getWidgetLines('below-editor'),
-        ...ctx.pluginUiHost.getWidgetLines('footer'),
-      ].map((line) => stringToLine(line, conversationWidth));
-      viewport.push(
-        ...UIFactory.createQueuedMessageList(conversationWidth, orchestrator.listQueuedMessages()),
-        ...memoryProvenanceUi.renderChip(conversationWidth, configManager),
-        ...pluginWidgetRows,
-      );
+      const aboveEditorWidgetRows = ctx.pluginUiHost
+        .getWidgetLines('above-editor')
+        .map((line) => stringToLine(line, conversationWidth));
+      const queuedRows = UIFactory.createQueuedMessageList(conversationWidth, orchestrator.listQueuedMessages());
+      const provenanceRows = memoryProvenanceUi.renderChip(conversationWidth, configManager);
+      viewport.push(...queuedRows, ...provenanceRows, ...aboveEditorWidgetRows);
+      extraInlineRows.push(...queuedRows, ...provenanceRows, ...aboveEditorWidgetRows);
     }
 
     const overlayContext = { input, conversation, commandRegistry, keybindingsManager: ctx.services.keybindingsManager, contextWindow };
@@ -1336,17 +1425,35 @@ async function main(prepared: PreparedShellCliRuntime) {
       hasModalOverlay: layers.length > 0 || onboardingOwnsScreen || pendingPermission !== null,
       promptText: input.prompt,
       cursorPos: input.cursorPos,
+      visibleLines: promptInfo.visibleLines,
+      visibleCursorLine: promptInfo.visibleCursorLine,
+      visibleCursorCol: promptInfo.visibleCursorCol,
+      composerTextStartRow: footerResult.composerTextStartRow,
+      promptPrefixWidth: 5,
     });
     if (inlineFrameController && !onboardingOwnsScreen && !viewFrame && layers.length === 0) {
+      if (inlineWasSuspended) {
+        inlineWasSuspended = false;
+        allowTerminalWrite(() => stdout.write('\r\x1b[J'));
+        inlineFrameController.onResize();
+      }
       const totalLines = conversation.history.getLineCount();
       inlineFrameController.renderFrame({
         totalHistoryLines: totalLines,
+        immutableHistoryLines: conversation.getImmutableHistoryLineCount(),
+        streamingActive: turnActive,
         readHistorySlice: (start, count) => conversation.history.getSnapshot(start, count, conversationWidth),
+        extraInlineLines: extraInlineRows,
         footerLines: shellFooterLines,
         cursor: hardwareCursor ? { x: hardwareCursor.x, y: Math.max(0, hardwareCursor.y - Math.max(0, height - shellFooterLines.length)) } : null,
       });
-      emitPendingInlineImages();
+      emitPendingInlineImages(true);
     } else {
+      if (inlineFrameController && !inlineWasSuspended) {
+        inlineFrameController.suspendForOverlay();
+        compositor.resetDiff();
+        inlineWasSuspended = true;
+      }
       compositor.composite({
         width,
         height,
@@ -1372,7 +1479,7 @@ async function main(prepared: PreparedShellCliRuntime) {
             : undefined,
         layers,
       });
-      emitPendingInlineImages();
+      emitPendingInlineImages(false);
     }
   };
   let renderRequested = false;
@@ -1688,7 +1795,30 @@ async function main(prepared: PreparedShellCliRuntime) {
   unsubs.push(bindOwnerInput(orchestrator, (text, inputOptions, answered) => {
     transcript.toBottom();
     conversation.dismissSplash();
-    sendOwnerTurn(text, undefined, inputOptions, answered);
+    void firePreInputHook(hookDispatcher, runtime.sessionId, {
+      text,
+      surface: 'tui',
+      delivery: 'turn',
+    }).then((outcome) => {
+      if (!outcome.allowed) {
+        const reason = outcome.reason ?? 'denied';
+        systemMessageRouter.high(`[Input] Blocked by Pre:input:submit hook: ${reason}`, 'warning');
+        answered?.({ answer: `Input blocked by Pre:input:submit hook: ${reason}`, status: 'failed' });
+        render();
+        return;
+      }
+      const finalText = outcome.additionalContext
+        ? (outcome.text.trim().length > 0
+            ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
+            : `[Pre:input:submit hook] ${outcome.additionalContext}`)
+        : outcome.text;
+      if (!finalText.trim()) {
+        answered?.({ answer: 'Input skipped: Pre:input:submit hook rewrote input to empty.', status: 'failed' });
+        render();
+        return;
+      }
+      sendOwnerTurn(finalText, undefined, inputOptions, answered);
+    });
   }));
 
   // Crash/termination handlers register BEFORE raw mode so a throw during setup or the initial

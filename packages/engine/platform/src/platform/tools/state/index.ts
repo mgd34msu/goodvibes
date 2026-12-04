@@ -1,7 +1,7 @@
 import { KVState } from '../../state/kv-state.js';
 import { ProjectIndex } from '../../state/project-index.js';
 import { ModeManager, type HITLMode } from '../../state/mode-manager.js';
-import { HookDispatcher } from '../../hooks/dispatcher.js';
+import { HookDispatcher, hookDefinitionProblem } from '../../hooks/dispatcher.js';
 import { TelemetryDB } from '../../state/telemetry.js';
 import type { TelemetryFilter } from '../../state/telemetry.js';
 import { logger } from '../../utils/logger.js';
@@ -458,6 +458,10 @@ async function runHooks(
     const fieldValue: unknown = hookDef[requiredField];
     if (typeof fieldValue !== 'string' || fieldValue.trim().length === 0) {
       return { success: false, error: `hookDefinition.${requiredField} is required for a ${hookDef.type} hook. Nothing was added.` };
+    }
+    const defProblem = hookDefinitionProblem(hookDef, eventPattern);
+    if (defProblem !== null) {
+      return { success: false, error: `Invalid hookDefinition: ${defProblem}. Nothing was added.` };
     }
     const refused = await approve({ action: 'add', eventPattern, hook: hookDef as import('../../hooks/types.js').HookDefinition });
     if (refused) return refused;

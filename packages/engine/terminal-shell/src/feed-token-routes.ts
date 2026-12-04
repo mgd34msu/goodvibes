@@ -178,6 +178,8 @@ export function createFeedTokenRoutes<
 >(policy: {
   readonly openIndicator: (state: IndicatorState) => void;
   readonly mouseRowOffset: number;
+  /** The product's surface folder so pasted `/skill:<name>` or `/<skill>` finds surface-scoped skills. */
+  readonly surfaceRoot?: string | undefined;
 }) {
   function handleIndicatorFocusToken(
     state: IndicatorState,
@@ -410,6 +412,7 @@ export function createFeedTokenRoutes<
                   name,
                   args,
                   routeCtx?.workspace ? { workspace: routeCtx.workspace, submitTurn: routeCtx.submitTurn } : undefined,
+                  policy.surfaceRoot,
                 );
                 if (fallback.matched && fallback.sent) return;
                 if (fallback.matched && !fallback.sent) {

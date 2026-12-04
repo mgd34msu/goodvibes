@@ -72,7 +72,19 @@ export interface TerminalSequenceSet {
  * false (`display.mouseCapture` off) the mouse is left to the terminal, so
  * dragging selects text the terminal's own way.
  */
-export function buildEnterSequence(noAltScreen: boolean, escapes: TerminalSequenceSet = TERMINAL_ESCAPES, mouse = true): string {
+export function buildEnterSequence(
+  noAltScreen: boolean,
+  escapes: TerminalSequenceSet = TERMINAL_ESCAPES,
+  mouse = true,
+  inlineMode = false,
+): string {
+  if (inlineMode) {
+    // Inline / accessible mode preserves native terminal scrollback and mouse scrolling:
+    // never switch to alt-screen, never clear the viewport, and never capture the mouse.
+    return escapes.KEYBOARD_EXT_ENABLE
+      + escapes.PASTE_ENABLE
+      + escapes.FOCUS_ENABLE;
+  }
   return (noAltScreen ? '' : escapes.ALT_SCREEN_ENTER)
     + escapes.CLEAR_VIEWPORT_HOME
     + escapes.CURSOR_HIDE
@@ -97,22 +109,35 @@ export function buildEnterSequence(noAltScreen: boolean, escapes: TerminalSequen
  * viewport and home the cursor, but WITHOUT 3J, the user's scrollback is
  * theirs.
  */
-export function buildExitSequence(noAltScreen: boolean, escapes: TerminalSequenceSet = TERMINAL_ESCAPES): string {
+export function buildExitSequence(
+  noAltScreen: boolean,
+  escapes: TerminalSequenceSet = TERMINAL_ESCAPES,
+  inlineMode = false,
+): string {
+  if (inlineMode) {
+    // Inline / accessible mode never clears viewport or disables mouse capture we never enabled.
+    return escapes.PASTE_DISABLE + escapes.KEYBOARD_EXT_DISABLE + escapes.FOCUS_DISABLE + escapes.CURSOR_SHOW;
+  }
   const exitScreen = noAltScreen ? escapes.CLEAR_VIEWPORT_HOME : escapes.ALT_SCREEN_EXIT;
   return escapes.PASTE_DISABLE + escapes.KEYBOARD_EXT_DISABLE + escapes.MOUSE_DISABLE + escapes.FOCUS_DISABLE
     + exitScreen + escapes.CURSOR_SHOW;
 }
 
+/** Allowlist of POSIX shell-safe token characters that need no single-quoting in OSC 7577. */
+const OSC_7577_SAFE_TOKEN = /^[A-Za-z0-9_./:=+-]+$/;
+
 /**
  * Build an OSC 7577 terminal session-resume sequence for compatible multiplexers
- * (such as Rex). Encodes the resume command line cleanly (stripping control bytes
- * and shell-quoting tokens containing whitespace) terminated by BEL (`\x07`).
+ * (such as Rex). Strips C0/C1 control bytes and POSIX single-quotes every token
+ * outside the strict safe-character allowlist (`[A-Za-z0-9_./:=+-]`) so shell
+ * metacharacters (`;`, `|`, `&`, `$(...)`, backticks, quotes, redirects, globs,
+ * whitespace) cannot inject commands. Terminated by BEL (`\x07`).
  */
 export function buildOsc7577ResumeSequence(argv: readonly string[]): string {
   const safeArgs = argv
-    .map((arg) => arg.replace(/[\x00-\x1f\x7f]/g, '').trim())
+    .map((arg) => arg.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim())
     .filter((arg) => arg.length > 0)
-    .map((arg) => (/[\s"'\\$`]/.test(arg) ? `'${arg.replace(/'/g, "'\\''")}'` : arg));
+    .map((arg) => (OSC_7577_SAFE_TOKEN.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`));
   if (safeArgs.length === 0) return '';
   return `\x1b]7577;${safeArgs.join(' ')}\x07`;
 }
@@ -131,6 +156,11 @@ export interface TerminalLifecycleDeps {
    * the primary viewport (without 3J) instead of leaving the alt screen.
    */
   readonly noAltScreen: boolean;
+  /**
+   * True for `--inline` / `--accessible` main-screen modes: skips viewport clearing
+   * and mouse capture on enter/exit so user scrollback is never clobbered.
+   */
+  readonly inlineMode?: boolean | undefined;
   /** Whether the program takes the mouse (`display.mouseCapture`, read at start); true when absent. */
   readonly mouseCapture?: boolean | undefined;
   /**
@@ -210,12 +240,13 @@ export function createTerminalLifecycle(deps: TerminalLifecycleDeps): TerminalLi
     resumeTokenEmitted = true;
     guardedWrite(() => deps.write(seq));
   };
+  const inlineMode = deps.inlineMode === true;
   const enterTerminal = (): void => {
     if (terminalActive || terminalRestored) return;
     const resumeArgv = deps.getResumeArgv?.();
     const resumeSeq = resumeArgv && resumeArgv.length > 0 ? buildOsc7577ResumeSequence(resumeArgv) : '';
     if (resumeSeq) resumeTokenEmitted = true;
-    guardedWrite(() => deps.write(buildEnterSequence(deps.noAltScreen, escapes, deps.mouseCapture !== false) + resumeSeq));
+    guardedWrite(() => deps.write(buildEnterSequence(deps.noAltScreen, escapes, deps.mouseCapture !== false, inlineMode) + resumeSeq));
     terminalActive = true;
   };
 
@@ -226,7 +257,7 @@ export function createTerminalLifecycle(deps: TerminalLifecycleDeps): TerminalLi
     terminalActive = false;
     const clearResume = resumeTokenEmitted ? buildOsc7577ClearSequence() : '';
     resumeTokenEmitted = false;
-    guardedWrite(() => deps.write(clearResume + buildExitSequence(deps.noAltScreen, escapes)));
+    guardedWrite(() => deps.write(clearResume + buildExitSequence(deps.noAltScreen, escapes, inlineMode)));
   };
 
   const restoreTerminal = (): void => {

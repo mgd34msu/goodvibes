@@ -82,6 +82,10 @@ export interface ProcessLifecycleDeps {
   readonly ctx: BootstrapContext;
   /** Mirrors cli.flags.noAltScreen: whether the alt screen is exited on restore. */
   readonly noAltScreen: boolean;
+  /** True for `--inline` / `--accessible` modes: preserves user scrollback and mouse scrolling. */
+  readonly inlineMode?: boolean;
+  /** Optional hook run on terminal resize before resetting compositor and re-rendering. */
+  readonly onResize?: () => void;
   readonly ansi: ProcessLifecycleAnsi;
   /** Late-bound: the InputHandler is constructed after this factory runs. */
   readonly getInput: () => InputHandler;
@@ -122,6 +126,8 @@ export interface ProcessLifecycleHandlers {
   readonly enterTerminal: () => void;
   readonly suspendTerminal: () => void;
   readonly restoreTerminal: () => void;
+  /** Emit or refresh the OSC 7577 session-resume token for compatible terminal multiplexers. */
+  readonly emitResumeToken: (argv?: readonly string[] | undefined) => void;
   /**
    * True once restoreTerminal has run. The compositor must never write another
    * frame after this: the terminal is back on the user's primary screen, and a
@@ -246,6 +252,7 @@ export function installProcessLifecycle(deps: ProcessLifecycleDeps): ProcessLife
   };
   const resizeHandler = (): void => {
     getInput().setContentWidth(getPromptContentWidth());
+    deps.onResize?.();
     ctx.compositor.resetDiff();
     render();
   };
@@ -266,13 +273,14 @@ export function installProcessLifecycle(deps: ProcessLifecycleDeps): ProcessLife
   const terminalLifecycle = createTerminalLifecycle({
     write: (data) => { stdout.write(data); },
     noAltScreen,
+    inlineMode: deps.inlineMode === true,
     // Off: the terminal keeps the mouse, so dragging selects text its own way.
     mouseCapture: ctx.services.configManager.get('display.mouseCapture') !== false,
     guardedWrite: allowTerminalWrite,
     disposeOutputGuard: () => bestEffort('terminal output guard disposal', () => getTerminalOutputGuard().dispose()),
     setRawMode: (enabled) => bestEffort('terminal raw mode reset', () => stdin.setRawMode(enabled)),
     getResumeArgv: () => {
-      const sid = ctx.sessionId;
+      const sid = ctx.runtime?.sessionId || ctx.sessionId;
       if (!sid) return undefined;
       const wd = ctx.services.configManager.getWorkingDirectory();
       return wd
@@ -471,6 +479,7 @@ export function installProcessLifecycle(deps: ProcessLifecycleDeps): ProcessLife
     enterTerminal: terminalLifecycle.enterTerminal,
     suspendTerminal: terminalLifecycle.suspendTerminal,
     restoreTerminal,
+    emitResumeToken: terminalLifecycle.emitResumeToken,
     isTerminalRestored: terminalLifecycle.isTerminalRestored,
     resizeHandler,
     sigintHandler,

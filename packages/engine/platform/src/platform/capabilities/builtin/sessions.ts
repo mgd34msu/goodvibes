@@ -39,7 +39,7 @@ export interface LiveSessions {
   /** Give a saved session a new name (this one when `target` is empty). */
   rename(target: string, name: string): Promise<string>;
   /** Write a saved session's redacted transcript to a file, or show it. */
-  exportSaved(input: { readonly target: string; readonly format: 'markdown' | 'text'; readonly path: string; readonly print: boolean }): Promise<string>;
+  exportSaved(input: { readonly target: string; readonly format: 'markdown' | 'text' | 'html'; readonly path: string; readonly print: boolean }): Promise<string>;
   /** Upload this conversation as a secret gist and say its link. */
   upload(input: { readonly format: 'html' | 'json' | 'md'; readonly redact: boolean; readonly open: boolean; readonly copy: boolean }): Promise<string>;
   /** This conversation's branches. */
@@ -251,7 +251,7 @@ export const SESSION_SAVE_SAVED: CapabilityDefinition<SessionsCapabilityServices
   actionId: 'save-saved', label: 'Export a saved session to a file', word: 'save-saved',
   inputs: [
     { ...SAVED, help: 'Your saved sessions; . is this one' },
-    { id: 'format', label: 'As', help: 'The kind of text', kind: 'choice', choices: [{ value: 'markdown', label: 'Markdown' }, { value: 'text', label: 'Plain text' }], required: { default: 'markdown', defaultMeans: 'Markdown' }, typed: { position: 2 } },
+    { id: 'format', label: 'As', help: 'The kind of text', kind: 'choice', choices: [{ value: 'markdown', label: 'Markdown' }, { value: 'text', label: 'Plain text' }, { value: 'html', label: 'HTML' }], required: { default: 'markdown', defaultMeans: 'Markdown' }, typed: { position: 2 } },
     { id: 'where', label: 'Where', help: 'A file, or this screen', kind: 'choice', choices: [{ value: 'file', label: 'Write it to a file' }, { value: 'here', label: 'Print it here', help: 'Shown only, never part of this conversation' }], required: { default: 'file', defaultMeans: 'a file' }, typed: { flag: '--print', switchOn: 'here' } },
     { id: 'path', label: 'File', help: 'Where to write it', kind: 'path', file: 'written', freeTextReason: 'a file path', required: { default: '', defaultMeans: 'a new file in ~/goodvibes-exports' }, typed: { flag: '--out' }, showWhen: { input: 'where', is: 'file' } },
   ],
@@ -261,7 +261,8 @@ export const SESSION_SAVE_SAVED: CapabilityDefinition<SessionsCapabilityServices
     const print = values.where === 'here';
     // Placed by the one rule for every capability's path (capabilities/path-inputs.ts).
     const path = print || !values.path ? '' : callerPathOf(caller, values.path, { personPathAsTyped: true });
-    return { text: await live(services).exportSaved({ target: values.session ?? '', format: values.format === 'text' ? 'text' : 'markdown', path, print }) };
+    const format = values.format === 'text' ? 'text' : values.format === 'html' ? 'html' : 'markdown';
+    return { text: await live(services).exportSaved({ target: values.session ?? '', format, path, print }) };
   },
 };
 

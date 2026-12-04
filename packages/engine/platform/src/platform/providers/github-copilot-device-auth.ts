@@ -1,4 +1,6 @@
+import { isIP } from 'node:net';
 import { fetchWithTimeout, instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { classifyHostTrustTier } from '../tools/fetch/trust-tiers.js';
 import { ProviderError } from '../types/errors.js';
 
 /** Standard GitHub Copilot OAuth App client ID (public device-flow client). */
@@ -39,22 +41,57 @@ export interface CopilotDeviceTokenResult {
 }
 
 const VALID_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const VALID_PUBLIC_TLD = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/;
+const DISALLOWED_HOST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.localdomain',
+  '.internal',
+  '.arpa',
+  '.lan',
+  '.intranet',
+] as const;
 
 export function normalizeGitHubDomain(raw?: string): string {
-  const cleaned = (raw ?? 'github.com')
+  const stripped = (raw ?? 'github.com')
     .trim()
     .replace(/^https?:\/\//i, '')
     .replace(/\/.*$/, '')
+    .replace(/\.+$/, '')
     .toLowerCase();
-  if (!cleaned || !VALID_DOMAIN.test(cleaned)) {
-    throw new ProviderError(`Invalid GitHub domain "${raw ?? ''}". Expected a hostname like github.com or company.ghe.com.`, {
-      category: 'config',
-      provider: 'github-copilot',
-      operation: 'auth',
-      phase: 'request',
-    });
+  const bare = stripped.startsWith('[') && stripped.endsWith(']') ? stripped.slice(1, -1) : stripped;
+  const invalid = (detail?: string): never => {
+    throw new ProviderError(
+      `Invalid GitHub domain "${raw ?? ''}"${detail ? `: ${detail}` : ''}. Expected a public hostname like github.com or company.ghe.com.`,
+      {
+        category: 'config',
+        provider: 'github-copilot',
+        operation: 'auth',
+        phase: 'request',
+      },
+    );
+  };
+  if (!stripped || stripped.includes(':') || stripped.includes('[') || stripped.includes(']') || isIP(bare) !== 0) {
+    return invalid('IP addresses and ports are not allowed');
   }
-  return cleaned;
+  if (
+    stripped === 'localhost'
+    || DISALLOWED_HOST_SUFFIXES.some((suffix) => stripped.endsWith(suffix))
+  ) {
+    return invalid('local and internal hostnames are not allowed');
+  }
+  if (!VALID_DOMAIN.test(stripped)) {
+    return invalid();
+  }
+  const tld = stripped.slice(stripped.lastIndexOf('.') + 1);
+  if (!VALID_PUBLIC_TLD.test(tld)) {
+    return invalid('hostname must end with a valid top-level domain');
+  }
+  const trust = classifyHostTrustTier(stripped);
+  if (trust.tier === 'blocked' || trust.tier === 'localhost') {
+    return invalid(trust.reason);
+  }
+  return stripped;
 }
 
 /**
@@ -72,6 +109,7 @@ export async function startCopilotDeviceFlow(
     `https://${domain}/login/device/code`,
     {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
@@ -103,6 +141,23 @@ export async function startCopilotDeviceFlow(
   const verificationUri = typeof data['verification_uri'] === 'string'
     ? data['verification_uri']
     : `https://${domain}/login/device`;
+  let verifiedOrigin = false;
+  try {
+    verifiedOrigin = new URL(verificationUri).origin === `https://${domain}`;
+  } catch {
+    verifiedOrigin = false;
+  }
+  if (!verifiedOrigin) {
+    throw new ProviderError(
+      `GitHub device-code response returned verification_uri "${verificationUri}" whose origin does not match https://${domain}.`,
+      {
+        statusCode: 502,
+        provider: 'github-copilot',
+        operation: 'auth',
+        phase: 'response',
+      },
+    );
+  }
   const expiresIn = typeof data['expires_in'] === 'number' && data['expires_in'] > 0 ? data['expires_in'] : 900;
   const interval = typeof data['interval'] === 'number' && data['interval'] > 0 ? data['interval'] : 5;
 
@@ -126,20 +181,37 @@ export async function pollCopilotDeviceToken(
   challenge: CopilotDeviceFlowChallenge,
   options: CopilotDeviceFlowPollOptions = {},
 ): Promise<CopilotDeviceTokenResult> {
+  const domain = normalizeGitHubDomain(challenge.domain);
   const doFetch = options.fetchImpl ?? instrumentedFetch;
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
+  const signal = options.signal;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('GitHub Copilot device login aborted.'));
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('GitHub Copilot device login aborted.'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  }));
   let intervalMs = Math.max(1000, challenge.interval * 1000);
   const maxAttempts = options.maxAttempts ?? Math.max(1, Math.ceil(challenge.expiresIn / Math.max(1, challenge.interval)));
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     if (attempt > 0) await sleep(intervalMs);
-    options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
 
     const res = await fetchWithTimeout(
-      `https://${challenge.domain}/login/oauth/access_token`,
+      `https://${domain}/login/oauth/access_token`,
       {
         method: 'POST',
+        redirect: 'error',
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
@@ -150,7 +222,7 @@ export async function pollCopilotDeviceToken(
           device_code: challenge.deviceCode,
           grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
         }),
-        ...(options.signal ? { signal: options.signal } : {}),
+        ...(signal ? { signal } : {}),
       },
       15_000,
       doFetch,
@@ -171,7 +243,7 @@ export async function pollCopilotDeviceToken(
         accessToken: data['access_token'],
         tokenType: typeof data['token_type'] === 'string' ? data['token_type'] : 'bearer',
         scope: typeof data['scope'] === 'string' ? data['scope'] : 'read:user',
-        domain: challenge.domain,
+        domain,
       };
     }
 

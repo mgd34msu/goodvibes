@@ -99,7 +99,7 @@ async function exportSessionTranscript(
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const target = output.path
     ? paths.resolveWorkspacePath(output.path)
-    : join(paths.homeDirectory, 'goodvibes-exports', `session-${sessionId}-${stamp}.${format === 'text' ? 'txt' : 'md'}`);
+    : join(paths.homeDirectory, 'goodvibes-exports', `session-${sessionId}-${stamp}.${format === 'text' ? 'txt' : format === 'html' ? 'html' : 'md'}`);
   mkdirSync(dirname(target), { recursive: true });
   // Never replaces an existing file.
   writeFileSync(target, redacted, { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
@@ -211,6 +211,7 @@ export async function resumeSavedSession(ctx: CommandContext, input: { readonly 
         if (!outcome) return;
         const { meta, restoredAnchorCount, resumedMessageCount } = outcome;
 
+        ctx.emitResumeToken?.();
         ctx.renderRequest();
         ctx.print(
           `Resumed session: ${found.name}\n  Name: ${meta.title || '(untitled)'}\n  Messages: ${resumedMessageCount}\n  Model: ${ctx.session.runtime.model || meta.model}`,

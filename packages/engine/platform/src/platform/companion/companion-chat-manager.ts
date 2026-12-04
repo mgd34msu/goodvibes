@@ -132,6 +132,7 @@ export class CompanionChatManager {
     this.messaging = new CompanionChatMessaging({
       store: this.store,
       turnRunner: this.turnRunner,
+      hookDispatcher: config.hookDispatcher ?? null,
       resolveDefaultRoute: config.resolveDefaultRoute,
       rateLimiter: config.rateLimiter,
     });

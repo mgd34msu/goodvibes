@@ -89,11 +89,17 @@ export interface SharedShellFooterOptions {
    * absent at the bottom.
    */
   readonly backToBottom?: (BackToBottomState | null) | undefined;
+  /** Optional plugin widget lines placed below the composer and above the status line (`placement: 'below-editor'`). */
+  readonly belowEditorLines?: readonly Line[] | undefined;
+  /** Optional plugin widget lines placed below the status line (`placement: 'footer'`). */
+  readonly footerWidgetLines?: readonly Line[] | undefined;
 }
 
 export interface ShellFooterBuildResult {
   readonly lines: Line[];
   readonly height: number;
+  /** 0-based index of the first composer text row within `lines` (for exact IME hardware cursor placement). */
+  readonly composerTextStartRow: number;
 }
 
 export interface WrappedPromptCursorInfo {
@@ -233,6 +239,8 @@ export function createShellFooter<Options extends SharedShellFooterOptions>(port
     lines.push(...above);
 
     const focused = options.promptFocused ?? !options.indicatorFocused;
+    // renderComposer starts with a top cap row and a top padding row before the first text row (+2).
+    const composerTextStartRow = lines.length + 2;
     lines.push(
       ...renderComposer({
         width: options.width,
@@ -245,6 +253,9 @@ export function createShellFooter<Options extends SharedShellFooterOptions>(port
         disabledReason: view?.disabledReason,
       }),
     );
+    if (options.belowEditorLines && options.belowEditorLines.length > 0) {
+      lines.push(...options.belowEditorLines);
+    }
 
     // The left end of the status line: the mode's words, then auto-approve
     // (unless the words already say YOLO), microphone and sleep, kept at any
@@ -277,8 +288,11 @@ export function createShellFooter<Options extends SharedShellFooterOptions>(port
           }),
         ),
       );
+      if (options.footerWidgetLines && options.footerWidgetLines.length > 0) {
+        lines.push(...options.footerWidgetLines);
+      }
       lastRenderedFooterHeight = lines.length;
-      return { lines, height: lines.length };
+      return { lines, height: lines.length, composerTextStartRow };
     }
     // Each segment opens its view on a click (status-line.ts tagRegion); elsewhere on the row, Usage.
     lines.push(
@@ -326,8 +340,11 @@ export function createShellFooter<Options extends SharedShellFooterOptions>(port
         }),
       ),
     );
+    if (options.footerWidgetLines && options.footerWidgetLines.length > 0) {
+      lines.push(...options.footerWidgetLines);
+    }
     lastRenderedFooterHeight = lines.length;
-    return { lines, height: lines.length };
+    return { lines, height: lines.length, composerTextStartRow };
   }
 
   return { buildShellFooter, estimateShellFooterHeight };

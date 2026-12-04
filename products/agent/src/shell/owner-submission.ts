@@ -40,7 +40,7 @@ export interface OwnerSubmissionPorts {
   /** Starts the turn (or routes it to the connected host). */
   readonly sendTurn: (text: string, options: ProductInputContext, turnOptions: OrchestratorUserInputOptions | undefined, how: OwnerTurnHow) => Promise<boolean>;
   /** Optional mid-turn steer handler when a turn is already running locally; returns true if steered live. */
-  readonly steerTurn?: ((text: string, turnOptions: OrchestratorUserInputOptions | undefined) => boolean) | undefined;
+  readonly steerTurn?: ((text: string, turnOptions: OrchestratorUserInputOptions | undefined, onFailed?: () => void) => boolean) | undefined;
   /**
    * Runs a turn that carries an image in this process, with the image (the conversation's image control): the
    * connected host and the native intake take text only.
@@ -92,6 +92,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       ports.render();
       return;
     }
+    let trackedCommand = command;
     const executeShell = async (): Promise<void> => {
       const gate = await firePreShellHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
         command,
@@ -99,11 +100,19 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
         workingDir: ports.workingDir,
       });
       if (!gate.allowed) {
+        trackedCommand = '';
         ports.notify(`[Shell] Blocked by Pre:shell:run hook: ${gate.reason ?? 'denied'}`, 'warning');
         ports.render();
         return;
       }
-      const effectiveCommand = gate.command;
+      const effectiveCommand = gate.command.trim();
+      if (!effectiveCommand) {
+        trackedCommand = '';
+        ports.notify('[Shell] Skipped: Pre:shell:run hook rewrote command to empty.', 'warning');
+        ports.render();
+        return;
+      }
+      trackedCommand = effectiveCommand;
       ports.notify(includeContext ? `[Shell] $ ${effectiveCommand}` : `[Shell (no-context)] $ ${effectiveCommand}`);
       ports.render();
       const result = await ports.shellPassthrough.run(effectiveCommand, ports.workingDir, { includeContext });
@@ -113,7 +122,7 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       ports.notify(`[Shell] Failed to run: ${summarizeError(error)}`, 'error');
     });
     if (includeContext) {
-      void shellCommands.track(command, run).then(() => {
+      void shellCommands.track(() => trackedCommand, run).then(() => {
         ports.onShellCommandsRunning(shellCommands.running());
         ports.render();
       });
@@ -123,10 +132,17 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
     }
   };
 
+  const combineHookText = (rewritten: string, additionalContext?: string): string => {
+    if (!additionalContext) return rewritten;
+    return rewritten.trim().length > 0
+      ? `${rewritten}\n\n[Pre:input:submit hook] ${additionalContext}`
+      : `[Pre:input:submit hook] ${additionalContext}`;
+  };
+
   const submitComposerText = (text: string, content?: ContentPart[], options: ProductInputContext = {}): void => {
     ports.prepare();
     const draft = options.source?.text ?? text;
-    let processedText = ports.applyModelSwitches(text);
+    const processedText = ports.applyModelSwitches(text);
     // The one reading of the composer's markers, the same one that labels the composer.
     const marker = readComposerMarker(processedText);
     // `!` / `!!` runs a shell command for typed input only, never for speech.
@@ -135,86 +151,138 @@ export function createOwnerSubmission(ports: OwnerSubmissionPorts): OwnerSubmiss
       return;
     }
     if (ports.refuseUnsendable(draft, options.source, content)) return;
-    if (marker.kind === 'memory-pin' || marker.kind === 'note') {
-      // `!#` pins and sends; `# ` saves a note and sends nothing.
-      const capture = applyComposerCapture(processedText, {
+    if (marker.kind === 'note') {
+      applyComposerCapture(processedText, {
         sessionMemoryStore: ports.sessionMemoryStore,
         notify: (message) => ports.notify(message),
       });
-      if (!shouldSendAfterCapture(capture, false)) {
-        ports.render();
-        return;
-      }
-      processedText = capture.text;
+      ports.render();
+      return;
+    }
+    if (marker.kind === 'memory-pin' && !marker.body) {
+      applyComposerCapture(processedText, {
+        sessionMemoryStore: ports.sessionMemoryStore,
+        notify: (message) => ports.notify(message),
+      });
+      ports.render();
+      return;
+    }
+    const candidateText = marker.kind === 'memory-pin' ? marker.body : processedText;
+    if (!shouldSendAfterCapture({ text: candidateText, captured: marker.kind === 'memory-pin' }, false)) {
+      ports.render();
+      return;
     }
     // Model directives and the memory markers are the composer's own grammar; what remains is what the user sent.
     // A refused message goes back to the composer as typed, not with its references expanded
     // into file text; a `!#` pin already saved is not repeated on the resend.
     const expandedReferences = options.source?.unsupportedSources.some((part) => part.kind === 'file' || part.kind === 'context') === true;
-    const resendable = (unsent: string): string => !expandedReferences ? unsent
+    const resendableAfterPin = (unsent: string): string => !expandedReferences ? unsent
       : marker.kind === 'memory-pin' ? draft.replace(/^\s*!#\s*/, '') : draft;
-    const dispatchTurn = (finalText: string): void => {
+    const dispatchTurn = (finalText: string, pinBody?: string): void => {
+      if (!finalText.trim() && !content) {
+        ports.notify('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
+        ports.render();
+        return;
+      }
+      if (marker.kind === 'memory-pin') {
+        const bodyToPin = (pinBody ?? marker.body).trim() || marker.body;
+        applyComposerCapture(`!# ${bodyToPin}`, {
+          sessionMemoryStore: ports.sessionMemoryStore,
+          notify: (message) => ports.notify(message),
+        });
+      }
+      const turnInputOptions = finalText !== candidateText && options.source
+        ? { ...options, source: { ...options.source, text: finalText } }
+        : options;
       if (options.delivery === 'steer' && !content) {
-        const steeredText = ports.shellPassthrough.consumeContext
-          ? ports.shellPassthrough.consumeContext(finalText)
-          : finalText;
-        if (ports.steerTurn?.(steeredText, undefined)) {
-          ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
-          ports.render();
-          return;
-        }
-        shellCommands.afterShellCommands(() => ports.sendTurn(steeredText, options, undefined, {
-          notSent: (unsent) => ports.restoreDraft(resendable(unsent)),
-          attachShellOutput: !ports.shellPassthrough.consumeContext,
-        }));
+        shellCommands.afterShellCommands(() => {
+          const steeredText = ports.shellPassthrough.consumeContext
+            ? ports.shellPassthrough.consumeContext(finalText)
+            : finalText;
+          if (ports.steerTurn?.(steeredText, undefined, () => ports.restoreDraft(resendableAfterPin(finalText)))) {
+            ports.notify('[Steer] Sent mid-turn guidance (use Alt+Enter to queue as follow-up).', 'info');
+            ports.render();
+            return;
+          }
+          return ports.sendTurn(steeredText, turnInputOptions, undefined, {
+            notSent: (unsent) => ports.restoreDraft(resendableAfterPin(unsent)),
+            attachShellOutput: !ports.shellPassthrough.consumeContext,
+          });
+        });
         return;
       }
       // The held `!` output goes with this message, once every running command has finished.
-      shellCommands.afterShellCommands(() => ports.sendTurn(finalText, options, undefined, {
-        notSent: (unsent) => ports.restoreDraft(resendable(unsent)),
+      shellCommands.afterShellCommands(() => ports.sendTurn(finalText, turnInputOptions, undefined, {
+        notSent: (unsent) => ports.restoreDraft(resendableAfterPin(unsent)),
         attachShellOutput: true,
       }));
     };
     if (ports.hookDispatcher) {
       void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
-        text: processedText,
+        text: candidateText,
         surface: 'agent',
-        delivery: options.delivery === 'steer' ? 'steer' : 'turn',
+        delivery: options.delivery ?? 'turn',
         spokenOutput: options.spokenOutput,
       }).then((outcome) => {
         if (!outcome.allowed) {
           ports.notify(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
-          ports.restoreDraft(resendable(processedText));
+          // Pin has not been saved yet, so restore the exact original draft (including `!# ` if typed).
+          ports.restoreDraft(draft);
           ports.render();
           return;
         }
-        const finalText = outcome.additionalContext
-          ? `${outcome.text}\n\n[Pre:input:submit hook] ${outcome.additionalContext}`
-          : outcome.text;
-        dispatchTurn(finalText);
+        const finalText = combineHookText(outcome.text, outcome.additionalContext);
+        dispatchTurn(finalText, outcome.text);
       });
     } else {
-      dispatchTurn(processedText);
+      dispatchTurn(candidateText, candidateText);
     }
   };
 
   const submitTurn = (text: string, content?: ContentPart[], options: ProductInputContext = {}): void => {
     ports.prepare();
-    // An image sent by the conversation's image control goes with its message: to the host the conversation's turns
-    // run on (uploaded first, then sent as the message's attachments), else in a turn of this process.
-    if (content?.some((part) => part.type === 'image') && !options.source) {
-      shellCommands.afterShellCommands(async () => {
-        const attachments = text.trim() ? await ports.attachImages?.(content).catch(() => undefined) : undefined;
-        if (attachments && attachments.length > 0) {
-          await ports.sendTurn(text, { source: { ...captureNativeConversationInput(text), attachments } }, undefined, { attachShellOutput: true });
+    const dispatchDirectTurn = (finalText: string): void => {
+      if (!finalText.trim() && !content) {
+        ports.notify('[Input] Skipped: Pre:input:submit hook rewrote input to empty.', 'warning');
+        ports.render();
+        return;
+      }
+      // An image sent by the conversation's image control goes with its message: to the host the conversation's turns
+      // run on (uploaded first, then sent as the message's attachments), else in a turn of this process.
+      if (content?.some((part) => part.type === 'image') && !options.source) {
+        shellCommands.afterShellCommands(async () => {
+          const attachments = finalText.trim() ? await ports.attachImages?.(content).catch(() => undefined) : undefined;
+          if (attachments && attachments.length > 0) {
+            await ports.sendTurn(finalText, { source: { ...captureNativeConversationInput(finalText), attachments } }, undefined, { attachShellOutput: true });
+            return;
+          }
+          ports.sendImageTurn(finalText, content);
+        });
+        return;
+      }
+      const nextOptions = finalText !== text && options.source
+        ? { ...options, source: { ...options.source, text: finalText } }
+        : options;
+      if (ports.refuseUnsendable(finalText, nextOptions.source, content)) return;
+      shellCommands.afterShellCommands(() => ports.sendTurn(finalText, nextOptions, undefined, { attachShellOutput: true }));
+    };
+    if (ports.hookDispatcher) {
+      void firePreInputHook(ports.hookDispatcher, ports.getSessionId?.() ?? '', {
+        text,
+        surface: 'agent',
+        delivery: options.delivery ?? 'turn',
+        spokenOutput: options.spokenOutput,
+      }).then((outcome) => {
+        if (!outcome.allowed) {
+          ports.notify(`[Input] Blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`, 'warning');
+          ports.render();
           return;
         }
-        ports.sendImageTurn(text, content);
+        dispatchDirectTurn(combineHookText(outcome.text, outcome.additionalContext));
       });
-      return;
+    } else {
+      dispatchDirectTurn(text);
     }
-    if (ports.refuseUnsendable(text, options.source, content)) return;
-    shellCommands.afterShellCommands(() => ports.sendTurn(text, options, undefined, { attachShellOutput: true }));
   };
 
   return {

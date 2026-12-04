@@ -37,6 +37,7 @@ import {
   themeToDiffTones,
   themeToTones,
   type DiffToneTokens,
+  type ThemeJson,
   type ThemeTokens as PaletteTokens,
   type ToneTokens,
 } from '@goodvibes/engine/platform/platform/presentation';
@@ -139,6 +140,7 @@ export function normalizeThemeName(raw: unknown): string {
 // ---------------------------------------------------------------------------
 
 interface ResolvedEntry {
+  readonly json?: ThemeJson | undefined;
   readonly palette: PaletteTokens;
   transcript?: Readonly<ThemeTokens>;
   tones?: Readonly<UiToneTokens>;
@@ -147,6 +149,15 @@ interface ResolvedEntry {
 
 const resolvedCache = new Map<string, ResolvedEntry>();
 let systemCachePalette: TerminalPalette | null = null;
+
+/**
+ * Invalidate all cached resolved theme entries (for custom JSON theme hot-reload and `/reload`)
+ * and rebuild registered chrome palettes in place.
+ */
+export function invalidateResolvedThemeCache(): void {
+  resolvedCache.clear();
+  runRefreshers();
+}
 
 /** True when the probe returned at least one usable colour. */
 function paletteHasColours(palette: TerminalPalette): boolean {
@@ -169,10 +180,15 @@ function resolveEntry(name: string, mode: ThemeMode): ResolvedEntry {
   }
   const key = `${name}:${mode}`;
   const cached = resolvedCache.get(key);
+  if (name !== SYSTEM_THEME_NAME) {
+    const liveJson = (getBundledTheme(name) ?? getBundledTheme(DEFAULT_THEME_NAME)!).json;
+    if (cached !== undefined && cached.json === liveJson) return cached;
+    const entry: ResolvedEntry = { json: liveJson, palette: Object.freeze(resolveThemeFile(liveJson, mode)) };
+    resolvedCache.set(key, entry);
+    return entry;
+  }
   if (cached !== undefined) return cached;
-  const json = name === SYSTEM_THEME_NAME
-    ? generateSystemTheme({ ansi: systemCachePalette!.ansi, ...(systemCachePalette!.background === undefined ? {} : { background: systemCachePalette!.background }), ...(systemCachePalette!.foreground === undefined ? {} : { foreground: systemCachePalette!.foreground }) }, mode)
-    : (getBundledTheme(name) ?? getBundledTheme(DEFAULT_THEME_NAME)!).json;
+  const json = generateSystemTheme({ ansi: systemCachePalette!.ansi, ...(systemCachePalette!.background === undefined ? {} : { background: systemCachePalette!.background }), ...(systemCachePalette!.foreground === undefined ? {} : { foreground: systemCachePalette!.foreground }) }, mode);
   const entry: ResolvedEntry = { palette: Object.freeze(resolveThemeFile(json, mode)) };
   resolvedCache.set(key, entry);
   return entry;
@@ -263,6 +279,13 @@ export function registerThemeRefresh(rebuild: () => void): void {
 let activeEntry: ResolvedEntry | null = null;
 
 function currentEntry(): ResolvedEntry {
+  if (activeEntry !== null && activeThemeName !== SYSTEM_THEME_NAME) {
+    const liveJson = (getBundledTheme(activeThemeName) ?? getBundledTheme(DEFAULT_THEME_NAME)!).json;
+    if (activeEntry.json !== liveJson) {
+      resolvedCache.delete(`${activeThemeName}:${activeMode}`);
+      activeEntry = null;
+    }
+  }
   activeEntry ??= resolveEntry(activeThemeName, activeMode);
   return activeEntry;
 }

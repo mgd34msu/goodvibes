@@ -1,3 +1,10 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { captureJudgmentBackendSettings } from '@goodvibes/judgment';
+import { gateJudgmentRegistry } from '@goodvibes/engine/platform/platform/gate';
+import { paymentsJudgmentRegistry } from '@goodvibes/engine/platform/platform/payments';
+import { routingRegistry } from '@goodvibes/engine/platform/platform/routing';
+import { contractJudgmentRegistry } from '@goodvibes/engine/platform/platform/contract';
+import { startStatisticalDriftMonitor } from '@goodvibes/engine/platform/platform/runtime/judgment-services';
 import { REGULAR_KNOWLEDGE_DB_FILE, normalizeProjectId, prepareConfiguredProjectContext, projectIdentityOfFolder } from '@goodvibes/engine/platform/platform/knowledge';
 import { FileStateCache, ProjectIndex } from '@goodvibes/engine/platform/platform/state';
 import { projectProxy, requestProject, routeByProject } from '@goodvibes/engine/platform/platform/control-plane';
@@ -6,7 +13,7 @@ import { whoseTurn } from '@goodvibes/engine/platform/platform/security';
 import { ownerModeInForce } from '@goodvibes/engine/platform/platform/permissions';
 import { normalizePermissionMode } from '@goodvibes/engine/platform/platform/gate/presets';
 import { mergeKeepingGetters } from './merge-keeping-getters.js';
-import { composeRuntimeServices, createBrokeredPermissionManager, registerGateRuntimeEvents, type ComposedRuntimeServices } from '@goodvibes/engine/platform/platform/runtime/bootstrap';
+import { composeRuntimeServices, createBrokeredPermissionManager, registerBootstrapHookBridge, registerGateRuntimeEvents, type ComposedRuntimeServices } from '@goodvibes/engine/platform/platform/runtime/bootstrap';
 import { askingQuestions, callingAgentAsker, daemonAgentPresence, useOwnerAnswerReader } from '@goodvibes/engine/platform/platform/agents';
 import { createDaemonWorkspaceTrustResolver } from './workspace-trust-composition.js';
 import { installNativeHostedConversationProjects, type NativeHostedProjectOwner } from './native-hosted-conversation-composition.js';
@@ -23,10 +30,10 @@ import { resolvePairingWebOrigin } from '@goodvibes/engine/platform/platform/pai
 import { describeModeInForceWords, hostApprovalPresentation, hostItemPresenter, noteDaemonFolderRules } from '@goodvibes/engine/platform/platform/permissions';
 import { daemonReceiptStoreAt, daemonReceiptsPath } from '@goodvibes/engine/platform/platform/daemon/receipts';
 import {
-  carryAgentProviderStoresToDaemon, carryProgramSecretsToDaemon, describeProviderStoresCarryForward, describeSecretsCarryForward, resolveGoodVibesDaemonHome,
+  captureJudgmentFallbackSettings, carryAgentProviderStoresToDaemon, carryProgramSecretsToDaemon, describeProviderStoresCarryForward, describeSecretsCarryForward, resolveGoodVibesDaemonHome,
   SecretsManager, ServiceRegistry,
 } from '@goodvibes/engine/platform/platform/config';
-import { logger, summarizeError } from '@goodvibes/engine/platform/platform/utils';
+import { logger, summarizeError, writeFileAtomic } from '@goodvibes/engine/platform/platform/utils';
 import { join } from 'node:path';
 import { carriedRecordsFile, daemonRunRecordsRoot } from './run-records.js';
 import { carryAgentPluginStateForward } from '@goodvibes/engine/platform/platform/plugins';
@@ -78,6 +85,66 @@ export type { RuntimeServicesOptions, RuntimeServices } from './runtime-services
  * browser judgment, the ws-only verb surface) is built over it here, in a scope
  * that is torn down before the graph's own owners.
  */
+
+/** Registered engine battery accuracy floors for online Jev statistical drift monitoring. */
+function registeredBatteryAccuracyFloors(): Map<string, number> {
+  const floors = new Map<string, number>();
+  for (const reg of [gateJudgmentRegistry, paymentsJudgmentRegistry, routingRegistry, contractJudgmentRegistry]) {
+    for (const decision of reg.list()) {
+      floors.set(decision.name, decision.accuracyFloor);
+    }
+  }
+  return floors;
+}
+
+/** Explicit expected decision models when response-model aliases are configured in settings. */
+function configuredDriftExpectedModels(
+  configManager: Pick<RuntimeServices['configManager'], 'get'>,
+  primaryModel: string,
+): readonly string[] | undefined {
+  const explicit = new Set<string>();
+  let hasExplicitDeclaration = false;
+  try {
+    const backend = captureJudgmentBackendSettings(configManager.get('judgment.backend'));
+    if (backend.responseModels && backend.responseModels.length > 0) {
+      hasExplicitDeclaration = true;
+      for (const alias of backend.responseModels) explicit.add(alias);
+    }
+  } catch { /* invalid backend settings are surfaced by the transport layer */ }
+  try {
+    const fallbacks = captureJudgmentFallbackSettings(configManager.get('judgment.fallbacks'));
+    for (const target of fallbacks) {
+      if (target.backend?.responseModels && target.backend.responseModels.length > 0) {
+        hasExplicitDeclaration = true;
+        for (const alias of target.backend.responseModels) explicit.add(alias);
+      }
+      if (hasExplicitDeclaration && target.model.trim().length > 0) explicit.add(target.model.trim());
+    }
+  } catch { /* invalid fallback settings are surfaced by the transport layer */ }
+  if (!hasExplicitDeclaration) return undefined;
+  if (primaryModel.trim().length > 0) explicit.add(primaryModel.trim());
+  return [...explicit];
+}
+
+function readPersistedDriftFingerprint(path: string): string | null {
+  try {
+    if (!existsSync(path)) return null;
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const value = (parsed as { lastAlertedFingerprint?: unknown }).lastAlertedFingerprint;
+    return typeof value === 'string' && value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedDriftFingerprint(path: string, fingerprint: string | null): void {
+  try {
+    writeFileAtomic(path, `${JSON.stringify({ lastAlertedFingerprint: fingerprint, updatedAt: Date.now() }, null, 2)}\n`);
+  } catch (error: unknown) {
+    logger.warn('[daemon] failed to persist Jev statistical drift alert state', { path, error: summarizeError(error) });
+  }
+}
 
 /** One project's Work: its ledger, plans waiting, intake, native runs and native turns (see `buildProjectWork`). */
 interface ProjectWork {
@@ -235,23 +302,61 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
     const hostedRewind = hostedRewindStorage({ shellPaths, homeDirectory });
     // The daemon's approvals snapshot (approvals.list) reads the decisions the gate reports here.
     disposalScope.registry.add('gate events into the runtime store', registerGateRuntimeEvents(options.runtimeBus, graph.runtimeDispatch));
+    // Bridge daemon agent/contract/communication/budget runtime events into the daemon's global hook dispatcher.
+    const unsubHookBridge = registerBootstrapHookBridge({
+      runtimeBus: options.runtimeBus,
+      hookDispatcher,
+      defaultSessionId: 'daemon',
+    });
+    disposalScope.registry.add('bootstrap hook bridge', () => {
+      for (const unsub of unsubHookBridge) unsub();
+    });
     // A decision log that had to start empty after damage reaches the next terminal or web UI that attaches.
     if (judgment.decisionLogNotice) daemonReceiptStoreAt(daemonReceiptsPath(configManager)).record(judgment.decisionLogNotice);
-    // Surface online Jev statistical drift alerts (ECE, Brier, accuracy drop, or silent model-alias shifts) to the owner.
-    try {
-      const drift = judgment.statisticalDrift?.();
-      if (drift?.drifted) {
-        const summary = drift.findings
-          .slice(0, 3)
-          .map((finding) => `${finding.battery}: ${finding.message}`)
-          .join('; ');
-        daemonReceiptStoreAt(daemonReceiptsPath(configManager)).record(
-          `[Judgment drift] ${drift.findings.length} calibration finding(s) detected: ${summary}. Run "bun run observe:report" for details.`,
-          { audience: 'owner' },
-        );
-      }
-    } catch (error: unknown) {
-      logger.warn('[daemon] failed to compute Jev statistical drift diagnostic', { error: summarizeError(error) });
+    // Periodic online Jev statistical drift monitor (ECE, Brier, accuracy floors, or silent model-alias shifts),
+    // persisting the last-alerted fingerprint across restarts so acknowledged unchanged drift is not re-emitted.
+    if (judgment.statisticalDrift) {
+      const evaluateStatisticalDrift = judgment.statisticalDrift;
+      const accuracyFloors = registeredBatteryAccuracyFloors();
+      const driftStatePath = join(configManager.getControlPlaneConfigDir(), 'control-plane', 'judgment-drift-state.json');
+      let persistedDriftFingerprint = readPersistedDriftFingerprint(driftStatePath);
+      const daemonDriftMonitor = startStatisticalDriftMonitor(
+        (queryOptions) => {
+          const expectedModels = configuredDriftExpectedModels(configManager, judgment.port.model);
+          const report = evaluateStatisticalDrift({
+            ...queryOptions,
+            accuracyFloors,
+            ...(expectedModels ? { expectedModels } : {}),
+          });
+          if (!report.drifted || report.findings.length === 0) {
+            if (persistedDriftFingerprint !== null) {
+              persistedDriftFingerprint = null;
+              writePersistedDriftFingerprint(driftStatePath, null);
+            }
+          }
+          return report;
+        },
+        {
+          onDrift: (report, fingerprint) => {
+            if (fingerprint === persistedDriftFingerprint) return;
+            persistedDriftFingerprint = fingerprint;
+            writePersistedDriftFingerprint(driftStatePath, fingerprint);
+            const summary = report.findings
+              .slice(0, 3)
+              .map((finding) => `${finding.battery}: ${finding.message}`)
+              .join('; ');
+            daemonReceiptStoreAt(daemonReceiptsPath(configManager)).record(
+              `[Judgment drift] ${report.findings.length} calibration finding(s) detected: ${summary}. Run "goodvibes doctor" to inspect decision-model diagnostics.`,
+              { audience: 'owner' },
+            );
+          },
+          onError: (error: unknown) => {
+            logger.warn('[daemon] failed to compute Jev statistical drift diagnostic', { error: summarizeError(error) });
+          },
+        },
+      );
+      disposalScope.registry.add('daemon judgment statistical drift monitor', () => daemonDriftMonitor.dispose());
+      daemonDriftMonitor.check();
     }
     // Each terminal program's own secrets, copied once into this daemon's store, which every program reads first
     // (secrets-carry-forward.ts); the programs' files are left as they are. Off the start path: two small reads.
@@ -522,8 +627,10 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
       homeDirectory, daemonHome: daemonHomeDirectory, shellPaths, hooksFile: () => String(configManager.get('tools.hooksFile')),
       trustFor: createDaemonWorkspaceTrustResolver({ workingDirectory, homeDirectory, workspaceTrustManager }),
       ...(graph.agentToolDependencies.toolLLM ? { toolLLM: graph.agentToolDependencies.toolLLM } : {}), featureFlags,
-      // A project's hooks run as a program's do: agent hooks spawn on the daemon's manager, command actions on its runner.
+      // A project's hooks run as a program's do: agent hooks spawn on the daemon's manager, command actions on its runner,
+      // and daemon-wide plugin hooks registered on `hookDispatcher` are mirrored safely into every project's dispatcher.
       agentManager: graph.agentToolDependencies.agentManager, hookActions: graph.agentToolDependencies.workflowServices.hookActions,
+      globalHookDispatcher: hookDispatcher,
       // The project's tool servers, contained as the shared `sandbox.*` settings say and decided by the daemon's
       // permission owner for that project.
       tools: { configManager, runtimeBus: options.runtimeBus, permissionHost: graph.nativeMutationHost },

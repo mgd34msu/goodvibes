@@ -28,6 +28,8 @@ import { TOKYONIGHT_THEME } from './bundled/tokyonight.js';
 import type { BundledTheme, ThemeJson } from './types.js';
 
 const customThemes = new Map<string, BundledTheme>();
+/** Last successfully parsed custom theme per absolute file path, retained across transient mid-write read/parse failures. */
+const customThemesByFile = new Map<string, BundledTheme>();
 
 function parseCustomThemeFile(filePath: string): BundledTheme | null {
   try {
@@ -61,21 +63,52 @@ function parseCustomThemeFile(filePath: string): BundledTheme | null {
  * and register valid custom JSON themes. Earlier directories take precedence; safe to call again on `/reload`.
  */
 export function reloadCustomThemes(directories: readonly string[]): readonly BundledTheme[] {
-  customThemes.clear();
+  const nextThemes = new Map<string, BundledTheme>();
+  const nextByFile = new Map<string, BundledTheme>();
   for (const dir of directories) {
     if (!dir || !existsSync(dir)) continue;
     let entries: string[];
     try {
       entries = readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
     } catch {
+      // Transient directory read failure while dir still exists: retain prior themes from this directory.
+      const prefix = dir.endsWith('/') || dir.endsWith('\\') ? dir : `${dir}/`;
+      for (const [filePath, prior] of customThemesByFile) {
+        if (filePath.startsWith(prefix)) {
+          nextByFile.set(filePath, prior);
+          if (!nextThemes.has(prior.name)) nextThemes.set(prior.name, prior);
+        }
+      }
       continue;
     }
     for (const file of entries) {
-      const parsed = parseCustomThemeFile(join(dir, file));
-      if (parsed && !customThemes.has(parsed.name)) {
-        customThemes.set(parsed.name, parsed);
+      const filePath = join(dir, file);
+      const parsed = parseCustomThemeFile(filePath);
+      if (parsed) {
+        nextByFile.set(filePath, parsed);
+        if (!nextThemes.has(parsed.name)) {
+          nextThemes.set(parsed.name, parsed);
+        }
+      } else {
+        // File still exists on disk but failed to parse (e.g. non-atomic editor save in progress):
+        // retain the last valid theme for this file rather than dropping the active theme.
+        const prior = customThemesByFile.get(filePath);
+        if (prior) {
+          nextByFile.set(filePath, prior);
+          if (!nextThemes.has(prior.name)) {
+            nextThemes.set(prior.name, prior);
+          }
+        }
       }
     }
+  }
+  customThemes.clear();
+  for (const [name, theme] of nextThemes) {
+    customThemes.set(name, theme);
+  }
+  customThemesByFile.clear();
+  for (const [filePath, theme] of nextByFile) {
+    customThemesByFile.set(filePath, theme);
   }
   return [...customThemes.values()];
 }
@@ -108,6 +141,9 @@ export function watchCustomThemes(
       const themes = reloadCustomThemes(directories);
       onReload(themes);
     }, debounceMs);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
   };
 
   for (const dir of directories) {

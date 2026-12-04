@@ -233,6 +233,18 @@ export function restoreCrashSnapshot(input: CrashRecoveryInput): CrashRecoveryRe
   // without them back in memory the next save rewrites the session without them.
   const branches = carriedBranches();
   const readable = branches ? readSavedBranches(sessionId, branches) : undefined;
+  const carriedTree: SessionTreeState | undefined = (() => {
+    const liveTree = typeof conversation.getSessionTree === 'function'
+      ? conversation.getSessionTree().toState()
+      : undefined;
+    if (liveTree && liveTree.entries.length > 0) return liveTree;
+    try {
+      const savedTree = input.sessionManager.load?.(sessionId).tree;
+      return savedTree && savedTree.entries.length > 0 ? savedTree : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
   let settledInMemory = true;
   if (settled.interrupted || readable) {
     try {
@@ -241,6 +253,7 @@ export function restoreCrashSnapshot(input: CrashRecoveryInput): CrashRecoveryRe
         title: conversation.title,
         titleSource: conversation.getTitleSource(),
         ...(readable && branches ? { branches: readable.branches, currentBranch: branches.currentBranch } : {}),
+        ...(carriedTree ? { tree: carriedTree } : {}),
       });
       conversation.rebuildHistory();
     } catch (error) {

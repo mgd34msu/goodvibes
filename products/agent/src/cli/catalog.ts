@@ -37,6 +37,7 @@ export const COMMAND_ALIASES: Readonly<Record<string, GoodVibesCliCommand>> = {
   browser: 'browser',
   plugin: 'plugin',
   plugins: 'plugin',
+  remote: 'remote',
   relay: 'relay',
   fleet: 'fleet',
   fleets: 'fleet',
@@ -88,8 +89,6 @@ export const BLOCKED_PRODUCT_COMMAND_HINTS: Readonly<Partial<Record<string, (bin
   'http-listener': () => 'Unsupported command: http-listener. GoodVibes Agent does not start listeners or expose inbound host endpoints.',
   launch: (binary) => `Unsupported command: launch. Launch the Agent TUI with "${binary}" and no command.`,
   listener: () => 'Unsupported command: listener. GoodVibes Agent does not start listeners or expose inbound host endpoints.',
-  remote: () =>
-    'Unsupported command: remote. GoodVibes Agent uses explicit connected-host routes and does not manage remote host transport.',
   serve: () =>
     'Unsupported command: serve. GoodVibes Agent connects to an externally managed GoodVibes host and does not start server processes.',
   server: () =>

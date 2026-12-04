@@ -39,6 +39,9 @@ export interface SessionCommandContext extends CommandActionContext {
     readonly conversationManager: unknown;
   };
   readonly ops: { readonly sessionOrchestration?: ShellSessionOrchestrationService | null | undefined };
+  readonly extensions?: { readonly hookDispatcher?: HookDispatcherFire | undefined } | undefined;
+  /** Populate the interactive composer input buffer (used by `/tree goto` to edit a prior user prompt in place). */
+  readonly setComposerText?: ((text: string) => void) | undefined;
   /** A turn is running now (the conversation's record controls read it). */
   readonly isGenerating?: (() => boolean) | undefined;
 }
@@ -431,7 +434,7 @@ export function createSessionCommands<Ctx extends SessionCommandContext>(policy:
           let summarizeAbandoned = String(values.summarize ?? '').toLowerCase() === 'yes';
           const conversation = ctx.session.conversationManager as BranchingConversation;
           const currentLeafId = conversation.getTreeView?.().find((n) => n.isActiveLeaf)?.id ?? null;
-          const hookDispatcher = (ctx as { readonly toolCallHooks?: HookDispatcherFire | undefined }).toolCallHooks;
+          const hookDispatcher = ctx.hookDispatcher ?? ctx.extensions?.hookDispatcher;
           const branchGate = await firePreBranchHook(hookDispatcher, ctx.session.runtime.sessionId, {
             targetNodeId: nodeId,
             currentLeafId,
@@ -451,9 +454,8 @@ export function createSessionCommands<Ctx extends SessionCommandContext>(policy:
           const parts = [`Moved active conversation branch to ${nodeId}.`];
           if (result.branchSummary) parts.push('Attached a summary of the previous branch.');
           if (result.prefillPrompt) {
-            const setPrompt = (ctx as { readonly setComposerText?: ((text: string) => void) | undefined }).setComposerText;
-            if (setPrompt) {
-              setPrompt(result.prefillPrompt);
+            if (ctx.setComposerText) {
+              ctx.setComposerText(result.prefillPrompt);
               parts.push('Loaded original prompt into composer to edit and re-send.');
             } else {
               parts.push(`Prompt ready to edit and re-send: ${result.prefillPrompt.slice(0, 120)}`);

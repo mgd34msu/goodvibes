@@ -243,6 +243,33 @@ export function retainedHistoryLabel(reason: SupersededReason | undefined, count
   return `View ${count} retained message${plural}`;
 }
 
+export interface BranchVersionEntry {
+  readonly message: ChatMessage;
+  /** 1-based ordinal of this version in the turn's family (matching `BranchChoice.position`). */
+  readonly versionNumber: number;
+}
+
+/**
+ * Other (non-active) versions in a turn's family, each paired with its true
+ * 1-based ordinal from `choice.versions` so `[v1, v2(active), v3]` preserves
+ * ordinals 1 and 3 instead of renumbering to 1 and 2.
+ */
+export function otherBranchVersions(
+  choice: BranchChoice,
+  currentMessage: ChatMessage | undefined,
+): readonly BranchVersionEntry[] {
+  const currentId = currentMessage ? bestId(currentMessage) : '';
+  const versions = choice.versions ?? [];
+  const others: BranchVersionEntry[] = [];
+  for (let index = 0; index < versions.length; index++) {
+    const message = versions[index]!;
+    const id = bestId(message);
+    if (id === '' || id === currentId) continue;
+    others.push({ message, versionNumber: index + 1 });
+  }
+  return others;
+}
+
 /** Order a run oldest-first defensively, in case the server list is not pre-sorted. */
 export function sortByCreatedAt(messages: readonly ChatMessage[]): ChatMessage[] {
   return [...messages].sort((left, right) => messageCreatedAt(left) - messageCreatedAt(right));

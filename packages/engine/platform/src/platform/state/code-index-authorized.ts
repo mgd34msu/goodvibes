@@ -11,7 +11,7 @@
  */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { chunkFileContent, type ChunkingIntelligence } from './code-index-chunking.js';
-import { countIndexedChunks, countIndexedFiles, getChunkByRowId, writeChunk, type VectorRow } from './code-index-db.js';
+import { countIndexedChunks, countIndexedFiles, getChunkByRowId, searchCodeVectorsFallback, writeChunk, type VectorRow } from './code-index-db.js';
 import {
   HASHED_MEMORY_EMBEDDING_PROVIDER, batchEmbedderOf, type MemoryEmbeddingProvider,
   type MemoryEmbeddingProviderRegistry, type MemoryEmbeddingRequest,
@@ -58,6 +58,7 @@ export async function prepareAuthorizedCodeSnapshots(
   db: Database,
   intelligence: ChunkingIntelligence,
   checkLifecycle: () => void,
+  usePureTsFallback = false,
 ): Promise<AuthorizedCodeIndex> {
   const { provider, signal, guard, loadSnapshot } = input;
   if (!Number.isSafeInteger(++sourceSequence)) throw new Error('Authorized code source identity exhausted');
@@ -164,13 +165,13 @@ export async function prepareAuthorizedCodeSnapshots(
     chunkCount += drafts.length;
     if (drafts.length === 0) continue;
     const vectors = await embedTexts(drafts.map((draft) => draft.embedText), 'record', snapshot.path);
-    db.transaction(() => { drafts.forEach((draft, i) => writeChunk(db, draft.chunk, vectors[i]!)); })();
+    db.transaction(() => { drafts.forEach((draft, i) => writeChunk(db, draft.chunk, vectors[i]!, usePureTsFallback)); })();
   }
   await check('result');
   return {
     async stats() {
       checkLocal();
-      return { backend: 'sqlite-vec', enabled: true, available: true, path: ':memory:',
+      return { backend: usePureTsFallback ? 'pure-ts-cosine' : 'sqlite-vec', enabled: true, available: true, path: ':memory:',
         dimensions: MEMORY_VECTOR_DIMS, indexedFiles: countIndexedFiles(db), indexedChunks: countIndexedChunks(db),
         embeddingProviderId: provider.id, embeddingProviderLabel: provider.label, semanticRetrievalAvailable: true,
         building: false, lastBuild: null };
@@ -183,15 +184,18 @@ export async function prepareAuthorizedCodeSnapshots(
       checkLocal();
       if (!query.trim() || !chunkCount) return [];
       const [vector] = await embedTexts([query.trim()], 'query');
-      const rows = db.query<VectorRow, SQLQueryBindings[]>(
-        'SELECT rowid, distance FROM code_vectors WHERE embedding MATCH ? AND k = ? ORDER BY distance',
-      ).all(vector!, limit);
+      const rows = usePureTsFallback
+        ? searchCodeVectorsFallback(db, vector!, limit)
+        : db.query<VectorRow, SQLQueryBindings[]>(
+            'SELECT rowid, distance FROM code_vectors WHERE embedding MATCH ? AND k = ? ORDER BY distance',
+          ).all(vector!, limit);
       const results: CodeContextResult[] = [];
       for (const row of rows) {
         const chunk = getChunkByRowId(db, Number(row.rowid));
         if (!chunk) continue;
         const distance = Number(row.distance);
-        results.push({ chunk, distance, similarity: Math.max(0, Math.min(1, 1 - distance / 2)), label: 'semantic' });
+        const similarity = row.similarity !== undefined ? row.similarity : Math.max(0, Math.min(1, 1 - distance / 2));
+        results.push({ chunk, distance, similarity, label: 'semantic' });
       }
       await check('result');
       return results;

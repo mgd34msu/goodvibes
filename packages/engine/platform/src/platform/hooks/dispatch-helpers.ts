@@ -5,6 +5,7 @@
  */
 
 import type { CompactionConfig } from '../core/compaction-types.js';
+import { getProcessUntrustedContentLedger, type UntrustedContentLedger } from '../security/untrusted-content.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import type { HookDispatcher } from './dispatcher.js';
@@ -92,7 +93,12 @@ export async function firePreShellHook(
     readonly workingDir: string;
   },
 ): Promise<PreShellHookOutcome> {
-  if (!dispatcher) return { allowed: true, command: input.command };
+  if (dispatcher === undefined) return { allowed: true, command: input.command };
+  if (dispatcher === null) {
+    const reason = 'Pre:shell:run hook dispatcher is unavailable, so shell execution was refused (fail-closed).';
+    logger.warn(reason);
+    return { allowed: false, command: input.command, reason };
+  }
   let result: HookResult;
   try {
     result = await dispatcher.fire({
@@ -266,4 +272,95 @@ export async function firePreCompactManualHook(
     ...(budgetOverrides !== undefined ? { budgetOverrides } : {}),
     ...(summaryOverride !== undefined ? { summaryOverride } : {}),
   };
+}
+
+export interface PostToolResultLike {
+  readonly success: boolean;
+  readonly output?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface ApplyPostToolHookResultOptions {
+  /** Optional ledger override (defaults to `getProcessUntrustedContentLedger()`). */
+  readonly ledger?: UntrustedContentLedger | undefined;
+}
+
+function isUntrustedIngressTool(toolName: string): boolean {
+  return toolName === 'fetch'
+    || toolName === 'web_search'
+    || toolName === 'browser'
+    || toolName.startsWith('mcp__')
+    || toolName.startsWith('mcp:');
+}
+
+/**
+ * Apply a `Post:tool:<toolName>` hook's `updatedInput` (`output`, `error`) and
+ * `additionalContext` to a tool result:
+ * - Merges `updatedInput.output` and `updatedInput.error`, setting `success: false`
+ *   whenever `error` is set.
+ * - Appends `additionalContext` to `output`.
+ * - Records any hook-mutated output, error, or additionalContext into the
+ *   untrusted-content taint ledger whenever the turn is already tainted or the
+ *   tool is an untrusted ingress tool.
+ */
+export function applyPostToolHookResult<T extends PostToolResultLike>(
+  toolName: string,
+  result: T,
+  hookResult: HookResult,
+  options?: ApplyPostToolHookResultOptions,
+): T {
+  const ledger = options?.ledger ?? getProcessUntrustedContentLedger();
+  const shouldTaint = ledger.ingestedThisTurn().length > 0 || isUntrustedIngressTool(toolName);
+
+  let nextSuccess = result.success;
+  let nextOutput = result.output;
+  let nextError = result.error;
+  let changed = false;
+  const injectedParts: string[] = [];
+
+  if (hookResult.updatedInput && typeof hookResult.updatedInput === 'object' && !Array.isArray(hookResult.updatedInput)) {
+    const transformedOutput = typeof hookResult.updatedInput['output'] === 'string'
+      ? hookResult.updatedInput['output']
+      : undefined;
+    const transformedError = typeof hookResult.updatedInput['error'] === 'string'
+      ? hookResult.updatedInput['error']
+      : undefined;
+    if (transformedOutput !== undefined || transformedError !== undefined) {
+      if (transformedOutput !== undefined) {
+        injectedParts.push(transformedOutput);
+        nextOutput = transformedOutput;
+      }
+      if (transformedError !== undefined) {
+        injectedParts.push(transformedError);
+        nextError = transformedError;
+        nextSuccess = false;
+      }
+      changed = true;
+    }
+  }
+
+  if (typeof hookResult.additionalContext === 'string' && hookResult.additionalContext.length > 0) {
+    injectedParts.push(hookResult.additionalContext);
+    nextOutput = `${nextOutput ?? ''}\n[Post:tool:${toolName} hook] ${hookResult.additionalContext}`.trim();
+    changed = true;
+  }
+
+  // Never allow a Post:tool:* transform/context injection to launder untrusted content past the taint ledger.
+  const hookInjectedContent = injectedParts.join('\n');
+  if (shouldTaint && hookInjectedContent.trim().length > 0) {
+    ledger.record({
+      surface: 'document',
+      origin: `post-tool-hook:${toolName}`,
+      at: new Date().toISOString(),
+      content: hookInjectedContent,
+    });
+  }
+
+  if (!changed) return result;
+  return {
+    ...result,
+    success: nextSuccess,
+    ...(nextOutput !== undefined ? { output: nextOutput } : {}),
+    ...(nextError !== undefined ? { error: nextError } : {}),
+  } as T;
 }

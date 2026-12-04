@@ -17,15 +17,30 @@ import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
 import { forgetProcessJudgments, judge } from '../../judge.js';
 
 export interface CommandNeeds {
-  /** No host-access assessment was taken (decision models off, no answer within the deadline, or none available); the sandbox policy must ask the owner. */
-  readonly provenance?: 'classic';
+  /**
+   * Why no host-access assessment was taken:
+   * - `'classic'`: decision models are intentionally off (`no-decision-model` policy / disabled).
+   * - `'unavailable'`: a decision model failed, timed out, was unsure, or was not installed.
+   * Absent when Jev settled the reading.
+   */
+  readonly provenance?: 'classic' | 'unavailable';
   /** It reaches the network (uncertain readings count as yes); null means unassessed. */
   readonly needsNetwork: boolean | null;
   /** It needs host administrator privileges (uncertain readings count as yes); null means unassessed. */
   readonly needsPrivilege: boolean | null;
 }
 
-const UNASSESSED: CommandNeeds = Object.freeze({ needsNetwork: null, needsPrivilege: null, provenance: 'classic' as const });
+const CLASSIC_UNASSESSED: CommandNeeds = Object.freeze({
+  needsNetwork: null,
+  needsPrivilege: null,
+  provenance: 'classic' as const,
+});
+
+const UNAVAILABLE_UNASSESSED: CommandNeeds = Object.freeze({
+  needsNetwork: null,
+  needsPrivilege: null,
+  provenance: 'unavailable' as const,
+});
 
 /** The decision site the sandbox's command readings are logged under. */
 export const COMMAND_NEEDS_SITE = 'engine.gate.sandbox-needs';
@@ -50,7 +65,7 @@ export async function readCommandNeeds(
       needsNetwork: readings.needsNetwork.verdict !== 'no',
       needsPrivilege: readings.needsPrivilege.verdict !== 'no',
     }),
-    fallback: () => UNASSESSED,
+    fallback: (why) => (why === 'off' ? CLASSIC_UNASSESSED : UNAVAILABLE_UNASSESSED),
     describe: needs => `network:${needs.needsNetwork} privilege:${needs.needsPrivilege}`,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });

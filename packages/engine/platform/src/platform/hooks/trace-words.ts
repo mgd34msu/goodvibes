@@ -39,7 +39,7 @@ export interface HookTraceRecord {
   readonly sessionId?: string | undefined;
 }
 
-const HOOK_TYPES: ReadonlySet<string> = new Set(['command', 'prompt', 'agent', 'http', 'ts']);
+const HOOK_TYPES: ReadonlySet<string> = new Set(['command', 'prompt', 'agent', 'http', 'ts', 'callback']);
 const DECISIONS: ReadonlySet<string> = new Set(['allow', 'deny', 'ask']);
 /** A reason or an error is kept to this many characters. */
 const TEXT_LIMIT = 400;

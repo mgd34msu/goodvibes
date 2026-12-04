@@ -73,6 +73,16 @@ export interface CopilotModelFacts {
 /** Copilot's Anthropic Messages endpoint, as `supported_endpoints` names it. */
 const COPILOT_MESSAGES_ENDPOINT = '/v1/messages';
 const ANTHROPIC_VENDOR = 'anthropic';
+const OPENAI_VENDOR = 'openai';
+const COPILOT_OPENAI_MODEL_RE = /^(?:openai\/)?(?:gpt-|o1(?:$|[-_.])|o3(?:$|[-_.])|o4(?:$|[-_.])|codex(?:$|[-_.])|.*-codex(?:$|[-_.]))/i;
+
+function isCopilotOpenAiModel(model: string, facts: CopilotModelFacts | undefined): boolean {
+  if (facts?.vendor) {
+    const vendor = facts.vendor.toLowerCase();
+    return vendor === OPENAI_VENDOR || vendor === 'azure openai';
+  }
+  return COPILOT_OPENAI_MODEL_RE.test(model.trim());
+}
 
 function readCopilotModelFacts(entry: CopilotModelEntry): CopilotModelFacts {
   const endpoints = Array.isArray(entry.supported_endpoints)
@@ -285,6 +295,7 @@ export class GitHubCopilotProvider implements LLMProvider {
         const result = await provider.chat(request); current(); return result;
       }
 
+      const openAiModel = isCopilotOpenAiModel(model, this.modelFacts.get(model));
       const provider = new OpenAICompatProvider({
         name: this.name,
         baseURL: apiBase,
@@ -293,12 +304,12 @@ export class GitHubCopilotProvider implements LLMProvider {
         models: this.models,
         defaultHeaders: {
           ...defaultHeaders,
-          ...(params.systemPrompt
+          ...(openAiModel && params.systemPrompt
             ? { 'x-prompt-cache-key': computeStablePromptCacheKey(this.name, model, params.systemPrompt) }
             : {}),
         },
         reasoningFormat: 'reasoning-effort',
-        enablePromptCacheKey: true,
+        enablePromptCacheKey: openAiModel,
         authEnvVars: COPILOT_TOKEN_ENV_VARS,
         serviceNames: ['github-copilot'],
         aliases: ['copilot'],

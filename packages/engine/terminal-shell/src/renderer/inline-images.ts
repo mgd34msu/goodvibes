@@ -89,13 +89,37 @@ export function encodeITerm2Image(input: InlineImageInput): string {
  * Render an image inline using the detected terminal graphics protocol, or return
  * a clean readable text label when inline graphics are unsupported.
  */
+function isPngMediaType(mediaType?: string): boolean {
+  if (!mediaType) return true;
+  const normalized = mediaType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return normalized === '' || normalized === 'image/png';
+}
+
+/**
+ * Render an image inline using the detected terminal graphics protocol, or return
+ * a clean readable text label when inline graphics are unsupported.
+ *
+ * Kitty Graphics `f=100` only accepts PNG payloads. For non-PNG media types
+ * (JPEG, WebP, GIF, etc.) on a Kitty-detected terminal, fall back to iTerm2 OSC 1337
+ * when the terminal supports it (WezTerm) or emit a safe text label rather than
+ * sending invalid PNG frames.
+ */
 export function renderInlineImage(
   input: InlineImageInput,
   options?: { readonly protocol?: InlineImageProtocol | undefined; readonly env?: Readonly<Record<string, string | undefined>> | undefined },
 ): { readonly protocol: InlineImageProtocol; readonly output: string } {
-  const protocol = options?.protocol ?? detectInlineImageProtocol(options?.env);
+  const env = options?.env ?? process.env;
+  const protocol = options?.protocol ?? detectInlineImageProtocol(env);
   if (protocol === 'kitty') {
-    return { protocol, output: encodeKittyGraphics(input) };
+    if (isPngMediaType(input.mediaType)) {
+      return { protocol, output: encodeKittyGraphics(input) };
+    }
+    const termProgram = (env['TERM_PROGRAM'] ?? '').toLowerCase();
+    if (termProgram === 'wezterm') {
+      return { protocol: 'iterm2', output: encodeITerm2Image(input) };
+    }
+    const label = input.alt?.trim() || input.mediaType || 'image';
+    return { protocol: 'none', output: `[Image: ${label}]` };
   }
   if (protocol === 'iterm2') {
     return { protocol, output: encodeITerm2Image(input) };
@@ -130,9 +154,10 @@ export function emitToolResultImages(
     },
     { protocol, env: options?.env },
   ));
-  if (protocol !== 'none') {
+  const writable = rendered.filter((item) => item.protocol !== 'none');
+  if (writable.length > 0) {
     allowTerminalWrite(() => {
-      for (const item of rendered) {
+      for (const item of writable) {
         stdout.write(`${item.output}\n`);
       }
     });

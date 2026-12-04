@@ -205,10 +205,16 @@ export function buildCompatChatRequest(
   const tools = params.tools && params.tools.length > 0 ? toOpenAITools(params.tools) : undefined;
   // The requested level is first mapped onto what this exact model accepts, so
   // a level it does not offer snaps down instead of earning a provider-side 400.
-  const effortValue: string | undefined = resolveEffortForRequest(params.reasoningEffort, {
+  const resolved = resolveEffortForRequest(params.reasoningEffort, {
     provider: shape.name, modelId: model,
     ...(params.reasoningEffortSpec ? { spec: params.reasoningEffortSpec } : {}),
-  }).value;
+  });
+  const effortValue: string | undefined = resolved.value;
+  // A `fallback`-sourced spec means neither the live catalog nor the curated
+  // family table recognises this model as reasoning-capable; omitting
+  // `reasoning_effort` avoids 400 rejections on non-reasoning models behind
+  // Copilot and other OpenAI-compatible gateways (matching openai.ts).
+  const sendReasoningEffort = resolved.spec.source !== 'fallback' ? effortValue : undefined;
   const body: Record<string, unknown> = {
     model,
     messages: toOpenAIMessages(params.messages, params.systemPrompt),
@@ -216,13 +222,17 @@ export function buildCompatChatRequest(
     ...(tools && params.toolChoice === 'none' ? { tool_choice: 'none' } : {}),
     ...(params.maxTokens ? { max_tokens: params.maxTokens } : {}),
   };
-  if (effortValue && (shape.reasoningFormat === 'mercury' || shape.reasoningFormat === 'reasoning-effort')) {
-    body['reasoning_effort'] = effortValue;
+  let sentEffortValue: string | undefined;
+  if (sendReasoningEffort && (shape.reasoningFormat === 'mercury' || shape.reasoningFormat === 'reasoning-effort')) {
+    body['reasoning_effort'] = sendReasoningEffort;
+    sentEffortValue = sendReasoningEffort;
   } else if (effortValue && shape.reasoningFormat === 'openrouter') {
     body['reasoning'] = { effort: effortValue };
+    sentEffortValue = effortValue;
   } else if (shape.reasoningFormat === 'llamacpp') {
     // llama.cpp auto-enables thinking for capable models; explicitly control it
     body['enable_thinking'] = effortValue !== undefined && effortValue !== 'instant' && effortValue !== 'none';
+    sentEffortValue = effortValue;
   }
   if (params.reasoningSummary && shape.reasoningFormat === 'mercury') {
     body['reasoning_summary'] = true;
@@ -236,7 +246,7 @@ export function buildCompatChatRequest(
   if (shape.cacheCapability.type === 'automatic' && shape.cacheCapability.sessionAffinityHeader) {
     headers[shape.cacheCapability.sessionAffinityHeader] = 'true';
   }
-  return { body, headers, effortValue };
+  return { body, headers, effortValue: sentEffortValue };
 }
 
 export class OpenAICompatProvider implements LLMProvider {

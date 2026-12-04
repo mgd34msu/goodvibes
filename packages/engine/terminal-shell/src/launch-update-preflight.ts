@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { detectInstallKind, type InstallKind } from '@goodvibes/engine/platform/platform/runtime/operations';
-import { compareVersions, normalizeVersion, type UpdateFetchLike } from '@goodvibes/engine/platform/platform/runtime/self-update';
+import { compareVersions, normalizeVersion, SELF_UPDATE_COMMAND_ENV, type UpdateFetchLike } from '@goodvibes/engine/platform/platform/runtime/self-update';
 import { withTimeout } from './service-io.js';
 export type LaunchUpdateSkipReason = 'just-updated' | 'disabled' | 'not-swappable-install' | 'already-current' | 'check-skipped';
 export interface LaunchUpdateCheck {
@@ -73,8 +73,9 @@ export async function runLaunchUpdatePreflight(
     return { proceed: false, outcome: { action: 'continue', reason: 'just-updated' } };
   }
   if (!(options.settings.autoUpdateAtLaunch ?? true)) return { proceed: false, outcome: { action: 'continue', reason: 'disabled' } };
+  const hasCustomSelfUpdate = Boolean(options.env[SELF_UPDATE_COMMAND_ENV]?.trim());
   const kind = detectInstallKind(options.execPath);
-  if (kind !== 'binary') {
+  if (kind !== 'binary' && !hasCustomSelfUpdate) {
     const message = policy.unswappable(kind);
     if (message !== undefined) options.print(message);
     return { proceed: false, outcome: { action: 'continue', reason: 'not-swappable-install' } };
@@ -102,6 +103,9 @@ export async function runLaunchUpdatePreflight(
     check = answer;
     if (options.lastCheckFile !== undefined) rememberCheck(options.lastCheckFile, { checkedAt: now, latestTag: check.latestTag });
   }
-  if (check.isCurrent && !(compareVersions(options.currentVersion, check.latestTag) === 0 && policy.repairRequired?.(check.latestTag) === true)) return { proceed: false, outcome: { action: 'continue', reason: 'already-current' } };
+  const needsRepair = !hasCustomSelfUpdate && kind === 'binary'
+    && compareVersions(options.currentVersion, check.latestTag) === 0
+    && policy.repairRequired?.(check.latestTag) === true;
+  if (check.isCurrent && !needsRepair) return { proceed: false, outcome: { action: 'continue', reason: 'already-current' } };
   return { proceed: true, check };
 }

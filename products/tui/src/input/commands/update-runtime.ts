@@ -1,10 +1,10 @@
 import { DAEMON_REPO_RELEASES_LATEST_URL, daemonReleaseDownloadBaseUrl } from '@goodvibes/engine/platform/platform/runtime/client';
-import { applySuiteUpdate, installedSuiteNeedsRepair, type SuiteUpdateResult } from '@goodvibes/engine/platform/platform/runtime/self-update';
+import { applySuiteUpdate, installedSuiteNeedsRepair, normalizeVersion, type SuiteUpdateResult } from '@goodvibes/engine/platform/platform/runtime/self-update';
 import { createSelfUpdateCommand, restartDaemonAfterSuiteUpdate, retainSuiteUpdateConfiguration, formatSuiteUpdateReport, type RunCommand, type SuiteDaemonRestarter } from '@goodvibes/engine/terminal-shell/release-update-preflight';
 import {
   checkReleaseUpdate,
   prepareReleaseUpdate,
-  tryRunCustomSelfUpdateCommand,
+  tryRunCustomSelfUpdateCommandAsync,
   type ReleaseUpdateCheck,
 } from '@goodvibes/engine/terminal-shell/release-update-preflight';
 import { recordSwapFailure, type UpdateSwapProgress } from '@goodvibes/engine/terminal-shell/launch-auto-update';
@@ -90,13 +90,26 @@ export interface ApplyUpdateOptions {
   readonly signal?: AbortSignal;
   /** Shared record letting the caller tell a cancelled update apart from one whose swap had already started. */
   readonly progress?: UpdateSwapProgress;
+  /** Environment checked for `GOODVIBES_SELF_UPDATE_COMMAND`; defaults to `process.env`. */
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  /** Optional target release version resolved during preflight, carried into custom update results. */
+  readonly targetVersion?: string | undefined;
+}
+
+export interface CustomSelfUpdateSuiteResult extends SuiteUpdateResult {
+  readonly updated: true;
+  readonly customCommand: readonly string[];
+  readonly stdout?: string | undefined;
+  readonly stderr?: string | undefined;
 }
 
 /** Prepare the selected release and apply the platform's complete installed
  * suite. Progress distinguishes clean refusal from committed/recovery state. */
-export async function applyUpdate(options: ApplyUpdateOptions): Promise<SuiteUpdateResult | undefined> {
-  const custom = tryRunCustomSelfUpdateCommand({
+export async function applyUpdate(options: ApplyUpdateOptions): Promise<SuiteUpdateResult | CustomSelfUpdateSuiteResult | undefined> {
+  const custom = await tryRunCustomSelfUpdateCommandAsync({
+    env: options.env,
     print: options.print,
+    ...(options.signal ? { signal: options.signal } : {}),
     ...(options.runCommand
       ? {
           runCommand: (cmd, args) => options.runCommand!(cmd, [...args]),
@@ -104,8 +117,22 @@ export async function applyUpdate(options: ApplyUpdateOptions): Promise<SuiteUpd
       : {}),
   });
   if (custom.handled) {
-    if (!custom.ok) throw new Error('Custom self-update command failed.');
-    return undefined;
+    if (!custom.ok) throw new Error(`Custom self-update command failed: ${custom.detail ?? 'unknown error'}`);
+    if (options.progress) {
+      options.progress.begun = true;
+      options.progress.committed = true;
+    }
+    return {
+      updated: true,
+      customCommand: custom.command ?? [],
+      version: normalizeVersion(options.targetVersion ?? options.currentVersion),
+      programs: [],
+      files: [],
+      directoryPaths: [],
+      preservedPaths: [],
+      ...(custom.stdout ? { stdout: custom.stdout } : {}),
+      ...(custom.stderr ? { stderr: custom.stderr } : {}),
+    };
   }
   const realDiskSwap = options.io === undefined;
   options = {

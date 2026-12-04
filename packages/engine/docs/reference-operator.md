@@ -131641,7 +131641,8 @@ Return sqlite-vec and memory embedding-provider diagnostics.
         "backend": {
           "type": "string",
           "enum": [
-            "sqlite-vec"
+            "sqlite-vec",
+            "pure-ts-cosine"
           ]
         },
         "enabled": {
@@ -131853,7 +131854,8 @@ Set the active default memory embedding provider.
         "backend": {
           "type": "string",
           "enum": [
-            "sqlite-vec"
+            "sqlite-vec",
+            "pure-ts-cosine"
           ]
         },
         "enabled": {
@@ -134847,7 +134849,8 @@ Rebuild the sqlite-vec vector index.
         "backend": {
           "type": "string",
           "enum": [
-            "sqlite-vec"
+            "sqlite-vec",
+            "pure-ts-cosine"
           ]
         },
         "enabled": {
@@ -134942,7 +134945,8 @@ Return the current sqlite-vec vector-store posture.
         "backend": {
           "type": "string",
           "enum": [
-            "sqlite-vec"
+            "sqlite-vec",
+            "pure-ts-cosine"
           ]
         },
         "enabled": {

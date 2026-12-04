@@ -4,6 +4,7 @@ import { logger } from '../../utils/logger.js';
 import type { ToolLLM } from '../../config/tool-llm.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { createHookExecution, hookTimeoutSeconds, type HookExecutionOptions } from '../execution.js';
+import { parseHookJsonResponse } from './command.js';
 
 /**
  * Prompt hook runner, sends event data to an LLM via ToolLLM.
@@ -11,14 +12,17 @@ import { createHookExecution, hookTimeoutSeconds, type HookExecutionOptions } fr
  * The hook definition's `prompt` field is a template string.
  * `$ARGUMENTS` is replaced with the JSON-serialised event before
  * the prompt is sent.  The LLM response is parsed as a HookResult
- * JSON object.  If the response is not valid JSON (or is empty)
- * the hook returns `{ ok: true }` (fire-and-forget semantics).
+ * JSON object.  When `strictJson` is false and the response is not
+ * valid JSON (or is empty), the hook returns `{ ok: true }`.
+ * When `strictJson` is true, non-empty invalid JSON or unrecognized
+ * decisions fail closed.
  */
 export async function run(
   hook: HookDefinition,
   event: HookEvent,
   toolLLM: Pick<ToolLLM, 'chat'> | null,
-  options?: HookExecutionOptions,
+  options?: HookExecutionOptions & { readonly strictJson?: boolean | undefined },
+  strictJson?: boolean,
 ): Promise<HookResult> {
   if (!toolLLM) {
     return { ok: false, error: 'prompt hook runner is not configured in this runtime' };
@@ -28,13 +32,16 @@ export async function run(
     return { ok: false, error: 'prompt hook missing "prompt" field' };
   }
 
+  const strict = strictJson ?? options?.strictJson ?? false;
   const resolvedPrompt = promptTemplate.replaceAll('$ARGUMENTS', JSON.stringify(event));
   const timeoutSeconds = hookTimeoutSeconds(hook, 'prompt');
   const timeoutMs = timeoutSeconds * 1000;
+  const modelOverride = typeof hook.model === 'string' && hook.model.trim().length > 0 ? hook.model.trim() : undefined;
 
   logger.debug('prompt hook: sending to LLM', {
     event: event.path,
     timeoutMs,
+    ...(modelOverride !== undefined ? { model: modelOverride } : {}),
   });
 
   let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -46,7 +53,10 @@ export async function run(
       execution.signal.throwIfAborted();
       // A provider may need time to unwind, or may ignore cancellation. The
       // owned invocation remains pending until that provider actually settles.
-      response = await retainHookWork(toolLLM.chat(resolvedPrompt, { signal: execution.signal }));
+      response = await retainHookWork(toolLLM.chat(resolvedPrompt, {
+        signal: execution.signal,
+        ...(modelOverride !== undefined ? { model: modelOverride } : {}),
+      }));
       execution.signal.throwIfAborted();
     } else {
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -56,24 +66,16 @@ export async function run(
         timerId?.unref?.();
       });
       try {
-        response = await Promise.race([retainHookWork(toolLLM.chat(resolvedPrompt)), timeoutPromise]);
+        const chatPromise = modelOverride !== undefined
+          ? toolLLM.chat(resolvedPrompt, { model: modelOverride })
+          : toolLLM.chat(resolvedPrompt);
+        response = await Promise.race([retainHookWork(chatPromise), timeoutPromise]);
       } finally {
         clearTimeout(timerId);
       }
     }
 
-    const trimmed = response.trim();
-    if (!trimmed) {
-      return { ok: true };
-    }
-
-    try {
-      const result = JSON.parse(trimmed) as HookResult;
-      return { ...result, ok: result.ok ?? true };
-    } catch {
-      // Non-JSON LLM output, fire-and-forget semantics
-      return { ok: true };
-    }
+    return parseHookJsonResponse(response, strict);
   } catch (err) {
     const message = summarizeError(err);
     logger.error('prompt hook error', { event: event.path, error: message });

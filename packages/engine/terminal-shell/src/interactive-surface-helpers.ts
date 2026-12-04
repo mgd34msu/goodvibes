@@ -10,15 +10,22 @@
  */
 
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import type { Line } from '@goodvibes/engine/platform/platform/types';
 import { reloadCustomThemes, watchCustomThemes } from '@goodvibes/engine/platform/platform/presentation';
 import { TemplateManager } from '@goodvibes/engine/platform/platform/templates';
 import { listAvailableSkills } from '@goodvibes/engine/platform/platform/tools';
-import type { HookDispatcher } from '@goodvibes/engine/platform/platform/hooks';
+import {
+  HooksFileAwaitingTrustError,
+  type HookDispatcher,
+  type HookWorkbench,
+} from '@goodvibes/engine/platform/platform/hooks';
+import { projectIdentityOf } from '@goodvibes/engine/platform/platform/workspace';
+import { getDisplayWidth } from '@goodvibes/engine/platform/platform/utils';
 import type { PluginManager } from '@goodvibes/engine/platform/platform/plugins';
 import type { ReloadSummary } from './reload-command.js';
 import type { BugBundleDiagnosticPayload } from './bug-command.js';
+import { invalidateResolvedThemeCache } from './renderer/theme.js';
 import {
   InlineViewportRenderer,
   type HardwareCursorPosition,
@@ -43,7 +50,9 @@ export function initCustomThemesWithWatcher(options: {
 }): () => void {
   const dirs = customThemeDirectories(options.homeDirectory, options.workingDirectory);
   reloadCustomThemes(dirs);
+  invalidateResolvedThemeCache();
   return watchCustomThemes(dirs, () => {
+    invalidateResolvedThemeCache();
     options.onReload();
   });
 }
@@ -57,7 +66,8 @@ export function createRuntimeReloader(deps: {
   readonly surfaceRoot: string;
   readonly hooksFilePath?: string | undefined;
   readonly pluginManager?: Pick<PluginManager, 'reload'> | undefined;
-  readonly hookDispatcher?: Pick<HookDispatcher, 'reloadFromFile' | 'listHooks'> | undefined;
+  readonly hookWorkbench?: Pick<HookWorkbench, 'loadAndApplyManagedHooks' | 'getHooksFilePath'> | undefined;
+  readonly hookDispatcher?: Pick<HookDispatcher, 'listHooks' | 'clearLoaded'> | undefined;
   readonly onThemesReloaded?: (() => void) | undefined;
 }): () => Promise<ReloadSummary> {
   return async (): Promise<ReloadSummary> => {
@@ -85,21 +95,42 @@ export function createRuntimeReloader(deps: {
     }
 
     let hooksCount: number | undefined;
-    if (deps.hookDispatcher) {
-      const candidatePath = deps.hooksFilePath ?? join(deps.workingDirectory, '.goodvibes', 'hooks.json');
-      if (existsSync(candidatePath)) {
+    if (deps.hookWorkbench || deps.hookDispatcher) {
+      const projectRoot = projectIdentityOf(deps.workingDirectory);
+      const candidatePath = deps.hooksFilePath
+        ? (isAbsolute(deps.hooksFilePath) ? deps.hooksFilePath : resolve(projectRoot, deps.hooksFilePath))
+        : (deps.hookWorkbench?.getHooksFilePath() ?? join(projectRoot, '.goodvibes', 'hooks.json'));
+      if (deps.hookWorkbench) {
         try {
-          deps.hookDispatcher.reloadFromFile(candidatePath);
-          hooksCount = deps.hookDispatcher.listHooks().length;
+          if (!existsSync(candidatePath)) {
+            await deps.hookWorkbench.loadAndApplyManagedHooks(candidatePath);
+            deps.hookDispatcher?.clearLoaded();
+            hooksCount = deps.hookDispatcher?.listHooks().length ?? 0;
+          } else {
+            await deps.hookWorkbench.loadAndApplyManagedHooks(candidatePath);
+            hooksCount = deps.hookDispatcher?.listHooks().length ?? 0;
+          }
         } catch (error) {
-          warnings.push(`Hooks reload failed: ${error instanceof Error ? error.message : String(error)}`);
+          if (error instanceof HooksFileAwaitingTrustError) {
+            warnings.push(`Hooks file ${error.path} is awaiting workspace trust and was not loaded.`);
+            hooksCount = deps.hookDispatcher?.listHooks().length ?? 0;
+          } else {
+            warnings.push(`Hooks reload failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
-      } else {
-        hooksCount = 0;
+      } else if (deps.hookDispatcher) {
+        if (!existsSync(candidatePath)) {
+          deps.hookDispatcher.clearLoaded();
+          hooksCount = deps.hookDispatcher.listHooks().length;
+        } else {
+          warnings.push('Hooks reload skipped: HookWorkbench trust gate is unavailable.');
+          hooksCount = deps.hookDispatcher.listHooks().length;
+        }
       }
     }
 
     const themes = reloadCustomThemes(customThemeDirectories(deps.homeDirectory, deps.workingDirectory));
+    invalidateResolvedThemeCache();
     deps.onThemesReloaded?.();
 
     let templatesCount = 0;
@@ -190,6 +221,12 @@ export function gridLineToPlainString(line: Line): string {
  * Compute the 0-based `(x, y)` hardware IME cursor coordinates for the composer
  * inside `shellFooterLines` when the composer currently holds keyboard focus.
  */
+/**
+ * Compute the 0-based `(x, y)` hardware IME cursor coordinates for the composer
+ * inside `shellFooterLines` when the composer currently holds keyboard focus.
+ * Uses display column widths (`getDisplayWidth`) for CJK/wide characters and
+ * respects actual wrapped composer rows.
+ */
 export function computeComposerHardwareCursor(options: {
   readonly screenWidth: number;
   readonly screenHeight: number;
@@ -199,75 +236,179 @@ export function computeComposerHardwareCursor(options: {
   readonly promptText: string;
   readonly cursorPos: number;
   readonly promptPrefixWidth?: number | undefined;
+  /** Optional exact visible wrapped composer rows (from InputHandler.getWrappedPromptInfo). */
+  readonly visibleLines?: readonly string[] | undefined;
+  readonly visibleCursorLine?: number | undefined;
+  readonly visibleCursorCol?: number | undefined;
+  /** 0-based index of the first composer text row within `shellFooterLines`. */
+  readonly composerTextStartRow?: number | undefined;
 }): HardwareCursorPosition | undefined {
   if (!options.promptFocused || options.hasModalOverlay || options.footerHeight <= 0) {
     return undefined;
   }
+  const footerStartY = Math.max(0, options.screenHeight - options.footerHeight);
+  const maxX = Math.max(0, options.screenWidth - 1);
+  const maxY = Math.max(0, options.screenHeight - 1);
+
+  if (
+    options.visibleLines !== undefined
+    && options.visibleCursorLine !== undefined
+    && options.visibleCursorCol !== undefined
+  ) {
+    if (options.visibleCursorLine < 0) return undefined;
+    const prefixWidth = options.promptPrefixWidth ?? 5;
+    const rowText = options.visibleLines[options.visibleCursorLine] ?? '';
+    const beforeInRow = rowText.slice(0, Math.max(0, options.visibleCursorCol));
+    const col = Math.min(maxX, prefixWidth + getDisplayWidth(beforeInRow));
+    const textStartRow = options.composerTextStartRow ?? 2;
+    const rowOffset = Math.min(Math.max(0, options.footerHeight - 1), textStartRow + options.visibleCursorLine);
+    return {
+      x: Math.max(0, col),
+      y: Math.min(maxY, footerStartY + rowOffset),
+    };
+  }
+
   const prefixWidth = options.promptPrefixWidth ?? 2;
   const maxInnerWidth = Math.max(1, options.screenWidth - prefixWidth - 2);
   const beforeCursor = options.promptText.slice(0, Math.max(0, options.cursorPos));
   const logicalLines = beforeCursor.split('\n');
-  const lastLine = logicalLines[logicalLines.length - 1] ?? '';
-  const col = Math.min(options.screenWidth - 1, prefixWidth + (lastLine.length % maxInnerWidth));
-  // The composer row sits near the bottom of the footer above the 1-2 status rows.
-  const footerStartY = Math.max(0, options.screenHeight - options.footerHeight);
-  const composerRowOffset = Math.min(Math.max(0, options.footerHeight - 2), logicalLines.length - 1);
+  let wrappedRowOffset = 0;
+  let colDisplayWidth = 0;
+  for (let lineIdx = 0; lineIdx < logicalLines.length; lineIdx++) {
+    if (lineIdx > 0) {
+      wrappedRowOffset += 1;
+      colDisplayWidth = 0;
+    }
+    const logicalLine = logicalLines[lineIdx] ?? '';
+    for (const ch of logicalLine) {
+      const chWidth = Math.max(0, getDisplayWidth(ch));
+      if (colDisplayWidth > 0 && colDisplayWidth + chWidth > maxInnerWidth) {
+        wrappedRowOffset += 1;
+        colDisplayWidth = chWidth;
+      } else {
+        colDisplayWidth += chWidth;
+        if (colDisplayWidth >= maxInnerWidth && lineIdx < logicalLines.length - 1) {
+          wrappedRowOffset += 1;
+          colDisplayWidth = 0;
+        }
+      }
+    }
+  }
+  const col = Math.min(maxX, prefixWidth + colDisplayWidth);
+  const textStartRow = options.composerTextStartRow ?? 0;
+  const maxFooterRow = Math.max(0, options.footerHeight - 2);
+  const composerRowOffset = Math.min(maxFooterRow, textStartRow + wrappedRowOffset);
   return {
     x: Math.max(0, col),
-    y: Math.min(Math.max(0, options.screenHeight - 1), footerStartY + composerRowOffset),
+    y: Math.min(maxY, footerStartY + composerRowOffset),
   };
 }
 
 export interface InlineFrameController {
-  /** Render the current transcript delta into scrollback and update the inline footer/composer. */
+  /**
+   * Render the finalized transcript delta into scrollback and update the active
+   * inline region (mutable streaming/tool tail + thinking/widgets/queue + footer).
+   */
   renderFrame(params: {
     readonly totalHistoryLines: number;
+    /**
+     * Number of leading history lines that are finalized and immutable.
+     * Any lines in `[immutableHistoryLines, totalHistoryLines)` are rendered inside
+     * the mutable inline region and never permanently committed until finalized.
+     * Defaults to `totalHistoryLines` unless `streamingActive` is true.
+     */
+    readonly immutableHistoryLines?: number | undefined;
+    /** True while streaming/active turn updates are mutating the tail of history. */
+    readonly streamingActive?: boolean | undefined;
     readonly readHistorySlice: (start: number, count: number) => readonly Line[];
+    /** Extra transient rows (thinking preview, queued messages, above-editor widgets) rendered above the footer. */
+    readonly extraInlineLines?: readonly Line[] | undefined;
     readonly footerLines: readonly Line[];
     readonly cursor?: HardwareCursorPosition | null | undefined;
   }): void;
   /** Number of committed lines written to native scrollback. */
   readonly committedLineCount: number;
+  /** Reconcile inline state on terminal resize without clobbering committed scrollback. */
+  onResize(): void;
+  /** Clear the active inline block cleanly before a modal/full-screen overlay takes over. */
+  suspendForOverlay(): void;
   /** Reset inline footer state (e.g., on clear or shutdown). */
   reset(): void;
 }
 
 /**
  * Create a main-screen inline/accessible viewport controller backed by {@link InlineViewportRenderer}.
- * Commits new transcript lines permanently into native scrollback and keeps the active composer/status
- * region updated in place (or emitted linearly in `--accessible` mode).
+ * Commits ONLY finalized immutable transcript lines permanently into native scrollback and keeps
+ * any active streaming/in-progress tail + widgets/queue + composer updated in place.
  */
 export function createInlineFrameController(
   stdout: Pick<NodeJS.WriteStream, 'write'>,
   options: { readonly accessible?: boolean | undefined } = {},
 ): InlineFrameController {
-  const renderer = new InlineViewportRenderer(stdout, {
-    accessible: options.accessible === true,
-  });
+  const accessible = options.accessible === true;
+  const renderer = new InlineViewportRenderer(stdout, { accessible });
   let committedHistoryLines = 0;
 
   return {
-    renderFrame({ totalHistoryLines, readHistorySlice, footerLines, cursor }) {
-      if (totalHistoryLines < committedHistoryLines) {
-        // Conversation was cleared or switched; reset tracking.
-        committedHistoryLines = 0;
-        renderer.reset();
+    renderFrame({
+      totalHistoryLines,
+      immutableHistoryLines,
+      streamingActive,
+      readHistorySlice,
+      extraInlineLines,
+      footerLines,
+      cursor,
+    }) {
+      const finalizedLimit = immutableHistoryLines !== undefined
+        ? Math.max(0, Math.min(totalHistoryLines, immutableHistoryLines))
+        : streamingActive === true
+          ? Math.min(totalHistoryLines, committedHistoryLines)
+          : totalHistoryLines;
+
+      if (finalizedLimit < committedHistoryLines || totalHistoryLines < committedHistoryLines) {
+        // Conversation was cleared, switched, or re-wrapped shorter; reset tracking cleanly.
+        committedHistoryLines = Math.min(committedHistoryLines, finalizedLimit);
+        if (totalHistoryLines === 0 || finalizedLimit === 0) {
+          committedHistoryLines = 0;
+        }
+        renderer.clearInline();
       }
-      if (totalHistoryLines > committedHistoryLines) {
-        const deltaCount = totalHistoryLines - committedHistoryLines;
+      if (finalizedLimit > committedHistoryLines) {
+        const deltaCount = finalizedLimit - committedHistoryLines;
         const delta = readHistorySlice(committedHistoryLines, deltaCount).map(gridLineToPlainString);
         renderer.commitLines(delta);
-        committedHistoryLines = totalHistoryLines;
+        committedHistoryLines = finalizedLimit;
       }
-      const inlineLines = footerLines.map(gridLineToPlainString);
-      renderer.renderInline(inlineLines, cursor);
+
+      const mutableTailCount = Math.max(0, totalHistoryLines - committedHistoryLines);
+      const mutableTailStrings = !accessible && mutableTailCount > 0
+        ? readHistorySlice(committedHistoryLines, mutableTailCount).map(gridLineToPlainString)
+        : [];
+      const extraStrings = (extraInlineLines ?? []).map(gridLineToPlainString);
+      const footerStrings = footerLines.map(gridLineToPlainString);
+      const inlineLines = [...mutableTailStrings, ...extraStrings, ...footerStrings];
+      const prefixRowCount = mutableTailStrings.length + extraStrings.length;
+      const adjustedCursor = cursor
+        ? { x: cursor.x, y: cursor.y + prefixRowCount }
+        : cursor;
+      renderer.renderInline(inlineLines, adjustedCursor);
     },
     get committedLineCount() {
       return renderer.committedLineCount;
     },
+    onResize() {
+      // After a resize the terminal re-wrapped prior output; reset cursor-up tracking
+      // without discarding committedHistoryLines so we never re-emit scrollback.
+      renderer.reset();
+    },
+    suspendForOverlay() {
+      // Erase the active inline block cleanly before a modal/overlay paints, while
+      // retaining committedHistoryLines so closing the modal doesn't duplicate history.
+      renderer.clearInline();
+    },
     reset() {
       committedHistoryLines = 0;
-      renderer.reset();
+      renderer.clearInline();
     },
   };
 }

@@ -6,6 +6,7 @@ import {
   type MouseRouteState as SharedMouseState,
 } from '@goodvibes/engine/terminal-shell/feed-token-routes';
 import type { CommandContext } from './command-registry.ts';
+import { GOODVIBES_AGENT_SURFACE_ROOT } from '../config/surface.ts';
 import type { FooterTarget } from '../renderer/footer-targets.ts';
 
 /**
@@ -33,4 +34,5 @@ export const { handleIndicatorFocusToken, handlePromptTextToken, handlePromptKey
   },
   // InputTokenizer already reports zero-based rows.
   mouseRowOffset: 0,
+  surfaceRoot: GOODVIBES_AGENT_SURFACE_ROOT,
 });

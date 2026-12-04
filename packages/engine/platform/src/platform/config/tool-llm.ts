@@ -22,6 +22,7 @@ import { callWithFailover, type FailoverTarget } from '../providers/failover.js'
 import type { RuntimeEventBus } from '../runtime/events/index.js';
 import { emitLlmResponseReceived } from '../runtime/emitters/turn.js';
 import { computeUsageCostUsdCents, usageCostSource } from '../providers/model-pricing.js';
+import { resolveModelReference } from '../providers/model-id-resolution.js';
 import { splitModelRegistryKey } from '../providers/registry-helpers.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
@@ -109,6 +110,34 @@ export function resolveToolLLM(deps: ToolLLMDeps): ResolvedToolLLM | null {
   }
 }
 
+function resolveToolLLMOverride(deps: ToolLLMDeps, base: ResolvedToolLLM, modelOverride: string): ResolvedToolLLM {
+  const trimmed = modelOverride.trim();
+  if (!trimmed) return base;
+  const models = deps.providerRegistry.listModels();
+  if (models.length === 0) {
+    if (trimmed.includes(':')) {
+      const parsed = splitModelRegistryKey(trimmed);
+      return {
+        provider: deps.providerRegistry.getForModel(trimmed, parsed.providerId),
+        modelId: parsed.resolvedModelId,
+        registryKey: trimmed,
+      };
+    }
+    return {
+      provider: base.provider,
+      modelId: trimmed,
+      registryKey: `${base.provider.name}:${trimmed}`,
+    };
+  }
+  const registryKey = resolveModelReference(trimmed, models, { contextProviderId: base.provider.name });
+  const parsed = splitModelRegistryKey(registryKey);
+  return {
+    provider: deps.providerRegistry.getForModel(registryKey, parsed.providerId),
+    modelId: parsed.resolvedModelId,
+    registryKey,
+  };
+}
+
 /** Chat options for tool-internal LLM calls. */
 export interface ToolLLMChatOptions {
   /** Revalidate construction-owned inputs before each provider dispatch/retry. */
@@ -116,6 +145,8 @@ export interface ToolLLMChatOptions {
   maxTokens?: number | undefined;
   systemPrompt?: string | undefined;
   signal?: AbortSignal | undefined;
+  /** Optional model override (`provider:model` registry key or bare model ID). */
+  model?: string | undefined;
 }
 
 /**
@@ -140,10 +171,13 @@ export class ToolLLM {
   async chat(prompt: string, options: ToolLLMChatOptions = {}): Promise<string> {
     try {
       options.signal?.throwIfAborted();
-      const resolved = resolveToolLLM(this.deps);
-      if (!resolved) {
+      const baseResolved = resolveToolLLM(this.deps);
+      if (!baseResolved) {
         throw new ToolLLMUnavailableError('Tool LLM is disabled.');
       }
+      const resolved = typeof options.model === 'string' && options.model.trim().length > 0
+        ? resolveToolLLMOverride(this.deps, baseResolved, options.model)
+        : baseResolved;
 
       // A provider failure fails over like a turn: the model's other sign-ins
       // (inside the provider's request), then provider.fallbackModels; the

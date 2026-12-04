@@ -231,10 +231,12 @@ export class ConversationManager {
     addCompactionEntry: () => {},
   };
   private branches = new Map<string, Message[]>();
+  private branchLeaves = new Map<string, string | null>();
   private currentBranch = 'main';
   private sessionTree = new SessionTree();
   private streamingMessageIndex = -1;
   private undoStack: Message[][] = [];
+  private undoLeaves: Array<string | null> = [];
   private _messagesRevision = 0;
   /** Revisions that only added a notice; see `workRevision`. */
   private _noticeRevisions = 0;
@@ -252,6 +254,8 @@ export class ConversationManager {
   readonly #requestHooks = new Set<() => void>();
   /** Run after the provider accepted a request (see `onRequestAccepted`). */
   readonly #acceptedHooks = new Set<() => void>();
+  /** Run after the conversation is cleared or replaced from saved state (`resetAll`, `fromJSON`). */
+  readonly #resetHooks = new Set<() => void>();
   /** The correlation id of the turn now writing, stamped on the user and assistant messages it appends. */
   #turnCorrelationId: string | undefined;
 
@@ -288,6 +292,26 @@ export class ConversationManager {
   onRequestAccepted(hook: () => void): () => void {
     this.#acceptedHooks.add(hook);
     return () => { this.#acceptedHooks.delete(hook); };
+  }
+
+  /**
+   * Run `hook` when the conversation is cleared (`resetAll`) or loaded from
+   * saved state (`fromJSON`). Used by session-scoped attachments (such as the
+   * prompt-cache warmer) to reset per-session timers and failure state.
+   */
+  onReset(hook: () => void): () => void {
+    this.#resetHooks.add(hook);
+    return () => { this.#resetHooks.delete(hook); };
+  }
+
+  #notifyReset(): void {
+    for (const hook of this.#resetHooks) {
+      try {
+        hook();
+      } catch (error) {
+        logger.warn('ConversationManager: a reset hook failed', { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
   }
 
   #requestAccepted(): void {
@@ -354,11 +378,12 @@ export class ConversationManager {
   }
 
   /**
-   * The messages of one provider request: the history, then the host channel's
-   * text when any is set. Call once per request and call
+   * The messages of one provider request: the history (or an explicit
+   * pre-request override such as `Pre:llm:chat` mutated messages), then the
+   * host channel's text when any is set. Call once per request and call
    * `hostInstructions.delivered()` after the provider accepted it.
    */
-  public getMessagesForRequest(): ProviderMessage[] {
+  public getMessagesForRequest(baseMessages?: ProviderMessage[]): ProviderMessage[] {
     for (const hook of this.#requestHooks) {
       try {
         hook();
@@ -366,7 +391,7 @@ export class ConversationManager {
         logger.warn('ConversationManager: a request hook failed; the request goes on without it', { error: error instanceof Error ? error.message : String(error) });
       }
     }
-    return withHostMessage(this.getMessagesForLLM(), this.hostInstructions.render());
+    return withHostMessage(baseMessages ?? this.getMessagesForLLM(), this.hostInstructions.render());
   }
 
   /**
@@ -389,6 +414,7 @@ export class ConversationManager {
     this.sessionTree.appendMessage(msg);
     // Clear undo stack when new user input is added (can't redo past new input)
     this.undoStack = [];
+    this.undoLeaves = [];
     this._messagesRevision++;
     const position = this.messages.length - 1;
     retainVerificationMessagePositions(this, original => original < position ? original : undefined);
@@ -439,6 +465,28 @@ export class ConversationManager {
   }
 
   /**
+   * Locate the ancestor leaf ID in `sessionTree` after removing `removedNonSystemCount`
+   * trailing non-system messages from the active branch. Preserves all removed
+   * nodes in the append-only DAG so `/tree` can still inspect them.
+   */
+  private findLeafBeforeRemovedMessages(removedNonSystemCount: number): string | null {
+    if (removedNonSystemCount <= 0) return this.sessionTree.getActiveLeafId();
+    const branch = this.sessionTree.getBranch();
+    let remaining = removedNonSystemCount;
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i]!;
+      if (entry.type === 'message' && entry.message.role !== 'system') {
+        remaining--;
+        if (remaining === 0) return entry.parentId;
+      } else if (entry.type === 'compaction') {
+        remaining--;
+        if (remaining === 0) return null;
+      }
+    }
+    return null;
+  }
+
+  /**
    * undo - Remove the last complete turn (the last user message and all subsequent
    * non-user messages). Pushes the removed messages onto the undo stack.
    * Returns true if a turn was removed, false if there was nothing to undo.
@@ -455,10 +503,18 @@ export class ConversationManager {
     }
     if (lastUserIdx === -1) return false;
     const turn = this.messages.slice(lastUserIdx);
+    const leafBeforeUndo = this.sessionTree.getActiveLeafId();
+    const treeNonSystemBefore = this.sessionTree.getMessages().filter((m) => m.role !== 'system').length;
     // Archive first: if the journal write fails, conversation and archive are both unchanged.
     detachVerificationMessages(this, lastUserIdx, turn);
     this.messages.splice(lastUserIdx);
     this.undoStack.push(turn);
+    this.undoLeaves.push(leafBeforeUndo);
+    const remainingNonSystem = this.messages.filter((m) => m.role !== 'system').length;
+    const toRewind = Math.max(0, treeNonSystemBefore - remainingNonSystem);
+    if (toRewind > 0) {
+      this.sessionTree.navigateTo(this.findLeafBeforeRemovedMessages(toRewind));
+    }
     this._messagesRevision++;
     return true;
   }
@@ -473,7 +529,15 @@ export class ConversationManager {
     const start = this.messages.length;
     restoreVerificationMessages(this, start, turn);
     this.undoStack.pop();
+    const redoLeaf = this.undoLeaves.pop();
     this.messages.push(...turn);
+    if (redoLeaf !== undefined && this.sessionTree.navigateTo(redoLeaf)) {
+      // Restored exact DAG leaf without duplicating nodes.
+    } else {
+      for (const msg of turn) {
+        if (msg.role !== 'system') this.sessionTree.appendMessage(msg);
+      }
+    }
     this._messagesRevision++;
     return true;
   }
@@ -654,6 +718,7 @@ export class ConversationManager {
 
   public removeMessagesAfter(count: number, options: { readonly preserveCompletedTools?: boolean } = {}): void {
     if (count < this.messages.length) {
+      const treeNonSystemBefore = this.sessionTree.getMessages().filter((m) => m.role !== 'system').length;
       let keptPositions: Map<number, number> | undefined;
       if (options.preserveCompletedTools) {
         // Tool batches are appended only after their results settle. Preserve
@@ -671,6 +736,11 @@ export class ConversationManager {
         });
         keptPositions = positions;
       } else this.messages.length = count;
+      const remainingNonSystem = this.messages.filter((m) => m.role !== 'system').length;
+      const toRewind = Math.max(0, treeNonSystemBefore - remainingNonSystem);
+      if (toRewind > 0) {
+        this.sessionTree.navigateTo(this.findLeafBeforeRemovedMessages(toRewind));
+      }
       this.streamingMessageIndex = -1;
       this._messagesRevision++;
       const positions = keptPositions;
@@ -833,17 +903,19 @@ export class ConversationManager {
 
   public replaceMessagesForLLM(newMessages: ProviderMessage[]): void {
     const systemMessages = this.messages.filter((message) => message.role === 'system');
+    // Measure pre-compaction token estimate BEFORE replacing `this.messages`.
+    const estimatedBeforeTokens = Math.ceil(
+      this.messages.reduce((sum, m) => {
+        if (m.role === 'system') return sum;
+        const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
+        return sum + text.length;
+      }, 0) / 4,
+    );
     const kept = restoreKeptMessages(newMessages, this.getMessagesForLLM(), this.messages);
     archiveVerificationCompaction(this, this.getMessageSnapshot(), cloneMessages([...systemMessages, ...kept]));
     this.messages = [...systemMessages, ...kept];
     // Keep SessionTree strictly coherent with compacted history while preserving pre-compaction nodes in the DAG.
     const previousLeaf = this.sessionTree.getActiveLeafId();
-    const estimatedBeforeTokens = Math.ceil(
-      this.messages.reduce((sum, m) => {
-        const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
-        return sum + text.length;
-      }, 0) / 4,
-    );
     const firstKept = kept[0];
     if (firstKept && firstKept.role === 'user') {
       const summaryText = typeof firstKept.content === 'string'
@@ -858,13 +930,14 @@ export class ConversationManager {
       for (let i = 1; i < kept.length; i++) {
         this.sessionTree.appendMessage(kept[i]!);
       }
-    } else if (kept.length > 0) {
-      this.sessionTree.append({
-        type: 'compaction',
-        summary: '[Compacted conversation]',
-        firstKeptEntryId: previousLeaf,
-        tokensBefore: estimatedBeforeTokens,
-      });
+    } else if (kept.length === 0) {
+      // Empty compacted history: move active leaf to root without deleting pre-compaction DAG nodes.
+      this.sessionTree.navigateTo(null);
+    } else {
+      // Non-user first kept message: start a fresh root path in the DAG (preserving
+      // pre-compaction nodes) rather than emitting a synthetic user message that would
+      // desynchronize `sessionTree.getMessages()` from `this.messages`.
+      this.sessionTree.navigateTo(null);
       for (const msg of kept) {
         this.sessionTree.appendMessage(msg);
       }
@@ -872,6 +945,7 @@ export class ConversationManager {
     this.streamingMessageIndex = -1;
     // A turn undone before the rewrite no longer follows the history it was removed from.
     this.undoStack = [];
+    this.undoLeaves = [];
     this._messagesRevision++;
   }
 
@@ -921,11 +995,14 @@ export class ConversationManager {
     this._title = '';
     this._titleSource = 'system';
     this.branches.clear();
+    this.branchLeaves.clear();
     this.currentBranch = 'main';
     this.sessionTree = new SessionTree();
     this.streamingMessageIndex = -1;
     this.undoStack = [];
+    this.undoLeaves = [];
     this._messagesRevision++;
+    this.#notifyReset();
   }
 
   public forkBranch(name?: string, force = false): string {
@@ -939,6 +1016,7 @@ export class ConversationManager {
     const messages = cloneMessages(this.messages);
     forkVerificationArchive(this, branchName);
     this.branches.set(branchName, messages);
+    this.branchLeaves.set(branchName, this.sessionTree.getActiveLeafId());
     return branchName;
   }
 
@@ -962,17 +1040,40 @@ export class ConversationManager {
     const stored = this.branches.get(name);
     if (!stored) return false;
     this.branches.set(this.currentBranch, cloneMessages(this.messages));
+    this.branchLeaves.set(this.currentBranch, this.sessionTree.getActiveLeafId());
     const messages = cloneMessages(stored);
     switchVerificationArchive(this, name);
     this.messages = messages;
     for (const message of this.messages) if (message.role === 'system') this.presentStoredSystemMessage(message);
     this.currentBranch = name;
+    if (this.branchLeaves.has(name)) {
+      const targetLeaf = this.branchLeaves.get(name) ?? null;
+      if (!this.sessionTree.navigateTo(targetLeaf)) {
+        this.rebuildTreePathForActiveMessages(name);
+      }
+    } else {
+      const labeled = this.sessionTree.listLabels().find((entry) => entry.label === name);
+      if (labeled && this.sessionTree.navigateTo(labeled.targetId)) {
+        this.branchLeaves.set(name, this.sessionTree.getActiveLeafId());
+      } else {
+        this.rebuildTreePathForActiveMessages(name);
+      }
+    }
     this.streamingMessageIndex = -1;
     // The undo stack holds turns removed from the branch just left; redoing
     // them onto another branch would put the owner's old request there.
     this.undoStack = [];
+    this.undoLeaves = [];
     this._messagesRevision++;
     return true;
+  }
+
+  private rebuildTreePathForActiveMessages(branchName: string): void {
+    this.sessionTree.navigateTo(null);
+    for (const msg of this.messages) {
+      if (msg.role !== 'system') this.sessionTree.appendMessage(msg);
+    }
+    this.branchLeaves.set(branchName, this.sessionTree.getActiveLeafId());
   }
 
   /** Whether a branch with this name has been saved (see forkBranch). */
@@ -1016,9 +1117,15 @@ export class ConversationManager {
     const toAppend = stored.slice(commonLength);
     if (toAppend.length === 0) return true;
     mergeVerificationArchive(this, name, commonLength, this.messages.length);
-    this.messages.push(...cloneMessages(toAppend));
+    const cloned = cloneMessages(toAppend);
+    this.messages.push(...cloned);
+    for (const msg of cloned) {
+      if (msg.role !== 'system') this.sessionTree.appendMessage(msg);
+    }
+    this.branchLeaves.set(this.currentBranch, this.sessionTree.getActiveLeafId());
     // An undone turn belongs to the history it was removed from.
     this.undoStack = [];
+    this.undoLeaves = [];
     this._messagesRevision++;
     return true;
   }
@@ -1107,6 +1214,7 @@ export class ConversationManager {
     for (const message of this.messages) if (message.role === 'system') this.presentStoredSystemMessage(message);
     this.streamingMessageIndex = -1;
     this.undoStack = [];
+    this.undoLeaves = [];
     this._messagesRevision++;
     return {
       navigated: true,
@@ -1173,6 +1281,7 @@ export class ConversationManager {
       ? data.titleSource
       : (this._title ? 'user' : 'system');
     this.branches = restoreBranchMap(data.branches);
+    this.branchLeaves.clear();
     this.currentBranch = data.currentBranch ?? 'main';
     this.sessionTree = data.tree && data.tree.entries.length > 0
       ? new SessionTree(data.tree)
@@ -1180,10 +1289,13 @@ export class ConversationManager {
         this.messages,
         data.branches ? { branches: data.branches, currentBranch: this.currentBranch } : undefined,
       );
+    this.branchLeaves.set(this.currentBranch, this.sessionTree.getActiveLeafId());
     restoreVerificationBranch(this, this.currentBranch);
     this.undoStack = [];
+    this.undoLeaves = [];
     this.streamingMessageIndex = -1;
     this._messagesRevision++;
+    this.#notifyReset();
   }
 }
 

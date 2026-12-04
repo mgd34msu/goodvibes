@@ -9,7 +9,7 @@ The full write-up is in
 
 - **DAG session tree (JSONL v3), `/tree`, branch summaries, and durable labels:**
   Added parent-linked `SessionTree` (`platform/sessions/session-tree.ts`), lossless v2 migration,
-  `branch-summary.ts`, branch-scoped state, and `/tree` (`show|goto|label|labels`) in both
+  `platform/core/branch-summary.ts`, branch-scoped state, and `/tree` (`show|goto|label|labels`) in both
   `goodvibes` and `goodvibes-agent`, persisting the tree on every save/fork/rename/clear/crash/handover
   path, appending compaction and model-change entries, and prefilling the composer on `/tree goto`.
 - **Cross-provider reasoning and Gemini thought-signature replay:**
@@ -27,7 +27,9 @@ The full write-up is in
   routing injecting live ZeroEval benchmarks, pricing, and effort selection across `AgentManager`,
   `RoutePlanner`, the orchestrator prompt, and contracts.
 - **Hardened hooks, QuickJS-isolated limited plugins, scoped `PluginAPI`, git plugin install, and `/reload`:**
-  Wired `hookDispatcher` into plugin loading across TUI, Agent, and Daemon; dispatched
+  Wired `hookDispatcher` into plugin loading across TUI, Agent, and Daemon (mirroring daemon plugin
+  hooks into per-project/hosted-session dispatchers and wiring `registerBootstrapHookBridge` in the
+  daemon); dispatched
   `Pre:input:submit`, fail-closed `Pre:shell:run`, `Pre:branch:navigate`, and `Pre:compact:manual`
   (`/compact [focus note]`) live; moved `Pre:llm:chat` after `resolvedSystemPrompt`; aligned
   `Post:tool:*` synchronous transforms with untrusted-content tainting; isolated `limited`-tier
@@ -59,12 +61,15 @@ The full write-up is in
   `qwen-token-plan`, `xiaomi-token-plan`), zero-install `--ssh <target>` tool shim and `remote
   discover` (`~/.ssh/config` + Tailscale), default-deny `$HOME` + private `TMPDIR` macOS Seatbelt
   containment, Classic-mode `sandbox.egressAllowlist` support, pure-TS cosine similarity fallback
-  when native `sqlite-vec` is unsupported on macOS, online Jev statistical drift monitoring (ECE,
-  Brier score, rolling accuracy, model-alias shifts in `observe:report` and daemon startup
-  diagnostics), MCP `2026-07-28` negotiation plus workspace `prompts/*` and read-only `resources/*`,
-  `GOODVIBES_SELF_UPDATE_COMMAND`, OTLP/HTTP JSON `v1/metrics` export, `flake.nix`,
-  `docs/llms-tiny.txt`, `setup.status`, `trustedDependencies` lifecycle auditing, and A/B eval
-  variants.
+  when native `sqlite-vec` is unsupported on macOS, periodic deduplicated online Jev statistical
+  drift monitoring (ECE, Brier score, rolling accuracy against registered battery floors, and
+  model-alias shifts via `startStatisticalDriftMonitor` with restart-persistent alert fingerprints,
+  `goodvibes doctor`, and `observe:report`), MCP `2026-07-28` negotiation plus workspace `prompts/*`
+  and read-only `resources/*`, async `GOODVIBES_SELF_UPDATE_COMMAND` across `/update apply`,
+  launch-time auto-update, and the daemon auto-updater, OTLP/HTTP JSON `v1/metrics` export wired to
+  `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, `flake.nix`,
+  `docs/llms-tiny.txt` (~840 estimated tokens), `setup.status`, `trustedDependencies` lifecycle
+  auditing, and A/B eval variants.
 
 ### Changed
 

@@ -210,6 +210,18 @@ export class InlineViewportRenderer {
     return this.committedCount;
   }
 
+  /** Erase the currently rendered inline block from the screen and reset tracked inline state. */
+  clearInline(): void {
+    if (!this.accessible && this.previousLines.length > 0) {
+      const clearSeq = this.clearPreviousInlineSequence();
+      if (clearSeq.length > 0) {
+        const payload = this.synchronizedOutput ? `${SYNC_START}${clearSeq}${SYNC_END}` : clearSeq;
+        allowTerminalWrite(() => this.stdout.write(payload));
+      }
+    }
+    this.reset();
+  }
+
   /** Reset tracked inline block state (e.g., on resize or shutdown). */
   reset(): void {
     this.previousLines = [];

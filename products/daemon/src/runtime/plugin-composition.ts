@@ -35,11 +35,81 @@
  * where that half happens.
  */
 import { logger } from '@goodvibes/engine/platform/platform/utils';
+import type { HookDispatcher } from '@goodvibes/engine/platform/platform/hooks';
 import { ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
 import type { Tool } from '@goodvibes/engine/platform/platform/types';
 import type { CommandRegistryLike, HostSlashCommand } from '@goodvibes/engine/platform/platform/runtime/ui';
 import type { PluginLoaderDeps } from '@goodvibes/engine/platform/platform/plugins';
 import type { RuntimeServices } from './runtime-services-types.js';
+
+const HOOK_MUTATION_METHODS: ReadonlySet<PropertyKey> = new Set([
+  'register',
+  'unregisterExact',
+  'unregister',
+  'enableHook',
+  'disableHook',
+  'clear',
+  'clearLoaded',
+  'loadFromFile',
+  'reloadFromFile',
+]);
+
+const daemonHookListeners = new WeakMap<HookDispatcher, Set<() => void>>();
+
+/**
+ * Subscribe to hook mutations performed through the daemon plugin loader's
+ * hook dispatcher so per-project HookDispatchers can mirror global daemon
+ * plugin hooks immediately without mutating global HookDefinitions.
+ */
+export function subscribeDaemonHookChanges(dispatcher: HookDispatcher, listener: () => void): () => void {
+  let listeners = daemonHookListeners.get(dispatcher);
+  if (!listeners) {
+    listeners = new Set();
+    daemonHookListeners.set(dispatcher, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = daemonHookListeners.get(dispatcher);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) daemonHookListeners.delete(dispatcher);
+  };
+}
+
+/** Notify mirrored per-project dispatchers that the daemon's global hooks changed. */
+export function notifyDaemonHookChanges(dispatcher: HookDispatcher): void {
+  const listeners = daemonHookListeners.get(dispatcher);
+  if (!listeners) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch {
+      // One project's sync failure never blocks plugin hook registration or other projects.
+    }
+  }
+}
+
+/**
+ * Wrap the daemon's global HookDispatcher for plugins so every registration,
+ * unregistration, or enable/disable immediately propagates to active per-project
+ * dispatchers (hosted sessions and project turns).
+ */
+export function createMirroredDaemonHookDispatcher(dispatcher: HookDispatcher): HookDispatcher {
+  return new Proxy(dispatcher, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      if (HOOK_MUTATION_METHODS.has(prop)) {
+        return (...args: unknown[]): unknown => {
+          const result = Reflect.apply(value, target, args);
+          notifyDaemonHookChanges(target);
+          return result;
+        };
+      }
+      return value.bind(target);
+    },
+  });
+}
 
 /**
  * A slash-command registry for a process with no prompt to type into.
@@ -102,7 +172,7 @@ export function createDaemonPluginLoaderDeps(services: RuntimeServices): PluginL
     voiceProviderRegistry: services.voiceProviders,
     mediaProviderRegistry: services.mediaProviders,
     webSearchProviderRegistry: services.webSearchProviders,
-    hookDispatcher: services.hookDispatcher,
+    hookDispatcher: createMirroredDaemonHookDispatcher(services.hookDispatcher),
     // Surface-side: accepted and named, never silently swallowed.
     commandRegistry: createUnservedCommandRegistry(),
     toolRegistry: new UnservedToolRegistry(),

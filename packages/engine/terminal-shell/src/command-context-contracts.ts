@@ -11,6 +11,7 @@ import type { VoiceProviderRegistry } from '@goodvibes/engine/platform/platform/
 import type { VoiceService } from '@goodvibes/engine/platform/platform/voice';
 import type { ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
 import type { McpRegistry } from '@goodvibes/engine/platform/platform/mcp';
+import type { HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 /** Shared command capabilities; products extend these contracts with their own policy and UI actions. */
 export interface TerminalCommandRuntimeState {
   model: string;
@@ -76,8 +77,13 @@ export interface TerminalCommandUiActions<Target extends ModelPickerTarget> {
   /** Live diagnostics collector for `/bug` diagnostic bundle export. */
   collectBugDiagnostics?: (note?: string) => Promise<import('./bug-command.js').BugBundleDiagnosticPayload> | import('./bug-command.js').BugBundleDiagnosticPayload;
   beginConcealedInput?: (request: import('./concealed-input.js').ConcealedInputRequest) => void;
+  beginPlainInput?: (request: import('./plain-line-input.js').PlainLineInputRequest) => void;
   activatePlan?: (planId: string, task: string) => void;
   requestPermission?: PermissionRequestHandler;
+  /** Live hook dispatcher for command-triggered Pre/Post/Fail hooks (`Pre:branch:navigate`, `Pre:compact:manual`, etc.). */
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
+  /** Re-emit OSC 7577 resume token after a session switch (`/new`, `/resume`, `/fork`, recovery). */
+  emitResumeToken?: () => void;
 }
 
 export interface TerminalCommandShellUiOpeners<Target extends ModelPickerTarget> {
@@ -114,6 +120,10 @@ export interface TerminalCommandShellUiOpeners<Target extends ModelPickerTarget>
   failedTurnAction?: (action: 'retry' | 'other-model' | 'details' | 'sign-in') => boolean;
   focusPrompt?: () => void;
   openMcpWorkspace?: () => void;
+  /** Open the interactive plugin panels viewer modal (returns false when no plugin panels are registered). */
+  openPluginPanels?: (panelId?: string) => boolean;
+  /** Read currently registered declarative plugin panels. */
+  listPluginPanels?: () => readonly import('@goodvibes/engine/platform/platform/plugins').PluginPanelDefinition[];
 }
 
 export interface TerminalCommandSessionServices {
@@ -152,4 +162,5 @@ export interface TerminalCommandPlatformConfigServices {
 export interface TerminalCommandExtensionRegistryServices {
   readonly toolRegistry: ToolRegistry;
   readonly mcpRegistry: McpRegistry;
+  readonly hookDispatcher?: HookDispatcherFire | undefined;
 }

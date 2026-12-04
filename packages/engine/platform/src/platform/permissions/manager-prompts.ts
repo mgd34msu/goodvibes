@@ -1,6 +1,7 @@
 import { classifyCall, ownerOnlyReason, type CallRuleFact, type OwnerOnlyKind } from '../gate/classify.js';
 import { captureOwnedJson } from '../gate/judgment-input.js';
 import type { HookDispatcher } from '../hooks/index.js';
+import { applyPostToolHookResult } from '../hooks/dispatch-helpers.js';
 import { bindTurnHookDispatcher, type TurnHookOwner } from '../hooks/turn-ownership.js';
 import type { HookCategory, HookEventPath, HookPhase } from '../hooks/types.js';
 import { getProcessUntrustedContentLedger } from '../security/untrusted-content.js';
@@ -20,11 +21,25 @@ import { sessionOfCheck, TOOL_CONFIG_KEYS, type ManagerDependencies, type Manage
 import type { PermissionExecutionOptions } from './prompt.js';
 import type { PermissionCategory, PermissionCheckResult } from './types.js';
 
+const MAX_NESTED_PRE_TOOL_NOTES = 512;
+const nestedPreToolNotes = new Map<string, string>();
+
+function rememberNestedPreToolNote(callId: string, note: string): void {
+  if (nestedPreToolNotes.has(callId)) nestedPreToolNotes.delete(callId);
+  nestedPreToolNotes.set(callId, note);
+  while (nestedPreToolNotes.size > MAX_NESTED_PRE_TOOL_NOTES) {
+    const oldest = nestedPreToolNotes.keys().next().value;
+    if (oldest === undefined) break;
+    nestedPreToolNotes.delete(oldest);
+  }
+}
+
 async function decideHookChange(
   deps: ManagerDependencies,
   state: ManagerSharedState,
   request: import('../tools/state/index.js').HookChangeRequest,
   signal: AbortSignal | undefined,
+  hookOwner?: TurnHookOwner,
 ): Promise<{ approved: boolean; reason?: string }> {
   const hook = request.hook;
   const mode = getMode(deps.configReader, state);
@@ -84,17 +99,29 @@ async function decideHookChange(
     const held = queuedForOwner(deps, state, { toolName: 'state', args }, analysis, `held for you: ${ownerOnlyReason(item)}`, item);
     return { approved: false, reason: held.result.decision ? refusal(held.result.decision) : (held.result.detail ?? 'held for the owner') };
   }
-  const reply = await awaitPermission(() => deps.requestPermission({
-    callId: crypto.randomUUID(),
-    tool: 'state',
-    args,
-    category: 'write',
-    analysis: { ...analysis, reasons: [...analysis.reasons, `Only you decide this: ${ownerOnlyReason(item)}.`] },
-    workingDirectory: directoryHere(deps.configReader) ?? undefined,
-    // A channel's request is approved one call at a time: no remembered answer can stand in for the owner there.
-    rememberOptions: item === 'channel-request' ? [] : buildRememberOptions('state', args, rememberedRulesHere(deps)),
-    ownerOnly: item,
-  }, { signal }), signal);
+  const callId = crypto.randomUUID();
+  let reply: Awaited<ReturnType<ManagerDependencies['requestPermission']>>;
+  try {
+    reply = await awaitPermission(() => deps.requestPermission({
+      callId,
+      tool: 'state',
+      args,
+      category: 'write',
+      analysis: { ...analysis, reasons: [...analysis.reasons, `Only you decide this: ${ownerOnlyReason(item)}.`] },
+      workingDirectory: directoryHere(deps.configReader) ?? undefined,
+      // A channel's request is approved one call at a time: no remembered answer can stand in for the owner there.
+      rememberOptions: item === 'channel-request' ? [] : buildRememberOptions('state', args, rememberedRulesHere(deps)),
+      ownerOnly: item,
+    }, { signal }), signal);
+  } catch (error) {
+    void firePermissionHook(deps, 'Fail:permission:request', 'Fail', 'permission', 'request', {
+      callId,
+      toolName: 'state',
+      category: 'write',
+      error: summarizeError(error),
+    }, hookOwner);
+    throw error;
+  }
   assertPermissionActive(signal);
   // The change itself cannot be edited on the card: an answer that edited it remembers nothing.
   const modified = reply.modifiedArgs === undefined ? undefined : captureOwnedJson(reply.modifiedArgs) as Record<string, unknown>;
@@ -123,7 +150,7 @@ export async function checkHookChange(
   assertSelectedModeCurrent(deps.configReader, state);
   assertPermissionActive(options?.signal);
   // A session answer belongs to the hosted session that gave it, as for every gated call.
-  return sessionOfCheck.run(options?.hookOwner?.sessionId, () => decideHookChange(deps, state, request, options?.signal));
+  return sessionOfCheck.run(options?.hookOwner?.sessionId, () => decideHookChange(deps, state, request, options?.signal, options?.hookOwner));
 }
 
 /**
@@ -135,7 +162,7 @@ export async function checkHookChange(
  * the agent tool keeps the answer for the rest of the conversation.
  */
 export async function askDelegation(
-  deps: Pick<ManagerDependencies, 'configReader' | 'requestPermission'>,
+  deps: Pick<ManagerDependencies, 'configReader' | 'requestPermission'> & Partial<Pick<ManagerDependencies, 'hookDispatcher'>>,
   state: Pick<ManagerSharedState, 'answeredDelegations' | 'assumeAnswering'>,
   question: { readonly tasks: readonly string[]; readonly reason: string },
   options?: { readonly signal?: AbortSignal | undefined },
@@ -157,15 +184,29 @@ export async function askDelegation(
     ? { mode: 'spawn', task: question.tasks[0] } : { mode: 'batch-spawn', tasks: question.tasks.map((task) => ({ task })) };
   const category = getCategory('agent', args);
   const analysis = analyzePermissionRequest('agent', args, category);
-  const reply = await awaitPermission(() => deps.requestPermission({
-    callId: crypto.randomUUID(),
-    tool: 'agent',
-    args,
-    category,
-    analysis: { ...analysis, reasons: [...analysis.reasons, question.reason] },
-    workingDirectory: directoryHere(deps.configReader) ?? undefined,
-    rememberOptions: [],
-  }, { signal }), signal);
+  const callId = crypto.randomUUID();
+  let reply: Awaited<ReturnType<ManagerDependencies['requestPermission']>>;
+  try {
+    reply = await awaitPermission(() => deps.requestPermission({
+      callId,
+      tool: 'agent',
+      args,
+      category,
+      analysis: { ...analysis, reasons: [...analysis.reasons, question.reason] },
+      workingDirectory: directoryHere(deps.configReader) ?? undefined,
+      rememberOptions: [],
+    }, { signal }), signal);
+  } catch (error) {
+    if (deps.hookDispatcher) {
+      void firePermissionHook({ hookDispatcher: deps.hookDispatcher }, 'Fail:permission:request', 'Fail', 'permission', 'request', {
+        callId,
+        toolName: 'agent',
+        category,
+        error: summarizeError(error),
+      });
+    }
+    throw error;
+  }
   assertPermissionActive(signal);
   return reply.approved ? { approved: true, asked: true } : { approved: false, asked: true, ...(reply.reason ? { reason: reply.reason } : {}) };
 }
@@ -180,7 +221,7 @@ export async function askDelegation(
  * is offered to remember: the provider registry keeps a yes for this change.
  */
 export async function askModelPriceChange(
-  deps: Pick<ManagerDependencies, 'configReader' | 'requestPermission'>,
+  deps: Pick<ManagerDependencies, 'configReader' | 'requestPermission'> & Partial<Pick<ManagerDependencies, 'hookDispatcher'>>,
   question: { readonly registryKey: string; readonly name: string; readonly provider: string; readonly price?: string | undefined },
   options?: { readonly signal?: AbortSignal | undefined },
 ): Promise<'keep' | 'refuse' | 'choose-model'> {
@@ -193,20 +234,34 @@ export async function askModelPriceChange(
     provider: question.provider,
     ...(question.price ? { price: question.price } : {}),
   };
-  const reply = await awaitPermission(() => deps.requestPermission({
-    callId: crypto.randomUUID(),
-    tool: 'model',
-    args,
-    category: 'execute',
-    analysis: {
-      classification: 'model-price-change',
-      riskLevel: 'high',
-      summary: `${question.name} is no longer free`,
-      reasons: ['The model catalog no longer lists this model as free, so sending to it is charged.'],
-    },
-    workingDirectory: directoryHere(deps.configReader) ?? undefined,
-    rememberOptions: [],
-  }, { signal }), signal);
+  const callId = crypto.randomUUID();
+  let reply: Awaited<ReturnType<ManagerDependencies['requestPermission']>>;
+  try {
+    reply = await awaitPermission(() => deps.requestPermission({
+      callId,
+      tool: 'model',
+      args,
+      category: 'execute',
+      analysis: {
+        classification: 'model-price-change',
+        riskLevel: 'high',
+        summary: `${question.name} is no longer free`,
+        reasons: ['The model catalog no longer lists this model as free, so sending to it is charged.'],
+      },
+      workingDirectory: directoryHere(deps.configReader) ?? undefined,
+      rememberOptions: [],
+    }, { signal }), signal);
+  } catch (error) {
+    if (deps.hookDispatcher) {
+      void firePermissionHook({ hookDispatcher: deps.hookDispatcher }, 'Fail:permission:request', 'Fail', 'permission', 'request', {
+        callId,
+        toolName: 'model',
+        category: 'execute',
+        error: summarizeError(error),
+      });
+    }
+    throw error;
+  }
   assertPermissionActive(signal);
   if (reply.approved) return 'keep';
   return reply.reason === MODEL_CHOICE_REASON ? 'choose-model' : 'refuse';
@@ -221,7 +276,7 @@ export async function askModelPriceChange(
  * is sent again. With no one to answer it is refused, as every such ask is.
  */
 export async function askEnableGoogleApis(
-  deps: Pick<ManagerDependencies, 'configReader' | 'requestPermission'>,
+  deps: Pick<ManagerDependencies, 'configReader' | 'requestPermission'> & Partial<Pick<ManagerDependencies, 'hookDispatcher'>>,
   question: { readonly services: readonly string[]; readonly project: string; readonly account: string },
   options?: { readonly signal?: AbortSignal | undefined },
 ): Promise<boolean> {
@@ -229,20 +284,34 @@ export async function askEnableGoogleApis(
   assertPermissionActive(signal);
   const command = `gcloud services enable ${question.services.join(' ')} --project=${question.project}`;
   const args: Record<string, unknown> = { mode: 'enable-apis', command, services: [...question.services], project: question.project, account: question.account };
-  const reply = await awaitPermission(() => deps.requestPermission({
-    callId: crypto.randomUUID(),
-    tool: 'google',
-    args,
-    category: 'execute',
-    analysis: {
-      classification: 'google-enable-apis',
-      riskLevel: 'medium',
-      summary: `Turn on ${question.services.join(' and ')} on Google Cloud project ${question.project}`,
-      reasons: [`A Google request was refused because the API is off on the project. GoodVibes runs ${command} as ${question.account}, then sends the request again.`],
-    },
-    workingDirectory: directoryHere(deps.configReader) ?? undefined,
-    rememberOptions: [],
-  }, { signal }), signal);
+  const callId = crypto.randomUUID();
+  let reply: Awaited<ReturnType<ManagerDependencies['requestPermission']>>;
+  try {
+    reply = await awaitPermission(() => deps.requestPermission({
+      callId,
+      tool: 'google',
+      args,
+      category: 'execute',
+      analysis: {
+        classification: 'google-enable-apis',
+        riskLevel: 'medium',
+        summary: `Turn on ${question.services.join(' and ')} on Google Cloud project ${question.project}`,
+        reasons: [`A Google request was refused because the API is off on the project. GoodVibes runs ${command} as ${question.account}, then sends the request again.`],
+      },
+      workingDirectory: directoryHere(deps.configReader) ?? undefined,
+      rememberOptions: [],
+    }, { signal }), signal);
+  } catch (error) {
+    if (deps.hookDispatcher) {
+      void firePermissionHook({ hookDispatcher: deps.hookDispatcher }, 'Fail:permission:request', 'Fail', 'permission', 'request', {
+        callId,
+        toolName: 'google',
+        category: 'execute',
+        error: summarizeError(error),
+      });
+    }
+    throw error;
+  }
   assertPermissionActive(signal);
   return reply.approved;
 }
@@ -261,7 +330,12 @@ export async function preToolHooks(
   toolName: string,
   args: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<{ readonly args: Record<string, unknown>; readonly refusal?: string; readonly ask?: string }> {
+): Promise<{
+  readonly args: Record<string, unknown>;
+  readonly refusal?: string;
+  readonly ask?: string;
+  readonly additionalContext?: string | undefined;
+}> {
   const dispatcher = deps.hookDispatcher;
   if (!dispatcher) return { args };
   let result: Awaited<ReturnType<HookDispatcher['fire']>>;
@@ -278,15 +352,27 @@ export async function preToolHooks(
     return { args, refusal: `Tool '${toolName}' was not run because its Pre hook failed (${summarizeError(error)}). Fix or remove the hook, then retry.` };
   }
   assertPermissionActive(signal);
-  if (result.decision === 'deny') return { args, refusal: result.reason ?? `Tool '${toolName}' was refused by its Pre hook.` };
+  if (result.decision === 'deny' || !result.ok) {
+    return { args, refusal: result.reason ?? result.error ?? `Tool '${toolName}' was refused by its Pre hook.` };
+  }
   const next = result.updatedInput ? captureOwnedJson(result.updatedInput) as Record<string, unknown> : args;
-  return { args: next, ...(result.decision === 'ask' ? { ask: `Your Pre:tool:${toolName} hook asks you about this call${result.reason ? `: ${result.reason}` : '.'}` } : {}) };
+  const additionalContext = typeof result.additionalContext === 'string' && result.additionalContext.length > 0
+    ? result.additionalContext
+    : undefined;
+  if (additionalContext !== undefined) {
+    rememberNestedPreToolNote(callId, additionalContext);
+  }
+  return {
+    args: next,
+    ...(result.decision === 'ask' ? { ask: `Your Pre:tool:${toolName} hook asks you about this call${result.reason ? `: ${result.reason}` : '.'}` } : {}),
+    ...(additionalContext !== undefined ? { additionalContext } : {}),
+  };
 }
 
 /**
  * Run Post:tool:<name> or Fail:tool:<name> hooks after a nested tool call settles.
  * Mirrors top-level tool hook coverage so nested calls (e.g. from codemode) never
- * bypass Post/Fail hook observability or opt-in output transforms.
+ * bypass Post/Fail hook observability, opt-in output transforms, or taint tracking.
  */
 export async function postToolHooks(
   deps: Pick<ManagerDependencies, 'hookDispatcher'>,
@@ -294,42 +380,78 @@ export async function postToolHooks(
   toolName: string,
   args: Record<string, unknown>,
   result: { readonly success: boolean; readonly output?: string | undefined; readonly error?: string | undefined },
-): Promise<{ readonly output?: string | undefined; readonly error?: string | undefined }> {
+): Promise<{
+  readonly success?: boolean | undefined;
+  readonly output?: string | undefined;
+  readonly error?: string | undefined;
+}> {
+  const preNote = nestedPreToolNotes.get(callId);
+  if (preNote !== undefined) nestedPreToolNotes.delete(callId);
   const dispatcher = deps.hookDispatcher;
-  if (!dispatcher) return {};
   const phase = result.success ? 'Post' : 'Fail';
   const effects = [getCategory(toolName, args)];
-  try {
-    const hookResult = await dispatcher.fire({
-      path: `${phase}:tool:${toolName}`,
-      phase,
-      category: 'tool',
-      specific: toolName,
-      sessionId: sessionOfCheck.getStore() ?? 'nested',
-      timestamp: Date.now(),
-      effects,
-      payload: {
-        callId,
-        tool: toolName,
-        args,
-        nested: true,
+  let effective: {
+    readonly callId: string;
+    readonly success: boolean;
+    readonly output?: string | undefined;
+    readonly error?: string | undefined;
+  } = {
+    callId,
+    success: result.success,
+    ...(result.output !== undefined ? { output: result.output } : {}),
+    ...(result.error !== undefined ? { error: result.error } : {}),
+  };
+  let changed = false;
+  if (dispatcher) {
+    try {
+      const hookResult = await dispatcher.fire({
+        path: `${phase}:tool:${toolName}`,
+        phase,
+        category: 'tool',
+        specific: toolName,
+        sessionId: sessionOfCheck.getStore() ?? 'nested',
+        timestamp: Date.now(),
         effects,
-        success: result.success,
-        ...(result.output !== undefined ? { output: result.output } : {}),
-        ...(result.error !== undefined ? { error: result.error } : {}),
-      },
-    });
-    const out = hookResult.updatedInput as Record<string, unknown> | undefined;
-    if (out && typeof out === 'object') {
-      return {
-        ...(typeof out['output'] === 'string' ? { output: out['output'] } : {}),
-        ...(typeof out['error'] === 'string' ? { error: out['error'] } : {}),
-      };
+        payload: {
+          callId,
+          tool: toolName,
+          args,
+          result: effective,
+          success: result.success,
+          nested: true,
+          effects,
+          ...(result.success ? {} : { error: result.error ?? 'unknown tool failure' }),
+        },
+      });
+      if (phase === 'Post') {
+        const applied = applyPostToolHookResult(toolName, effective, hookResult);
+        if (applied !== effective) {
+          effective = applied;
+          changed = true;
+        }
+      }
+    } catch (error) {
+      logger.warn(`PermissionManager: nested ${phase}:tool:${toolName} hook dispatch failed`, {
+        callId,
+        error: summarizeError(error),
+      });
     }
-    return {};
-  } catch {
-    return {};
   }
+  if (preNote !== undefined) {
+    const line = `[Note from the owner's Pre:tool hook] ${preNote}`;
+    if (effective.success) {
+      effective = { ...effective, output: effective.output ? `${effective.output}\n\n${line}` : line };
+    } else {
+      effective = { ...effective, error: effective.error ? `${effective.error}\n\n${line}` : line };
+    }
+    changed = true;
+  }
+  if (!changed) return {};
+  return {
+    ...(effective.success !== result.success ? { success: effective.success } : {}),
+    ...(effective.output !== undefined ? { output: effective.output } : {}),
+    ...(effective.error !== undefined ? { error: effective.error } : {}),
+  };
 }
 
 export async function firePermissionHook(

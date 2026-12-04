@@ -173,6 +173,7 @@ export function projectBootstrapShellCommandOptions<
       readonly providerOptimizer: unknown;
       readonly pluginManager: unknown;
       readonly hookWorkbench: unknown;
+      readonly hookDispatcher?: unknown | undefined;
       readonly agentManager: unknown;
       readonly modeManager: unknown;
       readonly sessionManager: unknown;
@@ -238,6 +239,7 @@ export function projectBootstrapShellCommandOptions<
     providerOptimizer: input.services.providerOptimizer,
     pluginManager: input.services.pluginManager,
     hookWorkbench: input.services.hookWorkbench,
+    hookDispatcher: input.services.hookDispatcher,
     agentManager: input.services.agentManager,
     modeManager: input.services.modeManager,
     sessionManager: input.services.sessionManager,
@@ -295,6 +297,7 @@ export function projectBootstrapShellCommandOptions<
     providerOptimizer: Input['services']['providerOptimizer'];
     pluginManager: Input['services']['pluginManager'];
     hookWorkbench: Input['services']['hookWorkbench'];
+    hookDispatcher: Input['services']['hookDispatcher'];
     agentManager: Input['services']['agentManager'];
     modeManager: Input['services']['modeManager'];
     sessionManager: Input['services']['sessionManager'];

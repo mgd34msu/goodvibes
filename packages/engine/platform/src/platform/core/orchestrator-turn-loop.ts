@@ -31,6 +31,7 @@ import {
   formatModelPoolPromptBlock,
   summarizeModelPool,
 } from '../providers/model-pool.js';
+import { compositeScore, type ModelBenchmarks } from '../providers/model-benchmarks.js';
 import type { ChatRequest, ContentPart, LLMProvider, StreamDelta } from '../providers/interface.js';
 import { isContextOverflowSignal } from '../providers/stop-reason-maps.js';
 import type { HookEvent, HookResult } from '../hooks/types.js';
@@ -151,6 +152,85 @@ function resolveTurnReasoning(
  */
 const DEFAULT_PASSIVE_KNOWLEDGE_INJECTION_CONTEXT_THRESHOLD = 0.85;
 
+function cloneProviderMessages(messages: ChatRequest['messages']): ChatRequest['messages'] {
+  return messages.map((msg) => structuredClone(msg));
+}
+
+interface CachedModelPoolBlock {
+  readonly sessionId: string;
+  readonly treeIdentity: object | null;
+  readonly configKey: string;
+  readonly block: string;
+}
+
+const modelPoolPromptCache = new WeakMap<ConversationManager, CachedModelPoolBlock>();
+
+function resolveModelPoolPromptBlock(context: OrchestratorTurnLoopContext): string {
+  const modelPoolSettings = captureAgentModelPoolSettings(context.configManager.get('agents.modelPool'));
+  if (!modelPoolSettings.enabled || modelPoolSettings.entries.length === 0) {
+    modelPoolPromptCache.delete(context.conversation);
+    return '';
+  }
+  const configKey = JSON.stringify(modelPoolSettings);
+  const treeIdentity = typeof context.conversation.getSessionTree === 'function'
+    ? context.conversation.getSessionTree()
+    : null;
+  const cached = modelPoolPromptCache.get(context.conversation);
+  if (
+    cached
+    && cached.sessionId === context.sessionId
+    && cached.treeIdentity === treeIdentity
+    && cached.configKey === configKey
+  ) {
+    return cached.block;
+  }
+  const configuredIds = context.providerRegistry.getConfiguredProviderIds
+    ? new Set(context.providerRegistry.getConfiguredProviderIds())
+    : null;
+  const lookupBenchmarks = (modelId: string): ModelBenchmarks | undefined =>
+    context.providerRegistry.benchmarks?.getKnownBenchmarks(modelId)?.benchmarks;
+  const block = formatModelPoolPromptBlock(
+    summarizeModelPool(modelPoolSettings, {
+      getBenchmarks: lookupBenchmarks,
+      getCompositeScore: (modelId) => {
+        const entry = lookupBenchmarks(modelId);
+        if (!entry) return undefined;
+        const score = compositeScore(entry);
+        return score ?? undefined;
+      },
+      resolveModelPricing: (modelRef, providerId) =>
+        context.providerRegistry.resolveModelPricing(modelRef, providerId),
+      getContextWindow: (providerId, modelId) => {
+        const found = context.providerRegistry.listModels().find(
+          (m) => m.provider === providerId && (m.id === modelId || m.registryKey === modelId),
+        );
+        return found ? context.providerRegistry.getContextWindowForModel(found) : undefined;
+      },
+      isProviderConfigured: (providerId) => {
+        const prov = context.providerRegistry.tryGet(providerId);
+        if (!prov) return false;
+        if (typeof prov.isConfigured === 'function') return prov.isConfigured() === true;
+        if (configuredIds !== null) return configuredIds.has(providerId);
+        return false;
+      },
+    }),
+  );
+  modelPoolPromptCache.set(context.conversation, {
+    sessionId: context.sessionId,
+    treeIdentity,
+    configKey,
+    block,
+  });
+  return block;
+}
+
+function resolveEffectiveToolProfile(configManager: Pick<ConfigManager, 'get'>): 'full' | 'codemode-first' {
+  const codemodeEnabled = configManager.get('tools.codemode.enabled') !== false;
+  return configManager.get('tools.profile') === 'codemode-first' && codemodeEnabled
+    ? 'codemode-first'
+    : 'full';
+}
+
 interface HookDispatcherLike {
   fire(event: HookEvent): Promise<HookResult>;
 }
@@ -172,7 +252,7 @@ export interface OrchestratorTurnLoopContext {
   readonly runtimeBus: RuntimeEventBus | null;
   readonly agentManager: Pick<AgentManager, 'list' | 'spawn'> & Partial<Pick<AgentManager, 'getConversationSnapshot' | 'join' | 'getStatus'>>;
   readonly configManager: Pick<ConfigManager, 'get'> & Partial<Pick<ConfigManager, 'getWorkingDirectory'>>;
-  readonly providerRegistry: Pick<ProviderRegistry, 'require' | 'getCurrentModel' | 'getForModel' | 'listModels' | 'tryGet' | 'resolveProviderReference' | 'getTokenLimitsForModel' | 'getContextWindowForModel' | 'recordContextWindowRejection' | 'reconcileObservedContextWindow' | 'resolveModelPricing' | 'cacheRatios'>;
+  readonly providerRegistry: Pick<ProviderRegistry, 'require' | 'getCurrentModel' | 'getForModel' | 'listModels' | 'tryGet' | 'resolveProviderReference' | 'getTokenLimitsForModel' | 'getContextWindowForModel' | 'recordContextWindowRejection' | 'reconcileObservedContextWindow' | 'resolveModelPricing' | 'cacheRatios'> & Partial<Pick<ProviderRegistry, 'benchmarks' | 'getConfiguredProviderIds'>>;
   readonly favoritesStore?: Pick<FavoritesStore, 'recordUsage'> | undefined;
   readonly cacheHitTracker: Pick<CacheHitTracker, 'getMetrics'>;
   readonly helperModel: HelperModel;
@@ -376,11 +456,12 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
   // The route a turn took is shown where the turn is (its row names the model that answers), not as a notice per turn.
   if (decisionRoute) logger.info(describeDecisionRoute(decisionRoute.info));
   // Core tools in full, the rest as one-line entries loadable through tool_schema
-  // (or lean codemode-first subset when tools.profile === 'codemode-first').
-  const configuredToolProfile = context.configManager.get('tools.profile') === 'codemode-first'
-    ? 'codemode-first'
-    : 'full';
-  let toolDefinitions = context.toolRegistry.getModelToolDefinitions(configuredToolProfile);
+  // (or lean codemode-first subset when tools.profile === 'codemode-first' and codemode is enabled).
+  const initialToolProfile = resolveEffectiveToolProfile(context.configManager);
+  if (typeof context.toolRegistry.setToolProfile === 'function') {
+    context.toolRegistry.setToolProfile(initialToolProfile);
+  }
+  let toolDefinitions = context.toolRegistry.getModelToolDefinitions(initialToolProfile);
   const streamEnabled = context.configManager.get('display.stream') as boolean;
 
   // Track injected MEMORY record ids across all calls for TURN_COMPLETED provenance.
@@ -723,24 +804,10 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
     // The system prompt is the same on every request of the session, so the
     // provider's cached prefix covers the whole history. The open tier of the
     // owner profile is standing context and stays in it. When an owner-configured
-    // subagent model pool is enabled, expose its live ZeroEval benchmarks, pricing,
-    // and allowed reasoning efforts so the orchestrator selects subagent models honestly.
-    const modelPoolSettings = captureAgentModelPoolSettings(context.configManager.get('agents.modelPool'));
-    const modelPoolBlock = modelPoolSettings.enabled && modelPoolSettings.entries.length > 0
-      ? formatModelPoolPromptBlock(
-          summarizeModelPool(modelPoolSettings, {
-            resolveModelPricing: (modelRef, providerId) =>
-              context.providerRegistry.resolveModelPricing(modelRef, providerId),
-            getContextWindow: (providerId, modelId) => {
-              const found = context.providerRegistry.listModels().find(
-                (m) => m.provider === providerId && (m.id === modelId || m.registryKey === modelId),
-              );
-              return found ? context.providerRegistry.getContextWindowForModel(found) : undefined;
-            },
-            isProviderConfigured: (providerId) => context.providerRegistry.tryGet(providerId) !== undefined,
-          }),
-        )
-      : '';
+    // subagent model pool is enabled, snapshot its ZeroEval benchmarks, pricing,
+    // and allowed reasoning efforts once per conversation prefix so the prompt cache
+    // remains stable across turns while invalidating on /clear or config change.
+    const modelPoolBlock = resolveModelPoolPromptBlock(context);
     const promptWithModelPool = modelPoolBlock
       ? `${composedBaseSystemPrompt}\n\n${modelPoolBlock}`
       : composedBaseSystemPrompt;
@@ -749,7 +816,7 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
     let hookMutatedMessages: ChatRequest['messages'] | undefined;
     if (context.hookDispatcher) {
       markNativeConversationTurnEffectsPossible();
-      const currentLlmMessages = context.conversation.getMessagesForLLM();
+      const currentLlmMessages = cloneProviderMessages(context.conversation.getMessagesForLLM());
       const preEvent: HookEvent = {
         path: 'Pre:llm:chat',
         phase: 'Pre',
@@ -765,39 +832,58 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
           systemPrompt: systemPromptForCall,
         },
       };
-      const preResult = await context.hookDispatcher.fire(preEvent);
-      assertActiveTurn();
-      if (preResult.decision === 'deny') {
-        // The stream opened above never reached the provider; close it so the
-        // turn does not end with STREAM_START unmatched.
-        endStream(true);
-        const reason = preResult.reason ?? 'LLM call blocked by hook';
-        context.conversation.addTurnFailure(readTurnFailure({ turnId: context.turnId, stopReason: 'hook_denied', error: reason }));
-        return failTurn(reason, () => emitTurnError(context.runtimeBus!, context.emitterContext(context.turnId), {
-          turnId: context.turnId,
-          error: reason,
-          stopReason: 'hook_denied',
-        }));
-      }
-      if (preResult.updatedInput && typeof preResult.updatedInput === 'object') {
-        if (typeof preResult.updatedInput['systemPrompt'] === 'string') {
-          hookMutatedSystemPrompt = preResult.updatedInput['systemPrompt'];
+      let preResult: HookResult | null = null;
+      try {
+        preResult = await context.hookDispatcher.fire(preEvent);
+      } catch (hookErr) {
+        assertActiveTurn();
+        if (
+          (hookErr instanceof DOMException && hookErr.name === 'AbortError')
+          || (hookErr instanceof Error && hookErr.name === 'AbortError')
+        ) {
+          throw hookErr;
         }
-        if (Array.isArray(preResult.updatedInput['messages'])) {
-          const valid = (preResult.updatedInput['messages'] as unknown[]).every(
-            (m) => m !== null && typeof m === 'object' && typeof (m as Record<string, unknown>)['role'] === 'string',
-          );
-          if (valid) {
-            hookMutatedMessages = preResult.updatedInput['messages'] as ChatRequest['messages'];
+        logger.warn('Pre:llm:chat hook dispatch failed (fail-open); continuing without mutation', {
+          sessionId: context.sessionId,
+          error: hookErr instanceof Error ? hookErr.message : String(hookErr),
+        });
+      }
+      assertActiveTurn();
+      if (preResult) {
+        if (preResult.decision === 'deny') {
+          // The stream opened above never reached the provider; close it so the
+          // turn does not end with STREAM_START unmatched.
+          endStream(true);
+          const reason = preResult.reason ?? 'LLM call blocked by hook';
+          context.conversation.addTurnFailure(readTurnFailure({ turnId: context.turnId, stopReason: 'hook_denied', error: reason }));
+          return failTurn(reason, () => emitTurnError(context.runtimeBus!, context.emitterContext(context.turnId), {
+            turnId: context.turnId,
+            error: reason,
+            stopReason: 'hook_denied',
+          }));
+        }
+        if (preResult.updatedInput && typeof preResult.updatedInput === 'object') {
+          if (typeof preResult.updatedInput['systemPrompt'] === 'string') {
+            hookMutatedSystemPrompt = preResult.updatedInput['systemPrompt'];
+          }
+          if (Array.isArray(preResult.updatedInput['messages'])) {
+            const valid = (preResult.updatedInput['messages'] as unknown[]).every(
+              (m) => m !== null && typeof m === 'object' && typeof (m as Record<string, unknown>)['role'] === 'string',
+            );
+            if (valid) {
+              hookMutatedMessages = cloneProviderMessages(preResult.updatedInput['messages'] as ChatRequest['messages']);
+            }
           }
         }
+        // The hook's note reaches the model with this request, in the host channel after the history.
+        if (preResult.additionalContext) hostInstructions.set('correction', `[Pre:llm:chat hook] ${preResult.additionalContext}`, { once: true, append: true });
       }
-      // The hook's note reaches the model with this request, in the host channel after the history.
-      if (preResult.additionalContext) hostInstructions.set('correction', `[Pre:llm:chat hook] ${preResult.additionalContext}`, { once: true, append: true });
     }
+    const effectiveSystemPrompt = hookMutatedSystemPrompt ?? systemPromptForCall;
+    const effectiveBaseMessages = hookMutatedMessages ?? context.conversation.getMessagesForLLM();
     const knowledgeFits = (block: string): boolean => {
       if (knowledgeContextWindow <= 0) return true;
-      const liveTokens = estimateConversationTokens(context.conversation.getMessagesForLLM()) + estimateTokens(systemPromptForCall) + estimateTokens(block);
+      const liveTokens = estimateConversationTokens(effectiveBaseMessages) + estimateTokens(effectiveSystemPrompt) + estimateTokens(block);
       return liveTokens <= Math.floor(knowledgeContextWindow * contextCompactThreshold);
     };
     const knowledgePlaced = turnKnowledgeBlock !== null && knowledgeFits(turnKnowledgeBlock);
@@ -856,15 +942,19 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
         .filter(Boolean).join('\n\n');
       if (evidence) hostInstructions.set('evidence', evidence, { once: true });
       else hostInstructions.clear('evidence');
-      toolDefinitions = context.toolRegistry.getModelToolDefinitions(configuredToolProfile);
+      const effectiveToolProfile = resolveEffectiveToolProfile(context.configManager);
+      if (typeof context.toolRegistry.setToolProfile === 'function') {
+        context.toolRegistry.setToolProfile(effectiveToolProfile);
+      }
+      toolDefinitions = context.toolRegistry.getModelToolDefinitions(effectiveToolProfile);
       response = await chat({
         model: model.id,
-        messages: hookMutatedMessages ?? context.conversation.getMessagesForRequest(),
+        messages: context.conversation.getMessagesForRequest(hookMutatedMessages),
         // The closing request after a stop rule keeps the definitions (providers reject a tool history without them)
         // and forbids new calls, so the model answers in text; a call it makes anyway is not run.
         tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
         ...(request.tools ? {} : { toolChoice: 'none' as const }),
-        systemPrompt: hookMutatedSystemPrompt ?? systemPromptForCall,
+        systemPrompt: effectiveSystemPrompt,
         ...((tokenLimits.maxOutputTokens ?? 0) > 0 ? { maxTokens: tokenLimits.maxOutputTokens } : {}),
         ...turnReasoning(),
         signal,
@@ -920,7 +1010,7 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
         // immediately and retry the request once, never tell the user to run
         // /compact by hand.
         contextOverflowRetried = true;
-        const rejectedAtTokens = estimateConversationTokens(context.conversation.getMessagesForLLM());
+        const rejectedAtTokens = estimateConversationTokens(effectiveBaseMessages);
         const statedLimit = readStatedContextLimit(chatErr);
         if (statedLimit !== undefined) context.providerRegistry.recordContextWindowRejection(model.registryKey, statedLimit);
         context.noteModelContextWindowWarning({

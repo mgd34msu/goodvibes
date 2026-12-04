@@ -233,26 +233,36 @@ export class GitService {
     payload: Record<string, unknown>,
   ): Promise<void> {
     if (!this.hooks) return;
-    const result = await this.hooks.fire(this.makeEvent('Pre', specific, payload));
+    let result: Awaited<ReturnType<HookDispatcher['fire']>>;
+    try {
+      result = await this.hooks.fire(this.makeEvent('Pre', specific, payload));
+    } catch (err) {
+      logger.warn(`Pre:git:${specific} hook error; failing open per contract`, { error: summarizeError(err) });
+      return;
+    }
     if (result.decision === 'deny') {
       throw new Error(`Git ${specific} blocked by hook: ${result.reason ?? 'no reason given'}`);
     }
   }
 
-  private async firePost(
+  private firePost(
     specific: string,
     payload: Record<string, unknown>,
-  ): Promise<void> {
+  ): void {
     if (!this.hooks) return;
-    await this.hooks.fire(this.makeEvent('Post', specific, payload));
+    void this.hooks.fire(this.makeEvent('Post', specific, payload)).catch((err: unknown) => {
+      logger.warn(`Post:git:${specific} hook error`, { error: summarizeError(err) });
+    });
   }
 
-  private async fireFail(
+  private fireFail(
     specific: string,
     payload: Record<string, unknown>,
-  ): Promise<void> {
+  ): void {
     if (!this.hooks) return;
-    await this.hooks.fire(this.makeEvent('Fail', specific, payload));
+    void this.hooks.fire(this.makeEvent('Fail', specific, payload)).catch((err: unknown) => {
+      logger.warn(`Fail:git:${specific} hook error`, { error: summarizeError(err) });
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -435,10 +445,10 @@ export class GitService {
       beforeCommit?.();
       const result = await commitGit.commit(message, undefined, flags);
       const output = { hash: result.commit, summary: JSON.stringify(result.summary) };
-      await this.firePost('commit', { message, ...output });
+      this.firePost('commit', { message, ...output });
       return output;
     } catch (err) {
-      await this.fireFail('commit', { message, error: summarizeError(err) });
+      this.fireFail('commit', { message, error: summarizeError(err) });
       throw err;
     }
   }
@@ -458,9 +468,9 @@ export class GitService {
       } else {
         await (await this.git()).checkout(branch);
       }
-      await this.firePost('checkout', { branch });
+      this.firePost('checkout', { branch });
     } catch (err) {
-      await this.fireFail('checkout', { branch, error: summarizeError(err) });
+      this.fireFail('checkout', { branch, error: summarizeError(err) });
       throw err;
     }
   }
@@ -474,7 +484,7 @@ export class GitService {
       // The caller's restriction is checked once, after the last await and immediately before the merge.
       const git = await this.git(); assertGitRestriction(beforeMutation);
       await git.merge([branch]);
-      await this.firePost('merge', { branch, success: true });
+      this.firePost('merge', { branch, success: true });
       return { success: true };
     } catch (err) {
       // simple-git throws on merge conflicts, only handle actual conflicts.
@@ -489,11 +499,11 @@ export class GitService {
         .filter(Boolean);
       const message = summarizeError(err);
       if (structuredFiles.length === 0 && !message.includes('CONFLICT')) {
-        await this.fireFail('merge', { branch, error: message });
+        this.fireFail('merge', { branch, error: message });
         throw err;
       }
       const conflicts = structuredFiles.length > 0 ? structuredFiles : conflictPathsFromMergeOutput(message);
-      await this.fireFail('merge', { branch, error: message, conflicts });
+      this.fireFail('merge', { branch, error: message, conflicts });
       return { success: false, conflicts };
     }
   }
@@ -512,9 +522,9 @@ export class GitService {
       const flags: string[] = [];
       if (options?.force) flags.push('--force');
       await (await this.git()).push(remote, branch, flags);
-      await this.firePost('push', { remote, branch });
+      this.firePost('push', { remote, branch });
     } catch (err) {
-      await this.fireFail('push', { remote, branch, error: summarizeError(err) });
+      this.fireFail('push', { remote, branch, error: summarizeError(err) });
       throw err;
     }
   }
@@ -526,9 +536,9 @@ export class GitService {
     await this.firePre('pull', { remote, branch });
     try {
       await (await this.git()).pull(remote, branch);
-      await this.firePost('pull', { remote, branch });
+      this.firePost('pull', { remote, branch });
     } catch (err) {
-      await this.fireFail('pull', { remote, branch, error: summarizeError(err) });
+      this.fireFail('pull', { remote, branch, error: summarizeError(err) });
       throw err;
     }
   }
@@ -563,10 +573,10 @@ export class GitService {
         default:
           result = '';
       }
-      if (!isReadOnly) await this.firePost('stash', { action, result });
+      if (!isReadOnly) this.firePost('stash', { action, result });
       return result;
     } catch (err) {
-      if (!isReadOnly) await this.fireFail('stash', { action, error: summarizeError(err) });
+      if (!isReadOnly) this.fireFail('stash', { action, error: summarizeError(err) });
       throw err;
     }
   }
@@ -609,9 +619,9 @@ export class GitService {
         // earlier version, so a worktree that cannot carry the record is not handed out.
         await takeBack(`could not record that the product created worktree ${path} (its git administrative directory is not writable)`);
       }
-      await this.firePost('worktreeAdd', { path, branch });
+      this.firePost('worktreeAdd', { path, branch });
     } catch (err) {
-      await this.fireFail('worktreeAdd', { path, branch, error: summarizeError(err) });
+      this.fireFail('worktreeAdd', { path, branch, error: summarizeError(err) });
       throw err;
     }
   }
@@ -620,9 +630,9 @@ export class GitService {
     await this.firePre('worktreeRemove', { path });
     try {
       await mutateWorktree(await this.git(), this.cwd, ['worktree', 'remove', path], beforeMutation);
-      await this.firePost('worktreeRemove', { path });
+      this.firePost('worktreeRemove', { path });
     } catch (err) {
-      await this.fireFail('worktreeRemove', { path, error: summarizeError(err) });
+      this.fireFail('worktreeRemove', { path, error: summarizeError(err) });
       throw err;
     }
   }

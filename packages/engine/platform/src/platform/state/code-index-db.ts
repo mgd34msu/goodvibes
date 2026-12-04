@@ -36,11 +36,14 @@ export type ChunkRow = {
 export type VectorRow = {
   rowid: number;
   distance: number;
+  similarity?: number | undefined;
 };
 
 /** Meta key for the embedding provider id the index was last fully built with. */
 /** The embedding space (`<provider>:<model>:<dimensions>`, state/embedding-space.ts) every stored vector was made in. */
 export const EMBEDDING_PROVIDER_META_KEY = 'embedding_space';
+/** Meta key recording which vector storage backend populated this database (`sqlite-vec` or `pure-ts-cosine`). */
+export const VECTOR_BACKEND_META_KEY = 'vector_backend';
 
 export const CHUNK_ROW_COLUMNS =
   'rowid, chunk_id, path, lang, symbol, kind, start_line, end_line, mtime, file_revision';
@@ -110,6 +113,40 @@ export function setCodeIndexMeta(db: Database, key: string, value: string): void
   db.query(
     'INSERT INTO code_index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
   ).run(key, value);
+}
+
+/**
+ * Detect a backend switch (`sqlite-vec` <-> `pure-ts-cosine`) on an existing database
+ * and clear stale chunk metadata so the next build re-embeds into the active vector table
+ * instead of skipping every file and returning 0 results forever.
+ */
+export function reconcileCodeIndexVectorBackend(
+  db: Database,
+  usePureTsFallback: boolean,
+): { readonly cleared: boolean; readonly previousBackend: string | null; readonly activeBackend: 'sqlite-vec' | 'pure-ts-cosine' } {
+  const activeBackend: 'sqlite-vec' | 'pure-ts-cosine' = usePureTsFallback ? 'pure-ts-cosine' : 'sqlite-vec';
+  const storedBackend = getCodeIndexMeta(db, VECTOR_BACKEND_META_KEY);
+  const activeTable = usePureTsFallback ? 'code_vectors_fallback' : 'code_vectors';
+  const hasChunks = db.query<{ one: number }, []>('SELECT 1 AS one FROM code_chunks LIMIT 1').get() !== null;
+  const hasActiveVectors = db.query<{ one: number }, []>(`SELECT 1 AS one FROM ${activeTable} LIMIT 1`).get() !== null;
+  const mismatch = (storedBackend !== null && storedBackend !== activeBackend)
+    || (hasChunks && !hasActiveVectors);
+  if (mismatch) {
+    db.transaction(() => {
+      db.run('DELETE FROM code_chunks');
+      db.run(`DELETE FROM ${activeTable}`);
+      if (!usePureTsFallback) {
+        db.run('DROP TABLE IF EXISTS code_vectors_fallback');
+      }
+      db.query('DELETE FROM code_index_meta WHERE key = ?').run(EMBEDDING_PROVIDER_META_KEY);
+      setCodeIndexMeta(db, VECTOR_BACKEND_META_KEY, activeBackend);
+    })();
+    return { cleared: true, previousBackend: storedBackend, activeBackend };
+  }
+  if (storedBackend !== activeBackend) {
+    setCodeIndexMeta(db, VECTOR_BACKEND_META_KEY, activeBackend);
+  }
+  return { cleared: false, previousBackend: storedBackend, activeBackend };
 }
 
 function ensureChunkRowId(db: Database, chunk: CodeChunk): number {
@@ -186,7 +223,7 @@ export function searchCodeVectorsFallback(db: Database, queryEmbedding: Float32A
     queryEmbedding,
     rows.map((row) => ({ item: Number(row.rowid), embedding: decodeEmbeddingBlob(row.embedding) })),
     limit,
-  ).map((hit) => ({ rowid: hit.item, distance: hit.distance }));
+  ).map((hit) => ({ rowid: hit.item, distance: hit.distance, similarity: hit.similarity }));
 }
 
 export function getFileRevision(db: Database, relPath: string): string | null {

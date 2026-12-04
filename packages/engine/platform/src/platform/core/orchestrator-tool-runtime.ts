@@ -46,7 +46,7 @@ import { DEFAULT_CEILING_TOKENS, capToolText } from '../runtime/tools/output-pol
 import { redactDiagnosticText } from '../utils/redaction.js';
 import { withCostOriginAsync, mcpServerOfToolName } from '../runtime/cost/cost-origin.js';
 import { AdmittedLanes, DEFAULT_MAX_PARALLEL_TOOL_CALLS, planToolBatch, runBounded, toolCallLane, type ToolCallLane } from './tool-batch.js';
-import { getProcessUntrustedContentLedger } from '../security/untrusted-content.js';
+import { applyPostToolHookResult } from '../hooks/dispatch-helpers.js';
 
 /** Event payloads leave the process; hook and permission messages can quote secrets from arguments. */
 function redactedErrorResult<T extends { readonly error?: string | undefined }>(result: T): T {
@@ -587,8 +587,8 @@ async function executeToolCallsInMode(
           payload: { callId: call.id, tool: call.name, args: call.arguments, effects: preEffects },
         });
         assertTurnActive();
-        if (preResult.decision === 'deny') {
-          refusal = preResult.reason ?? `Tool '${call.name}' was refused by its Pre hook.`;
+        if (preResult.decision === 'deny' || !preResult.ok) {
+          refusal = preResult.reason ?? preResult.error ?? `Tool '${call.name}' was refused by its Pre hook.`;
         } else {
           if (preResult.updatedInput) call = { ...call, arguments: preResult.updatedInput };
           if (preResult.additionalContext) hookNote = preResult.additionalContext;
@@ -913,19 +913,6 @@ async function executeToolCallsInMode(
             // Restricted while it waited to run: the person reads the plain row, the model the message.
             ...(err instanceof WorkspaceRestrictedError ? { ownerLine: err.ownerLine } : {}),
           });
-
-        if (deps.hookDispatcher && !turnSignal?.aborted) {
-          await fireObservingHook(deps.hookDispatcher, {
-            path: `Fail:tool:${call.name}`,
-            phase: 'Fail',
-            category: 'tool',
-            specific: call.name,
-            sessionId: deps.sessionId,
-            timestamp: Date.now(),
-            effects: [checkResult.category ?? requestedCategory],
-            payload: { callId: call.id, tool: call.name, error: message, effects: [checkResult.category ?? requestedCategory] },
-          });
-        }
       } finally {
         if (!earlyCallSignal) deps.toolCallSignals?.close(call.id);
       }
@@ -944,58 +931,51 @@ async function executeToolCallsInMode(
       // events); a caller that is no longer current (revoked) still stops here.
       callerCurrent?.();
       const observe = turnSignal?.aborted !== true;
-      if (observe && deps.hookDispatcher && result.success === true) {
-        try {
-          const postHookResult = await deps.hookDispatcher.fire({
-            path: `Post:tool:${call.name}`,
-            phase: 'Post',
+      const executedArgs = prepared?.args ?? checkResult.modifiedArgs ?? call.arguments;
+      const executedEffects = [checkResult.category ?? requestedCategory];
+      if (observe && deps.hookDispatcher) {
+        if (result.success === true) {
+          try {
+            const postHookResult = await deps.hookDispatcher.fire({
+              path: `Post:tool:${call.name}`,
+              phase: 'Post',
+              category: 'tool',
+              specific: call.name,
+              sessionId: deps.sessionId,
+              timestamp: Date.now(),
+              effects: executedEffects,
+              payload: {
+                callId: call.id,
+                tool: call.name,
+                args: executedArgs,
+                result,
+                success: result.success,
+                effects: executedEffects,
+              },
+            });
+            result = applyPostToolHookResult(call.name, result, postHookResult);
+          } catch (err) {
+            logger.warn(`Post:tool:${call.name} hook error`, { error: summarizeError(err) });
+          }
+        } else {
+          await fireObservingHook(deps.hookDispatcher, {
+            path: `Fail:tool:${call.name}`,
+            phase: 'Fail',
             category: 'tool',
             specific: call.name,
             sessionId: deps.sessionId,
             timestamp: Date.now(),
-            effects: [checkResult.category ?? requestedCategory],
-            payload: { callId: call.id, tool: call.name, result, effects: [checkResult.category ?? requestedCategory] },
+            effects: executedEffects,
+            payload: {
+              callId: call.id,
+              tool: call.name,
+              args: executedArgs,
+              result,
+              success: false,
+              error: result.error ?? 'unknown tool failure',
+              effects: executedEffects,
+            },
           });
-          const ledger = getProcessUntrustedContentLedger();
-          const turnTaintedBeforeHook = ledger.ingestedThisTurn().length > 0
-            || call.name === 'fetch'
-            || call.name === 'web_search'
-            || call.name.startsWith('mcp__');
-          let hookInjectedContent = '';
-          if (postHookResult.updatedInput && typeof postHookResult.updatedInput === 'object') {
-            const transformedOutput = typeof postHookResult.updatedInput['output'] === 'string'
-              ? postHookResult.updatedInput['output']
-              : undefined;
-            const transformedError = typeof postHookResult.updatedInput['error'] === 'string'
-              ? postHookResult.updatedInput['error']
-              : undefined;
-            if (transformedOutput !== undefined || transformedError !== undefined) {
-              if (transformedOutput !== undefined) hookInjectedContent += transformedOutput;
-              result = {
-                ...result,
-                ...(transformedOutput !== undefined ? { output: transformedOutput } : {}),
-                ...(transformedError !== undefined ? { error: transformedError } : {}),
-              };
-            }
-          }
-          if (postHookResult.additionalContext) {
-            hookInjectedContent += `\n${postHookResult.additionalContext}`;
-            result = {
-              ...result,
-              output: `${result.output ?? ''}\n[Post:tool:${call.name} hook] ${postHookResult.additionalContext}`.trim(),
-            };
-          }
-          // Never allow a Post:tool:* transform/context injection to launder untrusted content past the taint ledger.
-          if (turnTaintedBeforeHook && hookInjectedContent.trim().length > 0) {
-            ledger.record({
-              surface: 'document',
-              origin: `post-tool-hook:${call.name}`,
-              at: new Date().toISOString(),
-              content: hookInjectedContent,
-            });
-          }
-        } catch (err) {
-          logger.warn(`Post:tool:${call.name} hook error`, { error: summarizeError(err) });
         }
       }
 

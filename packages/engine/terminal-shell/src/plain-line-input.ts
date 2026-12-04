@@ -27,11 +27,13 @@
 /** A pending request for one line of ordinary (echoed) input from the composer. */
 export interface PlainLineInputRequest {
   /** Short label describing what is being asked for, e.g. 'City'. */
-  readonly label?: string;
+  readonly label?: string | undefined;
+  /** Optional initial text prefilled into the composer for editing. */
+  readonly defaultValue?: string | undefined;
   /** Receives the entered text exactly once, when the user submits. */
   readonly onSubmit: (value: string) => void;
   /** Invoked if the user cancels (Escape) instead of submitting. */
-  readonly onCancel?: () => void;
+  readonly onCancel?: (() => void) | undefined;
 }
 
 /** Minimal composer surface these helpers mutate. Structural, so tests can drive a plain object. */
@@ -51,8 +53,9 @@ export interface PlainLineInputHost {
 export function beginPlainLineInputFor(host: PlainLineInputHost, request: PlainLineInputRequest): void {
   if (host.plainLineInput) host.plainLineInput.onCancel?.();
   host.plainLineInput = request;
-  host.prompt = '';
-  host.cursorPos = 0;
+  const initial = request.defaultValue ?? '';
+  host.prompt = initial;
+  host.cursorPos = initial.length;
   host.requestRender();
 }
 

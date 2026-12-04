@@ -18,6 +18,7 @@ export interface SessionWorkflowContext extends TranscriptCommandContext<Termina
     readonly conversationManager: TerminalConversationManager;
   };
   readonly isGenerating?: (() => boolean) | undefined;
+  readonly emitResumeToken?: (() => void) | undefined;
   print(message: string): void;
   renderRequest(): void;
 }
@@ -110,6 +111,7 @@ export function createSessionWorkflowCommands<Context extends SessionWorkflowCon
         policy.beforeSwitch(ctx, 'save', source, destination);
         ctx.session.runtime.sessionId = destination;
         policy.afterSwitch(ctx, 'save', destination);
+        ctx.emitResumeToken?.();
       }
       ctx.print(policy.saved(name, result.sanitizedName, result.filePath, records?.length ?? 0, switchTo));
     } catch (error) {
@@ -265,6 +267,7 @@ export function createSessionWorkflowCommands<Context extends SessionWorkflowCon
         policy.beforeSwitch(ctx, 'fork', source, newId);
         ctx.session.runtime.sessionId = newId;
         policy.afterSwitch(ctx, 'fork', newId);
+        ctx.emitResumeToken?.();
         ctx.session.conversationManager.title = name;
         ctx.renderRequest();
         ctx.print(policy.forked(newId, name, source, currentTitle, snapshot.messages.length));

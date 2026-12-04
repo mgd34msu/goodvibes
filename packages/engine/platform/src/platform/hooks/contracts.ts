@@ -134,7 +134,7 @@ const CONTRACTS: HookPointContract[] = [
     canDeny: true,
     canMutateInput: false,
     canInjectContext: false,
-    failurePolicy: 'fail_open',
+    failurePolicy: 'fail_closed',
   },
   {
     pattern: 'Post:mcp:call',

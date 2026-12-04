@@ -117,6 +117,7 @@ const JSON_RPC_INVALID_REQUEST = -32600;
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
 const JSON_RPC_INVALID_PARAMS = -32602;
 const JSON_RPC_INTERNAL_ERROR = -32603;
+const MCP_RESOURCE_NOT_FOUND = -32002;
 
 const DEFAULT_SERVER_INFO: OperatorMcpServerInfo = {
   name: 'goodvibes-operator',
@@ -283,7 +284,15 @@ export class OperatorMcpServer {
         }
         const content = await this.resources.readResource(uri);
         if (!content) {
-          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_INVALID_PARAMS, message: `unknown or unreadable resource: ${uri}` } };
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: MCP_RESOURCE_NOT_FOUND,
+              message: `Resource not found: ${uri}`,
+              data: { uri },
+            },
+          };
         }
         return { jsonrpc: '2.0', id, result: { contents: [content] } };
       }

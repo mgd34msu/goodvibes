@@ -5,7 +5,7 @@ import type { ToolRegistry } from '../tools/registry.js';
 import type { Tool, ToolDefinition } from '../types/tools.js';
 import type { RuntimeEventBus, AnyRuntimeEvent, RuntimeEventPayload } from '../runtime/events/index.js';
 import type { HookDefinition } from '../hooks/types.js';
-import type { HookDispatcher } from '../hooks/dispatcher.js';
+import { hookDefinitionProblem, type HookDispatcher } from '../hooks/dispatcher.js';
 import { hookPatternProblem } from '../hooks/contracts.js';
 import type { VirtualModelDefinition } from '../providers/virtual-models.js';
 import type { GatewayMethodCatalog, GatewayMethodDescriptor, GatewayMethodHandler } from '../control-plane/index.js';
@@ -366,6 +366,7 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
   const owned = createOwnedPluginCapabilities(track);
   const guard = ctx.bundleGuard;
   const grant = ctx.grant;
+  const activeHooksBySlot = new Map<string, HookDefinition>();
   /**
    * Refuse a registration the plugin's trust tier does not grant, then one the
    * bundle's grant does not cover (BundleCapabilityViolation); either throw
@@ -680,23 +681,42 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
           throw new Error(`Plugin '${ctx.pluginName}' invalid hook pattern '${pattern}': ${patternError}`);
         }
         permit('register.hook', { kind: 'hook', names: [pattern] });
-        if (!ctx.hookDispatcher) {
-          throw new Error(`Plugin '${ctx.pluginName}' cannot register hook '${definition.name}': no hook dispatcher is wired.`);
+        const defProblem = hookDefinitionProblem(definition, pattern, { allowCallback: true });
+        if (defProblem !== null) {
+          throw new Error(`Plugin '${ctx.pluginName}' invalid hook definition under '${pattern}': ${defProblem}`);
         }
-        const namespacedName = `plugin:${ctx.pluginName}:${definition.name}`;
+        if (!ctx.hookDispatcher) {
+          throw new Error(`Plugin '${ctx.pluginName}' cannot register hook '${definition.name ?? '(unnamed)'}': no hook dispatcher is wired.`);
+        }
+        const namespacedName = typeof definition.name === 'string' && definition.name.length > 0
+          ? `plugin:${ctx.pluginName}:${definition.name}`
+          : undefined;
         const ownedDef: HookDefinition = definition.type === 'callback' && typeof definition.handler === 'function'
           ? {
             ...definition,
-            name: namespacedName,
-            handler: (event) => track(() => definition.handler!(event)),
+            ...(namespacedName !== undefined ? { name: namespacedName } : {}),
+            handler: (event, execution) => track(() => definition.handler!(event, execution)),
           }
-          : { ...definition, name: namespacedName };
+          : { ...definition, ...(namespacedName !== undefined ? { name: namespacedName } : {}) };
         ctx.hookDispatcher.register(pattern, ownedDef);
+        const slotKey = namespacedName !== undefined ? `${pattern}\u0000${namespacedName}` : undefined;
+        if (slotKey !== undefined) activeHooksBySlot.set(slotKey, ownedDef);
+        let active = true;
         const unregister = () => {
-          ctx.hookDispatcher?.unregister(namespacedName);
+          if (!active) return;
+          active = false;
+          if (slotKey !== undefined) {
+            const current = activeHooksBySlot.get(slotKey);
+            if (current !== undefined) {
+              ctx.hookDispatcher?.unregisterExact(pattern, current);
+              activeHooksBySlot.delete(slotKey);
+              return;
+            }
+          }
+          ctx.hookDispatcher?.unregisterExact(pattern, ownedDef);
         };
         ctx.cleanup.push(unregister);
-        logger.info(`[plugin:${ctx.pluginName}] Registered hook '${namespacedName}' (${pattern})`);
+        logger.info(`[plugin:${ctx.pluginName}] Registered hook '${namespacedName ?? '(unnamed)'}' (${pattern})`);
         return unregister;
       });
     },

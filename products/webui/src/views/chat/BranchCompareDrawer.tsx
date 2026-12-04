@@ -3,7 +3,7 @@
  * drawer for edited/regenerated conversation turns in WebUI Chat.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { GitBranch, X } from 'lucide-react';
 import type { ChatMessage } from './types';
 import { bestId, messageText, messageTone } from './message-utils';
@@ -15,12 +15,20 @@ export interface DiffLine {
   readonly text: string;
 }
 
+export interface LineDiffResult {
+  readonly lines: readonly DiffLine[];
+  /** True when the LCS DP cell budget was exceeded and a simplified remove-then-add block was used. */
+  readonly simplified: boolean;
+}
+
+export const MAX_DIFF_DP_CELLS = 400_000;
+export const DEFAULT_VISIBLE_DIFF_ROWS = 800;
+
 /**
- * Line-by-line LCS diff between a previous version and the active version.
- * Uses bounded prefix/suffix trimming and O(m*n) LCS DP for clean alignment
- * of insertions, deletions, and unchanged lines without false shifts.
+ * Line-by-line LCS diff between a previous version and the active version,
+ * returning both the aligned lines and whether the bounded DP fallback was used.
  */
-export function computeLineDiff(previousText: string, currentText: string): readonly DiffLine[] {
+export function computeLineDiffDetailed(previousText: string, currentText: string): LineDiffResult {
   const prevLines = previousText === '' ? [] : previousText.split('\n');
   const currLines = currentText === '' ? [] : currentText.split('\n');
 
@@ -46,8 +54,10 @@ export function computeLineDiff(previousText: string, currentText: string): read
   const out: DiffLine[] = [];
   for (let i = 0; i < prefix; i++) out.push({ kind: 'same', text: prevLines[i]! });
 
+  let simplified = false;
   // Guard extreme transcripts (> 400k DP cells) with a clean remove-then-add block.
-  if (m * n > 400_000) {
+  if (m * n > MAX_DIFF_DP_CELLS) {
+    simplified = true;
     for (const line of a) out.push({ kind: 'removed', text: line });
     for (const line of b) out.push({ kind: 'added', text: line });
   } else if (m > 0 || n > 0) {
@@ -88,12 +98,27 @@ export function computeLineDiff(previousText: string, currentText: string): read
   for (let i = prevLines.length - suffix; i < prevLines.length; i++) {
     out.push({ kind: 'same', text: prevLines[i]! });
   }
-  return out;
+  return { lines: out, simplified };
+}
+
+/**
+ * Line-by-line LCS diff between a previous version and the active version.
+ * Uses bounded prefix/suffix trimming and O(m*n) LCS DP for clean alignment
+ * of insertions, deletions, and unchanged lines without false shifts.
+ */
+export function computeLineDiff(previousText: string, currentText: string): readonly DiffLine[] {
+  return computeLineDiffDetailed(previousText, currentText).lines;
 }
 
 export interface BranchCompareDrawerProps {
   readonly currentMessage: ChatMessage;
   readonly priorMessages: readonly ChatMessage[];
+  /** Optional 1-based version ordinals corresponding to `priorMessages` (defaults to 1..N). */
+  readonly priorVersionNumbers?: readonly number[];
+  /** Optional 1-based version ordinal of `currentMessage` (e.g. from `choice.position`). */
+  readonly currentVersionNumber?: number;
+  /** Disables switching branches while a send or stream is in flight. */
+  readonly disabled?: boolean;
   readonly onSwitchBranch?: ((messageId: string) => void) | undefined;
   readonly onClose: () => void;
 }
@@ -101,77 +126,141 @@ export interface BranchCompareDrawerProps {
 export function BranchCompareDrawer({
   currentMessage,
   priorMessages,
+  priorVersionNumbers,
+  currentVersionNumber,
+  disabled = false,
   onSwitchBranch,
   onClose,
 }: BranchCompareDrawerProps) {
-  const [selectedIndex, setSelectedIndex] = useState(Math.max(0, priorMessages.length - 1));
-  const selectedPrior = priorMessages[selectedIndex] ?? priorMessages[0];
+  const [selectedIndex, setSelectedIndex] = useState(() => Math.max(0, priorMessages.length - 1));
+  const [showAllLines, setShowAllLines] = useState(false);
 
-  const diffLines = useMemo(() => {
-    if (!selectedPrior) return [];
-    return computeLineDiff(messageText(selectedPrior), messageText(currentMessage));
+  const clampedIndex = priorMessages.length === 0
+    ? 0
+    : Math.min(Math.max(0, selectedIndex), priorMessages.length - 1);
+
+  useEffect(() => {
+    if (selectedIndex !== clampedIndex) {
+      setSelectedIndex(clampedIndex);
+    }
+  }, [selectedIndex, clampedIndex]);
+
+  const selectedPrior = priorMessages[clampedIndex];
+
+  useEffect(() => {
+    setShowAllLines(false);
+  }, [selectedPrior, currentMessage]);
+
+  const diffResult = useMemo<LineDiffResult>(() => {
+    if (!selectedPrior) return { lines: [], simplified: false };
+    return computeLineDiffDetailed(messageText(selectedPrior), messageText(currentMessage));
   }, [selectedPrior, currentMessage]);
 
   if (!selectedPrior) return null;
 
   const targetId = bestId(selectedPrior);
+  const selectedVersionNumber = priorVersionNumbers?.[clampedIndex] ?? (clampedIndex + 1);
+  const totalLines = diffResult.lines.length;
+  const isTruncated = !showAllLines && totalLines > DEFAULT_VISIBLE_DIFF_ROWS;
+  const visibleLines = isTruncated
+    ? diffResult.lines.slice(0, DEFAULT_VISIBLE_DIFF_ROWS)
+    : diffResult.lines;
+
+  const headerSubtitle = currentVersionNumber !== undefined
+    ? `Version ${selectedVersionNumber} vs active Version ${currentVersionNumber} · ${priorMessages.length + 1} in branch`
+    : `${priorMessages.length + 1} in branch`;
 
   return (
     <section className="message-lineage__retained" aria-label="Compare versions">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
         <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.85em' }}>
           <GitBranch size={13} aria-hidden="true" />
-          Compare versions ({priorMessages.length + 1} in branch)
+          Compare versions ({headerSubtitle})
         </strong>
         <IconButton size="sm" label="Close version comparison" icon={<X />} onClick={onClose} />
       </div>
 
       {priorMessages.length > 1 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }} role="tablist" aria-label="Prior versions">
-          {priorMessages.map((msg, idx) => (
-            <Button
-              key={`${bestId(msg) || 'prior'}-${idx}`}
-              size="sm"
-              variant={idx === selectedIndex ? 'primary' : 'ghost'}
-              onClick={() => setSelectedIndex(idx)}
-            >
-              Version {idx + 1} ({messageTone(msg) === 'user' ? 'You' : 'Assistant'})
-            </Button>
-          ))}
+          {priorMessages.map((msg, idx) => {
+            const versionNumber = priorVersionNumbers?.[idx] ?? (idx + 1);
+            const isSelected = idx === clampedIndex;
+            return (
+              <Button
+                key={`${bestId(msg) || 'prior'}-${idx}`}
+                role="tab"
+                aria-selected={isSelected}
+                tabIndex={isSelected ? 0 : -1}
+                size="sm"
+                variant={isSelected ? 'primary' : 'ghost'}
+                onClick={() => {
+                  setSelectedIndex(idx);
+                  setShowAllLines(false);
+                }}
+              >
+                Version {versionNumber} ({messageTone(msg) === 'user' ? 'You' : 'Assistant'})
+              </Button>
+            );
+          })}
         </div>
       )}
 
-      <pre
-        style={{
-          margin: 0,
-          padding: 10,
-          overflowX: 'auto',
-          fontSize: '0.82em',
-          lineHeight: 1.45,
-          borderRadius: 6,
-          background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
-        }}
-        aria-label="Version diff"
-      >
-        {diffLines.map((line, idx) => {
-          const prefix = line.kind === 'added' ? '+ ' : line.kind === 'removed' ? '- ' : '  ';
-          const color = line.kind === 'added'
-            ? 'var(--tone-ok, #22c55e)'
-            : line.kind === 'removed'
-              ? 'var(--tone-bad, #ef4444)'
-              : 'inherit';
-          return (
-            <div key={idx} style={{ color, whiteSpace: 'pre-wrap' }}>
-              {prefix}
-              {line.text}
-            </div>
-          );
-        })}
-      </pre>
+      {diffResult.simplified && (
+        <p className="message-lineage__note" role="status" style={{ margin: '0 0 8px 0' }}>
+          Large transcript: showing a simplified block diff instead of line-by-line LCS alignment.
+        </p>
+      )}
+
+      <div role="tabpanel" aria-label={`Version ${selectedVersionNumber} diff`}>
+        <pre
+          style={{
+            margin: 0,
+            padding: 10,
+            overflowX: 'auto',
+            fontSize: '0.82em',
+            lineHeight: 1.45,
+            borderRadius: 6,
+            background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+          }}
+          aria-label="Version diff"
+        >
+          {visibleLines.map((line, idx) => {
+            const prefix = line.kind === 'added' ? '+ ' : line.kind === 'removed' ? '- ' : '  ';
+            const color = line.kind === 'added'
+              ? 'var(--tone-ok, #22c55e)'
+              : line.kind === 'removed'
+                ? 'var(--tone-bad, #ef4444)'
+                : 'inherit';
+            return (
+              <div key={idx} style={{ color, whiteSpace: 'pre-wrap' }}>
+                {prefix}
+                {line.text}
+              </div>
+            );
+          })}
+        </pre>
+
+        {isTruncated && (
+          <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span className="message-lineage__note" style={{ margin: 0 }}>
+              Showing first {DEFAULT_VISIBLE_DIFF_ROWS} of {totalLines} lines.
+            </span>
+            <Button size="sm" variant="ghost" onClick={() => setShowAllLines(true)}>
+              Show all {totalLines} lines
+            </Button>
+          </div>
+        )}
+      </div>
 
       {onSwitchBranch && targetId && (
         <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
-          <Button size="sm" onClick={() => onSwitchBranch(targetId)}>
+          <Button
+            size="sm"
+            disabled={disabled}
+            onClick={() => {
+              if (!disabled) onSwitchBranch(targetId);
+            }}
+          >
             Continue from this version
           </Button>
         </div>

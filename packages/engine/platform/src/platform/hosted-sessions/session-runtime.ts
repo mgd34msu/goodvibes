@@ -29,6 +29,8 @@ import { estimateConversationTokens } from '../core/context-compaction.js';
 import type { ModelDefinition } from '../providers/registry.js';
 import { withHostedSessionModel } from './model-route.js';
 import { firePreInputHook } from '../hooks/dispatch-helpers.js';
+import { MediaProviderRegistry, ensureBuiltinMediaProviders } from '../media/index.js';
+import { createCodemodeImageGenerator } from '../tools/codemode/index.js';
 import { HostedSessionUnavailableError } from './errors.js';
 import type { HostedWorkspaceFloor } from './workspace-floor.js';
 import { createContractIntake } from '../contract/intake-route.js';
@@ -333,6 +335,16 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
   // The project's own facilities, the ones every other turn of the host in this project uses (workspace-floor.ts
   // `project`): its tool servers, its checklist, its changed-files record, its long-output folder.
   const project = options.floor.project;
+  const sessionHookDispatcher = project?.hookDispatcher ?? services.hookDispatcher;
+  const existingMediaProviders = (services as { readonly mediaProviders?: MediaProviderRegistry | undefined }).mediaProviders;
+  const sessionMediaProviders = existingMediaProviders ?? (() => {
+    const registry = new MediaProviderRegistry();
+    ensureBuiltinMediaProviders(registry, services.artifactStore, providerRegistry, {
+      secrets: services.secretsManager,
+      visionFallbackModel: () => services.configManager.get('provider.visionFallbackModel').trim() || undefined,
+    });
+    return registry;
+  })();
   const workPlanProject = options.workPlan && !options.surfaceTurn ? options.workPlan : undefined;
   const workPlanHere = workPlanProject && resolve(workPlanProject.projectRoot) === resolve(options.workspaceRoot) ? workPlanProject : undefined;
   if (!project && workPlanProject && !workPlanHere) {
@@ -390,6 +402,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     // namespace and owner-existence reaping cannot run.
     resolveSessionId: () => sessionId,
     resolveConversation: () => conversation,
+    generateImage: createCodemodeImageGenerator(sessionMediaProviders),
     ...(options.isSessionResumable ? { isSessionResumable: options.isSessionResumable } : {}),
     // A model changing a hook is always put to the owner, whatever the mode or earlier answers.
     hookDispatcher: services.hookDispatcher,
@@ -478,7 +491,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     permissionManager: services.permissionManager,
     getSystemPrompt,
     // The project's dispatcher (its hooks file, its hook trace), the one every turn of the host in the project fires.
-    hookDispatcher: project?.hookDispatcher ?? services.hookDispatcher,
+    hookDispatcher: sessionHookDispatcher,
     flagManager: services.featureFlags,
     runtimeBus: services.runtimeBus,
     sessionId,
@@ -597,7 +610,34 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       cancelTurn: (expectedTurnId: string) => orchestrator.cancelTurn(expectedTurnId),
       cancelToolCall: (callId: string) => orchestrator.cancelToolCall(callId),
       listQueuedMessages: () => orchestrator.listQueuedMessages(),
-      editQueuedMessage: (id: string, text: string) => orchestrator.editQueuedMessage(id, text),
+      editQueuedMessage: (id: string, text: string) => {
+        if (disposed || !text.trim()) return false;
+        const exists = orchestrator.listQueuedMessages().some((m) => m.id === id);
+        if (!exists) return false;
+        if (!sessionHookDispatcher) return orchestrator.editQueuedMessage(id, text);
+        void firePreInputHook(sessionHookDispatcher, sessionId, {
+          text,
+          surface: 'daemon',
+          delivery: 'follow-up',
+        }).then((inputHook) => {
+          if (disposed) return;
+          if (!inputHook.allowed) {
+            conversation.addInputNotice(inputHook.reason ?? 'Queued message edit blocked by Pre:input:submit hook.');
+            return;
+          }
+          const finalText = inputHook.additionalContext
+            ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
+            : inputHook.text;
+          if (!finalText.trim()) {
+            conversation.addInputNotice('Queued message edit rewritten to empty text by Pre:input:submit hook.');
+            return;
+          }
+          orchestrator.editQueuedMessage(id, finalText);
+        }).catch((error: unknown) => {
+          logger.warn('[hosted-sessions] Pre:input:submit hook for editQueuedMessage failed', { sessionId, error: summarizeError(error) });
+        });
+        return true;
+      },
       deleteQueuedMessage: (id: string) => {
         const deleted = orchestrator.deleteQueuedMessage(id);
         busyEnded();
@@ -618,10 +658,10 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       // not erase the evidence that turn's pending send is judged against.
       // Channel and automation input never starts one, so their exposure accumulates.
       const ownerTyped = submitOptions?.operatorInput === true && submitOptions.ownerTyped === true;
-      const inputHook = await firePreInputHook(services.hookDispatcher, sessionId, {
+      const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
         text,
         surface: 'daemon',
-        delivery: 'turn',
+        delivery: orchestrator.isTurnInFlight || orchestrator.isThinking ? 'follow-up' : 'turn',
       });
       if (!inputHook.allowed) {
         busyEnded();
@@ -630,6 +670,10 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       const finalText = inputHook.additionalContext
         ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
         : inputHook.text;
+      if (!finalText.trim()) {
+        busyEnded();
+        throw new Error('Input rewritten to empty text by Pre:input:submit hook.');
+      }
       try {
         await withUntrustedContentScope(contentScope, async () => {
           if (submitOptions?.operatorInput === true && !orchestrator.isTurnInFlight && !orchestrator.isThinking) ledger.startTurn();
@@ -641,11 +685,48 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       } finally { busyEnded(); }
     },
     steer: (text: string, correlationId?: string, submitOptions?: HostedSubmitOptions): boolean => {
-      if (disposed) return false;
+      if (disposed || !text.trim() || !orchestrator.isTurnInFlight) return false;
       // Into the turn running now; if that turn makes no further request it runs as the next turn, with the
       // options a submitted message would have had.
       const ownerTyped = submitOptions?.operatorInput === true && submitOptions.ownerTyped === true;
-      return orchestrator.steerRunningTurn(text, hostedInputOptions(ownerTyped, correlationId, submitOptions));
+      const inputOpts = hostedInputOptions(ownerTyped, correlationId, submitOptions);
+      if (!sessionHookDispatcher) {
+        return orchestrator.steerRunningTurn(text, inputOpts);
+      }
+      void firePreInputHook(sessionHookDispatcher, sessionId, {
+        text,
+        surface: 'daemon',
+        delivery: 'steer',
+      }).then((inputHook) => {
+        if (disposed) return;
+        if (!inputHook.allowed) {
+          conversation.addInputNotice(inputHook.reason ?? 'Steer blocked by Pre:input:submit hook.');
+          return;
+        }
+        const finalText = inputHook.additionalContext
+          ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
+          : inputHook.text;
+        if (!finalText.trim()) {
+          conversation.addInputNotice('Steer rewritten to empty text by Pre:input:submit hook.');
+          return;
+        }
+        const steered = orchestrator.steerRunningTurn(finalText, inputOpts);
+        if (!steered && !disposed) {
+          // The running turn finished while Pre:input:submit resolved; deliver as the next turn.
+          void withUntrustedContentScope(contentScope, async () => {
+            if (submitOptions?.operatorInput === true && !orchestrator.isTurnInFlight && !orchestrator.isThinking) ledger.startTurn();
+            await withExecutionModeOwner(modeOwner, () => orchestrator.handleUserInput(finalText, undefined, {
+              awaitQueuedTurn: true,
+              ...inputOpts,
+            }));
+          }).catch((error: unknown) => {
+            logger.warn('[hosted-sessions] deferred steer submission failed', { sessionId, error: summarizeError(error) });
+          }).finally(() => { busyEnded(); });
+        }
+      }).catch((error: unknown) => {
+        logger.warn('[hosted-sessions] Pre:input:submit hook for steer failed', { sessionId, error: summarizeError(error) });
+      });
+      return true;
     },
     submitNative: async (permit, inputId, correlationId, content): Promise<void> => {
       const source = readNativeConversationTurnPermit(permit);
@@ -653,6 +734,34 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       // `retryable` is a turn that failed before any effect; it may run again.
       if (orchestrator.isTurnInFlight || orchestrator.isThinking
         || (before !== 'unclaimed' && before !== 'retryable')) throw new Error(`Native turn cannot be queued or replayed: it is ${before}`);
+      const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
+        text: source.text,
+        surface: 'daemon',
+        delivery: 'turn',
+      });
+      if (!inputHook.allowed) {
+        busyEnded();
+        throw new Error(inputHook.reason ?? 'Input blocked by Pre:input:submit hook.');
+      }
+      const effectiveHookText = inputHook.additionalContext
+        ? `${inputHook.text}\n\n[Pre:input:submit hook] ${inputHook.additionalContext}`
+        : inputHook.text;
+      if (!effectiveHookText.trim()) {
+        busyEnded();
+        throw new Error('Input rewritten to empty text by Pre:input:submit hook.');
+      }
+      const nativeHookNotes: string[] = [];
+      if (inputHook.text !== source.text) {
+        nativeHookNotes.push(`[Pre:input:submit hook rewrite] Treat the user prompt as rewritten to:\n${inputHook.text}`);
+      }
+      if (inputHook.additionalContext) {
+        nativeHookNotes.push(`[Pre:input:submit hook] ${inputHook.additionalContext}`);
+      }
+      if (nativeHookNotes.length > 0) {
+        // Keep `source.text` intact for native permit identity validation while delivering
+        // the hook rewrite/context via the non-turn-cleared `replay` host instruction slot.
+        conversation.hostInstructions.set('replay', nativeHookNotes.join('\n\n'), { once: true, append: true });
+      }
       orchestrator.bindNativeConversationProject(source.projectId);
       // The permit proves the owner's own app sent this input and no turn is in
       // flight (checked above), so it starts this session's next

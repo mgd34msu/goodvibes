@@ -2,29 +2,56 @@
  * Native terminal Mermaid diagram renderer (pure TypeScript, zero external dependencies).
  *
  * Supports:
- * - `flowchart` / `graph` (TD/TB/LR/RL): box-drawing nodes + directional arrows + edge labels
+ * - `flowchart` / `graph` (TD/TB/BT/LR/RL): box-drawing nodes + directional arrows + edge labels + chained edges
  * - `sequenceDiagram`: vertical participant lifelines + labeled solid/dashed arrows
  * - `stateDiagram` / `stateDiagram-v2`: state boxes + transitions (`[*]`, `A --> B : label`)
  * - `pie`: horizontal Unicode bar chart with percentages
  *
- * Unsupported diagram types (e.g. `gantt`, `erDiagram`, `gitGraph`) return `null` so
- * `renderMarkdownTracked` falls back cleanly to a syntax-highlighted fenced code block.
+ * Unsupported diagram types (e.g. `gantt`, `erDiagram`, `gitGraph`) and narrow viewports
+ * (`width < 20`) return `null` so `renderMarkdownTracked` falls back cleanly to a
+ * syntax-highlighted fenced code block.
  * Supports optional OSC 8 clickable labels when a diagram defines `click <node> "<url>"`.
  */
 import type { Line } from '@goodvibes/engine/platform/platform/types';
 import { createStyledCell } from '@goodvibes/engine/platform/platform/types/grid';
-import { getDisplayWidth } from '@goodvibes/engine/platform/platform/utils/terminal-width';
+import {
+  getDisplayWidth,
+  padDisplayEnd,
+  truncateDisplay,
+} from '@goodvibes/engine/platform/platform/utils/terminal-width';
 import { safeTerminalLink } from '../ansi-sanitize.js';
 import { activeTokens } from './theme.js';
+
+export interface MermaidTextSpan {
+  readonly text: string;
+  readonly linkUrl?: string | undefined;
+}
+
+export interface MermaidRenderedRow {
+  readonly text: string;
+  /** Optional safe OSC 8 URL bound to the entire row via its owning node ID. */
+  readonly linkUrl?: string | undefined;
+  /** Optional spans when a single row contains multiple independently linked nodes. */
+  readonly spans?: readonly MermaidTextSpan[] | undefined;
+}
 
 export interface MermaidRenderResult {
   readonly kind: 'flowchart' | 'sequence' | 'state' | 'pie';
   readonly lines: readonly string[];
+  /** Structured rows carrying explicit per-row / per-span OSC 8 link ownership. */
+  readonly rows?: readonly MermaidRenderedRow[] | undefined;
   /** Optional OSC 8 link map (`nodeId -> safe URL`) from `click` directives. */
   readonly links: ReadonlyMap<string, string>;
 }
 
+const MIN_RENDER_WIDTH = 20;
 const CLICK_DIRECTIVE_RE = /^click\s+([A-Za-z0-9_.-]+)\s+"([^"]+)"(?:\s+"([^"]*)")?$/i;
+const STANDARD_ARROW_RE = /^(-->|==>|-\.->|---)(?:\s*\|([^|]+)\|)?/;
+const INLINE_SOLID_ARROW_RE = /^--\s*([^->\r\n][^|\r\n]*?)\s*-->/;
+const INLINE_THICK_ARROW_RE = /^==\s*([^=>\r\n][^|\r\n]*?)\s*==>/;
+const INLINE_DOTTED_ARROW_RE = /^-\.\s*([^.>\r\n][^|\r\n]*?)\s*\.->/;
+const INLINE_UNDIRECTED_ARROW_RE = /^--\s*([^->\r\n][^|\r\n]*?)\s*---/;
+const EMBEDDED_ARROW_RE = /-->|==>|-\.->|---/;
 
 function parseClickDirectives(rawLines: readonly string[]): Map<string, string> {
   const links = new Map<string, string>();
@@ -37,28 +64,183 @@ function parseClickDirectives(rawLines: readonly string[]): Map<string, string> 
   return links;
 }
 
+function stripSurroundingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function cleanNodeLabel(raw: string): { readonly id: string; readonly label: string } {
-  const trimmed = raw.trim();
-  const shapeMatch = /^([A-Za-z0-9_.-]+)\s*(?:\[\[([^\]]+)\]\]|\(\(([^)]+)\)\)|\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})/.exec(trimmed);
+  const trimmed = raw.trim().replace(/;+$/, '').trim();
+  const shapeMatch = /^([A-Za-z0-9_.-]+)\s*(?:\[\[([^\]]+)\]\]|\(\(([^)]+)\)\)|\{\{([^}]+)\}\}|\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})/.exec(trimmed);
   if (shapeMatch) {
     const id = shapeMatch[1]!;
-    const label = (shapeMatch[2] ?? shapeMatch[3] ?? shapeMatch[4] ?? shapeMatch[5] ?? shapeMatch[6] ?? id)
-      .trim()
-      .replace(/^["']|["']$/g, '');
-    return { id, label };
+    const rawLabel = shapeMatch[2]
+      ?? shapeMatch[3]
+      ?? shapeMatch[4]
+      ?? shapeMatch[5]
+      ?? shapeMatch[6]
+      ?? shapeMatch[7]
+      ?? id;
+    return { id, label: stripSurroundingQuotes(rawLabel) };
   }
-  const bare = trimmed.replace(/^["']|["']$/g, '');
+  const bare = stripSurroundingQuotes(trimmed);
   return { id: bare, label: bare };
 }
 
-function boxNode(label: string, maxInnerWidth: number): string[] {
-  const text = label.length > maxInnerWidth ? `${label.slice(0, Math.max(1, maxInnerWidth - 1))}…` : label;
-  const inner = text.length + 2;
+function makeRow(text: string, linkUrl?: string): MermaidRenderedRow {
+  return linkUrl ? { text, linkUrl } : { text };
+}
+
+function makeSpanRow(spans: readonly MermaidTextSpan[]): MermaidRenderedRow {
+  const text = spans.map((span) => span.text).join('');
+  const hasAnyLink = spans.some((span) => span.linkUrl !== undefined);
+  return hasAnyLink ? { text, spans } : { text };
+}
+
+function boxNodeRows(label: string, maxInnerWidth: number, linkUrl?: string): MermaidRenderedRow[] {
+  const safeMax = Math.max(1, maxInnerWidth);
+  const text = truncateDisplay(label, safeMax);
+  const inner = getDisplayWidth(text) + 2;
   return [
-    `┌${'─'.repeat(inner)}┐`,
-    `│ ${text} │`,
-    `└${'─'.repeat(inner)}┘`,
+    makeRow(`┌${'─'.repeat(inner)}┐`, linkUrl),
+    makeRow(`│ ${text} │`, linkUrl),
+    makeRow(`└${'─'.repeat(inner)}┘`, linkUrl),
   ];
+}
+
+interface MatchedArrow {
+  readonly length: number;
+  readonly label?: string | undefined;
+  readonly dashed: boolean;
+}
+
+function matchArrowAt(line: string, pos: number): MatchedArrow | null {
+  const rest = line.slice(pos);
+  const std = STANDARD_ARROW_RE.exec(rest);
+  if (std) {
+    const rawLabel = std[2]?.trim();
+    const label = rawLabel ? stripSurroundingQuotes(rawLabel) : undefined;
+    return {
+      length: std[0].length,
+      ...(label ? { label } : {}),
+      dashed: std[1] === '-.->',
+    };
+  }
+
+  // Inline labeled arrows require a delimiter before `--` / `==` / `-.` so hyphenated
+  // node identifiers like `my--node` are never split mid-identifier.
+  const prev = pos > 0 ? line[pos - 1]! : '';
+  if (prev !== '' && !/[\s\]\)\}"']/.test(prev)) return null;
+
+  const tryInline = (re: RegExp, dashed: boolean): MatchedArrow | null => {
+    const m = re.exec(rest);
+    if (!m) return null;
+    const rawLabel = m[1]?.trim() ?? '';
+    if (!rawLabel || EMBEDDED_ARROW_RE.test(rawLabel)) return null;
+    const label = stripSurroundingQuotes(rawLabel);
+    return {
+      length: m[0].length,
+      ...(label ? { label } : {}),
+      dashed,
+    };
+  };
+
+  return (
+    tryInline(INLINE_DOTTED_ARROW_RE, true)
+    ?? tryInline(INLINE_SOLID_ARROW_RE, false)
+    ?? tryInline(INLINE_THICK_ARROW_RE, false)
+    ?? tryInline(INLINE_UNDIRECTED_ARROW_RE, false)
+  );
+}
+
+interface ParsedFlowEdge {
+  readonly from: { readonly id: string; readonly label: string };
+  readonly to: { readonly id: string; readonly label: string };
+  readonly label?: string | undefined;
+  readonly dashed: boolean;
+}
+
+/**
+ * Parse a flowchart line into one or more sequential edges, supporting chained edges
+ * (`A --> B --> C`) and inline labeled arrows (`A -- yes --> B`) while ignoring arrow
+ * characters nested inside quoted strings or node shape brackets.
+ */
+function parseFlowchartChain(line: string): ParsedFlowEdge[] {
+  const nodes: string[] = [];
+  const arrows: Array<{ readonly label?: string | undefined; readonly dashed: boolean }> = [];
+
+  let segmentStart = 0;
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  let i = 0;
+
+  while (i < line.length) {
+    const ch = line[i]!;
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < line.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === '[' || ch === '(' || ch === '{') {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === ']' || ch === ')' || ch === '}') {
+      if (depth > 0) depth--;
+      i++;
+      continue;
+    }
+
+    if (depth === 0) {
+      const matched = matchArrowAt(line, i);
+      if (matched) {
+        nodes.push(line.slice(segmentStart, i).trim());
+        arrows.push({
+          ...(matched.label ? { label: matched.label } : {}),
+          dashed: matched.dashed,
+        });
+        i += matched.length;
+        segmentStart = i;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  if (arrows.length === 0) return [];
+  nodes.push(line.slice(segmentStart).trim());
+
+  const parsed: ParsedFlowEdge[] = [];
+  for (let idx = 0; idx < arrows.length; idx++) {
+    const rawFrom = nodes[idx] ?? '';
+    const rawTo = nodes[idx + 1] ?? '';
+    if (!rawFrom || !rawTo) continue;
+    const from = cleanNodeLabel(rawFrom);
+    const to = cleanNodeLabel(rawTo);
+    if (!from.id || !to.id) continue;
+    const arrow = arrows[idx]!;
+    parsed.push({
+      from,
+      to,
+      ...(arrow.label ? { label: arrow.label } : {}),
+      dashed: arrow.dashed,
+    });
+  }
+  return parsed;
 }
 
 function renderFlowchart(rawLines: readonly string[], width: number, links: ReadonlyMap<string, string>): MermaidRenderResult | null {
@@ -86,26 +268,23 @@ function renderFlowchart(rawLines: readonly string[], width: number, links: Read
     }
   };
 
-  const edgeRe = /^(.+?)\s*(-->|==>|-\.->|---)\s*(?:\|([^|]+)\|\s*)?(.+)$/;
   for (const raw of rawLines.slice(1)) {
-    const line = raw.trim();
-    if (!line || line.startsWith('%%') || /^subgraph\b|^end$|^classDef\b|^class\b|^style\b|^click\b/i.test(line)) {
+    const line = raw.trim().replace(/;+$/, '').trim();
+    if (!line || line.startsWith('%%') || /^subgraph\b|^end$|^classDef\b|^class\b|^style\b|^click\b|^linkStyle\b|^direction\b/i.test(line)) {
       continue;
     }
-    const edgeMatch = edgeRe.exec(line);
-    if (edgeMatch) {
-      const from = cleanNodeLabel(edgeMatch[1]!);
-      const arrow = edgeMatch[2]!;
-      const edgeLabel = edgeMatch[3]?.trim();
-      const to = cleanNodeLabel(edgeMatch[4]!);
-      register(from.id, from.label);
-      register(to.id, to.label);
-      edges.push({
-        from: from.id,
-        to: to.id,
-        ...(edgeLabel ? { label: edgeLabel } : {}),
-        dashed: arrow === '-.->',
-      });
+    const chainEdges = parseFlowchartChain(line);
+    if (chainEdges.length > 0) {
+      for (const edge of chainEdges) {
+        register(edge.from.id, edge.from.label);
+        register(edge.to.id, edge.to.label);
+        edges.push({
+          from: edge.from.id,
+          to: edge.to.id,
+          ...(edge.label ? { label: edge.label } : {}),
+          dashed: edge.dashed,
+        });
+      }
       continue;
     }
     const standalone = cleanNodeLabel(line);
@@ -116,53 +295,69 @@ function renderFlowchart(rawLines: readonly string[], width: number, links: Read
 
   if (order.length === 0) return null;
 
-  const maxInner = Math.max(10, Math.min(36, width - 16));
-  const out: string[] = [];
+  const maxInner = Math.max(4, Math.min(36, width - 14));
+  const rows: MermaidRenderedRow[] = [];
 
   if (horizontal && edges.length > 0 && order.length <= 6) {
     // Compact horizontal chain view when width allows
-    const chain = edges.map((edge) => {
-      const fromLbl = `[${labels.get(edge.from) ?? edge.from}]`;
-      const toLbl = `[${labels.get(edge.to) ?? edge.to}]`;
+    for (const edge of edges) {
+      const fromText = `[${labels.get(edge.from) ?? edge.from}]`;
+      const toText = `[${labels.get(edge.to) ?? edge.to}]`;
       const arrow = edge.label
         ? (edge.dashed ? ` ┄(${edge.label})┄▶ ` : ` ─(${edge.label})─▶ `)
         : (edge.dashed ? ' ┄┄▶ ' : ' ──▶ ');
-      return `${fromLbl}${arrow}${toLbl}`;
-    });
-    for (const row of chain) out.push(row);
-    return { kind: 'flowchart', lines: out, links };
+      const fromLink = links.get(edge.from);
+      const toLink = links.get(edge.to);
+      rows.push(makeSpanRow([
+        { text: fromText, ...(fromLink ? { linkUrl: fromLink } : {}) },
+        { text: arrow },
+        { text: toText, ...(toLink ? { linkUrl: toLink } : {}) },
+      ]));
+    }
+    return { kind: 'flowchart', lines: rows.map((r) => r.text), rows, links };
   }
 
   // Vertical top-down box layout with directional connectors
   if (edges.length === 0) {
     for (const id of order) {
-      out.push(...boxNode(labels.get(id) ?? id, maxInner));
+      rows.push(...boxNodeRows(labels.get(id) ?? id, maxInner, links.get(id)));
     }
-    return { kind: 'flowchart', lines: out, links };
+    return { kind: 'flowchart', lines: rows.map((r) => r.text), rows, links };
   }
 
   const emitted = new Set<string>();
   for (let i = 0; i < edges.length; i++) {
     const edge = edges[i]!;
+    const fromLabel = labels.get(edge.from) ?? edge.from;
+    const toLabel = labels.get(edge.to) ?? edge.to;
+    const fromLink = links.get(edge.from);
+    const toLink = links.get(edge.to);
+
     if (!emitted.has(edge.from)) {
-      out.push(...boxNode(labels.get(edge.from) ?? edge.from, maxInner));
+      rows.push(...boxNodeRows(fromLabel, maxInner, fromLink));
       emitted.add(edge.from);
     } else {
-      out.push(`  (${labels.get(edge.from) ?? edge.from})`);
+      rows.push(makeSpanRow([
+        { text: '  ' },
+        { text: `(${truncateDisplay(fromLabel, maxInner)})`, ...(fromLink ? { linkUrl: fromLink } : {}) },
+      ]));
     }
     const stem = edge.dashed ? '┆' : '│';
-    out.push(edge.label ? `   ${stem} ${edge.label}` : `   ${stem}`);
-    out.push('   ▼');
+    rows.push(makeRow(edge.label ? `   ${stem} ${edge.label}` : `   ${stem}`));
+    rows.push(makeRow('   ▼'));
     if (!emitted.has(edge.to)) {
-      out.push(...boxNode(labels.get(edge.to) ?? edge.to, maxInner));
+      rows.push(...boxNodeRows(toLabel, maxInner, toLink));
       emitted.add(edge.to);
     } else {
-      out.push(`  ↪ [${labels.get(edge.to) ?? edge.to}]`);
+      rows.push(makeSpanRow([
+        { text: '  ↪ ' },
+        { text: `[${truncateDisplay(toLabel, maxInner)}]`, ...(toLink ? { linkUrl: toLink } : {}) },
+      ]));
     }
-    if (i < edges.length - 1) out.push('');
+    if (i < edges.length - 1) rows.push(makeRow(''));
   }
 
-  return { kind: 'flowchart', lines: out, links };
+  return { kind: 'flowchart', lines: rows.map((r) => r.text), rows, links };
 }
 
 function renderSequenceDiagram(rawLines: readonly string[], width: number, links: ReadonlyMap<string, string>): MermaidRenderResult | null {
@@ -203,73 +398,115 @@ function renderSequenceDiagram(rawLines: readonly string[], width: number, links
 
   if (participants.length === 0) return null;
 
-  const colSpacing = Math.max(14, Math.min(24, Math.floor(Math.max(40, width - 12) / Math.max(1, participants.length))));
-  const out: string[] = [];
+  const availWidth = Math.max(10, width - 10);
+  const colSpacing = Math.max(8, Math.min(24, Math.floor(availWidth / Math.max(1, participants.length))));
+  const rows: MermaidRenderedRow[] = [];
 
-  const headerRow = participants
-    .map((id) => `[${(labels.get(id) ?? id).slice(0, colSpacing - 3)}]`.padEnd(colSpacing))
-    .join('')
-    .trimEnd();
-  out.push(headerRow);
-  const lifelineRow = participants.map(() => '  │'.padEnd(colSpacing)).join('').trimEnd();
-  out.push(lifelineRow);
+  const headerSpans: MermaidTextSpan[] = [];
+  for (let idx = 0; idx < participants.length; idx++) {
+    const id = participants[idx]!;
+    const rawLabel = labels.get(id) ?? id;
+    const boxText = `[${truncateDisplay(rawLabel, Math.max(1, colSpacing - 3))}]`;
+    const linkUrl = links.get(id);
+    headerSpans.push({ text: boxText, ...(linkUrl ? { linkUrl } : {}) });
+    if (idx < participants.length - 1) {
+      const padLen = Math.max(1, colSpacing - getDisplayWidth(boxText));
+      headerSpans.push({ text: ' '.repeat(padLen) });
+    }
+  }
+  rows.push(makeSpanRow(headerSpans));
+
+  const lifelineRowText = participants
+    .map((_, idx) => (idx < participants.length - 1 ? padDisplayEnd('  │', colSpacing) : '  │'))
+    .join('');
+  const lifelineRow = makeRow(lifelineRowText);
+  rows.push(lifelineRow);
 
   for (const msg of messages) {
     const fromIdx = participants.indexOf(msg.from);
     const toIdx = participants.indexOf(msg.to);
     const arrow = msg.dashed ? '┄┄▶' : '──▶';
     if (fromIdx === toIdx) {
-      out.push(`  ${labels.get(msg.from) ?? msg.from} ↻ ${msg.text}`);
+      const fromLink = links.get(msg.from);
+      rows.push(makeSpanRow([
+        { text: '  ' },
+        { text: labels.get(msg.from) ?? msg.from, ...(fromLink ? { linkUrl: fromLink } : {}) },
+        { text: ` ↻ ${msg.text}` },
+      ]));
     } else if (fromIdx < toIdx) {
       const pad = ' '.repeat(fromIdx * colSpacing + 2);
       const span = Math.max(3, (toIdx - fromIdx) * colSpacing - 2);
       const lineChar = msg.dashed ? '┄' : '─';
       const label = msg.text ? ` ${msg.text} ` : '';
-      const bar = label.length < span - 1
-        ? `${lineChar}${label}${lineChar.repeat(Math.max(1, span - label.length - 2))}▶`
+      const labelWidth = getDisplayWidth(label);
+      const bar = labelWidth < span - 1
+        ? `${lineChar}${label}${lineChar.repeat(Math.max(1, span - labelWidth - 2))}▶`
         : `${arrow} ${msg.text}`;
-      out.push(`${pad}${bar}`);
+      rows.push(makeRow(`${pad}${bar}`));
     } else {
       const pad = ' '.repeat(toIdx * colSpacing + 2);
       const span = Math.max(3, (fromIdx - toIdx) * colSpacing - 2);
       const lineChar = msg.dashed ? '┄' : '─';
       const label = msg.text ? ` ${msg.text} ` : '';
-      const bar = label.length < span - 1
-        ? `◀${lineChar.repeat(Math.max(1, span - label.length - 2))}${label}${lineChar}`
+      const labelWidth = getDisplayWidth(label);
+      const bar = labelWidth < span - 1
+        ? `◀${lineChar.repeat(Math.max(1, span - labelWidth - 2))}${label}${lineChar}`
         : `◀${msg.dashed ? '┄┄' : '──'} ${msg.text}`;
-      out.push(`${pad}${bar}`);
+      rows.push(makeRow(`${pad}${bar}`));
     }
-    out.push(lifelineRow);
+    rows.push(lifelineRow);
   }
 
-  return { kind: 'sequence', lines: out, links };
+  return { kind: 'sequence', lines: rows.map((r) => r.text), rows, links };
 }
 
 function renderStateDiagram(rawLines: readonly string[], width: number, links: ReadonlyMap<string, string>): MermaidRenderResult | null {
-  const transitions: Array<{ readonly from: string; readonly to: string; readonly label?: string | undefined }> = [];
+  interface Transition {
+    readonly from: string;
+    readonly to: string;
+    readonly fromId?: string | undefined;
+    readonly toId?: string | undefined;
+    readonly label?: string | undefined;
+  }
+
+  const transitions: Transition[] = [];
   for (const raw of rawLines.slice(1)) {
     const line = raw.trim();
     if (!line || line.startsWith('%%') || /^direction\b|^click\b/i.test(line)) continue;
     const m = /^(\[\*\]|[A-Za-z0-9_.-]+)\s*-->\s*(\[\*\]|[A-Za-z0-9_.-]+)(?:\s*:\s*(.+))?$/.exec(line);
     if (!m) continue;
-    const from = m[1] === '[*]' ? '● Start' : m[1]!;
-    const to = m[2] === '[*]' ? '◉ End' : m[2]!;
+    const isStart = m[1] === '[*]';
+    const isEnd = m[2] === '[*]';
+    const from = isStart ? '● Start' : m[1]!;
+    const to = isEnd ? '◉ End' : m[2]!;
     const label = m[3]?.trim();
-    transitions.push({ from, to, ...(label ? { label } : {}) });
+    transitions.push({
+      from,
+      to,
+      ...(!isStart ? { fromId: m[1]! } : {}),
+      ...(!isEnd ? { toId: m[2]! } : {}),
+      ...(label ? { label } : {}),
+    });
   }
   if (transitions.length === 0) return null;
 
-  const maxLabel = Math.max(10, Math.min(32, width - 20));
-  const out: string[] = [];
+  const maxLabel = Math.max(4, Math.min(32, width - 20));
+  const rows: MermaidRenderedRow[] = [];
   for (const tr of transitions) {
-    const left = tr.from.startsWith('●') ? tr.from : `[${tr.from}]`;
-    const right = tr.to.startsWith('◉') ? tr.to : `[${tr.to}]`;
+    const left = tr.fromId === undefined ? tr.from : `[${tr.from}]`;
+    const right = tr.toId === undefined ? tr.to : `[${tr.to}]`;
     const middle = tr.label
-      ? ` ─(${tr.label.slice(0, maxLabel)})─▶ `
+      ? ` ─(${truncateDisplay(tr.label, maxLabel)})─▶ `
       : ' ───▶ ';
-    out.push(`${left}${middle}${right}`);
+    const fromLink = tr.fromId ? links.get(tr.fromId) : undefined;
+    const toLink = tr.toId ? links.get(tr.toId) : undefined;
+    rows.push(makeSpanRow([
+      { text: left, ...(fromLink ? { linkUrl: fromLink } : {}) },
+      { text: middle },
+      { text: right, ...(toLink ? { linkUrl: toLink } : {}) },
+    ]));
   }
-  return { kind: 'state', lines: out, links };
+  return { kind: 'state', lines: rows.map((r) => r.text), rows, links };
 }
 
 function renderPieChart(rawLines: readonly string[], width: number, links: ReadonlyMap<string, string>): MermaidRenderResult | null {
@@ -294,27 +531,32 @@ function renderPieChart(rawLines: readonly string[], width: number, links: Reado
   if (slices.length === 0) return null;
 
   const total = slices.reduce((sum, s) => sum + s.value, 0) || 1;
-  const maxLabelLen = Math.min(24, Math.max(...slices.map((s) => s.label.length)));
-  const barWidth = Math.max(10, Math.min(32, width - maxLabelLen - 22));
-  const out: string[] = [];
-  if (title) out.push(title);
+  const availWidth = Math.max(10, width - 10);
+  const maxLabelWidth = Math.max(4, Math.min(24, Math.max(...slices.map((s) => getDisplayWidth(s.label)))));
+  const barWidth = Math.max(4, Math.min(32, availWidth - maxLabelWidth - 18));
+  const rows: MermaidRenderedRow[] = [];
+  if (title) rows.push(makeRow(title));
   for (const slice of slices) {
     const pct = (slice.value / total) * 100;
     const filled = Math.max(0, Math.min(barWidth, Math.round((slice.value / total) * barWidth)));
     const bar = '█'.repeat(filled) + '░'.repeat(barWidth - filled);
-    const lbl = slice.label.length > maxLabelLen
-      ? `${slice.label.slice(0, maxLabelLen - 1)}…`
-      : slice.label.padEnd(maxLabelLen);
-    out.push(`${lbl}  ${bar}  ${pct.toFixed(1).padStart(5)}% (${slice.value})`);
+    const lbl = padDisplayEnd(truncateDisplay(slice.label, maxLabelWidth), maxLabelWidth);
+    const sliceLink = links.get(slice.label);
+    const suffix = `  ${bar}  ${pct.toFixed(1).padStart(5)}% (${slice.value})`;
+    rows.push(sliceLink
+      ? makeSpanRow([{ text: lbl, linkUrl: sliceLink }, { text: suffix }])
+      : makeRow(`${lbl}${suffix}`));
   }
-  return { kind: 'pie', lines: out, links };
+  return { kind: 'pie', lines: rows.map((r) => r.text), rows, links };
 }
 
 /**
  * Parse and render a Mermaid diagram source string into Unicode/ASCII terminal lines.
- * Returns `null` when the diagram type is unsupported or cannot be parsed cleanly.
+ * Returns `null` when the viewport is too narrow (`width < 20`), the diagram type is
+ * unsupported, or the source cannot be parsed cleanly.
  */
 export function renderMermaidAscii(source: string, width: number): MermaidRenderResult | null {
+  if (width < MIN_RENDER_WIDTH) return null;
   const nonEmpty = source
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
@@ -342,50 +584,68 @@ export function renderMermaidAscii(source: string, width: number): MermaidRender
 /**
  * Render a Mermaid fenced block into styled terminal `Line[]` cells (with OSC 8
  * link metadata on clicked node labels when declared via `click <node> "<url>"`).
- * Returns `null` if the diagram is unsupported so the caller can fall back to `renderCodeBlock`.
+ * Returns `null` if the diagram is unsupported or the viewport is narrower than 20 columns
+ * so the caller can fall back cleanly to `renderCodeBlock`.
  */
 export function renderMermaidBlock(codeLines: readonly string[], width: number): Line[] | null {
+  if (width < MIN_RENDER_WIDTH) return null;
   const rendered = renderMermaidAscii(codeLines.join('\n'), width);
   if (!rendered) return null;
 
   const tk = activeTokens();
   const indent = 5;
   const rightGutter = 5;
-  const innerWidth = Math.max(10, width - indent - rightGutter);
+  const innerWidth = Math.max(1, width - indent - rightGutter);
   const lines: Line[] = [];
 
-  const toLine = (text: string, fg: string, linkUrl?: string): Line => {
+  const toLine = (segments: readonly MermaidTextSpan[], fg: string): Line => {
     const cells: Line = [];
     for (let i = 0; i < indent; i++) cells.push(createStyledCell(' ', { fg: tk.text }));
     let col = indent;
-    for (const ch of text) {
-      const w = Math.max(1, getDisplayWidth(ch));
-      if (col + w > indent + innerWidth) break;
-      cells.push(createStyledCell(ch, { fg, ...(linkUrl ? { linkUrl } : {}) }));
-      for (let pad = 1; pad < w; pad++) {
-        cells.push(createStyledCell('', { fg, ...(linkUrl ? { linkUrl } : {}) }));
+    let lastContentCellIndex = -1;
+
+    outer: for (const segment of segments) {
+      const linkUrl = segment.linkUrl;
+      for (const ch of segment.text) {
+        const w = getDisplayWidth(ch);
+        if (w === 0) {
+          // Attach printable zero-width combining marks and variation selectors to the
+          // preceding cell rather than allocating a phantom width-1 cell.
+          const cp = ch.codePointAt(0) ?? 0;
+          if (cp >= 32 && cp !== 127 && lastContentCellIndex >= 0) {
+            cells[lastContentCellIndex]!.char += ch;
+          }
+          continue;
+        }
+        if (col + w > indent + innerWidth) break outer;
+        lastContentCellIndex = cells.length;
+        cells.push(createStyledCell(ch, { fg, ...(linkUrl ? { link: linkUrl } : {}) }));
+        for (let pad = 1; pad < w; pad++) {
+          cells.push(createStyledCell('', { fg, ...(linkUrl ? { link: linkUrl } : {}) }));
+        }
+        col += w;
       }
-      col += w;
     }
+
     while (cells.length < width) cells.push(createStyledCell(' ', { fg: tk.text }));
     return cells;
   };
 
-  lines.push(toLine(`mermaid · ${rendered.kind}`, tk.textMuted));
-  for (const row of rendered.lines) {
-    let matchedLink: string | undefined;
-    for (const [nodeId, url] of rendered.links.entries()) {
-      if (row.includes(nodeId)) {
-        matchedLink = url;
-        break;
-      }
-    }
-    const isStructural = /^[┌│└┆▼─┄\s]+$/.test(row);
-    lines.push(toLine(row, isStructural ? tk.accent : tk.text, matchedLink));
+  lines.push(toLine([{ text: `mermaid · ${rendered.kind}` }], tk.textMuted));
+
+  const renderedRows: readonly MermaidRenderedRow[] = rendered.rows
+    ?? rendered.lines.map((text) => ({ text }));
+
+  for (const row of renderedRows) {
+    const isStructural = /^[┌┐│└┘┆▼─┄\s]+$/.test(row.text);
+    const segments: readonly MermaidTextSpan[] = row.spans
+      ?? [{ text: row.text, ...(row.linkUrl ? { linkUrl: row.linkUrl } : {}) }];
+    lines.push(toLine(segments, isStructural ? tk.accent : tk.text));
   }
+
   if (rendered.links.size > 0) {
     for (const [nodeId, url] of rendered.links.entries()) {
-      lines.push(toLine(`↗ ${nodeId}: ${url}`, tk.accent, url));
+      lines.push(toLine([{ text: `↗ ${nodeId}: ${url}`, linkUrl: url }], tk.accent));
     }
   }
   return lines;

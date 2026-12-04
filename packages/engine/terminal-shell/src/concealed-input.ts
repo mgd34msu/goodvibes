@@ -28,6 +28,8 @@ export interface ConcealedInputRequest {
      * value.
      */
     readonly label?: string | undefined;
+    /** Optional initial text prefilled into the composer (immediately masked on render). */
+    readonly defaultValue?: string | undefined;
     /** Receives the entered plaintext exactly once, when the user submits. */
     readonly onSubmit: ((value: string) => void) | ((value: string) => Promise<void>);
     /** Invoked if the user cancels (Escape) instead of submitting. */
@@ -65,8 +67,9 @@ export function beginConcealedInputFor(host: ConcealedInputHost, request: Concea
     if (host.concealedInput)
         host.concealedInput.onCancel?.();
     host.concealedInput = request;
-    host.prompt = '';
-    host.cursorPos = 0;
+    const initial = request.defaultValue ?? '';
+    host.prompt = initial;
+    host.cursorPos = initial.length;
     host.requestRender();
 }
 const pendingSubmissions = new WeakMap<ConcealedInputHost, {

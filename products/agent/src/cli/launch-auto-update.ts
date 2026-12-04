@@ -1,7 +1,8 @@
 import { retainSuiteUpdateConfiguration, type SuiteUpdateConfigurationSource } from '@goodvibes/engine/terminal-shell/release-update-preflight';
-import { installedSuiteNeedsRepair, type SuiteUpdateResult } from '@goodvibes/engine/platform/platform/runtime/self-update';
+import { installedSuiteNeedsRepair, SELF_UPDATE_COMMAND_ENV } from '@goodvibes/engine/platform/platform/runtime/self-update';
 import {
   runLaunchAutoUpdate as runSharedLaunchAutoUpdate,
+  type LaunchApplyResult,
   type LaunchAutoUpdateInput,
   type LaunchAutoUpdateOutcome,
 } from '@goodvibes/engine/terminal-shell/launch-auto-update';
@@ -49,7 +50,7 @@ import { IS_WORKSPACE_DISTRIBUTION } from '../runtime/workspace-update-policy.ts
  * stubbed fetch, a stubbed apply, and pinned fixture versions, never the
  * live build VERSION and never the real network.
  */
-import { fallbackUpdateCommand, normalizeVersion, type UpdateFetchLike } from '../runtime/update-check.ts';
+import { detectInstallKind, fallbackUpdateCommand, normalizeVersion, type UpdateFetchLike } from '../runtime/update-check.ts';
 import { applyUpdate, checkForUpdate, type ApplyUpdateOptions } from '../input/commands/update-runtime.ts';
 import { readUpdateSettings, type UpdateSettings } from '../config/update-settings.ts';
 import { recordSelfUpdate } from '../runtime/self-update-receipt.ts';
@@ -84,7 +85,7 @@ export interface RunLaunchAutoUpdateOptions extends LaunchAutoUpdateInput {
   readonly settings: UpdateSettings;
   readonly configManager?: SuiteUpdateConfigurationSource | undefined;
   /** Injectable so tests observe the install step instead of swapping real files. */
-  readonly apply?: (options: ApplyUpdateOptions) => Promise<SuiteUpdateResult | void>;
+  readonly apply?: (options: ApplyUpdateOptions) => Promise<LaunchApplyResult | void>;
   readonly repairRequired?: ((version: string) => boolean) | undefined;
   /** Injectable so tests observe the durable receipt without writing beside a real executable. */
   readonly recordReceipt?: (entry: {
@@ -102,6 +103,7 @@ export interface RunLaunchAutoUpdateOptions extends LaunchAutoUpdateInput {
  * installer, release check, restart marker and durable receipt. Never throws.
  */
 export async function runLaunchAutoUpdate(options: RunLaunchAutoUpdateOptions): Promise<LaunchAutoUpdateOutcome> {
+  const hasCustomSelfUpdate = Boolean(options.env[SELF_UPDATE_COMMAND_ENV]?.trim());
   let configuration: ReturnType<typeof retainSuiteUpdateConfiguration>;
   try { configuration = retainSuiteUpdateConfiguration(options.configManager); }
   catch (error) {
@@ -111,14 +113,19 @@ export async function runLaunchAutoUpdate(options: RunLaunchAutoUpdateOptions): 
   return runSharedLaunchAutoUpdate(options, {
     updatedFromKey: LAUNCH_UPDATED_FROM_ENV,
     check: checkForUpdate,
-    repairRequired: version => options.repairRequired?.(version) ?? (options.apply === undefined && installedSuiteNeedsRepair({
-      execPath: options.execPath, platform: options.platform, arch: options.arch, version, webuiDirectory: configuration.webuiDirectory,
-    })),
+    repairRequired: version => options.repairRequired?.(version) ?? (
+      options.apply === undefined
+      && !hasCustomSelfUpdate
+      && detectInstallKind(options.execPath) === 'binary'
+      && installedSuiteNeedsRepair({
+        execPath: options.execPath, platform: options.platform, arch: options.arch, version, webuiDirectory: configuration.webuiDirectory,
+      })
+    ),
     unswappable: (kind) =>
       kind === 'source'
         ? 'auto-update skipped: running from source (dev checkout)'
         : `auto-update skipped: package-managed install, update with: ${fallbackUpdateCommand(kind)}`,
-    apply: ({ signal, progress }) => {
+    apply: ({ signal, progress, latestTag }) => {
       configuration.assertCurrent();
       return (options.apply ?? applyUpdate)({
         fetchImpl: options.fetchImpl,
@@ -127,6 +134,8 @@ export async function runLaunchAutoUpdate(options: RunLaunchAutoUpdateOptions): 
         arch: options.arch,
         currentVersion: options.currentVersion,
         configManager: options.configManager, assertCurrent: configuration.assertCurrent,
+        env: options.env,
+        ...(latestTag ? { targetVersion: latestTag } : {}),
         print: options.print,
         signal,
         progress,
@@ -161,8 +170,8 @@ export interface SelfUpdateAtLaunchParams {
  * stdout copies written here are wiped by the agent's alternate screen.
  */
 export async function selfUpdateAtLaunch(params: SelfUpdateAtLaunchParams): Promise<readonly string[]> {
-  // A copy run from its source folder does not update itself; /update says how to update it. Launch says nothing.
-  if (IS_WORKSPACE_DISTRIBUTION) return [];
+  // A copy run from its source folder does not update itself unless GOODVIBES_SELF_UPDATE_COMMAND is configured.
+  if (IS_WORKSPACE_DISTRIBUTION && !process.env[SELF_UPDATE_COMMAND_ENV]?.trim()) return [];
   const lines: string[] = [];
   const outcome = await runLaunchAutoUpdate({
     fetchImpl: fetch as UpdateFetchLike,
@@ -181,10 +190,11 @@ export async function selfUpdateAtLaunch(params: SelfUpdateAtLaunchParams): Prom
   });
   if (outcome.action === 'halt') throw new AgentUpdateRecoveryRequiredError();
   if (outcome.action === 'restart') {
+    const restartArgv = detectInstallKind(process.execPath) === 'binary' ? process.argv.slice(2) : process.argv.slice(1);
     process.exit(
       restartOntoUpdatedBinary({
         execPath: process.execPath,
-        argv: process.argv.slice(2),
+        argv: restartArgv,
         env: process.env,
         fromVersion: VERSION,
       }),

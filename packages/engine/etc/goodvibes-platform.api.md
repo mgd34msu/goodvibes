@@ -29503,7 +29503,7 @@ export interface OperatorMethodOutputMap {
     // (undocumented)
     "memory.doctor": {
         vector: ({
-            backend: "sqlite-vec";
+            backend: "pure-ts-cosine" | "sqlite-vec";
             enabled: boolean;
             available: boolean;
             path: string;
@@ -29545,7 +29545,7 @@ export interface OperatorMethodOutputMap {
     // (undocumented)
     "memory.embeddings.default.set": {
         vector: ({
-            backend: "sqlite-vec";
+            backend: "pure-ts-cosine" | "sqlite-vec";
             enabled: boolean;
             available: boolean;
             path: string;
@@ -29915,7 +29915,7 @@ export interface OperatorMethodOutputMap {
     // (undocumented)
     "memory.vector.rebuild": {
         vector: ({
-            backend: "sqlite-vec";
+            backend: "pure-ts-cosine" | "sqlite-vec";
             enabled: boolean;
             available: boolean;
             path: string;
@@ -29934,7 +29934,7 @@ export interface OperatorMethodOutputMap {
     // (undocumented)
     "memory.vector.stats": {
         vector: ({
-            backend: "sqlite-vec";
+            backend: "pure-ts-cosine" | "sqlite-vec";
             enabled: boolean;
             available: boolean;
             path: string;

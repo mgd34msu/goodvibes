@@ -71,6 +71,10 @@ export interface PromptCacheWarmerOptions {
   readonly getBudgetAlertUsd: () => number;
   /** Estimated USD cost of a single minimal 1-token warm ping (default 0.005). */
   readonly estimatedPingCostUsd?: number | undefined;
+  /** Dynamic USD cost estimator for a warm ping (takes precedence over `estimatedPingCostUsd`). */
+  readonly estimatePingCostUsd?: (() => number) | undefined;
+  /** Optional settings-change subscription so runtime config edits take effect immediately. */
+  readonly subscribeSettings?: ((onChange: () => void) => () => void) | undefined;
   /** Executes the minimal 1-token prefix-keeping request. */
   readonly sendWarmPing: (signal: AbortSignal) => Promise<void>;
   /** Injectable clock for deterministic tests. */
@@ -106,10 +110,14 @@ export class PromptCacheWarmer {
   private inFlight = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private activeAbort: AbortController | undefined;
+  private unsubscribeSettings: (() => void) | undefined;
   private warmCount = 0;
 
   constructor(private readonly options: PromptCacheWarmerOptions) {
     this.lastActivityAt = this.now();
+    if (this.options.subscribeSettings) {
+      this.unsubscribeSettings = this.options.subscribeSettings(() => this.refreshSettings());
+    }
   }
 
   private now(): number {
@@ -118,6 +126,43 @@ export class PromptCacheWarmer {
 
   get pingsSent(): number {
     return this.warmCount;
+  }
+
+  /** Replace the settings-change subscription (cleaned up automatically on `dispose()`). */
+  bindSettingsSubscription(unsubscribe: () => void): void {
+    this.unsubscribeSettings?.();
+    if (this.disposed) {
+      unsubscribe();
+      this.unsubscribeSettings = undefined;
+      return;
+    }
+    this.unsubscribeSettings = unsubscribe;
+  }
+
+  /** Re-evaluate warming settings immediately when runtime configuration changes. */
+  refreshSettings(): void {
+    if (this.disposed) return;
+    const settings = normalizePromptCacheWarmingSettings(this.options.getSettings());
+    if (!settings.enabled) {
+      this.clearTimer();
+      this.activeAbort?.abort();
+      this.activeAbort = undefined;
+      return;
+    }
+    if (!this.paused && !this.inFlight) {
+      this.scheduleNext();
+    }
+  }
+
+  /** Reset session-scoped warming state (on /clear, /new, /resume, or session switch). */
+  reset(): void {
+    if (this.disposed) return;
+    this.clearTimer();
+    this.activeAbort?.abort();
+    this.activeAbort = undefined;
+    this.warmCount = 0;
+    this.paused = false;
+    this.lastActivityAt = this.now();
   }
 
   /** Record live conversation activity and reschedule the next idle check. */
@@ -139,6 +184,8 @@ export class PromptCacheWarmer {
   /** Stop all timers and cancel any in-flight warm ping permanently. */
   dispose(): void {
     this.disposed = true;
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = undefined;
     this.clearTimer();
     this.activeAbort?.abort();
     this.activeAbort = undefined;
@@ -161,7 +208,10 @@ export class PromptCacheWarmer {
     }
 
     const budgetAlertUsd = this.options.getBudgetAlertUsd();
-    const estimatedPingCost = this.options.estimatedPingCostUsd ?? 0.005;
+    const rawEstimate = this.options.estimatePingCostUsd
+      ? this.options.estimatePingCostUsd()
+      : (this.options.estimatedPingCostUsd ?? 0.005);
+    const estimatedPingCost = Number.isFinite(rawEstimate) && rawEstimate >= 0 ? rawEstimate : 0.005;
     if (budgetAlertUsd > 0 && (this.options.getSessionSpendUsd() + estimatedPingCost) >= budgetAlertUsd) {
       this.clearTimer();
       return { sent: false, reason: 'budget-exceeded' };

@@ -14,12 +14,20 @@ import type {
   PluginUIHost,
   PluginWidgetDefinition,
 } from '@goodvibes/engine/platform/platform/plugins';
+import type { InputToken } from '@goodvibes/engine/platform/platform/core';
 import type { OpenSelection, SelectionItem } from './selection-modal.js';
 import type { ConcealedInputRequest } from './concealed-input.js';
+import type { PlainLineInputRequest } from './plain-line-input.js';
+import type { SurfaceModal, SurfaceModalHost } from './surface-modal-host.js';
+import { activeTokens } from './renderer/theme.js';
+import { beginModal, finishModal, modalInnerWidth, standardModalWidth, wrapLines, type SurfaceLayer } from './renderer/surface-kit.js';
+import { sanitizeTerminalOutput } from './renderer/inline-renderer.js';
+import { defineCommand, type DescribedCommand } from './command-actions/index.js';
+import type { ActionValues } from './command-actions/types.js';
 
 export interface TerminalPluginUIHostInteractiveDelegates {
   readonly openSelection?: (() => OpenSelection | undefined) | undefined;
-  readonly beginPlainInput?: (() => ((request: ConcealedInputRequest) => void) | undefined) | undefined;
+  readonly beginPlainInput?: (() => ((request: PlainLineInputRequest) => void) | undefined) | undefined;
   readonly beginConcealedInput?: (() => ((request: ConcealedInputRequest) => void) | undefined) | undefined;
 }
 
@@ -31,6 +39,15 @@ export interface TerminalPluginUIHostDeps extends TerminalPluginUIHostInteractiv
 export interface TerminalPluginUIHost extends PluginUIHost {
   /** Attach interactive modal/composer prompt delegates once the TUI/Agent shell has mounted. */
   bindInteractive(delegates: TerminalPluginUIHostInteractiveDelegates): void;
+  /** Prompt for single-line plain or concealed input, with optional placeholder and prefilled defaultValue. */
+  input(
+    prompt: string,
+    options?: {
+      readonly placeholder?: string | undefined;
+      readonly secret?: boolean | undefined;
+      readonly defaultValue?: string | undefined;
+    },
+  ): Promise<string | null>;
   /** Active status slots in insertion order (`key -> text`). */
   getStatuses(): ReadonlyArray<{ readonly key: string; readonly text: string }>;
   /** Compact single-line status summary suitable for the terminal footer/status bar. */
@@ -149,6 +166,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
         deps.notify(label, 'info');
         opener({
           label: prompt,
+          ...(options?.defaultValue !== undefined ? { defaultValue: options.defaultValue } : {}),
           onSubmit(value) {
             finish(value);
           },
@@ -189,4 +207,210 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       deps.requestRender();
     },
   };
+}
+
+/**
+ * Safely invoke a plugin panel's `render(width, height)` callback and normalize
+ * the output into sanitized plain lines suitable for modal or text display.
+ */
+export function renderPluginPanelLines(
+  panel: PluginPanelDefinition,
+  width: number,
+  height: number,
+): readonly string[] {
+  try {
+    const rendered = panel.render(Math.max(10, width), Math.max(1, height));
+    const rawLines = typeof rendered === 'string' ? rendered.split('\n') : [...rendered];
+    return rawLines.map((line) => sanitizeTerminalOutput(String(line)).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''));
+  } catch (error) {
+    return [`[Panel "${panel.title}" render error: ${error instanceof Error ? error.message : String(error)}]`];
+  }
+}
+
+/**
+ * Build a framed interactive {@link SurfaceModal} displaying registered plugin
+ * panels with panel switching (`Left`/`Right`/`Tab`) and vertical scrolling
+ * (`Up`/`Down`/`PageUp`/`PageDown`).
+ */
+export function createPluginPanelsModal(
+  listPanels: () => readonly PluginPanelDefinition[],
+  initialPanelId?: string,
+): SurfaceModal {
+  let selectedIndex = 0;
+  let scroll = 0;
+  let initialized = false;
+
+  const resolveActive = (): { readonly panels: readonly PluginPanelDefinition[]; readonly index: number } => {
+    const panels = listPanels();
+    if (!initialized && initialPanelId) {
+      const match = panels.findIndex((panel) => panel.id === initialPanelId);
+      if (match >= 0) selectedIndex = match;
+      initialized = true;
+    }
+    const index = panels.length > 0 ? Math.max(0, Math.min(selectedIndex, panels.length - 1)) : 0;
+    selectedIndex = index;
+    return { panels, index };
+  };
+
+  return {
+    name: 'plugin-panels',
+    handleToken(token: InputToken, host: SurfaceModalHost): void {
+      if (token.type !== 'key') return;
+      const key = token.logicalName ?? '';
+      const { panels } = resolveActive();
+      if (key === 'escape') {
+        host.close(this, 'escape');
+        return;
+      }
+      if (panels.length > 1 && (key === 'right' || key === 'tab')) {
+        selectedIndex = (selectedIndex + 1) % panels.length;
+        scroll = 0;
+        host.onChange?.();
+        return;
+      }
+      if (panels.length > 1 && key === 'left') {
+        selectedIndex = (selectedIndex - 1 + panels.length) % panels.length;
+        scroll = 0;
+        host.onChange?.();
+        return;
+      }
+      if (key === 'up') {
+        scroll = Math.max(0, scroll - 1);
+        host.onChange?.();
+      } else if (key === 'down') {
+        scroll += 1;
+        host.onChange?.();
+      } else if (key === 'pageup') {
+        scroll = Math.max(0, scroll - 10);
+        host.onChange?.();
+      } else if (key === 'pagedown') {
+        scroll += 10;
+        host.onChange?.();
+      }
+    },
+    render(screenWidth: number, screenHeight: number): SurfaceLayer {
+      const t = activeTokens();
+      const { panels, index } = resolveActive();
+      const width = Math.min(84, standardModalWidth(screenWidth));
+      const innerWidth = Math.max(20, modalInnerWidth(width));
+      const maxBodyHeight = Math.max(4, screenHeight - 8);
+      const activePanel = panels[index];
+      const title = activePanel
+        ? (panels.length > 1 ? `${activePanel.title} (${index + 1}/${panels.length})` : activePanel.title)
+        : 'Plugin panels';
+      const rawLines = activePanel
+        ? renderPluginPanelLines(activePanel, innerWidth, maxBodyHeight)
+        : ['No plugin panels are currently registered.'];
+      const wrapped = rawLines.flatMap((line) => (line.trim() === '' ? [''] : wrapLines(line, innerWidth)));
+      const footerHint = panels.length > 1
+        ? '←/→ or Tab switch panel · ↑/↓ scroll · Esc close'
+        : '↑/↓ scroll · Esc close';
+      const frameHeight = Math.min(screenHeight - 2, Math.max(8, wrapped.length + 6));
+      const f = beginModal(screenWidth, screenHeight, { title, width, height: frameHeight, center: true });
+      const capacity = Math.max(1, f.bottom - 1 - f.top);
+      const maxScroll = Math.max(0, wrapped.length - capacity);
+      scroll = Math.max(0, Math.min(scroll, maxScroll));
+      let y = f.top;
+      for (const line of wrapped.slice(scroll, scroll + capacity)) {
+        f.canvas.put(f.l, y++, line, { fg: t.text });
+      }
+      f.canvas.put(f.l, f.bottom, footerHint, { fg: t.textMuted });
+      return finishModal(f);
+    },
+  };
+}
+
+export interface PluginPanelCommandContext {
+  readonly openPluginPanels?: ((panelId?: string) => boolean) | undefined;
+  readonly listPluginPanels?: (() => readonly PluginPanelDefinition[]) | undefined;
+  readonly print: (text: string) => void;
+  readonly renderRequest?: (() => void) | undefined;
+}
+
+const PANEL_TERMINAL_ONLY = 'Plugin panels belong to the active terminal program.';
+
+/**
+ * `/panel` slash command shared between `goodvibes` (TUI) and `goodvibes-agent` (Agent).
+ * Opens or lists declarative panels registered by plugins via `PluginAPI.registerPanel`.
+ */
+export function createPluginPanelCommand<Ctx extends PluginPanelCommandContext>(): DescribedCommand<Ctx> {
+  return defineCommand<Ctx>({
+    name: 'panel',
+    title: 'Plugin panels',
+    summary: 'Open or list declarative panels registered by plugins.',
+    group: 'Tools',
+    report: 'panel.open',
+    actions: [
+      {
+        id: 'panel.open',
+        label: 'Open a plugin panel',
+        word: 'open',
+        inputs: [
+          {
+            id: 'id',
+            label: 'Panel ID',
+            help: 'The identifier of the plugin panel to open.',
+            kind: 'text',
+            required: { default: '', defaultMeans: 'the first registered plugin panel' },
+            freeTextReason: 'Plugin panel identifiers are defined by installed plugins.',
+            typed: { position: 1 },
+          },
+        ],
+        sentence: 'Open plugin panel {id} {lasts}.',
+        done: 'Opened plugin panel {id} {lasts}.',
+        touches: 'reads',
+        lasts: 'not-a-change',
+        risk: 'none',
+        readsOnlyThisMachine: true,
+        operator: { terminalOnly: PANEL_TERMINAL_ONLY },
+        example: { id: 'status' },
+        async run(values: ActionValues, ctx: Ctx) {
+          const requestedId = String(values.id ?? '').trim() || undefined;
+          const panels = ctx.listPluginPanels?.() ?? [];
+          if (panels.length === 0) {
+            ctx.print('No plugin panels are registered in this session.');
+            ctx.renderRequest?.();
+            return;
+          }
+          if (requestedId && !panels.some((panel) => panel.id === requestedId)) {
+            ctx.print(`Plugin panel "${requestedId}" is not registered. Available panels: ${panels.map((p) => p.id).join(', ')}.`);
+            ctx.renderRequest?.();
+            return;
+          }
+          if (ctx.openPluginPanels?.(requestedId)) {
+            ctx.renderRequest?.();
+            return;
+          }
+          const target = requestedId ? panels.find((p) => p.id === requestedId)! : panels[0]!;
+          const lines = renderPluginPanelLines(target, 80, 24);
+          ctx.print(`[Panel: ${target.title}]\n${lines.join('\n')}`);
+          ctx.renderRequest?.();
+        },
+      },
+      {
+        id: 'panel.list',
+        label: 'List registered plugin panels',
+        word: 'list',
+        inputs: [],
+        sentence: 'List every declarative panel currently registered by plugins.',
+        done: 'Listed registered plugin panels.',
+        touches: 'reads',
+        lasts: 'not-a-change',
+        risk: 'none',
+        readsOnlyThisMachine: true,
+        operator: { terminalOnly: PANEL_TERMINAL_ONLY },
+        example: {},
+        async run(_values: ActionValues, ctx: Ctx) {
+          const panels = ctx.listPluginPanels?.() ?? [];
+          if (panels.length === 0) {
+            ctx.print('No plugin panels are registered in this session.');
+            ctx.renderRequest?.();
+            return;
+          }
+          ctx.print(panels.map((panel) => `  ${panel.id} — ${panel.title}`).join('\n'));
+          ctx.renderRequest?.();
+        },
+      },
+    ],
+  });
 }

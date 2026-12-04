@@ -65,8 +65,12 @@ import {
   UpdateTransactionContendedError,
   describeTransactionRecovery,
   normalizeVersion,
+  resolveCustomSelfUpdateCommand,
   resolveLatestReleaseTag,
   retainDaemonNativeFiles,
+  SELF_UPDATE_COMMAND_ENV,
+  tryRunCustomSelfUpdateCommandAsync,
+  type CustomSelfUpdateCommandRunner,
   type UpdateFetchLike,
   type UpdateFileIo,
   type UpdateTarget,
@@ -236,6 +240,10 @@ export interface DaemonAutoUpdaterOptions {
   readonly now?: (() => number) | undefined;
   readonly setTimer?: ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>) | undefined;
   readonly clearTimer?: ((timer: ReturnType<typeof setTimeout>) => void) | undefined;
+  /** Environment checked for `GOODVIBES_SELF_UPDATE_COMMAND`; defaults to `process.env`. */
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  /** Injectable custom self-update command runner for tests. */
+  readonly runCustomUpdateCommand?: CustomSelfUpdateCommandRunner | undefined;
 }
 
 /** @deprecated Compatibility value only; the canonical failure reading decides alerts. */
@@ -662,6 +670,14 @@ export class DaemonAutoUpdater {
         throw new Error('update check no longer belongs to the current updater lifecycle');
       }
     };
+    const fetchImpl = this.options.fetchImpl ?? (fetch as unknown as UpdateFetchLike);
+    // When GOODVIBES_SELF_UPDATE_COMMAND is configured (Nix, Homebrew, distro package managers),
+    // bypass binary-swap cohort preflight and invoke the configured command asynchronously.
+    const env = this.options.env ?? process.env;
+    if (resolveCustomSelfUpdateCommand(env) !== null) {
+      await this.applyCustomSelfUpdate(signal, assertLifecycleCurrent, fetchImpl, env);
+      return;
+    }
     const installedTargets = resolveDaemonUpdateTargets(this.options.execPath, this.options.platform, this.options.arch);
     if (!installedTargets) return;
     const readerOwner = this.options.currentReader;
@@ -680,7 +696,6 @@ export class DaemonAutoUpdater {
     if (!installed || compareVersions(installed.version, this.options.currentVersion) !== 0) throw new Error('Running daemon does not own the complete installed native cohort');
     const assertInstallationCurrent = retainDaemonNativeFiles(installedTargets, io);
     const assertCurrent = () => { assertLifecycleCurrent(); assertInstallationCurrent(); };
-    const fetchImpl = this.options.fetchImpl ?? (fetch as unknown as UpdateFetchLike);
 
     if (!this.pendingSwap) {
       assertCurrent();
@@ -896,6 +911,132 @@ export class DaemonAutoUpdater {
         else this.reportHandoverPreflightRefusal(new ServiceHandoverPreflightError('The manager-owned handover helper could not be retired; automatic updates are paused.'));
       }
       // Only after any manager-owned reservation was released.
+      if (this.incompleteAfterStop && !this.handoverCancelled) this.exitAfterIncompleteHandover();
+    }
+  }
+
+  /**
+   * Run periodic self-update via `GOODVIBES_SELF_UPDATE_COMMAND` for package-managed
+   * installations (Nix, Homebrew, distro wrappers), bypassing binary-swap preflight.
+   */
+  private async applyCustomSelfUpdate(
+    signal: AbortSignal,
+    assertLifecycleCurrent: () => void,
+    fetchImpl: UpdateFetchLike,
+    env: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    if (!this.pendingSwap) {
+      assertLifecycleCurrent();
+      const releasesUrl = this.releasesUrl();
+      if (releasesUrl.length === 0) throw new Error('update.releasesUrl is empty, so there is nowhere to resolve release tags from');
+      const latestTag = await resolveLatestReleaseTag(fetchImpl, releasesUrl, { signal });
+      assertLifecycleCurrent();
+      if (compareVersions(this.options.currentVersion, latestTag) >= 0) return;
+      const rejected = this.rejectedVersion();
+      if (rejected !== null && normalizeVersion(latestTag) === rejected) {
+        this.reportRejectedRelease(rejected);
+        return;
+      }
+      this.pendingSwap = { tag: latestTag, targets: [], releasesUrl };
+      logger.info('DaemonAutoUpdater: update found (custom self-update command)', {
+        from: normalizeVersion(this.options.currentVersion),
+        to: this.pendingSwap.tag,
+      });
+    }
+
+    assertLifecycleCurrent();
+    if (!this.options.isIdle()) {
+      this.recordWait(this.pendingSwap.tag);
+      return;
+    }
+
+    let handover: PreparedServiceHandover | undefined;
+    try {
+      const prepared = prepareServiceHandover(this.options.serviceActions);
+      if (prepared) {
+        handover = prepared;
+        await prepared.reserve(signal);
+        assertLifecycleCurrent();
+        prepared.assertCurrent();
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      try { await handover?.cancel(); } catch { /* best-effort cleanup */ }
+      handover = undefined;
+    }
+
+    const { tag } = this.pendingSwap;
+    try {
+      assertLifecycleCurrent();
+      if (!this.options.isIdle()) {
+        this.recordWait(tag);
+        return;
+      }
+      const notice = this.installNotice;
+      this.installNotice = null;
+      notice?.();
+      this.options.workAdmission?.close(`it is installing v${normalizeVersion(tag)} via ${SELF_UPDATE_COMMAND_ENV}`);
+      this.installing = {
+        version: normalizeVersion(tag),
+        since: this.now(),
+        receivedBytes: 0,
+        file: SELF_UPDATE_COMMAND_ENV,
+        fileReceivedBytes: 0,
+        fileTotalBytes: null,
+        fileNumber: 1,
+        fileCount: 1,
+      };
+      this.stateChanged();
+
+      let outcome: Awaited<ReturnType<typeof tryRunCustomSelfUpdateCommandAsync>>;
+      try {
+        outcome = await tryRunCustomSelfUpdateCommandAsync({
+          env,
+          signal,
+          ...(this.options.runCustomUpdateCommand ? { runCommand: this.options.runCustomUpdateCommand } : {}),
+        });
+      } finally {
+        this.installing = null;
+        this.stateChanged();
+      }
+
+      if (!outcome.handled) return;
+      if (!outcome.ok) {
+        throw new Error(`Custom self-update command (${SELF_UPDATE_COMMAND_ENV}) failed: ${outcome.detail ?? 'unknown error'}`);
+      }
+
+      this.pendingSwap = null;
+      this.appliedVersion = normalizeVersion(tag);
+      this.handover = handover ? { status: 'unknown', detail: 'service handover is pending' } : null;
+      this.loop.stop();
+
+      const now = this.options.now ?? Date.now;
+      const from = normalizeVersion(this.options.currentVersion);
+      const to = normalizeVersion(tag);
+      const commandLabel = outcome.command?.join(' ') ?? SELF_UPDATE_COMMAND_ENV;
+      const outputNote = outcome.stdout ? `; output: ${outcome.stdout.slice(0, 240)}` : '';
+      this.recordReceipt(
+        `updated from ${from} to ${to} at ${formatReceiptTime(now(), this.options.receiptTimeZone?.())} via ${SELF_UPDATE_COMMAND_ENV} (${commandLabel})${outputNote}; `
+        + (handover
+          ? 'service handover is pending'
+          : 'restart the daemon if the update command did not restart it'),
+      );
+
+      if (handover) {
+        if (this.handoverCancelled) {
+          this.reportIncompleteHandover({ status: 'unknown', detail: 'updater stopped while applying the custom update; process handover was cancelled' });
+          return;
+        }
+        await this.restartIntoNewBinary(handover);
+      }
+    } finally {
+      if (!this.runtimeStopStarted) this.options.workAdmission?.reopen();
+      try { if (!this.handoverExitRequested || this.handoverCancelled) await handover?.cancel(); }
+      catch {
+        this.handoverCancelled = true;
+        if (this.appliedVersion !== null) this.reportIncompleteHandover({ status: 'unknown', detail: 'The manager-owned handover helper could not be retired.' });
+        else this.reportHandoverPreflightRefusal(new ServiceHandoverPreflightError('The manager-owned handover helper could not be retired; automatic updates are paused.'));
+      }
       if (this.incompleteAfterStop && !this.handoverCancelled) this.exitAfterIncompleteHandover();
     }
   }

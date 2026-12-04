@@ -167,9 +167,10 @@ export async function executeNested(
       const ingest = mcpResultIngest(current.name, current.args, result);
       if (ingest) parent.pendingIngests.push(ingest);
       const postTransform = await manager.postToolHooks(current.callId, current.name, current.args, result);
-      if (postTransform.output !== undefined || postTransform.error !== undefined) {
+      if (postTransform.output !== undefined || postTransform.error !== undefined || postTransform.success !== undefined) {
         return {
           ...result,
+          ...(postTransform.success !== undefined ? { success: postTransform.success } : {}),
           ...(postTransform.output !== undefined ? { output: postTransform.output } : {}),
           ...(postTransform.error !== undefined ? { error: postTransform.error } : {}),
         };

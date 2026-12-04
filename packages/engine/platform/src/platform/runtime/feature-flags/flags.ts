@@ -612,9 +612,10 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
     name: 'Web Surface',
     description:
       'Enables the browser-based operator surface backed by the shared control plane. '
-      + 'Served on the control-plane listener (loopback by default: controlPlane.hostMode local, '
-      + '127.0.0.1) and announces its URL once at start. Widen deliberately via '
-      + 'controlPlane.hostMode / controlPlane.host.',
+      + 'The web UI bundle is served on the control-plane listener only when controlPlane.webui.serve is true '
+      + '(default false; announces its URL at daemon start when served or web.publicBaseUrl is set). '
+      + 'Loopback-only by default; widening beyond this machine requires controlPlane.enabled: true '
+      + 'together with controlPlane.hostMode / controlPlane.host (or goodvibes-daemon webui enable --lan).',
     tier: 10,
     runtimeToggleable: true,
     settings: { key: 'web.enabled', kind: 'boolean' },
@@ -687,10 +688,11 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
       + 'otherwise prompt can auto-allow, and commands needing host access (network, host-privilege '
       + 'escalation, package installs) surface as named escalation asks. The permission '
       + 'gate reads the catastrophic case before the call, inside the boundary as outside it. It applies where the '
-      + 'host probe passes (Linux with bubblewrap or macOS with sandbox-exec available); the first auto-allow announces '
+      + 'host probe passes (Linux with bubblewrap or macOS with sandbox-exec available); the first contained run announces '
       + 'once that commands now run contained and escalations will ask. When neither backend is '
       + 'available the feature reports honestly unavailable and the exec '
-      + 'path is byte-for-byte unchanged. Set sandbox.enabled false (and restart) to revert to unsandboxed exec.',
+      + 'path is byte-for-byte unchanged. Turning sandbox.enabled on takes effect at the next start (the host is probed then); '
+      + 'setting it false reverts exec to unsandboxed on the next command (with restart clearing pending status).',
     tier: 11,
     runtimeToggleable: false,
     settings: { key: 'sandbox.enabled', kind: 'boolean' },

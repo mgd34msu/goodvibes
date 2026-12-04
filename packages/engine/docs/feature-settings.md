@@ -74,7 +74,7 @@ configurable capability, never unreachable machinery.
 | Webhook surface | `surfaces.webhook.enabled` | `true` | off (needs target/secret) | no | Same activation pattern. |
 | Home Assistant surface | `surfaces.homeassistant.enabled` | `true` | off (needs instance) | no | Same activation pattern. |
 | Further message surfaces | `surfaces.telegram.enabled`, `.whatsapp`, `.signal`, `.msteams`, `.matrix`, `.mattermost`, `.imessage`, `.bluebubbles`, `.googleChat`, `.telephony` | `true` | off (need credentials) | no | Same activation pattern as Slack; inbound messages gated by the per-surface owner allowlist. |
-| Web surface | `web.enabled` | `true` | on (loopback) | no | Announces its URL once at daemon start; served on the control-plane listener (widen via `controlPlane.hostMode` / `controlPlane.host`). |
+| Web surface | `web.enabled` | `true` | on (loopback) | no | Served on the control-plane listener when `controlPlane.webui.serve` is true (announces its URL at start when served or `web.publicBaseUrl` is set); widen beyond loopback via `controlPlane.enabled` + `controlPlane.hostMode` / `controlPlane.host`. |
 | Watcher framework | `watchers.enabled` | `true` | on | no | Idles with no watchers configured. |
 | Service management | `service.enabled` | `true` | on | no | Install/start/stop/status verbs; promotes a compiled daemon to a system service automatically the first time it is idle unless `service.enabled` is false. |
 | Daemon auto-update | `update.auto` | `true` | on | yes | Hourly release check, checksum-verified download, binary swap at a no-active-work moment, previous binary kept for one-command rollback; cadence via `update.intervalMinutes`. Read when the app starts. |

@@ -2,8 +2,8 @@
   "version": 1,
   "fullFile": "docs/llms-full.txt",
   "compactFile": "docs/llms-compact.txt",
-  "fullBytes": 3113006,
-  "estTotalTokens": 778252,
+  "fullBytes": 3113108,
+  "estTotalTokens": 778277,
   "guidance": "Read docs/llms.txt or docs/llms-compact.txt first. Seek exact byte ranges in docs/llms-full.txt using this index (or run `goodvibes docs <topic> --limit-tokens 4000`). Never load docs/llms-full.txt whole into a context window.",
   "sections": [
     {
@@ -1167,8 +1167,8 @@
       "lineStart": 9069,
       "lineEnd": 10934,
       "byteStart": 1338424,
-      "byteEnd": 1596488,
-      "estTokens": 64516
+      "byteEnd": 1596539,
+      "estTokens": 64529
     },
     {
       "id": "terms-used-in-this-part-2",
@@ -1251,8 +1251,8 @@
       "lineStart": 9595,
       "lineEnd": 9828,
       "byteStart": 1389498,
-      "byteEnd": 1423458,
-      "estTokens": 8490
+      "byteEnd": 1423509,
+      "estTokens": 8503
     },
     {
       "id": "serving-the-web-ui",
@@ -1262,8 +1262,8 @@
       "normative": true,
       "lineStart": 9829,
       "lineEnd": 9944,
-      "byteStart": 1423458,
-      "byteEnd": 1450438,
+      "byteStart": 1423509,
+      "byteEnd": 1450489,
       "estTokens": 6745
     },
     {
@@ -1274,8 +1274,8 @@
       "normative": true,
       "lineStart": 9945,
       "lineEnd": 10075,
-      "byteStart": 1450438,
-      "byteEnd": 1470821,
+      "byteStart": 1450489,
+      "byteEnd": 1470872,
       "estTokens": 5096
     },
     {
@@ -1286,8 +1286,8 @@
       "normative": true,
       "lineStart": 10076,
       "lineEnd": 10091,
-      "byteStart": 1470821,
-      "byteEnd": 1472290,
+      "byteStart": 1470872,
+      "byteEnd": 1472341,
       "estTokens": 368
     },
     {
@@ -1298,8 +1298,8 @@
       "normative": true,
       "lineStart": 10092,
       "lineEnd": 10125,
-      "byteStart": 1472290,
-      "byteEnd": 1477561,
+      "byteStart": 1472341,
+      "byteEnd": 1477612,
       "estTokens": 1318
     },
     {
@@ -1310,8 +1310,8 @@
       "normative": true,
       "lineStart": 10126,
       "lineEnd": 10301,
-      "byteStart": 1477561,
-      "byteEnd": 1509357,
+      "byteStart": 1477612,
+      "byteEnd": 1509408,
       "estTokens": 7949
     },
     {
@@ -1322,8 +1322,8 @@
       "normative": true,
       "lineStart": 10302,
       "lineEnd": 10747,
-      "byteStart": 1509357,
-      "byteEnd": 1567173,
+      "byteStart": 1509408,
+      "byteEnd": 1567224,
       "estTokens": 14454
     },
     {
@@ -1334,8 +1334,8 @@
       "normative": true,
       "lineStart": 10748,
       "lineEnd": 10785,
-      "byteStart": 1567173,
-      "byteEnd": 1573584,
+      "byteStart": 1567224,
+      "byteEnd": 1573635,
       "estTokens": 1603
     },
     {
@@ -1346,8 +1346,8 @@
       "normative": true,
       "lineStart": 10786,
       "lineEnd": 10810,
-      "byteStart": 1573584,
-      "byteEnd": 1578782,
+      "byteStart": 1573635,
+      "byteEnd": 1578833,
       "estTokens": 1300
     },
     {
@@ -1358,8 +1358,8 @@
       "normative": true,
       "lineStart": 10811,
       "lineEnd": 10836,
-      "byteStart": 1578782,
-      "byteEnd": 1583318,
+      "byteStart": 1578833,
+      "byteEnd": 1583369,
       "estTokens": 1134
     },
     {
@@ -1370,8 +1370,8 @@
       "normative": true,
       "lineStart": 10837,
       "lineEnd": 10850,
-      "byteStart": 1583318,
-      "byteEnd": 1586438,
+      "byteStart": 1583369,
+      "byteEnd": 1586489,
       "estTokens": 780
     },
     {
@@ -1382,8 +1382,8 @@
       "normative": true,
       "lineStart": 10851,
       "lineEnd": 10899,
-      "byteStart": 1586438,
-      "byteEnd": 1590377,
+      "byteStart": 1586489,
+      "byteEnd": 1590428,
       "estTokens": 985
     },
     {
@@ -1394,8 +1394,8 @@
       "normative": true,
       "lineStart": 10900,
       "lineEnd": 10934,
-      "byteStart": 1590377,
-      "byteEnd": 1596488,
+      "byteStart": 1590428,
+      "byteEnd": 1596539,
       "estTokens": 1528
     },
     {
@@ -1406,8 +1406,8 @@
       "normative": true,
       "lineStart": 10935,
       "lineEnd": 12173,
-      "byteStart": 1596488,
-      "byteEnd": 1751919,
+      "byteStart": 1596539,
+      "byteEnd": 1751970,
       "estTokens": 38858
     },
     {
@@ -1418,8 +1418,8 @@
       "normative": true,
       "lineStart": 10939,
       "lineEnd": 10952,
-      "byteStart": 1597125,
-      "byteEnd": 1598289,
+      "byteStart": 1597176,
+      "byteEnd": 1598340,
       "estTokens": 291
     },
     {
@@ -1430,8 +1430,8 @@
       "normative": true,
       "lineStart": 10953,
       "lineEnd": 10990,
-      "byteStart": 1598289,
-      "byteEnd": 1602280,
+      "byteStart": 1598340,
+      "byteEnd": 1602331,
       "estTokens": 998
     },
     {
@@ -1442,8 +1442,8 @@
       "normative": true,
       "lineStart": 10991,
       "lineEnd": 11097,
-      "byteStart": 1602280,
-      "byteEnd": 1611414,
+      "byteStart": 1602331,
+      "byteEnd": 1611465,
       "estTokens": 2284
     },
     {
@@ -1454,8 +1454,8 @@
       "normative": true,
       "lineStart": 11098,
       "lineEnd": 11128,
-      "byteStart": 1611414,
-      "byteEnd": 1616393,
+      "byteStart": 1611465,
+      "byteEnd": 1616444,
       "estTokens": 1245
     },
     {
@@ -1466,8 +1466,8 @@
       "normative": true,
       "lineStart": 11129,
       "lineEnd": 11252,
-      "byteStart": 1616393,
-      "byteEnd": 1632310,
+      "byteStart": 1616444,
+      "byteEnd": 1632361,
       "estTokens": 3980
     },
     {
@@ -1478,8 +1478,8 @@
       "normative": true,
       "lineStart": 11253,
       "lineEnd": 11314,
-      "byteStart": 1632310,
-      "byteEnd": 1640802,
+      "byteStart": 1632361,
+      "byteEnd": 1640853,
       "estTokens": 2123
     },
     {
@@ -1490,8 +1490,8 @@
       "normative": true,
       "lineStart": 11315,
       "lineEnd": 11410,
-      "byteStart": 1640802,
-      "byteEnd": 1658783,
+      "byteStart": 1640853,
+      "byteEnd": 1658834,
       "estTokens": 4496
     },
     {
@@ -1502,8 +1502,8 @@
       "normative": true,
       "lineStart": 11411,
       "lineEnd": 11455,
-      "byteStart": 1658783,
-      "byteEnd": 1671317,
+      "byteStart": 1658834,
+      "byteEnd": 1671368,
       "estTokens": 3134
     },
     {
@@ -1514,8 +1514,8 @@
       "normative": true,
       "lineStart": 11456,
       "lineEnd": 11482,
-      "byteStart": 1671317,
-      "byteEnd": 1676079,
+      "byteStart": 1671368,
+      "byteEnd": 1676130,
       "estTokens": 1191
     },
     {
@@ -1526,8 +1526,8 @@
       "normative": true,
       "lineStart": 11483,
       "lineEnd": 11662,
-      "byteStart": 1676079,
-      "byteEnd": 1693336,
+      "byteStart": 1676130,
+      "byteEnd": 1693387,
       "estTokens": 4315
     },
     {
@@ -1538,8 +1538,8 @@
       "normative": true,
       "lineStart": 11663,
       "lineEnd": 11734,
-      "byteStart": 1693336,
-      "byteEnd": 1708044,
+      "byteStart": 1693387,
+      "byteEnd": 1708095,
       "estTokens": 3677
     },
     {
@@ -1550,8 +1550,8 @@
       "normative": true,
       "lineStart": 11735,
       "lineEnd": 11788,
-      "byteStart": 1708044,
-      "byteEnd": 1715591,
+      "byteStart": 1708095,
+      "byteEnd": 1715642,
       "estTokens": 1887
     },
     {
@@ -1562,8 +1562,8 @@
       "normative": true,
       "lineStart": 11789,
       "lineEnd": 11884,
-      "byteStart": 1715591,
-      "byteEnd": 1726510,
+      "byteStart": 1715642,
+      "byteEnd": 1726561,
       "estTokens": 2730
     },
     {
@@ -1574,8 +1574,8 @@
       "normative": true,
       "lineStart": 11885,
       "lineEnd": 11979,
-      "byteStart": 1726510,
-      "byteEnd": 1736795,
+      "byteStart": 1726561,
+      "byteEnd": 1736846,
       "estTokens": 2572
     },
     {
@@ -1586,8 +1586,8 @@
       "normative": true,
       "lineStart": 11980,
       "lineEnd": 11989,
-      "byteStart": 1736795,
-      "byteEnd": 1737405,
+      "byteStart": 1736846,
+      "byteEnd": 1737456,
       "estTokens": 153
     },
     {
@@ -1598,8 +1598,8 @@
       "normative": true,
       "lineStart": 11990,
       "lineEnd": 12075,
-      "byteStart": 1737405,
-      "byteEnd": 1744600,
+      "byteStart": 1737456,
+      "byteEnd": 1744651,
       "estTokens": 1799
     },
     {
@@ -1610,8 +1610,8 @@
       "normative": true,
       "lineStart": 12076,
       "lineEnd": 12079,
-      "byteStart": 1744600,
-      "byteEnd": 1744798,
+      "byteStart": 1744651,
+      "byteEnd": 1744849,
       "estTokens": 50
     },
     {
@@ -1622,8 +1622,8 @@
       "normative": true,
       "lineStart": 12080,
       "lineEnd": 12169,
-      "byteStart": 1744798,
-      "byteEnd": 1751468,
+      "byteStart": 1744849,
+      "byteEnd": 1751519,
       "estTokens": 1668
     },
     {
@@ -1634,8 +1634,8 @@
       "normative": true,
       "lineStart": 12170,
       "lineEnd": 12173,
-      "byteStart": 1751468,
-      "byteEnd": 1751919,
+      "byteStart": 1751519,
+      "byteEnd": 1751970,
       "estTokens": 113
     },
     {
@@ -1646,9 +1646,9 @@
       "normative": true,
       "lineStart": 12174,
       "lineEnd": 23991,
-      "byteStart": 1751919,
-      "byteEnd": 3113006,
-      "estTokens": 340272
+      "byteStart": 1751970,
+      "byteEnd": 3113108,
+      "estTokens": 340285
     },
     {
       "id": "settings",
@@ -1658,9 +1658,9 @@
       "normative": true,
       "lineStart": 12178,
       "lineEnd": 15828,
-      "byteStart": 1752253,
-      "byteEnd": 2112689,
-      "estTokens": 90109
+      "byteStart": 1752304,
+      "byteEnd": 2112791,
+      "estTokens": 90122
     },
     {
       "id": "command-line-goodvibes",
@@ -1670,8 +1670,8 @@
       "normative": true,
       "lineStart": 15829,
       "lineEnd": 16482,
-      "byteStart": 2112689,
-      "byteEnd": 2134657,
+      "byteStart": 2112791,
+      "byteEnd": 2134759,
       "estTokens": 5492
     },
     {
@@ -1682,8 +1682,8 @@
       "normative": true,
       "lineStart": 16483,
       "lineEnd": 17348,
-      "byteStart": 2134657,
-      "byteEnd": 2171827,
+      "byteStart": 2134759,
+      "byteEnd": 2171929,
       "estTokens": 9293
     },
     {
@@ -1694,8 +1694,8 @@
       "normative": true,
       "lineStart": 17349,
       "lineEnd": 18187,
-      "byteStart": 2171827,
-      "byteEnd": 2222286,
+      "byteStart": 2171929,
+      "byteEnd": 2222388,
       "estTokens": 12615
     },
     {
@@ -1706,8 +1706,8 @@
       "normative": true,
       "lineStart": 18188,
       "lineEnd": 18356,
-      "byteStart": 2222286,
-      "byteEnd": 2239155,
+      "byteStart": 2222388,
+      "byteEnd": 2239257,
       "estTokens": 4218
     },
     {
@@ -1718,8 +1718,8 @@
       "normative": true,
       "lineStart": 18357,
       "lineEnd": 18525,
-      "byteStart": 2239155,
-      "byteEnd": 2255090,
+      "byteStart": 2239257,
+      "byteEnd": 2255192,
       "estTokens": 3984
     },
     {
@@ -1730,8 +1730,8 @@
       "normative": true,
       "lineStart": 18526,
       "lineEnd": 20603,
-      "byteStart": 2255090,
-      "byteEnd": 2452764,
+      "byteStart": 2255192,
+      "byteEnd": 2452866,
       "estTokens": 49419
     },
     {
@@ -1742,8 +1742,8 @@
       "normative": true,
       "lineStart": 20604,
       "lineEnd": 20695,
-      "byteStart": 2452764,
-      "byteEnd": 2464025,
+      "byteStart": 2452866,
+      "byteEnd": 2464127,
       "estTokens": 2816
     },
     {
@@ -1754,8 +1754,8 @@
       "normative": true,
       "lineStart": 20696,
       "lineEnd": 21017,
-      "byteStart": 2464025,
-      "byteEnd": 2519437,
+      "byteStart": 2464127,
+      "byteEnd": 2519539,
       "estTokens": 13853
     },
     {
@@ -1766,8 +1766,8 @@
       "normative": true,
       "lineStart": 21018,
       "lineEnd": 21058,
-      "byteStart": 2519437,
-      "byteEnd": 2522809,
+      "byteStart": 2519539,
+      "byteEnd": 2522911,
       "estTokens": 843
     },
     {
@@ -1778,8 +1778,8 @@
       "normative": true,
       "lineStart": 21059,
       "lineEnd": 21267,
-      "byteStart": 2522809,
-      "byteEnd": 2544393,
+      "byteStart": 2522911,
+      "byteEnd": 2544495,
       "estTokens": 5396
     },
     {
@@ -1790,8 +1790,8 @@
       "normative": true,
       "lineStart": 21268,
       "lineEnd": 21295,
-      "byteStart": 2544393,
-      "byteEnd": 2548307,
+      "byteStart": 2544495,
+      "byteEnd": 2548409,
       "estTokens": 979
     },
     {
@@ -1802,8 +1802,8 @@
       "normative": true,
       "lineStart": 21296,
       "lineEnd": 21314,
-      "byteStart": 2548307,
-      "byteEnd": 2549466,
+      "byteStart": 2548409,
+      "byteEnd": 2549568,
       "estTokens": 290
     },
     {
@@ -1814,8 +1814,8 @@
       "normative": true,
       "lineStart": 21315,
       "lineEnd": 21344,
-      "byteStart": 2549466,
-      "byteEnd": 2552072,
+      "byteStart": 2549568,
+      "byteEnd": 2552174,
       "estTokens": 652
     },
     {
@@ -1826,8 +1826,8 @@
       "normative": true,
       "lineStart": 21345,
       "lineEnd": 21358,
-      "byteStart": 2552072,
-      "byteEnd": 2553102,
+      "byteStart": 2552174,
+      "byteEnd": 2553204,
       "estTokens": 258
     },
     {
@@ -1838,8 +1838,8 @@
       "normative": true,
       "lineStart": 21359,
       "lineEnd": 21375,
-      "byteStart": 2553102,
-      "byteEnd": 2553876,
+      "byteStart": 2553204,
+      "byteEnd": 2553978,
       "estTokens": 194
     },
     {
@@ -1850,8 +1850,8 @@
       "normative": true,
       "lineStart": 21376,
       "lineEnd": 21776,
-      "byteStart": 2553876,
-      "byteEnd": 2579190,
+      "byteStart": 2553978,
+      "byteEnd": 2579292,
       "estTokens": 6329
     },
     {
@@ -1862,8 +1862,8 @@
       "normative": true,
       "lineStart": 21777,
       "lineEnd": 21798,
-      "byteStart": 2579190,
-      "byteEnd": 2580184,
+      "byteStart": 2579292,
+      "byteEnd": 2580286,
       "estTokens": 249
     },
     {
@@ -1874,8 +1874,8 @@
       "normative": true,
       "lineStart": 21799,
       "lineEnd": 21822,
-      "byteStart": 2580184,
-      "byteEnd": 2582923,
+      "byteStart": 2580286,
+      "byteEnd": 2583025,
       "estTokens": 685
     },
     {
@@ -1886,8 +1886,8 @@
       "normative": true,
       "lineStart": 21823,
       "lineEnd": 21872,
-      "byteStart": 2582923,
-      "byteEnd": 2587829,
+      "byteStart": 2583025,
+      "byteEnd": 2587931,
       "estTokens": 1227
     },
     {
@@ -1898,8 +1898,8 @@
       "normative": true,
       "lineStart": 21873,
       "lineEnd": 21931,
-      "byteStart": 2587829,
-      "byteEnd": 2592332,
+      "byteStart": 2587931,
+      "byteEnd": 2592434,
       "estTokens": 1126
     },
     {
@@ -1910,8 +1910,8 @@
       "normative": true,
       "lineStart": 21932,
       "lineEnd": 21979,
-      "byteStart": 2592332,
-      "byteEnd": 2595800,
+      "byteStart": 2592434,
+      "byteEnd": 2595902,
       "estTokens": 867
     },
     {
@@ -1922,8 +1922,8 @@
       "normative": true,
       "lineStart": 21980,
       "lineEnd": 22074,
-      "byteStart": 2595800,
-      "byteEnd": 2608012,
+      "byteStart": 2595902,
+      "byteEnd": 2608114,
       "estTokens": 3053
     },
     {
@@ -1934,8 +1934,8 @@
       "normative": true,
       "lineStart": 22075,
       "lineEnd": 23086,
-      "byteStart": 2608012,
-      "byteEnd": 2963411,
+      "byteStart": 2608114,
+      "byteEnd": 2963513,
       "estTokens": 88850
     },
     {
@@ -1946,8 +1946,8 @@
       "normative": true,
       "lineStart": 23087,
       "lineEnd": 23198,
-      "byteStart": 2963411,
-      "byteEnd": 2970683,
+      "byteStart": 2963513,
+      "byteEnd": 2970785,
       "estTokens": 1818
     },
     {
@@ -1958,8 +1958,8 @@
       "normative": true,
       "lineStart": 23199,
       "lineEnd": 23554,
-      "byteStart": 2970683,
-      "byteEnd": 3044882,
+      "byteStart": 2970785,
+      "byteEnd": 3044984,
       "estTokens": 18550
     },
     {
@@ -1970,8 +1970,8 @@
       "normative": true,
       "lineStart": 23555,
       "lineEnd": 23925,
-      "byteStart": 3044882,
-      "byteEnd": 3103602,
+      "byteStart": 3044984,
+      "byteEnd": 3103704,
       "estTokens": 14680
     },
     {
@@ -1982,8 +1982,8 @@
       "normative": true,
       "lineStart": 23926,
       "lineEnd": 23991,
-      "byteStart": 3103602,
-      "byteEnd": 3113006,
+      "byteStart": 3103704,
+      "byteEnd": 3113108,
       "estTokens": 2351
     }
   ]

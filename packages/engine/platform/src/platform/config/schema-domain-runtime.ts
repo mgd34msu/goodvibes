@@ -458,7 +458,7 @@ export const runtimePrimaryConfigSettings: ConfigSettingDefinition[] = [
     label: 'Mark the web UI as switched on',
     appliesWhen: 'now',
     type: 'boolean',
-    description: 'Declare the browser-based operator surface as switched on (its channel status and delivery policy). Where the web UI is, and every link to it, does not depend on it. This does not bind a listener: the bundle is served by the control-plane listener when controlPlane.webui.serve is true, so who can reach it follows controlPlane.hostMode and controlPlane.host.',
+    description: 'Declare the browser-based operator surface as switched on (its channel status and delivery policy). Where the web UI is, and every link to it, does not depend on it. This does not bind a listener: the bundle is served by the control-plane listener when controlPlane.webui.serve is true, and widening beyond loopback requires controlPlane.enabled: true together with controlPlane.hostMode and controlPlane.host.',
   },
   {
     key: 'web.hostMode',

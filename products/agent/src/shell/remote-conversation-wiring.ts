@@ -144,6 +144,7 @@ export function installRemoteConversationRouting(
 ): NativeRemoteConversationWiring {
   const conversation = ctx.conversation;
   let routeSequence = 0;
+  let observeSequence = 0;
   let disposed = false;
   type PendingNativeAdmission = { readonly intake: NativeConversationIntakeActions; readonly sequence: number; request?: { readonly requestId: string; readonly inputId: string } };
   let nativePending: PendingNativeAdmission | undefined;
@@ -252,6 +253,7 @@ export function installRemoteConversationRouting(
   const steerReconcileQueued = new Set<string>();
   const clearHostedSteerState = (): void => {
     steerSessionEpoch += 1;
+    observeSequence += 1;
     for (const timer of steerReconcileTimers.values()) clearTimeout(timer);
     steerReconcileTimers.clear();
     steerReconcileInFlight.clear();
@@ -508,6 +510,7 @@ export function installRemoteConversationRouting(
     if (previousHostedSessionId && previousHostedSessionId !== snapshot.sessionId) {
       clearHostedSteerState();
     }
+    const obsSeq = ++observeSequence;
     const outcome = await router.observeNative(snapshot, async () => {
       if (!current()) throw new Error('Native selection changed');
       const result = await intake.cancel(request);
@@ -515,15 +518,26 @@ export function installRemoteConversationRouting(
         || !result.hostedTurn || 'kind' in result.hostedTurn) throw new Error('Native cancellation is unconfirmed');
       report(result);
     }, current);
-    if (disposed || sequence !== routeSequence) return detachedHandle();
+    if (disposed) return detachedHandle();
     if (!outcome.routed) {
       nativeMirrored.delete(key);
-      activity.end();
-      options.notify(outcome.reason); options.render();
+      if (obsSeq === observeSequence && sequence === routeSequence) {
+        activity.end();
+        options.notify(outcome.reason); options.render();
+      }
       return detachedHandle();
     }
+    if (obsSeq !== observeSequence) {
+      // A newer observation, detach, or reset superseded this call; leave the newer
+      // indicator/activity untouched and only clean up `nativeMirrored` when settled.
+      void outcome.completion.then((completion) => {
+        if (completion?.status !== 'abandoned') nativeMirrored.delete(key);
+      }, () => {});
+      return detachedHandle();
+    }
+    if (!activity.isActive()) activity.begin();
     nativeOwnerUnconfirmed = false;
-    const indicator = { sequence, hostedSessionId: outcome.hostedSessionId };
+    const indicator = { sequence: routeSequence, hostedSessionId: outcome.hostedSessionId };
     observedIndicator = indicator;
     // Pause any armed post-turn reconciliation timer while the live SSE stream is active.
     cancelSteerReconcileTimer(outcome.hostedSessionId);
@@ -533,7 +547,7 @@ export function installRemoteConversationRouting(
       if (completion?.status !== 'abandoned') nativeMirrored.delete(key);
       // The indicator ends with the turn even when the selection changed under
       // it; only the transcript mirror needs the selection to still hold.
-      if (indicator.sequence === routeSequence) activity.end();
+      if (indicator.sequence === routeSequence || observedIndicator === indicator) activity.end();
       if (observedIndicator === indicator) observedIndicator = undefined;
       settlePendingHostedSteers(outcome.hostedSessionId);
       if (current()) void mirrorHostedSession(outcome.hostedSessionId, current, connection);

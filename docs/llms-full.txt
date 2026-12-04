@@ -9817,7 +9817,7 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 
 | Key | Type | Default | Allowed | Stored in | What it does |
 | --- | --- | --- | --- | --- | --- |
-| `web.enabled` | boolean | `true` |  | daemon file | Declare the browser-based operator surface as switched on (its channel status and delivery policy). Where the web UI is, and every link to it, does not depend on it. This does not bind a listener: the bundle is served by the control-plane listener when controlPlane.webui.serve is true, so who can reach it follows controlPlane.hostMode and controlPlane.host. |
+| `web.enabled` | boolean | `true` |  | daemon file | Declare the browser-based operator surface as switched on (its channel status and delivery policy). Where the web UI is, and every link to it, does not depend on it. This does not bind a listener: the bundle is served by the control-plane listener when controlPlane.webui.serve is true, and widening beyond loopback requires controlPlane.enabled: true together with controlPlane.hostMode and controlPlane.host. |
 | `web.host` | string | `"127.0.0.1"` |  | daemon file | Host the web UI's development server binds (with web.hostMode custom). Nothing else listens on web.host:web.port, and no link uses it; the served bundle follows controlPlane.host and controlPlane.port. |
 | `web.hostMode` | enum | `"local"` | `local`, `network`, `custom` | daemon file | Where the web UI's development server listens (local, network or custom), with web.host and web.port; the development server reads it through goodvibes-daemon webui status --json. It is never the web UI's address: the bundle the daemon serves, and every link to it, follow controlPlane.hostMode. |
 | `web.port` | number | `3423` | integer port in [1, 65535] | daemon file | Port the web UI's development server binds. The daemon does not bind it and no link, pairing address, goodvibes web or tailscale serve uses it: the bundle the daemon serves is at the control-plane address (controlPlane.port). |
@@ -15742,7 +15742,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
 
 ### web
 
-- `web.enabled`: Declare the browser-based operator surface as switched on (its channel status and delivery policy). Where the web UI is, and every link to it, does not depend on it. This does not bind a listener: the bundle is served by the control-plane listener when controlPlane.webui.serve is true, so who can reach it follows controlPlane.hostMode and controlPlane.host.
+- `web.enabled`: Declare the browser-based operator surface as switched on (its channel status and delivery policy). Where the web UI is, and every link to it, does not depend on it. This does not bind a listener: the bundle is served by the control-plane listener when controlPlane.webui.serve is true, and widening beyond loopback requires controlPlane.enabled: true together with controlPlane.hostMode and controlPlane.host.
   - type `boolean`; default `true`.
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it.

@@ -1171,7 +1171,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "appliesWhen": "now",
     "type": "boolean",
     "default": true,
-    "description": "Declare the browser-based operator surface as switched on (its channel status and delivery policy). Where the web UI is, and every link to it, does not depend on it. This does not bind a listener: the bundle is served by the control-plane listener when controlPlane.webui.serve is true, so who can reach it follows controlPlane.hostMode and controlPlane.host."
+    "description": "Declare the browser-based operator surface as switched on (its channel status and delivery policy). Where the web UI is, and every link to it, does not depend on it. This does not bind a listener: the bundle is served by the control-plane listener when controlPlane.webui.serve is true, and widening beyond loopback requires controlPlane.enabled: true together with controlPlane.hostMode and controlPlane.host."
   },
   {
     "key": "web.hostMode",
@@ -6693,7 +6693,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
   {
     "id": "web-surface",
     "name": "Web Surface",
-    "description": "Enables the browser-based operator surface backed by the shared control plane. Served on the control-plane listener (loopback by default: controlPlane.hostMode local, 127.0.0.1) and announces its URL once at start. Widen deliberately via controlPlane.hostMode / controlPlane.host.",
+    "description": "Enables the browser-based operator surface backed by the shared control plane. The web UI bundle is served on the control-plane listener only when controlPlane.webui.serve is true (default false; announces its URL at daemon start when served or web.publicBaseUrl is set). Loopback-only by default; widening beyond this machine requires controlPlane.enabled: true together with controlPlane.hostMode / controlPlane.host (or goodvibes-daemon webui enable --lan).",
     "domain": "web",
     "enablement": {
       "key": "web.enabled",
@@ -6776,7 +6776,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
   {
     "id": "exec-sandbox",
     "name": "Per-Command Exec Sandbox",
-    "description": "Enables the per-command OS-level exec boundary (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem read-only (with $HOME masked), /tmp isolated, and network disabled unless a command is on sandbox.egressAllowlist. When active, boundary-safe commands that would otherwise prompt can auto-allow, and commands needing host access (network, host-privilege escalation, package installs) surface as named escalation asks. The permission gate reads the catastrophic case before the call, inside the boundary as outside it. It applies where the host probe passes (Linux with bubblewrap or macOS with sandbox-exec available); the first auto-allow announces once that commands now run contained and escalations will ask. When neither backend is available the feature reports honestly unavailable and the exec path is byte-for-byte unchanged. Set sandbox.enabled false (and restart) to revert to unsandboxed exec.",
+    "description": "Enables the per-command OS-level exec boundary (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem read-only (with $HOME masked), /tmp isolated, and network disabled unless a command is on sandbox.egressAllowlist. When active, boundary-safe commands that would otherwise prompt can auto-allow, and commands needing host access (network, host-privilege escalation, package installs) surface as named escalation asks. The permission gate reads the catastrophic case before the call, inside the boundary as outside it. It applies where the host probe passes (Linux with bubblewrap or macOS with sandbox-exec available); the first contained run announces once that commands now run contained and escalations will ask. When neither backend is available the feature reports honestly unavailable and the exec path is byte-for-byte unchanged. Turning sandbox.enabled on takes effect at the next start (the host is probed then); setting it false reverts exec to unsandboxed on the next command (with restart clearing pending status).",
     "domain": "sandbox",
     "enablement": {
       "key": "sandbox.enabled",

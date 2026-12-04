@@ -154,8 +154,10 @@ export function installRemoteConversationRouting(
   let nativeOwnerUnconfirmed = false;
   // The observed native turn's claim on the shared indicator. Stop can hand that
   // claim forward to its own sequence when it leaves the observation running.
-  let observedIndicator: { sequence: number; readonly hostedSessionId: string } | undefined;
+  let observedIndicator: { sequence: number; readonly hostedSessionId: string; readonly completion: Promise<HostedTurnCompletion> } | undefined;
   const attachedCompletions = new WeakSet<Promise<HostedTurnCompletion>>();
+  const mirroredCleanupCompletions = new WeakSet<Promise<HostedTurnCompletion>>();
+  const settledCompletions = new WeakSet<Promise<HostedTurnCompletion>>();
   // Inputs whose user message is already in the transcript, so a recovery that
   // observes the same input again does not repeat it. Keyed by request and
   // input id only; an entry ends when its turn settles.
@@ -529,7 +531,14 @@ export function installRemoteConversationRouting(
     const resetEpoch = sessionResetEpoch;
     pendingObserveSeq = obsSeq;
     syncActivity();
-    if (disposed || sequence !== routeSequence || !current()) {
+    if (
+      disposed
+      || sequence !== routeSequence
+      || obsSeq !== observeSequence
+      || pendingObserveSeq !== obsSeq
+      || resetEpoch !== sessionResetEpoch
+      || !current()
+    ) {
       if (pendingObserveSeq === obsSeq) pendingObserveSeq = undefined;
       syncActivity();
       return detachedHandle();
@@ -557,27 +566,42 @@ export function installRemoteConversationRouting(
       // A newer observation, detach, reset, or selection change superseded this call;
       // leave the newer indicator/activity untouched and only clean up `nativeMirrored` when settled.
       syncActivity();
-      if (!attachedCompletions.has(outcome.completion)) {
-        attachedCompletions.add(outcome.completion);
+      if (!mirroredCleanupCompletions.has(outcome.completion)) {
+        mirroredCleanupCompletions.add(outcome.completion);
         void outcome.completion.then((completion) => {
+          settledCompletions.add(outcome.completion);
           if (completion?.status !== 'abandoned') nativeMirrored.delete(key);
-        }, () => {});
+        }, () => {
+          settledCompletions.add(outcome.completion);
+        });
       }
       return detachedHandle();
     }
     nativeOwnerUnconfirmed = false;
-    const indicator = { sequence, hostedSessionId: outcome.hostedSessionId };
-    observedIndicator = indicator;
-    syncActivity();
-    // Pause any armed post-turn reconciliation timer while the live SSE stream is active.
-    cancelSteerReconcileTimer(outcome.hostedSessionId);
+    const indicator = { sequence, hostedSessionId: outcome.hostedSessionId, completion: outcome.completion };
+    if (!settledCompletions.has(outcome.completion)) {
+      observedIndicator = indicator;
+      syncActivity();
+      // Pause any armed post-turn reconciliation timer while the live SSE stream is active.
+      cancelSteerReconcileTimer(outcome.hostedSessionId);
+      const clearIndicator = (): void => {
+        if (observedIndicator === indicator) {
+          observedIndicator = undefined;
+          syncActivity();
+        }
+      };
+      void outcome.completion.then(clearIndicator, clearIndicator);
+    } else {
+      syncActivity();
+    }
     if (!attachedCompletions.has(outcome.completion)) {
       attachedCompletions.add(outcome.completion);
       const finish = (completion?: HostedTurnCompletion): void => {
+        settledCompletions.add(outcome.completion);
         // An abandoned observation may be recovered, and must not repeat the
         // user's message; any other ending is final for this input.
         if (completion?.status !== 'abandoned') nativeMirrored.delete(key);
-        if (observedIndicator === indicator) observedIndicator = undefined;
+        if (observedIndicator?.completion === outcome.completion) observedIndicator = undefined;
         syncActivity();
         settlePendingHostedSteers(outcome.hostedSessionId);
         if (resetEpoch === sessionResetEpoch && current() && router.hostedSessionId() === outcome.hostedSessionId) {
@@ -658,7 +682,12 @@ export function installRemoteConversationRouting(
         if (disposed || sequence !== routeSequence) return detachedHandle();
         // Refused before anything was saved for it (an earlier message is unresolved): the text goes back.
         if (state?.notSent) onNotSent?.();
-        if (state?.hostedTurn) return await observeNative(state, intake);
+        if (state?.hostedTurn) {
+          // Hand off ownership to `observeNative` without flickering the spinner:
+          // `observeNative` synchronously calls `syncActivity()` on every path.
+          if (nativePending === pending) nativePending = undefined;
+          return await observeNative(state, intake);
+        }
         // A refusal by the intake itself created no request, so the message was
         // not sent: the caller gives back the text and what was taken for it.
         // 'unknown' may have been delivered and stays with the intake status.
@@ -683,7 +712,10 @@ export function installRemoteConversationRouting(
         // Handed to the host and not answered: it may have been recorded.
         onUncertain?.();
         return detachedHandle();
-      } finally { releasePending(); }
+      } finally {
+        if (nativePending === pending) nativePending = undefined;
+        syncActivity();
+      }
     },
     // Never abort the local runtime merely because the hosted observer has
     // already reached its terminal.
@@ -694,13 +726,15 @@ export function installRemoteConversationRouting(
         const sequence = ++routeSequence;
         nativePending = undefined;
         const observed = observedIndicator;
+        let stopPromise: Promise<NativeConversationIntakeState | undefined> | undefined;
         if (!pending.request && observed && intake.stop) {
           // The admission in flight has saved nothing yet; Stop is meant for the
           // turn already running. Stop the admission without closing the intake,
           // whose selection fence that turn's observation still relies on, then
           // cancel the running turn through its own observer.
-          void intake.stop().catch(() => undefined);
+          stopPromise = intake.stop();
           if (router.cancelTurn()) {
+            void stopPromise.catch(() => undefined);
             observed.sequence = sequence;
             syncActivity();
             return true;
@@ -709,7 +743,9 @@ export function installRemoteConversationRouting(
         pendingCancellationSeq = sequence;
         syncActivity();
         const stoppedBeforeSave = !pending.request;
-        const cancellation = pending.request ? intake.cancel(pending.request) : intake.stop ? intake.stop() : (intake.close(), Promise.resolve(undefined));
+        const cancellation = pending.request
+          ? intake.cancel(pending.request)
+          : (stopPromise ?? (intake.stop ? intake.stop() : (intake.close(), Promise.resolve(undefined))));
         void cancellation.then(async state => {
           if (pendingCancellationSeq === sequence) pendingCancellationSeq = undefined;
           if (disposed || sequence !== routeSequence) { syncActivity(); return; }
@@ -736,11 +772,14 @@ export function installRemoteConversationRouting(
       // The indicator outlived any turn the router can still cancel (its
       // observation ended or was detached): Stop clears it instead of doing nothing.
       if (activity.isActive()) {
+        const clearedSessionId = observedIndicator?.hostedSessionId;
+        if (pendingObserveSeq !== undefined) observeSequence += 1;
         pendingObserveSeq = undefined;
         pendingCancellationSeq = undefined;
         observedIndicator = undefined;
         activity.end();
         options.render();
+        if (clearedSessionId) settlePendingHostedSteers(clearedSessionId);
         return true;
       }
       return false;
@@ -808,6 +847,7 @@ export function installRemoteConversationRouting(
     },
     hostedToolPreview: () => activity.toolPreview(),
     detachHostedSession: () => {
+      sessionResetEpoch += 1;
       pendingObserveSeq = undefined;
       observedIndicator = undefined;
       clearHostedSteerState();
@@ -821,6 +861,7 @@ export function installRemoteConversationRouting(
       pendingCancellationSeq = undefined;
       observedIndicator = undefined;
       nativePending = undefined;
+      nativeMirrored.clear();
       clearHostedSteerState();
       syncActivity();
       return router.reset();
@@ -844,6 +885,7 @@ export function installRemoteConversationRouting(
       pendingObserveSeq = undefined;
       pendingCancellationSeq = undefined;
       observedIndicator = undefined;
+      nativeMirrored.clear();
       clearHostedSteerState();
       nativePending?.intake.close(); nativePending = undefined;
       activity.dispose();

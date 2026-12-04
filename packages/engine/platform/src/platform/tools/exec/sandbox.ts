@@ -485,32 +485,33 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     }
   }
 
-  if (homeView && input.readOnlyWorkspace !== true) {
-    const canonicalDepth = (rawPath: string): number => canonicalizeSbplPath(rawPath).split(sep).length;
-    const sortedBinds = [...homeView.binds].sort((a, b) => {
-      const canA = canonicalizeSbplPath(a.path);
-      const canB = canonicalizeSbplPath(b.path);
-      return canonicalDepth(a.path) - canonicalDepth(b.path)
-        || canA.length - canB.length
-        || (canA < canB ? -1 : canA > canB ? 1 : 0)
-        // On identical canonical paths, emit write allows before read-only write-denies so read-only wins.
-        || (a.access === 'write' ? 0 : 1) - (b.access === 'write' ? 0 : 1)
-        || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-    });
-    const allowedHomeWriteSubpaths: string[] = [];
-    for (const bind of sortedBinds) {
-      const variants = sbplPathVariants(bind.path);
-      if (bind.access === 'write') {
-        for (const variant of variants) {
-          lines.push(`(allow file-write* (subpath "${escapeSbplString(variant)}"))`);
-          allowedHomeWriteSubpaths.push(variant);
+  if (homeView) {
+    // Flatten every bind's lexical + canonical variants and sort by each variant's OWN path
+    // depth (never canonical depth of another variant) so shallower write allows always precede
+    // deeper read-only write-denies even when a read-only bind is a symlink to a shorter path.
+    // Seed with `baseTmpWriteSubpaths` so read-only binds under /tmp are write-denied too.
+    const variantAccess = new Map<string, 'read' | 'write'>();
+    for (const bind of homeView.binds) {
+      const effectiveAccess: 'read' | 'write' = input.readOnlyWorkspace === true ? 'read' : bind.access;
+      for (const variant of sbplPathVariants(bind.path)) {
+        const existing = variantAccess.get(variant);
+        if (existing === undefined || effectiveAccess === 'read') {
+          variantAccess.set(variant, effectiveAccess);
         }
-      } else {
-        for (const variant of variants) {
-          if (allowedHomeWriteSubpaths.some((writePath) => isPathInside(variant, writePath))) {
-            lines.push(`(deny file-write* (subpath "${escapeSbplString(variant)}"))`);
-          }
-        }
+      }
+    }
+    const sortedVariantEntries = [...variantAccess.entries()].sort(([a], [b]) =>
+      a.split(sep).length - b.split(sep).length
+      || a.length - b.length
+      || (a < b ? -1 : a > b ? 1 : 0),
+    );
+    const allowedHomeWriteSubpaths: string[] = [...baseTmpWriteSubpaths];
+    for (const [variant, access] of sortedVariantEntries) {
+      if (access === 'write') {
+        lines.push(`(allow file-write* (subpath "${escapeSbplString(variant)}"))`);
+        allowedHomeWriteSubpaths.push(variant);
+      } else if (allowedHomeWriteSubpaths.some((writePath) => isPathInside(variant, writePath))) {
+        lines.push(`(deny file-write* (subpath "${escapeSbplString(variant)}"))`);
       }
     }
   }
@@ -561,16 +562,15 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       }
     }
   }
-  const sbplCanonicalDepth = (rawPath: string): number => canonicalizeSbplPath(rawPath).split(sep).length;
-  step5aRoots.sort((a, b) => {
-    const canA = canonicalizeSbplPath(a);
-    const canB = canonicalizeSbplPath(b);
-    return sbplCanonicalDepth(a) - sbplCanonicalDepth(b)
-      || canA.length - canB.length
-      || (canA < canB ? -1 : canA > canB ? 1 : 0)
-      || (a < b ? -1 : a > b ? 1 : 0);
-  });
-  const carvedReadSubpaths = new Set<string>();
+  // Sort by each root's OWN path depth: whenever `kept` is strictly inside `rootA` and `rootB`
+  // lies inside `kept`, `depth(rootA) < depth(kept) <= depth(rootB)` holds unconditionally
+  // (including for symlinked lexical paths), so `rootB`'s deny always runs AFTER `rootA`'s
+  // carve-out while preserving `rootB`'s own strict worktree carve-outs.
+  step5aRoots.sort((a, b) =>
+    a.split(sep).length - b.split(sep).length
+    || a.length - b.length
+    || (a < b ? -1 : a > b ? 1 : 0),
+  );
   for (const rootToCarve of step5aRoots) {
     if (isProtectedCoverRoot(rootToCarve)) continue;
     const escapedRoot = escapeSbplString(rootToCarve);
@@ -587,7 +587,6 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
         || !isPathInside(keptPath, rootToCarve)
       ) return;
       rootCarvedRead.add(keptPath);
-      carvedReadSubpaths.add(keptPath);
       if (writable) rootCarvedWrite.add(keptPath);
       let cursor = dirname(keptPath);
       while (cursor !== '/' && isPathInside(cursor, rootToCarve)) {
@@ -629,13 +628,6 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       lines.push(writeRule);
     }
   };
-  if (carvedReadSubpaths.size > 0) {
-    for (const stateRoot of stateRootVariants) {
-      const insideOrEqualCarved = [...carvedReadSubpaths].some((carved) => isPathInside(stateRoot, carved));
-      if (!insideOrEqualCarved) continue;
-      pushFinalDeny('dir', stateRoot);
-    }
-  }
   if (homeView) {
     for (const hidden of homeView.hidden) {
       for (const variant of sbplPathVariants(hidden.path)) {

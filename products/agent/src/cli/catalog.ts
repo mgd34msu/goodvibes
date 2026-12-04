@@ -1,3 +1,4 @@
+import { parseSshTarget } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { inferProviderFromModel } from '@goodvibes/engine/terminal-shell/cli-command-catalog';
 import type { CliCatalog, CommandFlagSpec, CommandOptionSpec, CommandSpec } from '@goodvibes/engine/terminal-shell';
 import type { GoodVibesCliCommand, GoodVibesCliFlags } from './types.ts';
@@ -421,6 +422,12 @@ export const AGENT_CLI_CATALOG: CliCatalog<GoodVibesCliCommand, FlagField, GoodV
         errors.push('--ssh requires a target.');
       } else if (!isInteractiveSshCommand) {
         errors.push('--ssh is only supported in interactive sessions, not non-interactive commands.');
+      } else {
+        try {
+          parseSshTarget(flags.ssh);
+        } catch (error) {
+          errors.push(`Invalid --ssh target: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
     }
     // One session selector per run: --session names one exactly as --resume <id> does.

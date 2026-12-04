@@ -1248,7 +1248,9 @@ export class ConversationManager {
 
   /** Attach or clear (empty string) a durable label on a session tree entry. */
   public setNodeLabel(targetId: string, label: string): boolean {
-    return this.sessionTree.setLabel(targetId, label) !== null;
+    const updated = this.sessionTree.setLabel(targetId, label) !== null;
+    if (updated) this._messagesRevision++;
+    return updated;
   }
 
   /** List all durable labels recorded on the session tree. */
@@ -1259,6 +1261,7 @@ export class ConversationManager {
   /** Persist branch-scoped `codemode` key/value updates on the active branch. */
   public recordCodemodeStore(entries: Readonly<Record<string, unknown>>): void {
     this.sessionTree.append({ type: 'codemode_store', entries: structuredClone(entries) });
+    this._messagesRevision++;
   }
 
   /** Read branch-scoped `codemode` key/value store for the active branch. */
@@ -1269,6 +1272,7 @@ export class ConversationManager {
   /** Persist branch-scoped virtual-model routing state on the active branch. */
   public recordRouteState(routerId: string, state: unknown): void {
     this.sessionTree.append({ type: 'route_state', routerId, state: structuredClone(state) });
+    this._messagesRevision++;
   }
 
   /** Read the latest branch-scoped routing state for `routerId` on the active branch. */

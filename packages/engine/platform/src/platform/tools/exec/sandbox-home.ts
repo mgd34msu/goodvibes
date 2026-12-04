@@ -525,6 +525,7 @@ interface CoverAroundOptions {
   readonly visited: Set<string>;
   readonly protectedAncestors: readonly string[];
   readonly aliasPairs: readonly (readonly [string, string])[];
+  readonly enclosingStateRoots?: readonly string[] | undefined;
   readonly canMountTarget?: ((targetPath: string) => boolean) | undefined;
 }
 
@@ -562,33 +563,83 @@ function coverAround(
       if (childInside.length > 0) {
         if (!childInside.some((path) => path === child)) {
           try {
-            if (statSync(child).isDirectory()) coverAround(child, keep, out, options);
+            if (statSync(child).isDirectory()) {
+              const baseVisited = new Set(options.visited);
+              coverAround(child, keep, out, { ...options, visited: new Set(baseVisited) });
+              const real = realpathSync(child);
+              if (
+                real !== child
+                && !isProtectedCoverRoot(real)
+                && !options.protectedAncestors.some((ancestor) => within(ancestor, real))
+              ) {
+                const realKeep = projectKeptAcrossAlias(keep, child, real);
+                const nextRoots = [...(options.enclosingStateRoots ?? []), real];
+                coverAround(real, realKeep, out, {
+                  ...options,
+                  visited: new Set(baseVisited),
+                  enclosingStateRoots: nextRoots,
+                });
+                for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
+                  if (lexicalRoot === canonicalRoot || !within(real, canonicalRoot)) continue;
+                  const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
+                  if (
+                    mapped === child
+                    || mapped === real
+                    || isProtectedCoverRoot(mapped)
+                    || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))
+                  ) continue;
+                  coverAround(mapped, projectKeptAcrossAlias(realKeep, mapped, real), out, {
+                    ...options,
+                    visited: new Set(baseVisited),
+                    enclosingStateRoots: [...nextRoots, mapped],
+                  });
+                }
+              }
+            }
           } catch { /* broken symlink */ }
         }
       } else {
         // Cover the symlink's resolved target instead of mounting on the symlink leaf itself,
         // which causes bubblewrap to abort with "Can't mount on symlink destination".
-        // Never cover system/runtime roots, kept paths, or ancestors of kept paths / $HOME.
+        // Never cover system/runtime roots, strictly nested kept paths, or ancestors of kept paths / $HOME.
         try {
           const real = realpathSync(child);
           if (isProtectedCoverRoot(real)) continue;
-          if (keep.some((kept) => within(real, kept) || within(kept, real))) continue;
+          const isAncestorOfStateRoot = (kept: string): boolean =>
+            (options.enclosingStateRoots ?? []).some((rootDir) => within(rootDir, kept));
+          if (keep.some((kept) => within(kept, real) || (!isAncestorOfStateRoot(kept) && within(real, kept)))) continue;
           if (options.protectedAncestors.some((ancestor) => within(ancestor, real))) continue;
           const targetSt = statSync(real);
           const emitTarget = (target: string): void => {
             if (!canMount(target)) return;
             if (targetSt.isDirectory()) {
-              coverAround(target, keep, out, { ...options, visited: new Set(options.visited) });
+              coverAround(target, keep, out, {
+                ...options,
+                visited: new Set(options.visited),
+                enclosingStateRoots: [...(options.enclosingStateRoots ?? []), target],
+              });
             } else {
               out.push({ path: target, kind: 'file' });
             }
           };
           emitTarget(real);
           for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
-            if (lexicalRoot === canonicalRoot || !within(real, canonicalRoot)) continue;
-            const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
-            if (isProtectedCoverRoot(mapped) || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))) continue;
-            emitTarget(mapped);
+            if (lexicalRoot === canonicalRoot) continue;
+            if (within(real, canonicalRoot)) {
+              const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
+              if (isProtectedCoverRoot(mapped) || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))) continue;
+              emitTarget(mapped);
+            } else if (targetSt.isDirectory() && within(canonicalRoot, real)) {
+              if (
+                isProtectedCoverRoot(lexicalRoot)
+                || options.protectedAncestors.some((ancestor) => within(ancestor, lexicalRoot))
+                || !canMount(lexicalRoot)
+              ) continue;
+              try {
+                const aliasSt = statSync(canonicalRoot);
+                out.push({ path: lexicalRoot, kind: aliasSt.isDirectory() ? 'dir' : 'file' });
+              } catch { /* broken symlink */ }
+            }
           }
         } catch { /* broken symlink leaks nothing */ }
       }
@@ -793,12 +844,14 @@ export function goodVibesStateCovers(
       || out.some((covered) => covered.kind === 'dir' && within(lexicalDir, covered.path));
 
     const chunk: { path: string; kind: 'file' | 'dir' }[] = [];
+    const baseEnclosingRoots = [canonicalDir, lexicalDir];
     if (!canonicalCovered) {
       seenCanonical.add(canonicalDir);
       coverAround(canonicalDir, effectiveKept, chunk, {
         visited: new Set<string>(),
         protectedAncestors,
         aliasPairs,
+        enclosingStateRoots: baseEnclosingRoots,
         canMountTarget: canMountInBwrap,
       });
     }
@@ -807,6 +860,7 @@ export function goodVibesStateCovers(
         visited: new Set<string>(),
         protectedAncestors,
         aliasPairs,
+        enclosingStateRoots: baseEnclosingRoots,
         canMountTarget: canMountInBwrap,
       });
     }
@@ -827,6 +881,7 @@ export function goodVibesStateCovers(
             visited: new Set<string>(),
             protectedAncestors,
             aliasPairs,
+            enclosingStateRoots: [...baseEnclosingRoots, mapped],
             canMountTarget: canMountInBwrap,
           });
         }
@@ -852,6 +907,7 @@ export function goodVibesStateCovers(
             visited: new Set<string>(),
             protectedAncestors,
             aliasPairs,
+            enclosingStateRoots: [...baseEnclosingRoots, lexicalRoot, canonicalRoot],
             canMountTarget: canMountInBwrap,
           });
         }

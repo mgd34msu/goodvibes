@@ -974,10 +974,12 @@ async function main(prepared: PreparedShellCliRuntime) {
     return true;
   };
   if (cli.flags.ssh) {
+    let sshTransport: ReturnType<typeof createSshStdioTransport> | undefined;
     try {
       const sshTarget = parseSshTarget(cli.flags.ssh);
-      const sshTransport = createSshStdioTransport(sshTarget);
-      unsubs.push(() => sshTransport.close());
+      sshTransport = createSshStdioTransport(sshTarget);
+      const activeTransport = sshTransport;
+      unsubs.push(() => activeTransport.close());
       const sshClient = createSshRemoteToolClient({
         target: sshTarget,
         authorize: async (tool, params, signal?: AbortSignal) => {
@@ -992,7 +994,7 @@ async function main(prepared: PreparedShellCliRuntime) {
           );
           return allowed ? { allowed: true } : { allowed: false, reason: `Local permission gate denied remote ${tool} on ${sshTarget.host}.` };
         },
-        sendFrame: (frame, signal) => sshTransport.sendFrame(frame, signal),
+        sendFrame: (frame, signal) => activeTransport.sendFrame(frame, signal),
       });
       const overridden = installSshToolOverrides(ctx.toolRegistry, sshClient);
       // Re-apply Agent's tool policy guard over the SSH-overridden tools with SSH-aware read admission.
@@ -1005,7 +1007,10 @@ async function main(prepared: PreparedShellCliRuntime) {
         'info',
       );
     } catch (error) {
-      systemMessageRouter.high(`[SSH] Could not attach remote tool shim: ${summarizeError(error)}`, 'error');
+      try { sshTransport?.close(); } catch { /* best-effort cleanup */ }
+      throw new Error(
+        `Could not attach --ssh remote tool shim for "${cli.flags.ssh}": ${summarizeError(error)}. Refusing to fall back to local tools.`,
+      );
     }
   }
   let renderedInlineImageCount = 0;

@@ -29,7 +29,15 @@ const sshReadCaptures = new WeakMap<object, SshReadCapture>();
 let sshReadProjectionSequence = 0;
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const SSH_PRODUCT_SECRET_PATH_RE = /(?:^|\/)\.goodvibes\/(?:secrets|credentials(?:\.json)?|auth-users\.json|auth-bootstrap\.txt|operator-token|companion-token)/i;
+const SSH_PRODUCT_SECRET_PATH_RE = /(?:^|\/)\.goodvibes\/(?:(?:[^/]+\/)*)?(?:(?:[^/]+\.)?secrets(?:\.[^/]+)?|credentials(?:\.[^/]+)?|auth-users\.json|auth-bootstrap\.txt|operator-tokens?(?:\.[^/]+)?|companion-token(?:\.[^/]+)?|device-tokens?(?:\.[^/]+)?)(?:\/|$)/i;
+
+function extractSshReadCwd(args: Record<string, unknown>): string | undefined {
+  if (args.cwd === undefined) return undefined;
+  if (typeof args.cwd !== 'string' || CONTROL_CHAR_RE.test(args.cwd)) {
+    throw new ToolInputProjectionError('invalid');
+  }
+  return args.cwd;
+}
 
 function extractSshReadPaths(args: Record<string, unknown>): readonly string[] {
   if (!Array.isArray(args.files) || args.files.length === 0) {
@@ -53,9 +61,14 @@ function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
     async project(request) {
       request.assertCurrent();
       request.signal?.throwIfAborted();
+      const rawCwd = extractSshReadCwd(request.args);
+      const effectiveRoot = rawCwd && rawCwd.trim().length > 0 ? posix.resolve(root, rawCwd.trim()) : root;
+      if (SSH_PRODUCT_SECRET_PATH_RE.test(effectiveRoot)) {
+        throw new ToolInputProjectionError('held', 'Paths inside GoodVibes credential directories cannot be read via SSH.');
+      }
       const rawPaths = extractSshReadPaths(request.args);
       const resolvedPaths = rawPaths.map((inputPath) => {
-        const normalized = posix.resolve(root, inputPath);
+        const normalized = posix.resolve(effectiveRoot, inputPath);
         if (SSH_PRODUCT_SECRET_PATH_RE.test(normalized)) {
           throw new ToolInputProjectionError('held', 'Paths inside GoodVibes credential directories cannot be read via SSH.');
         }
@@ -74,7 +87,7 @@ function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
         executionContext: context,
         admissionEvidence: Object.freeze({
           kind: 'agent-read',
-          root,
+          root: effectiveRoot,
           paths: Object.freeze([...new Set(resolvedPaths)]),
           revision: `ssh-read-projection-${sshReadProjectionSequence}`,
         }),
@@ -82,6 +95,9 @@ function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
           if (capture.released) throw new ToolInputProjectionError('stale');
         },
         assertRepairedArgs: (repairedArgs) => {
+          if (extractSshReadCwd(repairedArgs) !== rawCwd) {
+            throw new ToolInputProjectionError('binding-changed');
+          }
           const next = extractSshReadPaths(repairedArgs);
           if (next.length !== rawPaths.length || next.some((path, index) => path !== rawPaths[index])) {
             throw new ToolInputProjectionError('binding-changed');

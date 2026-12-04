@@ -22,6 +22,7 @@
  */
 // The credential catalog alone, not the providers module: argument parsing runs
 // on every invocation, `--version` included, and must not load the provider stack.
+import { parseSshTarget } from '@goodvibes/engine/platform/platform/runtime/remote';
 import type { CliCatalog, CommandFlagSpec, CommandOptionSpec, CommandSpec, EngineParseResult } from './cli-catalog-types.js';
 import type { GoodVibesCliCommand, GoodVibesCliFlags, GoodVibesCliOutputFormat } from './cli-types.js';
 
@@ -379,6 +380,12 @@ function postProcess(
       errors.push('--ssh requires a target.');
     } else if (!isInteractiveSshCommand) {
       errors.push('--ssh is only supported in interactive sessions, not non-interactive commands.');
+    } else {
+      try {
+        parseSshTarget(flags.ssh);
+      } catch (error) {
+        errors.push(`Invalid --ssh target: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
   // `do` and `find` reach the daemon this program is set to; --hostname (--host) and --port only say where a server or

@@ -1137,8 +1137,8 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
         expect(worktreeProfile).toContain(`(deny file-read* (literal "${canonicalGvSecret}"))`);
         expect(worktreeProfile).toContain(`(deny file-write* (literal "${canonicalGvSecret}"))`);
 
-        const cacheAllowWriteIdx = wtLines.indexOf(`(allow file-write* (subpath "${canonicalHomeCache}"))`);
-        const roSubdirDenyWriteIdx = wtLines.indexOf(`(deny file-write* (subpath "${canonicalHomeRoSubdir}"))`);
+        const cacheAllowWriteIdx = wtLines.lastIndexOf(`(allow file-write* (subpath "${canonicalHomeCache}"))`);
+        const roSubdirDenyWriteIdx = wtLines.lastIndexOf(`(deny file-write* (subpath "${canonicalHomeRoSubdir}"))`);
         expect(cacheAllowWriteIdx).toBeGreaterThan(-1);
         expect(roSubdirDenyWriteIdx).toBeGreaterThan(cacheAllowWriteIdx);
       } finally {

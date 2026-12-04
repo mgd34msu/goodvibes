@@ -336,6 +336,36 @@ function withheldValue(child: unknown): unknown {
     : WITHHELD_TEXT;
 }
 
+function tryUnboxTelemetryString(
+  value: object,
+): { readonly kind: 'string'; readonly value: string } | { readonly kind: 'fake' } | { readonly kind: 'none' } {
+  if (value instanceof String) {
+    try { return { kind: 'string', value: String.prototype.valueOf.call(value) }; }
+    catch { return { kind: 'fake' }; }
+  }
+  if (!Array.isArray(value)) {
+    const len = Object.getOwnPropertyDescriptor(value, 'length');
+    if (len && 'value' in len && typeof len.value === 'number' && !len.writable && !len.enumerable && !len.configurable) {
+      try { return { kind: 'string', value: String.prototype.valueOf.call(value) }; }
+      catch { /* ordinary object with frozen non-enumerable length */ }
+    }
+  }
+  return { kind: 'none' };
+}
+
+function readOwnOrInheritedStringData(obj: object, prop: string): string | null | undefined {
+  let cur: object | null = obj;
+  for (let depth = 0; cur !== null && depth < 16; depth++) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc !== undefined) {
+      if (!('value' in desc) || typeof desc.value !== 'string') return null;
+      return desc.value;
+    }
+    cur = Object.getPrototypeOf(cur) as object | null;
+  }
+  return undefined;
+}
+
 /**
  * `withhold` names fields of this object (or of each element of this array)
  * that an event's classification withholds; `eventType` is set only for the
@@ -343,34 +373,69 @@ function withheldValue(child: unknown): unknown {
  */
 function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly string[], eventType?: string): unknown {
   if (typeof value === 'string') return safeTelemetryText(value);
+  if (typeof value === 'bigint') return value.toString();
   if (value === null || typeof value !== 'object') return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)) {
     return '[REDACTED]';
   }
-  if (value instanceof String) {
-    try { return safeValue(String.prototype.valueOf.call(value), seen, withhold); } catch { return '[REDACTED]'; }
-  }
+  const unboxedStr = tryUnboxTelemetryString(value);
+  if (unboxedStr.kind === 'fake') return '[REDACTED]';
+  if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold);
   if (value instanceof Number) {
     try { return Number.prototype.valueOf.call(value); } catch { return '[REDACTED]'; }
   }
   if (value instanceof Boolean) {
     try { return Boolean.prototype.valueOf.call(value); } catch { return '[REDACTED]'; }
   }
+  if (value instanceof Date) {
+    try {
+      const time = Date.prototype.getTime.call(value);
+      return Number.isNaN(time) ? 'Invalid Date' : Date.prototype.toISOString.call(value);
+    } catch {
+      return '[REDACTED]';
+    }
+  }
+  if (value instanceof Error) {
+    const name = readOwnOrInheritedStringData(value, 'name');
+    const message = readOwnOrInheritedStringData(value, 'message');
+    if (name === null || message === null) return '[REDACTED]';
+    return safeTelemetryText(`${name ?? 'Error'}: ${message ?? ''}`);
+  }
   if (seen.has(value)) return '[Circular]';
   seen.add(value);
   try {
-    if (Array.isArray(value)) return value.map((item) => safeValue(item, seen, withhold));
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    if (Array.isArray(value)) {
+      const items: unknown[] = [];
+      for (let index = 0; index < value.length; index++) {
+        const descriptor = descriptors[String(index)];
+        items.push(
+          descriptor === undefined
+            ? undefined
+            : !('value' in descriptor)
+              ? '[REDACTED]'
+              : safeValue(descriptor.value, seen, withhold),
+        );
+      }
+      return items;
+    }
     const result: Record<string, unknown> = {};
-    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+    for (const [key, descriptor] of Object.entries(descriptors)) {
       if (!descriptor.enumerable) continue;
+      const safeKey = safeTelemetryText(key);
+      let outputKey = safeKey;
+      let suffix = 1;
+      while (Object.hasOwn(result, outputKey)) outputKey = `${safeKey} [${suffix++}]`;
       let projected: unknown;
-      if (!('value' in descriptor)) {
+      if (safeKey !== key || !('value' in descriptor)) {
         projected = '[REDACTED]';
       } else {
         const rawChild: unknown = descriptor.value;
         let child: unknown = rawChild;
-        if (rawChild instanceof String) {
-          try { child = String.prototype.valueOf.call(rawChild); } catch { child = '[REDACTED]'; }
+        if (rawChild !== null && typeof rawChild === 'object') {
+          const childUnboxed = tryUnboxTelemetryString(rawChild);
+          if (childUnboxed.kind === 'fake') child = '[REDACTED]';
+          else if (childUnboxed.kind === 'string') child = childUnboxed.value;
         }
         const withheld = withheldFieldKind(fieldName(key));
         const declared = eventType !== undefined ? eventFieldClass(eventType, key) : undefined;
@@ -386,7 +451,7 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
           projected = safeValue(child, seen);
         }
       }
-      Object.defineProperty(result, key, {
+      Object.defineProperty(result, outputKey, {
         value: projected,
         enumerable: true,
         writable: true,

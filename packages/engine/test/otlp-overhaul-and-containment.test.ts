@@ -338,18 +338,26 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     const fakeHome = join(tmpdir(), 'gv-fake-home-r2');
     const badAutoBinds = programReadOnlyPaths('/bin/sh', ['/run', '/tmp/..', '/tmp', '/proc', '/dev', '/var/lib', `${fakeHome}/..`], '/tmp/ws', fakeHome);
     expect(badAutoBinds).toEqual([]);
-    // projectSafeTelemetryValue redacts Buffer/TypedArray and unboxes String/Number/Boolean safely.
+    // projectSafeTelemetryValue redacts Buffer/TypedArray, unboxes String/Number/Boolean, redacts credential keys, and uses intrinsic Date serialization.
     const boxedSecret = syntheticCredential('sk-', 'telemetry-boxed-secret', 24);
-    const safeProj = projectSafeTelemetryValue({ metadata: Buffer.from('SECRET_BUF'), tag: new String(boxedSecret) }) as Record<string, unknown>;
+    const spoofedDate = Object.assign(new Date('2026-01-01T00:00:00.000Z'), { toISOString: () => boxedSecret });
+    const safeProj = projectSafeTelemetryValue({
+      metadata: Buffer.from('SECRET_BUF'),
+      tag: new String(boxedSecret),
+      at: spoofedDate,
+      [boxedSecret]: 'value-under-secret-key',
+    }) as Record<string, unknown>;
     expect(safeProj['metadata']).toBe('[REDACTED]');
     expect(String(safeProj['tag'])).not.toContain(boxedSecret);
+    expect(safeProj['at']).toBe('2026-01-01T00:00:00.000Z');
+    expect(JSON.stringify(safeProj)).not.toContain(boxedSecret);
     // stripDynamicLinkerEnv strips LD_PRELOAD / DYLD_INSERT_LIBRARIES / GLIBC_TUNABLES while preserving normal vars.
     const cleanedEnv = stripDynamicLinkerEnv({ LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib', GLIBC_TUNABLES: 'glibc.malloc.check=1', SAFE_VAR: '1' });
     expect(cleanedEnv['LD_PRELOAD']).toBeUndefined();
     expect(cleanedEnv['DYLD_INSERT_LIBRARIES']).toBeUndefined();
     expect(cleanedEnv['GLIBC_TUNABLES']).toBeUndefined();
     expect(cleanedEnv['SAFE_VAR']).toBe('1');
-    // sanitizeTerminalOutput blocks BEL/DEL Escape-state smuggling, partial multi-line OSC prefixes, Kitty/iTerm2 OSCs, leading-zero OSC 52, C1 OSC, empty-param OSC 0, VT500 C0 smuggling, CURSOR_MARKER splice, nested reconstruction, unterminated OSC/ESC, and sentinel spoofing while preserving SGR and OSC 8.
+    // sanitizeTerminalOutput strictly allowlists SGR + safe OSC 8 (no C1 bytes, no non-SGR CSI, no 2-byte ESC, no embedded CURSOR_MARKER).
     expect(sanitizeTerminalOutput('\x1b]052;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x9d52;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b];SpoofedTitle\x07ok')).toBe('ok');
@@ -360,8 +368,13 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(sanitizeTerminalOutput('\x1b]52\n;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]99;i=1:d=0;Fake\x1b\\ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]1337;CopyToClipboard=1\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b]8;;\x9d52;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b[6nok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b[?1049hok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1bcok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]5')).toBe('');
     expect(sanitizeTerminalOutput(`\x1b${CURSOR_MARKER}]52;c;YWJj\x07ok`, { preserveCursorMarker: true })).toBe('ok');
+    expect(sanitizeTerminalOutput(`\x1b]8;;https://example.com${CURSOR_MARKER}\x07link`, { preserveCursorMarker: true })).toBe('\x1b]8;;https://example.com\x07link');
     expect(sanitizeTerminalOutput('\x1b]\x1b_x\x0752;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalOutput('\x1b]52;c;unterminated')).toBe('');
     expect(sanitizeTerminalOutput('\x1b]52')).toBe('');
@@ -370,7 +383,10 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(sanitizeTerminalOutput('\x1b[31mred\x1b[0m')).toBe('\x1b[31mred\x1b[0m');
     expect(sanitizeTerminalOutput('\x1b]8;;https://example.com\x07link\x1b]8;;\x07')).toBe('\x1b]8;;https://example.com\x07link\x1b]8;;\x07');
     expect(sanitizeTerminalOutput('\u0000GV_CURSOR_MARKER\u0000', { preserveCursorMarker: true })).not.toContain('\x1b_pi:c\x07');
-    expect(sanitizeTerminalPlainText('\x1b\x1b[0m]52;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalPlainText('\x1b\x1b[0m]52;c;YWJj\x07ok')).not.toContain('\x1b');
+    expect(sanitizeTerminalPlainText('\x1b]5\x1b[0m2;c;YWJj\x07ok')).toBe('ok');
+    expect(sanitizeTerminalPlainText('\x1b]8;;https://example.com\x07link\x1b]8;;\x07')).toBe('link');
+    expect(sanitizeTerminalPlainText('\x1b[2\x7fJ\x1b[6nok')).toBe('ok');
 
     const writes: string[] = [];
     const renderer = new InlineViewportRenderer(

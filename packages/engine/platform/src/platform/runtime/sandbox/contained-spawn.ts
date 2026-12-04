@@ -42,6 +42,8 @@ export interface Containment {
 
 export interface ContainedSpawn {
   readonly argv: readonly string[];
+  /** Optional trusted workspace root distinct from `cwd` (prevents untrusted read-only `cwd` from being treated as workspace). */
+  readonly workspaceDir?: string | undefined;
   readonly cwd: string;
   /** `scrubbed`: PATH, locale, TZ and TERM only, with HOME pointing at the boundary's private home. */
   readonly env: 'scrubbed' | Readonly<Record<string, string>>;
@@ -105,6 +107,7 @@ function plan(spawn: ContainedSpawn): { readonly argv: readonly string[]; readon
         seatbeltPath: availability.seatbeltPath,
         command,
         args,
+        ...(spawn.workspaceDir ? { workspaceDir: spawn.workspaceDir } : {}),
         cwd: spawn.cwd,
         writable: containment.writable,
         readOnly: containment.readOnly ?? [],
@@ -122,8 +125,14 @@ function plan(spawn: ContainedSpawn): { readonly argv: readonly string[]; readon
     return {
       argv: containedArgv({
         backend: 'bubblewrap',
-        bwrapPath: availability.bwrapPath, command, args, cwd: spawn.cwd,
-        writable: containment.writable, readOnly: containment.readOnly ?? [], network: containment.network,
+        bwrapPath: availability.bwrapPath,
+        command,
+        args,
+        ...(spawn.workspaceDir ? { workspaceDir: spawn.workspaceDir } : {}),
+        cwd: spawn.cwd,
+        writable: containment.writable,
+        readOnly: containment.readOnly ?? [],
+        network: containment.network,
       }),
       applied: { backend: 'bubblewrap', network: containment.network },
     };

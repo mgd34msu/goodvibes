@@ -48,22 +48,38 @@ export function isFocusable(value: unknown): value is Focusable {
  */
 // VT500 Escape-state ignored/executed bytes that remain in Escape state (0x00–0x17 including BEL \x07, 0x19, 0x1c–0x1f, and DEL \x7f).
 const VT500_ESC_IGN = '[\\x00-\\x17\\x19\\x1c-\\x1f\\x7f]*';
-// All 7-bit (\x1b]) and 8-bit C1 (\x9d) OSC sequences (terminated or unterminated);
-// allowlisted strictly to well-formed terminated OSC 8 hyperlinks below.
-const ALL_OSC_RE = new RegExp(
-  `(?:\\x1b${VT500_ESC_IGN}\\]|\\x9d)(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`,
-  'g',
-);
-const SAFE_OSC8_RE = /^\x1b\]8;[^\x00-\x1f\x7f\x9c]*;[^\x00-\x1f\x7f\x9c]*(?:\x07|\x1b\\)$/;
-// Blocked 7-bit (\x1b[_^XP]) and 8-bit C1 (DCS/SOS/PM/APC) control strings, terminated or unterminated.
+// Single-class unions (zero overlapping quantifiers -> strictly O(n), no ReDoS):
+// - CSI parameter (0x30-0x3f) + intermediate (0x20-0x2f) + VT500 ignored bytes
+const VT500_CSI_BODY = '[\\x00-\\x17\\x19\\x1c-\\x3f\\x7f]*';
+// - nF ESC intermediate (0x20-0x2f) + VT500 ignored bytes
+const VT500_NF_BODY = '[\\x00-\\x17\\x19\\x1c-\\x2f\\x7f]*';
+// Blocked 7-bit (\x1b[_^XP]) and 8-bit C1 (DCS/SOS/PM/APC) control strings, run first so nested APC/DCS inside an OSC prefix is stripped before outer OSC evaluation.
 const BLOCKED_CTRL_STRING_RE = new RegExp(
   `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`,
   'g',
 );
-// Dangling ESC (with optional Escape-state ignored bytes) at end of a line cannot carry VT500 Escape state across a newline join.
-const DANGLING_ESC_RE = new RegExp(`\\x1b${VT500_ESC_IGN}$`, 'g');
-// 7-bit and 8-bit CSI sequences for plain-text stripping.
-const ANY_CSI_RE = new RegExp(`(?:\\x1b${VT500_ESC_IGN}\\[|\\x9b)[0-?]*[ -/]*[@-~]`, 'g');
+// Unified VT500 escape & C1 matcher:
+// 1. Control strings (DCS/SOS/PM/APC, 7-bit or C1)
+// 2. OSC (7-bit or C1, terminated or unterminated)
+// 3. CSI (7-bit or C1, terminated or unterminated, with VT500 C0/DEL tolerance)
+// 4. nF / 2-byte / dangling ESC (including stray ESC before another ESC)
+// 5. Bare C1 controls (0x80-0x9f)
+const UNIFIED_TERMINAL_ESCAPE_RE = new RegExp(
+  `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
+  + `|(?:\\x1b${VT500_ESC_IGN}\\]|\\x9d)(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
+  + `|(?:\\x1b${VT500_ESC_IGN}\\[|\\x9b)${VT500_CSI_BODY}(?:[@-~]|$)`
+  + `|\\x1b${VT500_ESC_IGN}(?=\\x1b)`
+  + `|\\x1b${VT500_NF_BODY}(?:[0-~]|$)`
+  + `|[\\x80-\\x9f]`,
+  'g',
+);
+// Strict allowlist for styled terminal output: SGR color/attribute sequences and well-formed terminated OSC 8 hyperlinks (excluding ALL C0, DEL, and C1 0x80-0x9f bytes).
+const SAFE_SGR_RE = /^\x1b\[[0-9;:]*m$/;
+const SAFE_OSC8_RE = /^\x1b\]8;[^\x00-\x1f\x7f-\x9f]*;[^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\)$/;
+
+function isAllowedStyledEscape(matched: string): boolean {
+  return SAFE_SGR_RE.test(matched) || SAFE_OSC8_RE.test(matched);
+}
 
 function stripRegexWithOffsets(
   text: string,
@@ -76,7 +92,8 @@ function stripRegexWithOffsets(
   let lastIndex = 0;
   let nextOffsets = offsets;
   let match: RegExpExecArray | null;
-  const spans: Array<{ readonly start: number; readonly end: number }> = [];
+  const removedSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  const preservedSpans: Array<{ readonly start: number; readonly end: number }> = [];
   while ((match = pattern.exec(text)) !== null) {
     const matched = match[0];
     const start = match.index;
@@ -86,20 +103,27 @@ function stripRegexWithOffsets(
       continue;
     }
     if (allowMatch && allowMatch(matched)) {
+      preservedSpans.push({ start, end });
       continue;
     }
-    spans.push({ start, end });
+    removedSpans.push({ start, end });
     out += text.slice(lastIndex, start);
     lastIndex = end;
   }
-  if (spans.length === 0) return { text, offsets };
-  out += text.slice(lastIndex);
-  if (nextOffsets.length > 0) {
+  const nextText = removedSpans.length === 0 ? text : out + text.slice(lastIndex);
+  if (nextOffsets.length > 0 && (removedSpans.length > 0 || preservedSpans.length > 0)) {
     const updated: number[] = [];
     for (const pos of nextOffsets) {
       let dropped = false;
+      for (const span of preservedSpans) {
+        if (pos > span.start && pos < span.end) {
+          dropped = true;
+          break;
+        }
+      }
+      if (dropped) continue;
       let shift = 0;
-      for (const span of spans) {
+      for (const span of removedSpans) {
         if (pos > span.start && pos < span.end) {
           dropped = true;
           break;
@@ -112,40 +136,35 @@ function stripRegexWithOffsets(
     }
     nextOffsets = updated;
   }
-  return { text: out, offsets: nextOffsets };
+  return { text: nextText, offsets: nextOffsets };
 }
 
-function sanitizeTerminalSegment(segment: string, initialOffsets: number[] = []): { readonly text: string; readonly offsets: number[] } {
+function sanitizeTerminalSegment(
+  segment: string,
+  initialOffsets: number[] = [],
+  allowStyling = true,
+): { readonly text: string; readonly offsets: number[] } {
   let text = segment;
   let offsets = initialOffsets;
   // Iterate to a fixed point so nested sequences (e.g. \x1b]\x1b_x\x0752;...)
-  // cannot reconstruct a blocked OSC/DCS/APC sequence after a single pass.
-  // Run BLOCKED_CTRL_STRING_RE before ALL_OSC_RE so nested APC/DCS inside an
-  // OSC prefix is stripped first and the reconstructed outer OSC is caught next.
+  // cannot reconstruct a blocked escape sequence after a single pass.
+  const allowFn = allowStyling ? isAllowedStyledEscape : undefined;
   let previous: string;
   do {
     previous = text;
     ({ text, offsets } = stripRegexWithOffsets(text, BLOCKED_CTRL_STRING_RE, offsets));
-    ({ text, offsets } = stripRegexWithOffsets(text, ALL_OSC_RE, offsets, (m) => SAFE_OSC8_RE.test(m)));
-    ({ text, offsets } = stripRegexWithOffsets(text, DANGLING_ESC_RE, offsets));
+    ({ text, offsets } = stripRegexWithOffsets(text, UNIFIED_TERMINAL_ESCAPE_RE, offsets, allowFn));
   } while (text !== previous);
   return { text, offsets };
 }
 
 /**
- * Strip all blocked terminal control strings/OSCs and all 7-bit/8-bit CSI
- * sequences to a fixed point so splicing CSI inside a blocked OSC/APC
- * (e.g. `\x1b\x1b[0m]52;...`) can never reconstruct an escape sequence.
+ * Strip all terminal escape sequences (OSC including OSC 8, CSI including SGR,
+ * DCS/APC/PM/SOS, 2-byte/nF ESC, and bare C1 bytes) to a fixed point so plain-text
+ * surfaces (screen-reader mode, plugin modals) never emit escape sequences.
  */
 export function sanitizeTerminalPlainText(input: string): string {
-  let text = stripCursorMarker(input);
-  let previous: string;
-  do {
-    previous = text;
-    text = sanitizeTerminalSegment(text).text;
-    text = text.replace(ANY_CSI_RE, '');
-  } while (text !== previous);
-  return text;
+  return sanitizeTerminalSegment(stripCursorMarker(input), [], false).text;
 }
 
 export function sanitizeTerminalOutput(input: string, options: { readonly preserveCursorMarker?: boolean | undefined } = {}): string {

@@ -163,29 +163,40 @@ const DYNAMIC_LINKER_ENV_RE = /^(?:LD_|DYLD_|GCONV_PATH$|LOCPATH$|GETCONF_DIR$|H
 
 const MAX_SPECIAL_NODE_SCAN_DEPTH = 4;
 const MAX_SPECIAL_NODE_SCAN_ENTRIES = 1024;
+const INSTALL_ROOT_RUNTIME_SUBDIRS = ['run', 'var', 'tmp', 'sockets'];
+const INSTALL_ROOT_SAFE_TOOLCHAIN_SUBDIRS = ['bin', 'lib', 'lib64', 'libexec', 'share', 'include'];
 
-function directoryContainsSpecialNode(dir: string, recursive = true): boolean {
+function scanDirectorySpecialNodes(dir: string, maxDepth = MAX_SPECIAL_NODE_SCAN_DEPTH): 'clean' | 'found' | 'limit' {
   let visited = 0;
-  const walk = (current: string, depth: number): boolean => {
+  let hitLimit = false;
+  const walk = (current: string, depth: number): 'clean' | 'found' | 'limit' => {
     let entries;
     try {
       entries = readdirSync(current, { withFileTypes: true });
     } catch {
       // Fail closed if the directory cannot be inspected.
-      return true;
+      return 'found';
     }
     for (const entry of entries) {
       visited += 1;
-      if (visited > MAX_SPECIAL_NODE_SCAN_ENTRIES) return true;
-      if (entry.isSocket() || entry.isFIFO() || entry.isCharacterDevice() || entry.isBlockDevice()) {
-        return true;
+      if (visited > MAX_SPECIAL_NODE_SCAN_ENTRIES) {
+        hitLimit = true;
+        return 'limit';
       }
-      if (recursive && entry.isDirectory() && !entry.isSymbolicLink()) {
-        if (depth >= MAX_SPECIAL_NODE_SCAN_DEPTH) return true;
-        if (walk(resolve(current, entry.name), depth + 1)) return true;
+      if (entry.isSocket() || entry.isFIFO() || entry.isCharacterDevice() || entry.isBlockDevice()) {
+        return 'found';
+      }
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        if (depth >= maxDepth) {
+          hitLimit = true;
+          continue;
+        }
+        const sub = walk(resolve(current, entry.name), depth + 1);
+        if (sub === 'found') return 'found';
+        if (sub === 'limit') hitLimit = true;
       }
     }
-    return false;
+    return hitLimit ? 'limit' : 'clean';
   };
   return walk(dir, 0);
 }
@@ -278,33 +289,83 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
         // Non-existent sensitive dir; nothing to block.
       }
     }
+    // Reject symlinked targets of personal user folders when outside the workspace.
+    if (!inWorkspace) {
+      for (const userFolder of ['Documents', 'Desktop', 'Downloads']) {
+        try {
+          const target = realpathSync(resolve(homeBase, userFolder));
+          if (within(candidate, target) || within(target, candidate)) return true;
+        } catch {
+          // Non-existent user folder; nothing to block.
+        }
+      }
+    }
     return false;
   };
-  const add = (rawPath: string, recursiveSpecialScan: boolean): void => {
+  const normalizeSafeCandidate = (rawPath: string): string | null => {
     const lexical = resolve(rawPath);
-    if (isBlockedCandidate(lexical)) return;
+    if (isBlockedCandidate(lexical)) return null;
     let canonical: string;
     try {
       canonical = realpathSync(lexical);
     } catch {
-      return;
+      return null;
     }
-    if (isBlockedCandidate(canonical)) return;
+    if (isBlockedCandidate(canonical)) return null;
     if (
       SYSTEM_ROOTS.some((root) => within(canonical, root))
       || within(canonical, resolvedWorkspaceLexical)
       || within(canonical, realWorkspace())
     ) {
+      return null;
+    }
+    return canonical;
+  };
+  const add = (rawPath: string): void => {
+    const canonical = normalizeSafeCandidate(rawPath);
+    if (!canonical) return;
+    // Never auto-bind a directory containing Unix sockets, FIFOs, or device nodes (fail closed on limit).
+    if (scanDirectorySpecialNodes(canonical) !== 'clean') return;
+    paths.add(canonical);
+  };
+  const addInstallRoot = (rawRoot: string, execDir: string): void => {
+    const canonical = normalizeSafeCandidate(rawRoot);
+    if (!canonical) return;
+    const scan = scanDirectorySpecialNodes(canonical);
+    if (scan === 'clean') {
+      paths.add(canonical);
       return;
     }
-    // Never auto-bind a directory containing Unix sockets, FIFOs, or device nodes.
-    if (directoryContainsSpecialNode(canonical, recursiveSpecialScan)) return;
-    paths.add(canonical);
+    if (scan === 'found') return;
+    // Large toolchain prefix (e.g. /opt/homebrew): reject if executable dir or runtime subdirs hold sockets,
+    // otherwise bind only clean standard toolchain subdirectories rather than the whole prefix.
+    const canonicalExecDir = normalizeSafeCandidate(execDir);
+    if (canonicalExecDir && scanDirectorySpecialNodes(canonicalExecDir, 1) === 'found') return;
+    for (const rtSub of INSTALL_ROOT_RUNTIME_SUBDIRS) {
+      const candidateSub = resolve(canonical, rtSub);
+      if (existsSync(candidateSub) && scanDirectorySpecialNodes(candidateSub, 2) === 'found') return;
+    }
+    let addedAny = false;
+    for (const safeSub of INSTALL_ROOT_SAFE_TOOLCHAIN_SUBDIRS) {
+      const candidateSub = resolve(canonical, safeSub);
+      if (!existsSync(candidateSub)) continue;
+      const safeCanonical = normalizeSafeCandidate(candidateSub);
+      if (safeCanonical && scanDirectorySpecialNodes(safeCanonical, 2) !== 'found') {
+        paths.add(safeCanonical);
+        addedAny = true;
+      }
+    }
+    if (!addedAny && canonicalExecDir && scanDirectorySpecialNodes(canonicalExecDir, 1) !== 'found') {
+      paths.add(canonicalExecDir);
+    }
   };
   const executable = isAbsolute(command) ? command : Bun.which(command);
   if (executable) {
-    add(installRoot(executable, resolvedHomeLexical), false);
-    try { add(installRoot(realpathSync(executable), realHome()), false); } catch { /* a dangling link starts nothing; the spawn reports it */ }
+    addInstallRoot(installRoot(executable, resolvedHomeLexical), dirname(executable));
+    try {
+      const realExec = realpathSync(executable);
+      addInstallRoot(installRoot(realExec, realHome()), dirname(realExec));
+    } catch { /* a dangling link starts nothing; the spawn reports it */ }
   }
   for (const arg of args) {
     if (!isAbsolute(arg)) continue;
@@ -320,7 +381,7 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
       const st = statSync(target);
       // Never auto-bind Unix sockets, FIFOs, or device nodes.
       if (!st.isDirectory() && !st.isFile()) continue;
-      add(st.isDirectory() ? target : dirname(target), true);
+      add(st.isDirectory() ? target : dirname(target));
     } catch { /* unreadable: the program reports it */ }
   }
   return [...paths];
@@ -384,6 +445,8 @@ export interface ContainedArgvInput {
   readonly seatbeltPath?: string | undefined;
   readonly command: string;
   readonly args: readonly string[];
+  /** Trusted workspace root (defaults to `cwd`); kept separate from an untrusted read-only `cwd` so state-root covers never carve out `cwd`. */
+  readonly workspaceDir?: string | undefined;
   /** Absolute working directory; bound read-write only when it is in `writable`. */
   readonly cwd: string;
   readonly writable: readonly string[];
@@ -398,18 +461,20 @@ export interface ContainedArgvInput {
 export function containedArgv(input: ContainedArgvInput): string[] {
   const home = homedir();
   const cwd = resolve(input.cwd);
+  const workspaceDir = input.workspaceDir ? resolve(input.workspaceDir) : cwd;
   const writable = input.writable.filter((path) => isAbsolute(path)).map((path) => resolve(path));
   const readOnlyExtras = [
     ...input.readOnly.filter((path) => isAbsolute(path)).map((path) => resolve(path)),
-    ...programReadOnlyPaths(input.command, input.args, cwd, home),
+    ...(cwd !== workspaceDir && !writable.includes(cwd) ? [cwd] : []),
+    ...programReadOnlyPaths(input.command, input.args, workspaceDir, home),
   ];
   if (input.backend === 'seatbelt' && input.seatbeltPath) {
     return [
       ...buildSeatbeltArgv({
         seatbeltPath: input.seatbeltPath,
-        workspaceDir: cwd,
-        readOnlyWorkspace: !writable.includes(cwd),
-        writableExtras: writable.filter((path) => path !== cwd),
+        workspaceDir,
+        readOnlyWorkspace: !writable.includes(workspaceDir),
+        writableExtras: writable.filter((path) => path !== workspaceDir),
         ...(readOnlyExtras.length > 0 ? { readOnlyExtras } : {}),
         networkEnabled: input.network === 'on',
         maskHomeDir: home,
@@ -422,10 +487,10 @@ export function containedArgv(input: ContainedArgvInput): string[] {
   return [
     ...buildBwrapArgv({
       bwrapPath: input.bwrapPath ?? 'bwrap',
-      workspaceDir: cwd,
-      readOnlyWorkspace: !writable.includes(cwd),
+      workspaceDir,
+      readOnlyWorkspace: !writable.includes(workspaceDir),
       cwd,
-      writableExtras: writable.filter((path) => path !== cwd),
+      writableExtras: writable.filter((path) => path !== workspaceDir),
       networkEnabled: input.network === 'on',
       maskHomeDir: home,
       readOnlyExtras,

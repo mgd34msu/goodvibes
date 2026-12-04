@@ -749,6 +749,38 @@ const STRICT_CONTENT_CONTAINER_KEYS: ReadonlySet<string> = new Set([
   'servers', 'endpoints', 'baseurl', 'modelsurl',
 ]);
 
+/** Zero-getter-invocation cross-realm boxed `String` unboxer. */
+function tryUnboxString(
+  value: object,
+): { readonly kind: 'string'; readonly value: string } | { readonly kind: 'fake' } | { readonly kind: 'none' } {
+  if (value instanceof String) {
+    try { return { kind: 'string', value: String.prototype.valueOf.call(value) }; }
+    catch { return { kind: 'fake' }; }
+  }
+  if (!Array.isArray(value)) {
+    const len = Object.getOwnPropertyDescriptor(value, 'length');
+    if (len && 'value' in len && typeof len.value === 'number' && !len.writable && !len.enumerable && !len.configurable) {
+      try { return { kind: 'string', value: String.prototype.valueOf.call(value) }; }
+      catch { /* ordinary object with frozen non-enumerable length */ }
+    }
+  }
+  return { kind: 'none' };
+}
+
+/** Read a string data property along the prototype chain without ever invoking accessors. */
+function readOwnOrInheritedStringData(obj: object, prop: string): string | null | undefined {
+  let cur: object | null = obj;
+  for (let depth = 0; cur !== null && depth < 16; depth++) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc !== undefined) {
+      if (!('value' in desc) || typeof desc.value !== 'string') return null;
+      return desc.value;
+    }
+    cur = Object.getPrototypeOf(cur) as object | null;
+  }
+  return undefined;
+}
+
 function maskStructuredValue(value: unknown, secrets: readonly string[], anonymize: boolean, strictNames = false, unknownText = false): unknown {
   const seen = new WeakSet<object>();
   const text = (entry: string) => entry.length === 0 ? entry : redactClassicText(entry, secrets, anonymize);
@@ -756,8 +788,10 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     if (!('value' in descriptor)) return '[REDACTED]';
     const rawChild: unknown = descriptor.value;
     let child: unknown = rawChild;
-    if (rawChild instanceof String) {
-      try { child = String.prototype.valueOf.call(rawChild); } catch { return '[REDACTED]'; }
+    if (rawChild !== null && typeof rawChild === 'object') {
+      const unboxed = tryUnboxString(rawChild);
+      if (unboxed.kind === 'fake') return '[REDACTED]';
+      if (unboxed.kind === 'string') child = unboxed.value;
     }
     const kind = declaredFieldKind(key);
     if (kind === 'owner_profile') return '[REDACTED_PROFILE]';
@@ -789,12 +823,25 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     if (seen.has(entry)) return '[Circular]';
     seen.add(entry);
     try {
-      if (entry instanceof Error) return withholdText ? '[REDACTED]' : text(`${entry.name}: ${entry.message}`);
-      if (entry instanceof Date) return Number.isNaN(entry.getTime()) ? 'Invalid Date' : entry.toISOString();
-      if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && entry instanceof SharedArrayBuffer)) return '[REDACTED]';
-      if (entry instanceof String) {
-        try { return visit(String.prototype.valueOf.call(entry), withholdText); } catch { return '[REDACTED]'; }
+      if (entry instanceof Error) {
+        if (withholdText) return '[REDACTED]';
+        const name = readOwnOrInheritedStringData(entry, 'name');
+        const message = readOwnOrInheritedStringData(entry, 'message');
+        if (name === null || message === null) return '[REDACTED]';
+        return text(`${name ?? 'Error'}: ${message ?? ''}`);
       }
+      if (entry instanceof Date) {
+        try {
+          const time = Date.prototype.getTime.call(entry);
+          return Number.isNaN(time) ? 'Invalid Date' : Date.prototype.toISOString.call(entry);
+        } catch {
+          return '[REDACTED]';
+        }
+      }
+      if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && entry instanceof SharedArrayBuffer)) return '[REDACTED]';
+      const unboxedStr = tryUnboxString(entry);
+      if (unboxedStr.kind === 'fake') return '[REDACTED]';
+      if (unboxedStr.kind === 'string') return visit(unboxedStr.value, withholdText);
       if (entry instanceof Number) {
         try { return Number.prototype.valueOf.call(entry); } catch { return '[REDACTED]'; }
       }

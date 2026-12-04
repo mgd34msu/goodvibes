@@ -209,6 +209,10 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
   };
 }
 
+function sanitizeInlineLabel(value: string): string {
+  return sanitizeTerminalPlainText(value).replace(/[\r\n]+/g, ' ');
+}
+
 /**
  * Safely invoke a plugin panel's `render(width, height)` callback and normalize
  * the output into sanitized plain lines suitable for modal or text display.
@@ -220,10 +224,12 @@ export function renderPluginPanelLines(
 ): readonly string[] {
   try {
     const rendered = panel.render(Math.max(10, width), Math.max(1, height));
-    const rawLines = typeof rendered === 'string' ? rendered.split('\n') : [...rendered];
-    return rawLines.map((line) => sanitizeTerminalPlainText(String(line)));
+    const rawLines = (typeof rendered === 'string' ? [rendered] : [...rendered])
+      .flatMap((entry) => String(entry).split(/\r?\n/));
+    return rawLines.map((line) => sanitizeTerminalPlainText(line));
   } catch (error) {
-    return [`[Panel "${panel.title}" render error: ${error instanceof Error ? error.message : String(error)}]`];
+    const msg = `[Panel "${panel.title}" render error: ${error instanceof Error ? error.message : String(error)}]`;
+    return msg.split(/\r?\n/).map((line) => sanitizeTerminalPlainText(line));
   }
 }
 
@@ -295,8 +301,9 @@ export function createPluginPanelsModal(
       const innerWidth = Math.max(20, modalInnerWidth(width));
       const maxBodyHeight = Math.max(4, screenHeight - 8);
       const activePanel = panels[index];
+      const safeActiveTitle = activePanel ? sanitizeInlineLabel(activePanel.title) : '';
       const title = activePanel
-        ? (panels.length > 1 ? `${activePanel.title} (${index + 1}/${panels.length})` : activePanel.title)
+        ? (panels.length > 1 ? `${safeActiveTitle} (${index + 1}/${panels.length})` : safeActiveTitle)
         : 'Plugin panels';
       const rawLines = activePanel
         ? renderPluginPanelLines(activePanel, innerWidth, maxBodyHeight)
@@ -373,7 +380,7 @@ export function createPluginPanelCommand<Ctx extends PluginPanelCommandContext>(
             return;
           }
           if (requestedId && !panels.some((panel) => panel.id === requestedId)) {
-            ctx.print(`Plugin panel "${requestedId}" is not registered. Available panels: ${panels.map((p) => p.id).join(', ')}.`);
+            ctx.print(`Plugin panel "${sanitizeInlineLabel(requestedId)}" is not registered. Available panels: ${panels.map((p) => sanitizeInlineLabel(p.id)).join(', ')}.`);
             ctx.renderRequest?.();
             return;
           }
@@ -383,7 +390,7 @@ export function createPluginPanelCommand<Ctx extends PluginPanelCommandContext>(
           }
           const target = requestedId ? panels.find((p) => p.id === requestedId)! : panels[0]!;
           const lines = renderPluginPanelLines(target, 80, 24);
-          ctx.print(`[Panel: ${target.title}]\n${lines.join('\n')}`);
+          ctx.print(`[Panel: ${sanitizeInlineLabel(target.title)}]\n${lines.join('\n')}`);
           ctx.renderRequest?.();
         },
       },
@@ -407,7 +414,7 @@ export function createPluginPanelCommand<Ctx extends PluginPanelCommandContext>(
             ctx.renderRequest?.();
             return;
           }
-          ctx.print(panels.map((panel) => `  ${panel.id} — ${panel.title}`).join('\n'));
+          ctx.print(panels.map((panel) => `  ${sanitizeInlineLabel(panel.id)} — ${sanitizeInlineLabel(panel.title)}`).join('\n'));
           ctx.renderRequest?.();
         },
       },

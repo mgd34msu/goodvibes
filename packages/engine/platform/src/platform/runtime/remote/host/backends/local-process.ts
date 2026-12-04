@@ -15,6 +15,7 @@ import {
 import { BackendLifetime } from './backend-lifetime.js';
 import { runContained } from '../../../sandbox/contained-spawn.js';
 import { inheritedEnvWithoutCredentials } from '../../../../tools/exec/credential-env.js';
+import { goodVibesStateRoots } from '../../../../tools/exec/sandbox-home.js';
 
 /** Split a command string into argv, honoring single/double quotes. */
 export function tokenizeCommand(command: string): string[] {
@@ -79,6 +80,7 @@ const BLOCKED_REMOTE_CWD_SUBTREES: readonly string[] = [
   '/var/lib',
   '/var/spool',
   '/var/db',
+  '/var/cache',
   '/private/var/db',
   '/private/var/root',
   '/run',
@@ -180,6 +182,11 @@ function isDangerousRemoteCwd(canonicalPath: string, workspaceRoot: string): boo
   for (const sensitive of ['.goodvibes', '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.config', 'Library/Keychains']) {
     const target = canonicalExistingDir(resolve(realHome, sensitive));
     if (target && (isWithinDir(canonicalPath, target) || isWithinDir(target, canonicalPath))) return true;
+  }
+  // Reject relocated GOODVIBES_HOME / GOODVIBES_DAEMON_HOME state roots (and ancestors/subdirectories).
+  for (const stateRoot of goodVibesStateRoots(process.env, realHome, { includeAbsent: true })) {
+    const resolvedState = canonicalExistingDir(stateRoot) ?? resolve(stateRoot);
+    if (isWithinDir(canonicalPath, resolvedState) || isWithinDir(resolvedState, canonicalPath)) return true;
   }
   // Reject personal user folders unless the registered workspace itself lives inside them.
   if (!inWorkspace) {
@@ -298,6 +305,7 @@ export function createLocalProcessBackend(ctx: BackendContext): Backend {
         try {
           const result = await runContained({
             argv: args,
+            workspaceDir: workspaceRoot,
             cwd: effectiveCwd,
             env,
             ...(payload?.stdin !== undefined ? { stdin: payload.stdin } : {}),

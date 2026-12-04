@@ -14,6 +14,7 @@ import { CapturedBoundaryRefusal, capturedRefusalText } from './captured-exec-re
 import { createSafeRegex } from '../../utils/safe-regex.js';
 import { turnWritesNoFile } from './containment.js';
 import { stripDynamicLinkerEnv } from '../../runtime/sandbox/backend.js';
+import { MODEL_COMMAND_MARK } from './model-command-mark.js';
 import { runInteractiveCommand, type ExecInteractionRuntime } from './interactive.js';
 import { projectCapturedExecDependencies, type CapturedExecDependencyInput } from './captured-exec-dependencies.js';
 /**
@@ -391,7 +392,16 @@ export async function runCapturedCommand(
     const argv = runtimeArgv(Boolean(binding.nodeRuntimeInput || binding.nodeRuntimeAdmission), Boolean(binding.bunRuntimeInput || binding.bunRuntimeAdmission));
     argv.push(...nodeRuntime.argv, ...bunRuntime.argv);
     argv.push('--bind', root, root, '--args', '4', '--chdir', cwd, '--seccomp', '3');
-    const rawEnvironment = { ...ambientEnvironment, PATH: '/captured-runtime/bin:/usr/bin:/bin', HOME: '/home/captured', TMPDIR: '/tmp', LANG: ambientEnvironment.LANG ?? 'C.UTF-8', ...input.env };
+    const rawEnvironment = {
+      ...ambientEnvironment,
+      PATH: '/captured-runtime/bin:/usr/bin:/bin',
+      HOME: '/home/captured',
+      TMPDIR: '/tmp',
+      LANG: ambientEnvironment.LANG ?? 'C.UTF-8',
+      ...input.env,
+      // Re-apply model-origin mark last so model-supplied `input.env` cannot clear it.
+      ...(ambientEnvironment[MODEL_COMMAND_MARK] !== undefined ? { [MODEL_COMMAND_MARK]: ambientEnvironment[MODEL_COMMAND_MARK] } : {}),
+    };
     // Strip dynamic-linker hijack variables before invoking unprivileged /usr/bin/bwrap.
     const environment: Record<string, string> = Object.fromEntries(
       Object.entries(stripDynamicLinkerEnv(rawEnvironment)).filter((pair): pair is [string, string] => pair[1] !== undefined),

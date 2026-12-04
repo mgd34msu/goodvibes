@@ -442,6 +442,11 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('BeforeMicrosoftNETSdkTargets')).toBe(true);
     expect(isProgramChangingEnvName('NuGetProps')).toBe(true);
     expect(isProgramChangingEnvName('PKG_CONFIG_PRELOADED_FILES')).toBe(true);
+    expect(isProgramChangingEnvName('CONTAINERS_HELPER_BINARY_DIR')).toBe(true);
+    expect(isProgramChangingEnvName('PODMAN_CONNECTIONS_CONF')).toBe(true);
+    expect(isProgramChangingEnvName('MANOPT')).toBe(true);
+    expect(isProgramChangingEnvName('HELM_REPOSITORY_CACHE')).toBe(true);
+    expect(isProgramChangingEnvName('NIX_PAGER')).toBe(true);
     expect(isProgramChangingEnvName('TARGET_PKG_CONFIG_ALLOW_CROSS')).toBe(false);
     expect(isProgramChangingEnvName('PKG_CONFIG_x86_64_unknown_linux_gnu')).toBe(true);
     expect(isProgramChangingEnvName('TARGET_PKG_CONFIG')).toBe(true);
@@ -526,6 +531,10 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     let dag: Record<string, unknown> = wideLeaf;
     for (let i = 0; i < 10; i++) dag = { a: dag, b: dag };
     expect(JSON.stringify(projectSafeTelemetryValue(dag))).toContain('[REDACTED]');
+    // Symbol-keyed wide-leaf shared object also charges Reflect.ownKeys against budget.
+    const symLeaf: Record<symbol, number> = {};
+    for (let i = 0; i < 6_000; i++) symLeaf[Symbol()] = 1;
+    expect(projectSafeTelemetryValue({ a: symLeaf, b: symLeaf })).toEqual({ a: {}, b: '[REDACTED]' });
     expect(cardAndConfigProj['password ']).toBe('[REDACTED]');
     expect(cardAndConfigProj['botToken. ']).toBe('[REDACTED]');
     expect((cardAndConfigProj['boxedPair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
@@ -614,6 +623,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
       render: () => (function* () { while (true) yield 'x'; })() as unknown as readonly string[],
     };
     expect(renderPluginPanelLines(infGenPanel, 80, 24).length).toBe(4096);
+    const hugeErrPanel = {
+      id: 'p-huge-err',
+      title: 'HugeErr',
+      render: () => { throw new Error('\n'.repeat(10_000)); },
+    };
+    expect(renderPluginPanelLines(hugeErrPanel, 80, 24).length).toBe(4096);
     expect(stringToLine('\x9d52;c;YQ==\x9c', 20).map((cell) => cell.char).join('').trim()).toBe('52;c;YQ==');
     const uiNotices: string[] = [];
     let capturedInputDefault: string | undefined;

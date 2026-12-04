@@ -598,15 +598,23 @@ function safeValue(
     budget.remaining -= 1;
     seen.add(value);
     try {
-      const descriptors = Object.getOwnPropertyDescriptors(value);
-      const entries = Object.entries(descriptors);
-      if (entries.length > budget.remaining) {
+      const ownKeys = Reflect.ownKeys(value);
+      if (ownKeys.length > budget.remaining) {
         budget.remaining = 0;
         return '[REDACTED]';
       }
-      budget.remaining -= entries.length;
+      budget.remaining -= ownKeys.length;
+      const entries: [string, PropertyDescriptor][] = [];
+      let arrayLengthDesc: PropertyDescriptor | undefined;
+      for (const ownKey of ownKeys) {
+        if (typeof ownKey !== 'string') continue;
+        const descriptor = Object.getOwnPropertyDescriptor(value, ownKey);
+        if (descriptor === undefined) continue;
+        if (ownKey === 'length') arrayLengthDesc = descriptor;
+        entries.push([ownKey, descriptor]);
+      }
       if (Array.isArray(value)) {
-        const lenDesc = Object.hasOwn(descriptors, 'length') ? descriptors['length'] : undefined;
+        const lenDesc = arrayLengthDesc;
         const length = lenDesc && 'value' in lenDesc && typeof lenDesc.value === 'number' && Number.isInteger(lenDesc.value) && lenDesc.value >= 0 && lenDesc.value <= 0xffffffff
           ? lenDesc.value
           : 0;

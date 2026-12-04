@@ -111,9 +111,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
             } catch {
               continue;
             }
-            for (const line of coerceText(entry).split(/\r\n|\r|\n/)) {
-              lines.push(sanitizeTerminalPlainText(line));
-            }
+            if (!pushSanitizedLines(lines, coerceText(entry))) break;
           }
         }
         const rawPlacement = safeProp(widget, 'placement');
@@ -153,6 +151,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       if (!openSelection || !safeIsArray(choices)) return Promise.resolve(null);
       const items: SelectionItem[] = [];
       for (const idx of ownArrayIndexKeys(choices)) {
+        if (items.length >= MAX_SELECT_CHOICES) break;
         let choice: unknown;
         try {
           choice = choices[idx];
@@ -271,6 +270,8 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
 }
 
 const MAX_PANEL_LINES = 4096;
+const MAX_PANEL_LINE_WIDTH = 4096;
+const MAX_SELECT_CHOICES = MAX_PANEL_LINES;
 
 function safeIsArray(value: unknown): value is readonly unknown[] {
   try {
@@ -310,12 +311,13 @@ function ownArrayIndexKeys(arr: readonly unknown[]): number[] {
   return indices;
 }
 
-function pushSanitizedLines(out: string[], text: string): boolean {
-  for (const line of text.split(/\r\n|\r|\n/)) {
-    if (out.length >= MAX_PANEL_LINES) return false;
+function pushSanitizedLines(out: string[], text: string, maxLines = MAX_PANEL_LINES): boolean {
+  const remaining = maxLines - out.length;
+  if (remaining <= 0) return false;
+  for (const line of text.split(/\r\n|\r|\n/, remaining)) {
     out.push(sanitizeTerminalPlainText(line));
   }
-  return out.length < MAX_PANEL_LINES;
+  return out.length < maxLines;
 }
 
 function coerceText(value: unknown): string {
@@ -408,7 +410,9 @@ export function renderPluginPanelLines(
     }
     const safeTitle = safePanelTitle(panel);
     const msg = `[Panel "${safeTitle}" render error: ${errMsg}]`;
-    return msg.split(/\r\n|\r|\n/).map((line) => sanitizeTerminalPlainText(line));
+    const errOut: string[] = [];
+    pushSanitizedLines(errOut, msg);
+    return errOut;
   }
 }
 
@@ -489,7 +493,19 @@ export function createPluginPanelsModal(
       const rawLines = activePanel
         ? renderPluginPanelLines(activePanel, innerWidth, maxBodyHeight)
         : ['No plugin panels are currently registered.'];
-      const wrapped = rawLines.flatMap((line) => (line.trim() === '' ? [''] : wrapLines(line, innerWidth)));
+      const wrapped: string[] = [];
+      for (const line of rawLines) {
+        if (wrapped.length >= MAX_PANEL_LINES) break;
+        if (line.trim() === '') {
+          wrapped.push('');
+          continue;
+        }
+        const bounded = line.length > MAX_PANEL_LINE_WIDTH ? truncateDisplay(line, MAX_PANEL_LINE_WIDTH) : line;
+        for (const row of wrapLines(bounded, innerWidth)) {
+          if (wrapped.length >= MAX_PANEL_LINES) break;
+          wrapped.push(row);
+        }
+      }
       const footerHint = panels.length > 1
         ? '←/→ or Tab switch panel · ↑/↓ scroll · Esc close'
         : '↑/↓ scroll · Esc close';

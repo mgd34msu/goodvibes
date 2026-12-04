@@ -7,7 +7,48 @@
  * timeout stopped it; anything else failed, with the reason from its output.
  */
 import { spawn } from 'node:child_process';
-import type { TaskSessionExecutor } from './task-suite.js';
+import type { TaskSessionExecutor, TaskSessionTelemetry } from './task-suite.js';
+
+function numField(obj: Record<string, unknown> | undefined, ...keys: string[]): number | undefined {
+  if (!obj) return undefined;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+  }
+  return undefined;
+}
+
+function extractTelemetry(result: Record<string, unknown> | undefined): TaskSessionTelemetry | undefined {
+  if (!result) return undefined;
+  const usageRaw = result['usage'];
+  const usage = usageRaw !== null && typeof usageRaw === 'object' && !Array.isArray(usageRaw)
+    ? (usageRaw as Record<string, unknown>)
+    : undefined;
+  const inputTokens = numField(usage, 'inputTokens', 'input_tokens', 'promptTokens') ?? numField(result, 'inputTokens');
+  const outputTokens = numField(usage, 'outputTokens', 'output_tokens', 'completionTokens') ?? numField(result, 'outputTokens');
+  const cachedInputTokens = numField(usage, 'cachedInputTokens', 'cacheReadTokens', 'cache_read_input_tokens') ?? numField(result, 'cachedInputTokens');
+  const costUsd = numField(usage, 'costUsd', 'cost_usd', 'cost') ?? numField(result, 'costUsd', 'cost');
+  const turns = numField(result, 'turns', 'turnCount');
+  const toolCalls = numField(result, 'toolCalls', 'toolCallCount');
+  if (
+    inputTokens === undefined
+    && outputTokens === undefined
+    && cachedInputTokens === undefined
+    && costUsd === undefined
+    && turns === undefined
+    && toolCalls === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(turns !== undefined ? { turns } : {}),
+    ...(toolCalls !== undefined ? { toolCalls } : {}),
+  };
+}
 
 export interface HeadlessRunExecutorOptions {
   /** The program and leading arguments to run; defaults to `goodvibes` on PATH. */
@@ -70,17 +111,18 @@ export function createHeadlessRunExecutor(options: HeadlessRunExecutorOptions = 
         return;
       }
       const result = lastJson(stdout);
+      const telemetry = extractTelemetry(result);
       const reported = result?.['stopReason'];
       const stopReason = typeof reported === 'string' ? reported : undefined;
       if (code === 0) {
-        resolve({ completed: true, ...(stopReason ? { summary: stopReason } : {}) });
+        resolve({ completed: true, ...(stopReason ? { summary: stopReason } : {}), ...(telemetry ? { telemetry } : {}) });
         return;
       }
       const why = code === 124 ? `the run reached its ${timeoutMs} ms limit`
         : signal ? `the run was stopped (${signal})`
           : `the run exited ${code}${stopReason ? ` (${stopReason})` : ''}`;
       const detail = stderr.trim().split('\n').at(-1);
-      resolve({ completed: false, summary: detail ? `${why}: ${detail}` : why });
+      resolve({ completed: false, summary: detail ? `${why}: ${detail}` : why, ...(telemetry ? { telemetry } : {}) });
     });
   });
 }

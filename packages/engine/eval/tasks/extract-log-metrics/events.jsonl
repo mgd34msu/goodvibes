@@ -1,0 +1,10 @@
+{"endpoint":"/api/items","status":200,"latencyMs":10}
+{"endpoint":"/api/items","status":200,"latencyMs":20}
+{"endpoint":"/api/items","status":500,"latencyMs":300}
+{"endpoint":"/api/users","status":200,"latencyMs":30}
+{"endpoint":"/api/users","status":200,"latencyMs":40}
+{"endpoint":"/api/auth","status":401,"latencyMs":15}
+{"endpoint":"/api/auth","status":503,"latencyMs":200}
+{"endpoint":"/api/health","status":200,"latencyMs":5}
+{"endpoint":"/api/items","status":200,"latencyMs":50}
+{"endpoint":"/api/search","status":502,"latencyMs":400}

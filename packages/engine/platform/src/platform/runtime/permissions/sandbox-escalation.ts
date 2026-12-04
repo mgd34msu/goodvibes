@@ -21,6 +21,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DecisionModelPolicyChangedError, decisionOrClassic } from '../decision-policy.js';
+import { recordDecisionTruth } from '../judge.js';
 import { summarizeError } from '../../utils/error-display.js';
 import type { PermissionPromptDecision, PermissionPromptRequest } from '../../permissions/prompt.js';
 import {
@@ -95,6 +96,7 @@ export function createSandboxEscalationApprovalHandler(
     ];
 
     let judgmentReceipt: SandboxJudgmentReceipt | undefined;
+    let resolvedAdvisory: Awaited<ReturnType<typeof runSandboxJudgment>> | undefined;
     if (judgment?.config.enabled) {
       let resolved: Awaited<ReturnType<typeof runSandboxJudgment>> | undefined;
       let advisoryFailure: string | undefined;
@@ -118,6 +120,7 @@ export function createSandboxEscalationApprovalHandler(
       if (advisoryFailure !== undefined) {
         reasons.push(`The advisory reading was unavailable (${advisoryFailure}); owner approval is required.`);
       } else if (resolved) {
+        resolvedAdvisory = resolved;
         const applied = applySandboxJudgment(resolved, judgment.config, request.command);
         judgmentReceipt = applied.receipt;
         judgment.onReceipt?.(applied.receipt);
@@ -165,6 +168,28 @@ export function createSandboxEscalationApprovalHandler(
         ...(judgmentReceipt ? { judgmentVerdict: judgmentReceipt.verdict } : {}),
       },
     });
+
+    // Measurement-only: record how the owner's actual decision compared against
+    // Jev's advisory reading so online drift monitoring measures real calibration
+    // without granting Jev any additional runtime authority.
+    if (resolvedAdvisory?.decisionId && resolvedAdvisory.verdict !== 'uncertain') {
+      const expected = decision.approved ? 'no' : 'yes';
+      const got = resolvedAdvisory.verdict === 'flags-risk' ? 'yes' : 'no';
+      const signal = got === 'yes' ? resolvedAdvisory.riskProbability : 1 - resolvedAdvisory.riskProbability;
+      recordDecisionTruth(resolvedAdvisory.decisionId, {
+        source: 'owner',
+        checks: [{
+          fixture: 'live:sandbox-escalation',
+          aspect: 'flagsRisk',
+          expected,
+          got,
+          correct: got === expected,
+          signal,
+          outcome: resolvedAdvisory.outcome ?? (resolvedAdvisory.confident ? 'act' : 'confirm'),
+          answers: ['yes', 'no'],
+        }],
+      }, { site: 'engine.gate.sandbox-escalation' });
+    }
 
     return { approved: decision.approved, ...(judgmentReceipt ? { judgmentReceipt } : {}) };
   };

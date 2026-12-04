@@ -1,0 +1,6 @@
+{
+  "id": "refactor-config-merge",
+  "instruction": "Fix deepMerge(base, override) in merge.mjs so it recursively merges plain objects without mutating inputs, replaces arrays instead of merging indices, and ignores prototype-polluting keys (__proto__, constructor, prototype).",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

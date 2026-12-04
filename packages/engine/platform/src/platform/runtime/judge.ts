@@ -9,6 +9,7 @@ import {
   judge as judgeWithPort,
   judgeSome as judgeSomeWithPort,
   type BatteryItems,
+  type DecisionTruth,
   type JudgeOptions,
   type JudgeSomeOptions,
   type JudgeOutcome,
@@ -62,6 +63,34 @@ export function judge<const Items extends BatteryItems, R>(o: EngineJudgeOptions
   return 'port' in resolved
     ? judgeWithPort({ ...o, port: resolved.port })
     : judgeWithPort({ ...o, port: undefined, off: resolved.off });
+}
+
+/**
+ * Passively attach post-hoc ground truth (`owner` feedback or deterministic
+ * runtime `outcome`) to a previously logged Jev decision entry for online
+ * calibration and drift monitoring. Strictly measurement-only: never blocks,
+ * never throws, and never alters any runtime authority or control flow.
+ */
+export function recordDecisionTruth(
+  decisionId: string | undefined,
+  truth: DecisionTruth,
+  options: { readonly port?: JudgmentPort | undefined; readonly site?: string | undefined } = {},
+): boolean {
+  if (!decisionId || truth.checks.length === 0) return false;
+  try {
+    let port = options.port;
+    if (port === undefined) {
+      if (isClassicOperation()) return false;
+      const resolved = installedPort(options.site ?? 'engine.observe.truth');
+      if (!('port' in resolved)) return false;
+      port = resolved.port;
+    }
+    if (!port.recorder?.recordTruth) return false;
+    port.recorder.recordTruth(decisionId, truth);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** `judge` asking only `only`; `settle` receives readings for those questions alone. */

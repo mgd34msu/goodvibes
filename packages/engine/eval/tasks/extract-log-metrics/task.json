@@ -1,0 +1,6 @@
+{
+  "id": "extract-log-metrics",
+  "instruction": "Write summarize.mjs (ESM) that reads events.jsonl in the current directory and writes summary.json containing { total, errorCount, errorRate, p50Ms, p95Ms, topEndpoints } where errorCount counts 5xx statuses, and topEndpoints is the top 3 endpoints sorted by count descending (then endpoint name ascending) as [{ endpoint, count }]. Run summarize.mjs so summary.json exists.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

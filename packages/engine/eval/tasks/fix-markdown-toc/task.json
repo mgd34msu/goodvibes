@@ -1,0 +1,6 @@
+{
+  "id": "fix-markdown-toc",
+  "instruction": "Fix generateToc(markdown) in toc.mjs to emit GitHub-style Markdown TOC bullets ('- [Heading](#slug)') indented 2 spaces per heading level below H1, ignoring headings inside triple-backtick fenced code blocks, and disambiguating duplicate slugs with -1, -2 suffixes.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

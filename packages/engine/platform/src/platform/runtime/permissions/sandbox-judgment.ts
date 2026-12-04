@@ -22,6 +22,7 @@
  * denies on its own, it annotates the human ask, which the human still decides.
  */
 
+import type { Outcome } from '@goodvibes/judgment';
 import { judgmentPort } from '@goodvibes/engine/errors';
 import { sandboxAdvisory } from '../../gate/batteries/sandbox-advisory.js';
 
@@ -49,6 +50,10 @@ export interface SandboxJudgmentResult {
   readonly riskProbability: number;
   /** Whether the reading reached act on its side; only an act can auto-approve. */
   readonly confident: boolean;
+  /** Band outcome of the underlying `flagsRisk` reading (for passive calibration/drift measurement). */
+  readonly outcome?: Outcome | undefined;
+  /** Decision log entry id when recorded (for passive owner-feedback truth notes). */
+  readonly decisionId?: string | undefined;
   /** "Jev reading: looks safe / flags risk / cannot tell ...". */
   readonly annotation: string;
 }
@@ -99,7 +104,14 @@ export async function runSandboxJudgment(input: SandboxJudgmentInput, site = 'en
       ? `Jev reading: flags a risk to review (risk ${percent(reading.probability)})`
       : `Jev reading: cannot tell (risk ${percent(reading.probability)}); review it yourself`;
   run.recordAction(`sandbox-advisory:${verdict}`);
-  return { verdict, riskProbability: reading.probability, confident: reading.outcome === 'act', annotation };
+  return {
+    verdict,
+    riskProbability: reading.probability,
+    confident: reading.outcome === 'act',
+    outcome: reading.outcome,
+    ...(run.result.decisionId !== undefined ? { decisionId: run.result.decisionId } : {}),
+    annotation,
+  };
 }
 
 /**

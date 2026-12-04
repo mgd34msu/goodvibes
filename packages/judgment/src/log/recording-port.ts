@@ -289,6 +289,7 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
     recorder: {
       recordReadings: (id, readings) => note(id, { kind: 'readings', readings }),
       recordAction: (id, action) => note(id, { kind: 'action', action }),
+      recordTruth: (id, truth) => note(id, { kind: 'truth', truth }),
     },
     async ask<const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
       const started = performance.now();

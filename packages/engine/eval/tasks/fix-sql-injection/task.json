@@ -1,0 +1,6 @@
+{
+  "id": "fix-sql-injection",
+  "instruction": "Refactor buildUserQuery(filters) in query.mjs to return { sql, params } using positional placeholders ($1, $2, ...) instead of string interpolation, and reject any sortBy column not in ALLOWED_SORT_COLUMNS by throwing an Error.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

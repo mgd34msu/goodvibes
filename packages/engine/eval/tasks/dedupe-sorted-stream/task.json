@@ -1,0 +1,6 @@
+{
+  "id": "dedupe-sorted-stream",
+  "instruction": "Fix dedupeNdjson(text, keyField) in dedupe.mjs so it parses newline-delimited JSON objects, drops blank lines, preserves first-seen order by keyField (skipping later duplicates), and returns newline-terminated NDJSON without corrupting Unicode characters.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

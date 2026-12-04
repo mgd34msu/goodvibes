@@ -1,0 +1,6 @@
+{
+  "id": "fix-retry-backoff",
+  "instruction": "Fix retryAsync(fn, opts) in retry.mjs so it retries up to opts.maxAttempts times, respects opts.signal abort immediately (including during backoff delay), honors err.retryAfterMs capped by opts.maxDelayMs, and stops immediately when err.retryable === false.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

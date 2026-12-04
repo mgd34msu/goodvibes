@@ -1,0 +1,6 @@
+{
+  "id": "fix-json-patch",
+  "instruction": "Fix applyJsonPatch(doc, ops) in patch.mjs to handle RFC 6902 add, remove, replace, and move without mutating doc, supporting array append ('-') and index insertion, plus RFC 6901 pointer unescaping (~1 -> /, ~0 -> ~).",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

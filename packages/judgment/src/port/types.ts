@@ -186,15 +186,20 @@ export interface JudgmentResult<Q extends Questions> {
   readonly lineage?: JudgmentLineage;
 }
 
+import type { DecisionTruth } from '../log/types.ts';
+
 /**
  * Attaches what happened after a call to its decision log entry: the banded
- * readings a battery drew from the answers, and the action code took. Both
- * describe work already done, so the decision log's recorder never throws:
- * a note it could not write is counted and reported by the composition.
+ * readings a battery drew from the answers, the action code took, and optional
+ * post-hoc ground truth (`owner` feedback or deterministic `outcome`) for
+ * calibration and online drift monitoring. Recording never alters control flow
+ * and never throws: a note it could not write is counted and reported by the
+ * composition.
  */
 export interface DecisionRecorder {
   recordReadings(decisionId: string, readings: JsonValue): void;
   recordAction(decisionId: string, action: string): void;
+  recordTruth?(decisionId: string, truth: DecisionTruth): void;
 }
 
 /**

@@ -1,0 +1,6 @@
+{
+  "id": "implement-lru-cache",
+  "instruction": "Fix LruCache in lru.mjs so get(key) promotes recently used entries, set(key, value, ttlMs?) evicts the least-recently-used entry when over capacity, expired entries return undefined and are purged, and size reflects live entries.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

@@ -1,0 +1,6 @@
+{
+  "id": "fix-path-traversal",
+  "instruction": "Harden safeJoin(rootDir, userPath) in safe-join.mjs so it returns the resolved absolute path inside rootDir and throws an Error on null bytes, absolute userPath overrides, .. escapes, or sibling prefix collisions (e.g. /app-evil when rootDir is /app).",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

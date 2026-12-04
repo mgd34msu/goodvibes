@@ -1,0 +1,6 @@
+{
+  "id": "fix-async-race",
+  "instruction": "Fix the concurrency bug in queue.mjs so runBounded(items, limit, worker) respects the concurrency limit, preserves input ordering in the returned results array, and rejects promptly if any worker throws.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

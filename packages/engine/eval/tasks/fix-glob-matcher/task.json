@@ -1,0 +1,6 @@
+{
+  "id": "fix-glob-matcher",
+  "instruction": "Fix globMatch(pattern, path) in glob.mjs so * matches within a single path segment, ** matches across path segments (including zero segments for /**/), ? matches one non-slash char, {a,b} alternates safely, and regex metacharacters like ., +, (, ), [, ] are treated literally.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

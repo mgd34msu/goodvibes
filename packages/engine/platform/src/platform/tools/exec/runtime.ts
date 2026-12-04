@@ -55,8 +55,9 @@ import {
   sandboxWorkspaceRefusal,
   type ExecRunPolicy,
 } from './policy.js';
-import { judge } from '../../runtime/judge.js';
-import { execFailureView, execRetry, MAX_JUDGED_STDERR_CHARS, type ExecFailureCategory } from '../batteries/exec-retry.js';
+import type { Outcome } from '@goodvibes/judgment';
+import { judge, recordDecisionTruth } from '../../runtime/judge.js';
+import { EXEC_FAILURE_OPTIONS, execFailureView, execRetry, MAX_JUDGED_STDERR_CHARS, type ExecFailureCategory } from '../batteries/exec-retry.js';
 
 const DEFAULT_TIMEOUT_MS = 0;
 const PROGRESS_AUTO_THRESHOLD_MS = 30_000;
@@ -1040,8 +1041,22 @@ function knownFailure(result: ExecCommandResult): ExecFailureCategory | undefine
   return KNOWN_FAILURES.find(([, pattern]) => pattern.test(output))?.[0];
 }
 
+/** Passive truth metadata captured from a Jev retry classification (measurement-only). */
+interface RetryJudgmentObservation {
+  readonly decisionId: string;
+  readonly category: ExecFailureCategory;
+  readonly signal: number;
+  readonly outcome: Outcome;
+  readonly priorExitCode: number | null;
+  readonly priorStderrTail: string;
+}
+
 /** Whether a failed run is retried, and why not when it is not. */
-interface RetryDecision { readonly retry: boolean; readonly note?: string }
+interface RetryDecision {
+  readonly retry: boolean;
+  readonly note?: string | undefined;
+  readonly observation?: RetryJudgmentObservation | undefined;
+}
 
 /**
  * Whether a failed exec result is retried. A timed-out or cancelled run never
@@ -1062,11 +1077,17 @@ async function decideRetry(
   const retryOn = allowed ?? DEFAULT_RETRY_ON;
   const known = knownFailure(result);
   if (known !== undefined) return { retry: known !== 'lasting' && retryOn.includes(known) };
+  let capturedSignal = 0;
+  let capturedOutcome: Outcome = 'act';
   const outcome = await judge({
     site: EXEC_RETRY_SITE,
     battery: execRetry,
     state: execFailureView(result.cmd, result.exit_code, outputTail(result.stdout), outputTail(result.stderr)),
-    settle: ({ category }) => category.outcome === 'act' ? category.choice : undefined,
+    settle: ({ category }) => {
+      capturedSignal = category.confidence;
+      capturedOutcome = category.outcome;
+      return category.outcome === 'act' ? category.choice : undefined;
+    },
     fallback: () => undefined,
     describe: (category) => category !== undefined && category !== 'lasting' && retryOn.includes(category) ? `retried on ${category}` : `stopped (${category})`,
     ...(signal === undefined ? {} : { signal }),
@@ -1077,7 +1098,18 @@ async function decideRetry(
       : outcome.why === 'unsure' ? 'the reading was not sure' : outcome.detail ?? 'no reading arrived';
     return { retry: false, note: `retry: the failure could not be classified (${reason}); not retried. Rerun the command if the failure is temporary.` };
   }
-  return { retry: category !== 'lasting' && retryOn.includes(category) };
+  const willRetry = category !== 'lasting' && retryOn.includes(category);
+  const observation: RetryJudgmentObservation | undefined = willRetry && outcome.decisionId
+    ? {
+        decisionId: outcome.decisionId,
+        category,
+        signal: capturedSignal,
+        outcome: capturedOutcome,
+        priorExitCode: result.exit_code,
+        priorStderrTail: outputTail(result.stderr).trim(),
+      }
+    : undefined;
+  return { retry: willRetry, ...(observation ? { observation } : {}) };
 }
 
 /**
@@ -1116,10 +1148,50 @@ async function runWithRetry(
   const backoff = cmdInput.retry.backoff ?? 'exponential';
   const retryOn = cmdInput.retry.on;
   let lastResult: ExecCommandResult | undefined;
+  let pendingObservation: RetryJudgmentObservation | undefined;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     signal?.throwIfAborted();
     lastResult = await runCommand(processManager, overflowHandler, featureFlags, cmdStr, cmdInput, workingDirectory, globalTimeout, scrub, policy, signal);
+    if (pendingObservation) {
+      // Measurement-only: attach deterministic retry outcome truth to the prior Jev decision.
+      const obs = pendingObservation;
+      pendingObservation = undefined;
+      const answers = Object.keys(EXEC_FAILURE_OPTIONS);
+      if (lastResult.success) {
+        recordDecisionTruth(obs.decisionId, {
+          source: 'outcome',
+          checks: [{
+            fixture: 'live:exec-retry',
+            aspect: 'category',
+            expected: obs.category,
+            got: obs.category,
+            correct: true,
+            signal: obs.signal,
+            outcome: obs.outcome,
+            answers,
+          }],
+        }, { site: EXEC_RETRY_SITE });
+      } else if (
+        lastResult.exit_code === obs.priorExitCode
+        && obs.priorStderrTail.length > 0
+        && outputTail(lastResult.stderr).trim() === obs.priorStderrTail
+      ) {
+        recordDecisionTruth(obs.decisionId, {
+          source: 'outcome',
+          checks: [{
+            fixture: 'live:exec-retry',
+            aspect: 'category',
+            expected: 'lasting',
+            got: obs.category,
+            correct: false,
+            signal: obs.signal,
+            outcome: obs.outcome,
+            answers,
+          }],
+        }, { site: EXEC_RETRY_SITE });
+      }
+    }
     if (lastResult.success) {
       return { ...lastResult, retries: attempt };
     }
@@ -1130,6 +1202,7 @@ async function runWithRetry(
         return { ...lastResult, retries: attempt,
           ...(decision.note === undefined ? {} : { warnings: [...(lastResult.warnings ?? []), decision.note] }) };
       }
+      pendingObservation = decision.observation;
       const delay = computeRetryDelay(attempt, delayMs, backoff, maxDelayMs);
       logger.debug('exec: retrying after jittered delay', { cmd: cmdStr, attempt, delay: Math.round(delay) });
       await sleep(delay, signal === undefined ? {} : { signal });

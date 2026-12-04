@@ -1,0 +1,6 @@
+{
+  "id": "parse-csv-quotes",
+  "instruction": "Fix parseCsv(text) in csv.mjs to support RFC 4180 quoted fields containing commas, escaped double quotes (\"\"), embedded newlines inside quotes, and CRLF line endings.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

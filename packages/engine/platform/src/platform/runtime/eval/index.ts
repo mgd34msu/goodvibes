@@ -55,12 +55,16 @@ export {
   loadTaskDefinition,
   defaultShellVerifier,
   formatTaskSuiteResult,
+  computePassAtK,
+  summarizeTaskSuiteTrials,
+  formatTaskSuiteTrialsSummary,
   taskSuiteAsEvalSuite,
 } from './task-suite.js';
 export type {
   TaskDefinition,
   DiscoveredTask,
   TaskExecutionContext,
+  TaskSessionTelemetry,
   TaskSessionOutcome,
   TaskSessionExecutor,
   TaskVerifyContext,
@@ -68,6 +72,8 @@ export type {
   TaskVerifier,
   TaskResult,
   TaskSuiteResult,
+  TaskTrialStats,
+  TaskSuiteTrialsSummary,
   RunTaskSuiteOptions,
 } from './task-suite.js';
 export { createHeadlessRunExecutor, type HeadlessRunExecutorOptions } from './headless-executor.js';

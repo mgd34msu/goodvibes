@@ -1,0 +1,6 @@
+{
+  "id": "multi-file-interface-migration",
+  "instruction": "Migrate UserRecord across types.mjs, format.mjs, and api.mjs from fullName to { firstName, lastName }. Keep normalizeUser(raw) in types.mjs accepting both legacy { fullName } and new { firstName, lastName } inputs, update formatDisplayName(user) in format.mjs, and update createUserPayload(raw) in api.mjs.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

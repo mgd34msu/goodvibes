@@ -65,10 +65,21 @@ export interface TaskExecutionContext {
   readonly signal?: AbortSignal | undefined;
 }
 
+/** Measured token, cache, cost, and turn telemetry for one task session. */
+export interface TaskSessionTelemetry {
+  readonly inputTokens?: number | undefined;
+  readonly outputTokens?: number | undefined;
+  readonly cachedInputTokens?: number | undefined;
+  readonly costUsd?: number | undefined;
+  readonly turns?: number | undefined;
+  readonly toolCalls?: number | undefined;
+}
+
 /** The outcome the session executor reports (whether the session ran to completion). */
 export interface TaskSessionOutcome {
   readonly completed: boolean;
   readonly summary?: string;
+  readonly telemetry?: TaskSessionTelemetry | undefined;
 }
 
 /** The injectable "real session" seam: run one task's instruction in its directory. */
@@ -105,6 +116,7 @@ export interface TaskResult {
   readonly verifierOutput: string;
   readonly reason: string;
   readonly durationMs: number;
+  readonly telemetry?: TaskSessionTelemetry | undefined;
 }
 
 /** The aggregate for a whole suite directory. */
@@ -303,6 +315,7 @@ export async function runTaskSuite(suiteDir: string, options: RunTaskSuiteOption
 
     let sessionCompleted = false;
     let sessionSummary = '';
+    let sessionTelemetry: TaskSessionTelemetry | undefined;
     try {
       const outcome = await options.executor({
         taskId: task.id,
@@ -313,6 +326,7 @@ export async function runTaskSuite(suiteDir: string, options: RunTaskSuiteOption
       });
       sessionCompleted = outcome.completed;
       sessionSummary = outcome.summary ?? '';
+      sessionTelemetry = outcome.telemetry;
     } catch (err) {
       sessionCompleted = false;
       sessionSummary = err instanceof Error ? err.message : String(err);
@@ -353,6 +367,7 @@ export async function runTaskSuite(suiteDir: string, options: RunTaskSuiteOption
           ? 'session completed and verification passed'
           : 'session completed but verification failed (see verifierOutput)',
       durationMs: Date.now() - startedAt,
+      ...(sessionTelemetry ? { telemetry: sessionTelemetry } : {}),
     });
   }
 
@@ -371,6 +386,129 @@ export function formatTaskSuiteResult(result: TaskSuiteResult): string {
   const lines: string[] = [`The task suite in ${result.suiteDir}: ${result.passedCount} of ${result.total} task${result.total === 1 ? '' : 's'} passed.`];
   for (const r of result.results) {
     lines.push(`  ${r.taskId} ${r.passed ? 'passed' : 'failed'}${r.reason ? `: ${r.reason}` : ''}.`.replace(/\.\.$/, '.'));
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Unbiased pass@k estimator (Chen et al.): probability that at least 1 of `k`
+ * independent samples succeeds given `c` successes out of `n` trials.
+ */
+export function computePassAtK(n: number, c: number, k: number): number {
+  if (n <= 0 || k <= 0 || c <= 0) return 0;
+  const effK = Math.min(k, n);
+  if (n - c < effK) return 1;
+  let probAllFail = 1;
+  for (let i = 0; i < effK; i++) {
+    probAllFail *= (n - c - i) / (n - i);
+  }
+  return Math.max(0, Math.min(1, 1 - probAllFail));
+}
+
+export interface TaskTrialStats {
+  readonly taskId: string;
+  readonly trials: number;
+  readonly passedTrials: number;
+  readonly passAt1: number;
+  readonly passAtK: number;
+  readonly meanDurationMs: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly costUsd: number;
+}
+
+export interface TaskSuiteTrialsSummary {
+  readonly trials: number;
+  readonly k: number;
+  readonly taskCount: number;
+  readonly passAt1: number;
+  readonly passAtK: number;
+  readonly totalDurationMs: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly cacheHitRate: number | null;
+  readonly costUsd: number;
+  readonly tasks: readonly TaskTrialStats[];
+}
+
+/** Aggregate multi-trial task-suite runs into pass@1, pass@k, token, cache-hit, cost, and latency metrics. */
+export function summarizeTaskSuiteTrials(
+  trials: readonly TaskSuiteResult[],
+  k: number = trials.length,
+): TaskSuiteTrialsSummary {
+  const effK = Math.max(1, Math.min(k, Math.max(1, trials.length)));
+  const byTask = new Map<string, TaskResult[]>();
+  for (const trial of trials) {
+    for (const r of trial.results) {
+      const list = byTask.get(r.taskId) ?? [];
+      list.push(r);
+      byTask.set(r.taskId, list);
+    }
+  }
+  const tasks: TaskTrialStats[] = [];
+  let totalInput = 0;
+  let totalOutput = 0;
+  let totalCached = 0;
+  let totalCost = 0;
+  let totalDuration = 0;
+  for (const [taskId, items] of [...byTask.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const n = items.length;
+    const c = items.filter((item) => item.passed).length;
+    const inTok = items.reduce((s, item) => s + (item.telemetry?.inputTokens ?? 0), 0);
+    const outTok = items.reduce((s, item) => s + (item.telemetry?.outputTokens ?? 0), 0);
+    const cacheTok = items.reduce((s, item) => s + (item.telemetry?.cachedInputTokens ?? 0), 0);
+    const cost = items.reduce((s, item) => s + (item.telemetry?.costUsd ?? 0), 0);
+    const dur = items.reduce((s, item) => s + item.durationMs, 0);
+    totalInput += inTok;
+    totalOutput += outTok;
+    totalCached += cacheTok;
+    totalCost += cost;
+    totalDuration += dur;
+    tasks.push({
+      taskId,
+      trials: n,
+      passedTrials: c,
+      passAt1: computePassAtK(n, c, 1),
+      passAtK: computePassAtK(n, c, effK),
+      meanDurationMs: n > 0 ? Math.round(dur / n) : 0,
+      inputTokens: inTok,
+      outputTokens: outTok,
+      cachedInputTokens: cacheTok,
+      costUsd: cost,
+    });
+  }
+  const taskCount = tasks.length;
+  const passAt1 = taskCount > 0 ? tasks.reduce((s, t) => s + t.passAt1, 0) / taskCount : 0;
+  const passAtK = taskCount > 0 ? tasks.reduce((s, t) => s + t.passAtK, 0) / taskCount : 0;
+  const cacheDenom = totalInput + totalCached;
+  const cacheHitRate = cacheDenom > 0 ? totalCached / cacheDenom : null;
+  return {
+    trials: trials.length,
+    k: effK,
+    taskCount,
+    passAt1,
+    passAtK,
+    totalDurationMs: totalDuration,
+    inputTokens: totalInput,
+    outputTokens: totalOutput,
+    cachedInputTokens: totalCached,
+    cacheHitRate,
+    costUsd: totalCost,
+    tasks,
+  };
+}
+
+export function formatTaskSuiteTrialsSummary(summary: TaskSuiteTrialsSummary, label?: string): string {
+  const pct = (v: number): string => `${(v * 100).toFixed(1)}%`;
+  const heading = label ? `[${label}] ` : '';
+  const cacheText = summary.cacheHitRate === null ? 'n/a' : pct(summary.cacheHitRate);
+  const lines: string[] = [
+    `${heading}${summary.taskCount} tasks × ${summary.trials} trial(s): pass@1=${pct(summary.passAt1)}, pass@${summary.k}=${pct(summary.passAtK)}, tokens=${summary.inputTokens}in/${summary.outputTokens}out (cache=${cacheText}), cost=$${summary.costUsd.toFixed(4)}, wall=${summary.totalDurationMs}ms`,
+  ];
+  for (const t of summary.tasks) {
+    lines.push(`  ${t.taskId}: ${t.passedTrials}/${t.trials} (pass@1=${pct(t.passAt1)}, pass@${summary.k}=${pct(t.passAtK)}, mean=${t.meanDurationMs}ms)`);
   }
   return lines.join('\n');
 }

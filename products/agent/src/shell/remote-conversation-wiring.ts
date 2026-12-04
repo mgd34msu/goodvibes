@@ -661,6 +661,7 @@ export function installRemoteConversationRouting(
           observedIndicator = undefined;
           clearHostedSteerState();
           router.reset();
+          if (disposed || sequence !== routeSequence || nativePending !== pending) return detachedHandle();
           state = await intake.submit(source, { delivery: 'hosted' });
           if (disposed || sequence !== routeSequence) return detachedHandle();
         }
@@ -721,30 +722,22 @@ export function installRemoteConversationRouting(
         const sequence = ++routeSequence;
         nativePending = undefined;
         const observed = observedIndicator;
-        let stopPromise: Promise<NativeConversationIntakeState | undefined> | undefined;
-        if (!pending.request && observed && intake.stop) {
-          // The admission in flight has saved nothing yet; Stop is meant for the
-          // turn already running. Stop the admission without closing the intake,
-          // whose selection fence that turn's observation still relies on, then
-          // cancel the running turn through its own observer.
-          stopPromise = intake.stop();
-          if (router.cancelTurn()) {
-            void stopPromise.catch(() => undefined);
-            observed.sequence = sequence;
-            syncActivity();
-            return true;
-          }
-        }
+        const deferCancelObserved = !pending.request && observed !== undefined && intake.stop !== undefined;
         pendingCancellationSeq = sequence;
         syncActivity();
         const stoppedBeforeSave = !pending.request;
         const cancellation = pending.request
           ? intake.cancel(pending.request)
-          : (stopPromise ?? (intake.stop ? intake.stop() : (intake.close(), Promise.resolve(undefined))));
+          : (intake.stop ? intake.stop() : (intake.close(), Promise.resolve(undefined)));
         void cancellation.then(async state => {
           if (pendingCancellationSeq === sequence) pendingCancellationSeq = undefined;
           if (disposed || sequence !== routeSequence) { syncActivity(); return; }
           if (!state && stoppedBeforeSave) {
+            if (deferCancelObserved && observedIndicator === observed && router.cancelTurn()) {
+              observed.sequence = sequence;
+              syncActivity();
+              return;
+            }
             syncActivity();
             options.notify('[Stop] Sending this message was stopped, and nothing answers it. Work, under Unanswered, shows whether it was kept.');
             options.render();
@@ -861,8 +854,8 @@ export function installRemoteConversationRouting(
       pending?.intake.close();
       nativeMirrored.clear();
       clearHostedSteerState();
+      router.reset();
       syncActivity();
-      return router.reset();
     },
     observeIntake: (intake) => {
       const settle = (state: NativeConversationIntakeState | undefined): NativeConversationIntakeState | undefined => { settleOwnerLatch(state); return state; };

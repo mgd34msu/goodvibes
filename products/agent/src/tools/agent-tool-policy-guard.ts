@@ -29,11 +29,32 @@ const sshReadCaptures = new WeakMap<object, SshReadCapture>();
 let sshReadProjectionSequence = 0;
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const SSH_PRODUCT_SECRET_PATH_RE = /(?:^|\/)\.goodvibes\/(?:(?:[^/]+\/)*)?(?:(?:[^/]+\.)?secrets(?:[.-][^/]+)?|credentials(?:[.-][^/]+)?|auth-users\.json|auth-bootstrap\.txt|operator-tokens?(?:\.[^/]+)?|companion-token(?:\.[^/]+)?|device-tokens?(?:\.[^/]+)?|http-listener-token(?:\.[^/]+)?|connected-daemons(?:\.[^/]+)?|[^/]+\.(?:key|pem))(?:\/|$)/i;
+
+/**
+ * Block every path inside `.goodvibes/` except strictly nested worktree files under
+ * `.goodvibes/.worktrees/<wt>/...` or `.goodvibes/worktrees/<wt>/...`, matching the
+ * local sandbox boundary so no GoodVibes secret, token, pairing, payment key, or
+ * cloud credential store can be read via SSH.
+ */
+function isSshProtectedGoodVibesPath(normalizedPosixPath: string): boolean {
+  const segments = normalizedPosixPath.split('/').filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i]!.toLowerCase() !== '.goodvibes') continue;
+    const next = segments[i + 1]?.toLowerCase();
+    const isWorktreeSubtree = (next === '.worktrees' || next === 'worktrees') && i + 2 < segments.length;
+    if (!isWorktreeSubtree) return true;
+  }
+  return false;
+}
 
 function extractSshReadCwd(args: Record<string, unknown>): string | undefined {
   if (args.cwd === undefined) return undefined;
-  if (typeof args.cwd !== 'string' || CONTROL_CHAR_RE.test(args.cwd) || args.cwd !== args.cwd.trim()) {
+  if (
+    typeof args.cwd !== 'string'
+    || args.cwd.length === 0
+    || CONTROL_CHAR_RE.test(args.cwd)
+    || args.cwd !== args.cwd.trim()
+  ) {
     throw new ToolInputProjectionError('invalid');
   }
   return args.cwd;
@@ -63,13 +84,13 @@ function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
       request.signal?.throwIfAborted();
       const rawCwd = extractSshReadCwd(request.args);
       const effectiveRoot = rawCwd && rawCwd.length > 0 ? posix.resolve(root, rawCwd) : root;
-      if (SSH_PRODUCT_SECRET_PATH_RE.test(effectiveRoot)) {
+      if (isSshProtectedGoodVibesPath(effectiveRoot)) {
         throw new ToolInputProjectionError('held', 'Paths inside GoodVibes credential directories cannot be read via SSH.');
       }
       const rawPaths = extractSshReadPaths(request.args);
       const resolvedPaths = rawPaths.map((inputPath) => {
         const normalized = posix.resolve(effectiveRoot, inputPath);
-        if (SSH_PRODUCT_SECRET_PATH_RE.test(normalized)) {
+        if (isSshProtectedGoodVibesPath(normalized)) {
           throw new ToolInputProjectionError('held', 'Paths inside GoodVibes credential directories cannot be read via SSH.');
         }
         return normalized;

@@ -580,13 +580,14 @@ function coverAround(
       // Never cover a target strictly inside a non-ancestor kept worktree.
       if (projectedKeep.some((kept) => !isAncestorOfStateRoot(kept) && within(real, kept))) continue;
 
-      const strictlyInsideTarget = projectedKeep.some(
+      const strictlyInsideTarget = targetSt.isDirectory() && projectedKeep.some(
         (kept) => (kept !== child && within(kept, child)) || (kept !== real && within(kept, real)),
       );
       if (strictlyInsideTarget) {
-        if (!targetSt.isDirectory()) continue;
         const baseVisited = new Set(options.visited);
-        const nextRoots = [...(options.enclosingStateRoots ?? []), child, real];
+        // Only canonical roots belong in `enclosingStateRoots` so a lexical alias mounted
+        // inside an external workspace never makes `isAncestorOfStateRoot(workspace)` true.
+        const nextRoots = [...(options.enclosingStateRoots ?? []), real];
         coverAround(child, projectedKeep, out, {
           ...options,
           visited: new Set(baseVisited),
@@ -615,7 +616,7 @@ function coverAround(
             coverAround(mapped, projectKeptAcrossAlias(projectedKeep, mapped, real), out, {
               ...options,
               visited: new Set(baseVisited),
-              enclosingStateRoots: [...nextRoots, mapped],
+              enclosingStateRoots: nextRoots,
             });
           } else if (within(canonicalRoot, real)) {
             if (
@@ -631,11 +632,12 @@ function coverAround(
             if (!aliasSt.isDirectory()) {
               out.push({ path: lexicalRoot, kind: 'file' });
             } else {
-              const aliasKeep = projectKeptAcrossAlias(strictlyNestedKept, lexicalRoot, canonicalRoot);
+              // Preserve ALL kept paths (including external workspaces) during recursive walk.
+              const aliasKeep = projectKeptAcrossAlias(projectedKeep, lexicalRoot, canonicalRoot);
               coverAround(lexicalRoot, aliasKeep, out, {
                 ...options,
                 visited: new Set(baseVisited),
-                enclosingStateRoots: [...nextRoots, lexicalRoot, canonicalRoot],
+                enclosingStateRoots: [...nextRoots, canonicalRoot],
               });
             }
           }
@@ -643,25 +645,25 @@ function coverAround(
       } else {
         // Cover the symlink's resolved target instead of mounting on the symlink leaf itself,
         // which causes bubblewrap to abort with "Can't mount on symlink destination".
-        const emitTarget = (target: string): void => {
+        const emitTarget = (target: string, canonicalTarget: string): void => {
           if (!canMount(target)) return;
           if (targetSt.isDirectory()) {
             coverAround(target, projectedKeep, out, {
               ...options,
               visited: new Set(options.visited),
-              enclosingStateRoots: [...(options.enclosingStateRoots ?? []), target],
+              enclosingStateRoots: [...(options.enclosingStateRoots ?? []), canonicalTarget],
             });
           } else {
             out.push({ path: target, kind: 'file' });
           }
         };
-        emitTarget(real);
+        emitTarget(real, real);
         for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
           if (lexicalRoot === canonicalRoot) continue;
           if (within(real, canonicalRoot)) {
             const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
             if (isProtectedCoverRoot(mapped) || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))) continue;
-            emitTarget(mapped);
+            emitTarget(mapped, real);
           } else if (targetSt.isDirectory() && within(canonicalRoot, real)) {
             if (
               isProtectedCoverRoot(lexicalRoot)
@@ -736,11 +738,17 @@ export function goodVibesStateRoots(
   options?: { readonly includeAbsent?: boolean | undefined },
 ): readonly string[] {
   const root = resolveGoodVibesHome(env);
+  const canonicalRoot = canonicalizePath(root);
+  const canonicalMaskHome = maskHomeDir ? canonicalizePath(maskHomeDir) : undefined;
   const candidates = [
     join(root, '.goodvibes'),
     join(root, '.goodvibes', 'daemon'),
+    ...(canonicalRoot !== resolve(root) ? [join(canonicalRoot, '.goodvibes'), join(canonicalRoot, '.goodvibes', 'daemon')] : []),
     resolveGoodVibesDaemonHome(root, env),
     ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes'), join(maskHomeDir, '.goodvibes', 'daemon')] : []),
+    ...(canonicalMaskHome && maskHomeDir && canonicalMaskHome !== resolve(maskHomeDir)
+      ? [join(canonicalMaskHome, '.goodvibes'), join(canonicalMaskHome, '.goodvibes', 'daemon')]
+      : []),
   ];
   const protectedAncestors = [...new Set([
     resolve(root),
@@ -876,7 +884,7 @@ export function goodVibesStateCovers(
       || out.some((covered) => covered.kind === 'dir' && within(lexicalDir, covered.path));
 
     const chunk: { path: string; kind: 'file' | 'dir' }[] = [];
-    const baseEnclosingRoots = [canonicalDir, lexicalDir];
+    const baseEnclosingRoots = [canonicalDir];
     if (!canonicalCovered) {
       seenCanonical.add(canonicalDir);
       coverAround(canonicalDir, effectiveKept, chunk, {
@@ -913,7 +921,7 @@ export function goodVibesStateCovers(
             visited: new Set<string>(),
             protectedAncestors,
             aliasPairs,
-            enclosingStateRoots: [...baseEnclosingRoots, mapped],
+            enclosingStateRoots: baseEnclosingRoots,
             canMountTarget: canMountInBwrap,
           });
         }
@@ -933,13 +941,14 @@ export function goodVibesStateCovers(
         if (!aliasStat.isDirectory()) {
           chunk.push({ path: lexicalRoot, kind: 'file' });
         } else {
-          const nestedKept = projectKeptAcrossAlias(strictlyNestedKept, lexicalRoot, canonicalRoot)
+          // Preserve ALL kept paths (including external workspaces) during recursive walk.
+          const nestedKept = projectKeptAcrossAlias(effectiveKept, lexicalRoot, canonicalRoot)
             .filter((kept) => !isStateRootOrDir(kept, lexicalRoot));
           coverAround(lexicalRoot, nestedKept, chunk, {
             visited: new Set<string>(),
             protectedAncestors,
             aliasPairs,
-            enclosingStateRoots: [...baseEnclosingRoots, lexicalRoot, canonicalRoot],
+            enclosingStateRoots: [...baseEnclosingRoots, canonicalRoot],
             canMountTarget: canMountInBwrap,
           });
         }

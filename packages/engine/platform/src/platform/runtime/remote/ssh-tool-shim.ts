@@ -267,7 +267,7 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
       const shouldInjectCwd =
         typeof remoteCwd === 'string'
         && remoteCwd.startsWith('/')
-        && params['cwd'] === undefined;
+        && (params['cwd'] === undefined || params['cwd'] === '');
       const frame = encodeShimFrame({
         jsonrpc: '2.0',
         id,

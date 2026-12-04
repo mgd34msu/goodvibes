@@ -540,6 +540,10 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       .flatMap((rootPath) => sbplPathVariants(rootPath)),
   )];
   const stateRootSet = new Set(stateRootVariants);
+  const isHomeAncestor = (candidate: string): boolean =>
+    homeVariants.some((hv) => isPathInside(hv, candidate));
+  const isStateRootVariant = (candidate: string): boolean =>
+    stateRootSet.has(candidate) || stateRootSet.has(canonicalizeSbplPath(candidate));
   const workspaceOrExtraVariants = [...workspaceVariants, ...writableExtraVariants];
   const eligibleFolderCandidates = [...workspaceOrExtraVariants, ...privateTmpVariants];
   const step5aRoots: string[] = [...stateRootVariants];
@@ -555,7 +559,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       // it (so neither external symlinks nor homeView.binds nor $HOME ancestors expose sibling files),
       // then carve out only the strictly nested workspace/extra/tmp subpaths below.
       for (const target of targetVariants) {
-        if (isProtectedCoverRoot(target) || seenStep5aRoots.has(target)) continue;
+        if (isProtectedCoverRoot(target) || isHomeAncestor(target) || seenStep5aRoots.has(target)) continue;
         if (eligibleFolderCandidates.some((candidate) => candidate === target)) continue;
         seenStep5aRoots.add(target);
         step5aRoots.push(target);
@@ -572,23 +576,36 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     || (a < b ? -1 : a > b ? 1 : 0),
   );
   for (const rootToCarve of step5aRoots) {
-    if (isProtectedCoverRoot(rootToCarve)) continue;
+    if (isProtectedCoverRoot(rootToCarve) || isHomeAncestor(rootToCarve)) continue;
     const escapedRoot = escapeSbplString(rootToCarve);
     lines.push(`(deny file-read* (subpath "${escapedRoot}"))`);
     lines.push(`(deny file-write* (subpath "${escapedRoot}"))`);
     const rootCarvedMeta = new Set<string>();
     const rootCarvedRead = new Set<string>();
-    const rootCarvedWrite = new Set<string>();
-    const collectStrictCarveOut = (keptPath: string, writable: boolean): void => {
-      if (
-        keptPath === rootToCarve
-        || stateRootSet.has(keptPath)
-        || stateRootSet.has(canonicalizeSbplPath(keptPath))
-        || !isPathInside(keptPath, rootToCarve)
-      ) return;
-      rootCarvedRead.add(keptPath);
-      if (writable) rootCarvedWrite.add(keptPath);
-      let cursor = dirname(keptPath);
+    const rootCarvedTmpWrite = new Set<string>();
+    const rootCarvedExplicitWrite = new Set<string>();
+    const canonicalRootToCarve = canonicalizeSbplPath(rootToCarve);
+    const collectStrictCarveOut = (keptPath: string, writeBucket: 'none' | 'tmp' | 'explicit'): void => {
+      if (isStateRootVariant(keptPath)) return;
+      let targetPath: string | undefined;
+      if (keptPath !== rootToCarve && isPathInside(keptPath, rootToCarve)) {
+        targetPath = keptPath;
+      } else if (
+        canonicalRootToCarve !== rootToCarve
+        && keptPath !== canonicalRootToCarve
+        && isPathInside(keptPath, canonicalRootToCarve)
+      ) {
+        const suffix = canonicalRootToCarve === '/' ? keptPath : keptPath.slice(canonicalRootToCarve.length);
+        const projected = rootToCarve === '/' ? suffix : `${rootToCarve}${suffix}`;
+        if (projected !== rootToCarve && !isStateRootVariant(projected)) {
+          targetPath = projected;
+        }
+      }
+      if (!targetPath) return;
+      rootCarvedRead.add(targetPath);
+      if (writeBucket === 'tmp') rootCarvedTmpWrite.add(targetPath);
+      else if (writeBucket === 'explicit') rootCarvedExplicitWrite.add(targetPath);
+      let cursor = dirname(targetPath);
       while (cursor !== '/' && isPathInside(cursor, rootToCarve)) {
         rootCarvedMeta.add(cursor);
         const parent = dirname(cursor);
@@ -597,27 +614,37 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       }
       rootCarvedMeta.add(rootToCarve);
     };
-    for (const wsPath of workspaceVariants) collectStrictCarveOut(wsPath, input.readOnlyWorkspace !== true);
-    for (const extraPath of writableExtraVariants) collectStrictCarveOut(extraPath, true);
-    for (const tmpPath of privateTmpVariants) collectStrictCarveOut(tmpPath, true);
+    for (const wsPath of workspaceVariants) collectStrictCarveOut(wsPath, input.readOnlyWorkspace === true ? 'none' : 'explicit');
+    for (const extraPath of writableExtraVariants) collectStrictCarveOut(extraPath, 'explicit');
+    for (const tmpPath of privateTmpVariants) collectStrictCarveOut(tmpPath, 'tmp');
     for (const ancestor of rootCarvedMeta) {
       lines.push(`(allow file-read-metadata (literal "${escapeSbplString(ancestor)}"))`);
     }
     for (const subpath of rootCarvedRead) {
       lines.push(`(allow file-read* (subpath "${escapeSbplString(subpath)}"))`);
     }
-    for (const subpath of rootCarvedWrite) {
+    // Emit write rules in Step-4 precedence order: privateTmp allows -> readOnlyWorkspace deny -> explicit workspace/writableExtra allows.
+    for (const subpath of rootCarvedTmpWrite) {
       lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
     }
     if (input.readOnlyWorkspace === true) {
-      for (const wsPath of workspaceVariants) {
-        if (
-          [...rootCarvedWrite].some((writePath) => isPathInside(wsPath, writePath))
-          && !writableExtraVariants.some((extraPath) => isPathInside(wsPath, extraPath))
-        ) {
+      const readOnlyWsTargets = new Set<string>(workspaceVariants);
+      if (canonicalRootToCarve !== rootToCarve) {
+        for (const wsPath of workspaceVariants) {
+          if (wsPath !== canonicalRootToCarve && isPathInside(wsPath, canonicalRootToCarve)) {
+            const suffix = canonicalRootToCarve === '/' ? wsPath : wsPath.slice(canonicalRootToCarve.length);
+            readOnlyWsTargets.add(rootToCarve === '/' ? suffix : `${rootToCarve}${suffix}`);
+          }
+        }
+      }
+      for (const wsPath of readOnlyWsTargets) {
+        if ([...rootCarvedTmpWrite].some((writePath) => isPathInside(wsPath, writePath))) {
           lines.push(`(deny file-write* (subpath "${escapeSbplString(wsPath)}"))`);
         }
       }
+    }
+    for (const subpath of rootCarvedExplicitWrite) {
+      lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
     }
   }
 
@@ -641,7 +668,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   if (homeView) {
     for (const hidden of homeView.hidden) {
       for (const variant of sbplPathVariants(hidden.path)) {
-        if (stateRootSet.has(variant) || isProtectedCoverRoot(variant)) continue;
+        if (isStateRootVariant(variant) || isProtectedCoverRoot(variant) || isHomeAncestor(variant)) continue;
         pushFinalDeny(hidden.kind, variant);
       }
     }
@@ -652,7 +679,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     // outside $HOME. `.goodvibes` roots are handled with strict worktree carve-outs in Step 5A.
     for (const secretPath of buildHomeSecretsList(cleanHome, process.env)) {
       for (const variant of sbplPathVariants(secretPath)) {
-        if (stateRootSet.has(variant) || isProtectedCoverRoot(variant)) continue;
+        if (isStateRootVariant(variant) || isProtectedCoverRoot(variant) || isHomeAncestor(variant)) continue;
         let kind: 'file' | 'dir' = 'dir';
         try { kind = statSync(variant).isDirectory() ? 'dir' : 'file'; } catch { /* absent: subpath blocks creation */ }
         pushFinalDeny(kind, variant);
@@ -661,6 +688,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   }
   for (const cover of goodVibesStateCovers([...workspaceVariants, ...writableExtraVariants, ...privateTmpVariants], process.env, input.maskHomeDir)) {
     for (const variant of sbplPathVariants(cover.path)) {
+      if (isProtectedCoverRoot(variant) || isHomeAncestor(variant)) continue;
       pushFinalDeny(cover.kind, variant);
     }
   }
@@ -677,11 +705,11 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
         if (insideEligibleFolder) continue;
       }
       for (const target of targetVariants) {
-        // Never deny protected system/runtime roots (e.g. `~/.npmrc -> /dev/null` or `~/Downloads -> /tmp`).
-        if (isProtectedCoverRoot(target)) continue;
+        // Never deny protected system/runtime roots or $HOME ancestors (e.g. `~/.npmrc -> /dev/null` or `~/.goodvibes -> $HOME`).
+        if (isProtectedCoverRoot(target) || isHomeAncestor(target)) continue;
         // `.goodvibes` roots already blanket-denied in Step 5A (with strict worktree carve-outs)
         // must not be re-denied wholesale here when a valid worktree was carved out.
-        if (sub === '.goodvibes' && stateRootSet.has(target)) continue;
+        if (isStateRootVariant(target)) continue;
         pushFinalDeny('dir', target);
       }
     }

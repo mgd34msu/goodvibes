@@ -161,7 +161,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
         if (!choice || typeof choice !== 'object') continue;
         items.push({
           id: coerceText(safeProp(choice, 'value')),
-          label: sanitizeInlineLabel(safeProp(choice, 'label')),
+          label: sanitizeInlineLabel(safeProp(choice, 'label'), MAX_SELECT_LABEL_CHARS),
         });
       }
       if (items.length === 0) return Promise.resolve(null);
@@ -271,7 +271,19 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
 
 const MAX_PANEL_LINES = 4096;
 const MAX_PANEL_LINE_WIDTH = 4096;
+const MAX_RAW_LINE_CHARS = MAX_PANEL_LINE_WIDTH * 4;
 const MAX_SELECT_CHOICES = MAX_PANEL_LINES;
+const MAX_SELECT_LABEL_CHARS = 512;
+
+function sliceWellFormed(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0) {
+    const last = text.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  }
+  return text.slice(0, end);
+}
 
 function safeIsArray(value: unknown): value is readonly unknown[] {
   try {
@@ -315,7 +327,8 @@ function pushSanitizedLines(out: string[], text: string, maxLines = MAX_PANEL_LI
   const remaining = maxLines - out.length;
   if (remaining <= 0) return false;
   for (const line of text.split(/\r\n|\r|\n/, remaining)) {
-    out.push(sanitizeTerminalPlainText(line));
+    const clean = sanitizeTerminalPlainText(sliceWellFormed(line, MAX_RAW_LINE_CHARS));
+    out.push(sliceWellFormed(clean, MAX_PANEL_LINE_WIDTH));
   }
   return out.length < maxLines;
 }
@@ -330,8 +343,10 @@ function coerceText(value: unknown): string {
   }
 }
 
-function sanitizeInlineLabel(value: unknown): string {
-  return sanitizeTerminalPlainText(coerceText(value).replace(/\r\n?/g, '\n')).replace(/[\t\r\n]+/g, ' ');
+function sanitizeInlineLabel(value: unknown, maxChars = MAX_PANEL_LINE_WIDTH): string {
+  const raw = sliceWellFormed(coerceText(value), maxChars * 4).replace(/\r\n?/g, '\n');
+  const clean = sanitizeTerminalPlainText(raw).replace(/[\t\r\n]+/g, ' ');
+  return sliceWellFormed(clean, maxChars);
 }
 
 function safePanelId(panel: PluginPanelDefinition | undefined): string {
@@ -500,7 +515,10 @@ export function createPluginPanelsModal(
           wrapped.push('');
           continue;
         }
-        const bounded = line.length > MAX_PANEL_LINE_WIDTH ? truncateDisplay(line, MAX_PANEL_LINE_WIDTH) : line;
+        const clamped = sliceWellFormed(line, MAX_PANEL_LINE_WIDTH);
+        const bounded = clamped.length > (MAX_PANEL_LINE_WIDTH >> 1)
+          ? truncateDisplay(clamped, MAX_PANEL_LINE_WIDTH)
+          : clamped;
         for (const row of wrapLines(bounded, innerWidth)) {
           if (wrapped.length >= MAX_PANEL_LINES) break;
           wrapped.push(row);

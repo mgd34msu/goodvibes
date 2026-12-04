@@ -745,12 +745,18 @@ function safeValue(
         if (combined.length > 0) siblingKeyContexts = combined;
       }
       const result: Record<string, unknown> = {};
+      const nextSuffixBySafeKey = new Map<string, number>();
       for (const [key, descriptor] of entries) {
         if (!descriptor.enumerable) continue;
         const safeKey = safeTelemetryText(key);
         let outputKey = safeKey;
-        let suffix = 1;
-        while (Object.hasOwn(result, outputKey)) outputKey = `${safeKey} [${suffix++}]`;
+        if (Object.hasOwn(result, outputKey)) {
+          let suffix = nextSuffixBySafeKey.get(safeKey) ?? 1;
+          do {
+            outputKey = `${safeKey} [${suffix++}]`;
+          } while (Object.hasOwn(result, outputKey));
+          nextSuffixBySafeKey.set(safeKey, suffix);
+        }
         let projected: unknown;
         if (safeKey !== key || !('value' in descriptor)) {
           projected = '[REDACTED]';

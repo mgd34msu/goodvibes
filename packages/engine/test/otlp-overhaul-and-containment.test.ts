@@ -535,6 +535,16 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     const symLeaf: Record<symbol, number> = {};
     for (let i = 0; i < 6_000; i++) symLeaf[Symbol()] = 1;
     expect(projectSafeTelemetryValue({ a: symLeaf, b: symLeaf })).toEqual({ a: {}, b: '[REDACTED]' });
+    // Colliding redacted output keys disambiguate cleanly in O(N) preserving pre-existing suffix slots.
+    const k1 = syntheticCredential('sk-', 'collide-a', 24);
+    const k2 = syntheticCredential('sk-', 'collide-b', 24);
+    const k3 = syntheticCredential('sk-', 'collide-c', 24);
+    const baseKey = Object.keys(projectSafeTelemetryValue({ [k1]: 'v1' }) as Record<string, unknown>)[0]!;
+    const collided = projectSafeTelemetryValue({ [`${baseKey} [1]`]: 'existing', [k1]: 'v1', [k2]: 'v2', [k3]: 'v3' }) as Record<string, unknown>;
+    expect(collided[`${baseKey} [1]`]).toBe('existing');
+    expect(collided[baseKey]).toBe('[REDACTED]');
+    expect(collided[`${baseKey} [2]`]).toBe('[REDACTED]');
+    expect(collided[`${baseKey} [3]`]).toBe('[REDACTED]');
     expect(cardAndConfigProj['password ']).toBe('[REDACTED]');
     expect(cardAndConfigProj['botToken. ']).toBe('[REDACTED]');
     expect((cardAndConfigProj['boxedPair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
@@ -629,6 +639,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
       render: () => { throw new Error('\n'.repeat(10_000)); },
     };
     expect(renderPluginPanelLines(hugeErrPanel, 80, 24).length).toBe(4096);
+    const hugeLinePanel = {
+      id: 'p-huge-line',
+      title: 'HugeLine',
+      render: () => [`${'b'.repeat(4095)}${'\u0301'.repeat(10_000)}`],
+    };
+    expect(renderPluginPanelLines(hugeLinePanel, 80, 24)[0]!.length).toBeLessThanOrEqual(4096);
     expect(stringToLine('\x9d52;c;YQ==\x9c', 20).map((cell) => cell.char).join('').trim()).toBe('52;c;YQ==');
     const uiNotices: string[] = [];
     let capturedInputDefault: string | undefined;

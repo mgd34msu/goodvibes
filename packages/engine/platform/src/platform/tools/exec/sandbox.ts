@@ -38,7 +38,7 @@ import { dirname, join, sep } from 'node:path';
 import { decideSandboxedExec, egressAllowed, readCommandNeeds } from '../../runtime/permissions/sandbox-policy.js';
 import { DEFAULT_CONTROL_PLANE_PORT } from '../../config/control-plane-base-url.js';
 import type { ExecCommandResult } from './schema.js';
-import { goodVibesStateCoverArgs, goodVibesStateCovers, hiddenHomePathHint, sandboxHomeBindArgs, sandboxHomeCoverArgs, sandboxHomeView } from './sandbox-home.js';
+import { goodVibesStateCoverArgs, goodVibesStateCovers, goodVibesStateRoots, hiddenHomePathHint, sandboxHomeBindArgs, sandboxHomeCoverArgs, sandboxHomeView } from './sandbox-home.js';
 
 // The one reading of the text an exec entry runs; an approval reader judges the same text.
 export { execCommandText } from './schema.js';
@@ -522,10 +522,36 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     }
   }
 
-  for (const cover of goodVibesStateCovers([...workspaceVariants, ...writableExtraVariants], process.env, input.maskHomeDir)) {
+  for (const cover of goodVibesStateCovers([...workspaceVariants, ...writableExtraVariants, ...privateTmpVariants], process.env, input.maskHomeDir)) {
     for (const variant of sbplPathVariants(cover.path)) {
       pushDeny(cover.kind, variant);
     }
+  }
+
+  // Blanket-deny every GoodVibes state root (including relocated/symlinked roots outside $HOME)
+  // so `readdir` and concurrently-created token/state files stay inaccessible, then carve out ONLY
+  // kept worktree subpaths that lie strictly inside a state root (Seatbelt last-match-wins).
+  const stateRootVariants = [...new Set(goodVibesStateRoots(process.env, input.maskHomeDir).flatMap((rootPath) => sbplPathVariants(rootPath)))];
+  const carvedReadSubpaths = new Set<string>();
+  const carvedWriteSubpaths = new Set<string>();
+  const carvedMetadataLiterals = new Set<string>();
+  for (const stateRoot of stateRootVariants) {
+    pushDeny('dir', stateRoot);
+    const collectCarveOut = (keptPath: string, writable: boolean): void => {
+      if (keptPath === stateRoot || !isPathInside(keptPath, stateRoot)) return;
+      carvedReadSubpaths.add(keptPath);
+      if (writable) carvedWriteSubpaths.add(keptPath);
+      let cursor = dirname(keptPath);
+      while (cursor !== '/' && isPathInside(cursor, stateRoot)) {
+        carvedMetadataLiterals.add(cursor);
+        const parent = dirname(cursor);
+        if (parent === cursor) break;
+        cursor = parent;
+      }
+      carvedMetadataLiterals.add(stateRoot);
+    };
+    for (const wsPath of workspaceVariants) collectCarveOut(wsPath, input.readOnlyWorkspace !== true);
+    for (const extraPath of writableExtraVariants) collectCarveOut(extraPath, true);
   }
 
   if (homeVariants.length > 0) {
@@ -534,9 +560,8 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     for (const sub of SEATBELT_MACOS_SENSITIVE_HOME_SUBPATHS) {
       const targetVariants = [...new Set(homeVariants.flatMap((hv) => sbplPathVariants(`${hv}/${sub}`)))];
       // When the workspace or a writableExtra lies inside ~/.goodvibes (e.g. a worktree under
-      // ~/.goodvibes/.worktrees/...), skip the blanket ~/.goodvibes deny here so
-      // goodVibesStateCovers()'s coverAround entries deny sibling state while keeping the
-      // worktree readable and writable.
+      // ~/.goodvibes/.worktrees/...), stateRootVariants above already denied ~/.goodvibes and
+      // scheduled the exact worktree carve-out below.
       if (sub === '.goodvibes') {
         const insideGoodVibes = workspaceOrExtraVariants.some((candidate) =>
           targetVariants.some((target) => isPathInside(candidate, target)),
@@ -555,6 +580,27 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       for (const target of targetVariants) {
         pushDeny('dir', target);
       }
+    }
+  }
+
+  for (const ancestor of carvedMetadataLiterals) {
+    lines.push(`(allow file-read-metadata (literal "${escapeSbplString(ancestor)}"))`);
+  }
+  for (const subpath of carvedReadSubpaths) {
+    lines.push(`(allow file-read* (subpath "${escapeSbplString(subpath)}"))`);
+  }
+  for (const subpath of carvedWriteSubpaths) {
+    lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
+  }
+  // If another state root (e.g. a nested GOODVIBES_DAEMON_HOME) lies inside a carved worktree,
+  // deny it again after the carve-out so last-match-wins keeps it protected.
+  if (carvedReadSubpaths.size > 0) {
+    for (const stateRoot of stateRootVariants) {
+      const insideCarved = [...carvedReadSubpaths].some((carved) => stateRoot !== carved && isPathInside(stateRoot, carved));
+      if (!insideCarved) continue;
+      const escaped = escapeSbplString(stateRoot);
+      lines.push(`(deny file-read* (subpath "${escaped}"))`);
+      lines.push(`(deny file-write* (subpath "${escaped}"))`);
     }
   }
 

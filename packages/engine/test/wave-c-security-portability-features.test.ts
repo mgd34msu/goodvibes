@@ -1111,14 +1111,18 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
           privateTmpDir: realTmp,
           writableExtras: [],
         });
-        expect(worktreeProfile).toContain(`(allow file-read* (subpath "${canonicalGvWorktree}"))`);
-        expect(worktreeProfile).toContain(`(allow file-write* (subpath "${canonicalGvWorktree}"))`);
-        expect(worktreeProfile).not.toContain(`(deny file-read* (subpath "${canonicalGvDir}"))`);
-        expect(worktreeProfile).not.toContain(`(deny file-write* (subpath "${canonicalGvDir}"))`);
+        const wtLines = worktreeProfile.split('\n');
+        const denyGvReadIdx = wtLines.lastIndexOf(`(deny file-read* (subpath "${canonicalGvDir}"))`);
+        const denyGvWriteIdx = wtLines.lastIndexOf(`(deny file-write* (subpath "${canonicalGvDir}"))`);
+        const allowWtReadIdx = wtLines.lastIndexOf(`(allow file-read* (subpath "${canonicalGvWorktree}"))`);
+        const allowWtWriteIdx = wtLines.lastIndexOf(`(allow file-write* (subpath "${canonicalGvWorktree}"))`);
+        expect(denyGvReadIdx).toBeGreaterThan(-1);
+        expect(denyGvWriteIdx).toBeGreaterThan(-1);
+        expect(allowWtReadIdx).toBeGreaterThan(denyGvReadIdx);
+        expect(allowWtWriteIdx).toBeGreaterThan(denyGvWriteIdx);
         expect(worktreeProfile).toContain(`(deny file-read* (literal "${canonicalGvSecret}"))`);
         expect(worktreeProfile).toContain(`(deny file-write* (literal "${canonicalGvSecret}"))`);
 
-        const wtLines = worktreeProfile.split('\n');
         const cacheAllowWriteIdx = wtLines.indexOf(`(allow file-write* (subpath "${canonicalHomeCache}"))`);
         const roSubdirDenyWriteIdx = wtLines.indexOf(`(deny file-write* (subpath "${canonicalHomeRoSubdir}"))`);
         expect(cacheAllowWriteIdx).toBeGreaterThan(-1);

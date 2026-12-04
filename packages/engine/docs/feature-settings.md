@@ -25,7 +25,7 @@ configurable capability, never unreachable machinery.
   (`off`/`in-process`/`remote-export`).
 - Restart-gated features (the permissions engine and simulation, unified task
   tracking, the OTel foundation and remote export, policy signing, the
-  overflow spill backend) accept
+  overflow spill backend, adaptive notification suppression) accept
   live settings changes but honestly report pending-restart instead of faking a
   live apply. The daemon's `flags.status` read lists each such feature with the
   state it is running in and the saved state that applies at the next start;
@@ -60,7 +60,7 @@ configurable capability, never unreachable machinery.
 | Provider optimizer | `provider.optimizerMode` | `manual`/`auto`/`pinned` | `off` | no | Capability-contract routing; pin via `provider.optimizerPinnedModel`. |
 | Fetch sanitization | `fetch.sanitizeMode` | always active | `safe-text` | no | Content modes `none`/`safe-text`/`strict`; metadata blocking is absolute; private-network hosts a call writes are reachable when listed in `fetch.allowedPrivateHosts`; localhost asks once (`fetch.allowLocalhost`). |
 | Token scope/rotation audit | `security.tokenAudit.enabled` | `true` | on (advisory) | no | Blocking requires `security.tokenAudit.managed` too. |
-| Adaptive notification suppression | `notifications.adaptiveSuppression` | `true` | on | no | Repeats of one notification (same domain, level and title) past `notifications.burstThreshold` in one collapse window go to the history without a toast; the window follows the print level. |
+| Adaptive notification suppression | `notifications.adaptiveSuppression` | `true` | on | yes | Repeats of one notification (same domain, level and title) past `notifications.burstThreshold` in one collapse window go to the history without a toast; the window follows the print level. Read when the app starts. |
 | Integration delivery SLO | `integrations.delivery.sloEnforced` | `true` | on | no | Retry/backoff/dead-letter enforcement; tunes via `integrations.delivery.*`. |
 | Route binding | `integrations.routeBinding` | `true` | on | no | Durable conversation routes across channel surfaces. |
 | Delivery tracking | `integrations.deliveryTracking` | `true` | on | no | First-class delivery attempts, retries, dead letters. |

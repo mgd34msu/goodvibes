@@ -277,8 +277,9 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
     name: 'Runtime Budget Enforcement',
     description:
       'Applies the per-call limits in runtime.toolBudget.* to every tool call: a call is stopped '
-      + 'when it reaches its wall-clock limit, and a call that returns over its token or cost limit '
-      + 'is reported to the model as failed, output kept, with a note that its action may have taken effect.',
+      + 'when it reaches its wall-clock limit, and a call that finishes anyway or returns over its '
+      + 'token or cost limit is reported to the model as succeeded, with its output and a note '
+      + 'naming the limit it went over.',
     tier: 8,
     runtimeToggleable: true,
     settings: { key: 'runtime.toolBudget.enforced', kind: 'boolean' },
@@ -485,7 +486,7 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
       + 'are counted into that kind\'s notification-history entry without a toast. '
       + 'Disable to let every one toast as its level and the print level allow.',
     tier: 3,
-    runtimeToggleable: true,
+    runtimeToggleable: false,
     settings: { key: 'notifications.adaptiveSuppression', kind: 'boolean' },
     tuningKeys: ['notifications.burstThreshold'],
   },

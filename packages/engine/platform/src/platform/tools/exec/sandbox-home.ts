@@ -130,6 +130,61 @@ const BROWSER_CACHE_SUBDIRS = [
   'microsoft-edge',
 ] as const;
 
+const PREFIX_PROTECTED_ROOTS = [
+  ...SYSTEM_ROOTS,
+  '/private/etc',
+  '/dev',
+  '/proc',
+  '/run',
+  '/var/run',
+  '/private/var/run',
+] as const;
+
+const EXACT_PROTECTED_ROOTS = new Set([
+  '/',
+  '/var',
+  '/private/var',
+  '/tmp',
+  '/private/tmp',
+  '/var/tmp',
+  '/private/var/tmp',
+  '/System',
+  '/Volumes',
+  '/Users',
+  '/home',
+  '/var/home',
+]);
+
+function isSystemRootPath(path: string, canonicalPath: string): boolean {
+  for (const system of [...SYSTEM_ROOTS, '/private/etc']) {
+    const canonicalSystem = canonicalizePath(system);
+    if (
+      within(path, system)
+      || within(canonicalPath, system)
+      || within(canonicalPath, canonicalSystem)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isProtectedCoverRoot(rawPath: string): boolean {
+  const canonical = canonicalizePath(rawPath);
+  if (EXACT_PROTECTED_ROOTS.has(rawPath) || EXACT_PROTECTED_ROOTS.has(canonical)) return true;
+  for (const root of PREFIX_PROTECTED_ROOTS) {
+    const canonicalRoot = canonicalizePath(root);
+    if (
+      within(rawPath, root) || within(root, rawPath)
+      || within(canonical, root) || within(root, canonical)
+      || within(canonical, canonicalRoot) || within(canonicalRoot, canonical)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** What the boundary shows of `home`: the table's paths that exist, outside the system roots and the secrets. */
 export function sandboxHomeView(home: string, env: NodeJS.ProcessEnv = process.env): SandboxHomeView {
   const context = contextOf(resolve(home), env);
@@ -156,7 +211,7 @@ export function sandboxHomeView(home: string, env: NodeJS.ProcessEnv = process.e
       if (path === undefined || path === '/') continue;
       const canonicalPath = canonicalizePath(path);
       if (rootVariants.some((r) => within(r, path)) || within(canonicalRoot, canonicalPath)) continue; // home itself, or above it
-      if (SYSTEM_ROOTS.some((system) => within(path, system) || within(canonicalPath, system))) continue;
+      if (isSystemRootPath(path, canonicalPath)) continue;
       if (
         secrets.some((secret) => within(path, secret))
         || canonicalSecrets.some((secret) => within(canonicalPath, secret))
@@ -174,23 +229,40 @@ export function sandboxHomeView(home: string, env: NodeJS.ProcessEnv = process.e
     if (parent !== undefined && (parent.access === candidate.access || parent.path === candidate.path)) continue;
     binds.push(candidate);
   }
+  const bindsWithCanonical = binds.map((shown) => ({ ...shown, canonicalPath: canonicalizePath(shown.path) }));
   const hidden: { path: string; kind: 'file' | 'dir' }[] = [];
   const seenHidden = new Set<string>();
+  const pushHidden = (targetPath: string, kind: 'file' | 'dir'): void => {
+    if (seenHidden.has(targetPath)) return;
+    seenHidden.add(targetPath);
+    hidden.push({ path: targetPath, kind });
+  };
   for (const secret of secrets) {
-    if (!binds.some((shown) => within(secret, shown.path))) continue;
-    try {
-      const lst = lstatSync(secret);
-      if (lst.isSymbolicLink()) {
-        const real = canonicalizePath(secret);
-        if (!binds.some((shown) => within(real, shown.path)) || seenHidden.has(real)) continue;
-        seenHidden.add(real);
-        hidden.push({ path: real, kind: statSync(real).isDirectory() ? 'dir' : 'file' });
-        continue;
+    let lst: ReturnType<typeof lstatSync>;
+    try { lst = lstatSync(secret); } catch { continue; }
+    const real = canonicalizePath(secret);
+    let targetKind: 'file' | 'dir';
+    try { targetKind = statSync(real).isDirectory() ? 'dir' : 'file'; } catch { continue; }
+    const secretInShownBind = bindsWithCanonical.some((shown) => within(secret, shown.path));
+    const matchingRealBinds = bindsWithCanonical.filter((shown) => within(real, shown.canonicalPath));
+    if (!secretInShownBind && matchingRealBinds.length === 0) continue;
+    for (const shown of matchingRealBinds) {
+      const projected = real === shown.canonicalPath
+        ? shown.path
+        : `${shown.path}${real.slice(shown.canonicalPath.length)}`;
+      if (!isLeafSymlink(projected)) pushHidden(projected, targetKind);
+      if (real !== projected && !isProtectedCoverRoot(real) && !isLeafSymlink(real)) {
+        pushHidden(real, targetKind);
       }
-      if (seenHidden.has(secret)) continue;
-      seenHidden.add(secret);
-      hidden.push({ path: secret, kind: lst.isDirectory() ? 'dir' : 'file' });
-    } catch { /* absent: nothing to cover */ }
+    }
+    if (secretInShownBind) {
+      if (!lst.isSymbolicLink()) pushHidden(secret, lst.isDirectory() ? 'dir' : 'file');
+      if (matchingRealBinds.length === 0 && !isProtectedCoverRoot(real) && !isLeafSymlink(real)) {
+        // Symlink inside a shown folder whose target lies outside `binds` (e.g. macOS Seatbelt):
+        // record the canonical target so Seatbelt denies it while bwrap filters external mounts.
+        pushHidden(real, targetKind);
+      }
+    }
   }
   return { binds, hidden };
 }
@@ -208,11 +280,41 @@ function isLeafSymlink(path: string): boolean {
   }
 }
 
+/**
+ * Whether `targetPath` lies outside every shown bind OR traverses an intermediate
+ * symlink inside a shown bind whose target is outside all shown binds (making it
+ * already dangling/ENOENT inside bwrap, where mounting through it would abort).
+ */
+function hasUnmountableBwrapHomePath(targetPath: string, binds: readonly SandboxHomeBind[]): boolean {
+  const deepestBind = [...binds].reverse().find((shown) => within(targetPath, shown.path));
+  if (!deepestBind) return true;
+  if (targetPath === deepestBind.path) return false;
+  const rel = targetPath.slice(deepestBind.path.endsWith(sep) ? deepestBind.path.length : deepestBind.path.length + 1);
+  const parts = rel.split(sep);
+  let cursor = deepestBind.path;
+  // Walk strictly intermediate components (leaf is checked by `isLeafSymlink`).
+  for (let i = 0; i < parts.length - 1; i++) {
+    cursor = join(cursor, parts[i]!);
+    if (isLeafSymlink(cursor)) {
+      const resolved = canonicalizePath(cursor);
+      const reachableInBinds = binds.some((b) => within(resolved, b.path) || within(resolved, canonicalizePath(b.path)));
+      if (!reachableInBinds) return true;
+    }
+  }
+  return false;
+}
+
 /** The bubblewrap arguments that cover the secrets inside the shown folders again; emitted after every other bind. */
 export function sandboxHomeCoverArgs(view: SandboxHomeView): string[] {
   return view.hidden
-    .filter((secret) => !isLeafSymlink(secret.path))
+    .filter((secret) => !isLeafSymlink(secret.path) && !hasUnmountableBwrapHomePath(secret.path, view.binds))
     .flatMap((secret) => secret.kind === 'dir' ? ['--tmpfs', secret.path] : ['--ro-bind', '/dev/null', secret.path]);
+}
+
+interface CoverAroundOptions {
+  readonly visited: Set<string>;
+  readonly protectedAncestors: readonly string[];
+  readonly aliasPairs: readonly (readonly [string, string])[];
 }
 
 /**
@@ -224,17 +326,17 @@ function coverAround(
   dir: string,
   keep: readonly string[],
   out: { path: string; kind: 'file' | 'dir' }[],
-  visited = new Set<string>(),
+  options: CoverAroundOptions,
 ): void {
   const canonicalDir = canonicalizePath(dir);
-  if (visited.has(canonicalDir)) return;
+  if (options.visited.has(canonicalDir)) return;
   const inside = keep.filter((path) => within(path, dir));
   if (inside.length === 0) {
     if (!isLeafSymlink(dir)) out.push({ path: dir, kind: 'dir' });
     return;
   }
   if (inside.some((path) => path === dir)) return;
-  visited.add(canonicalDir);
+  options.visited.add(canonicalDir);
   let entries: string[];
   try { entries = readdirSync(dir); } catch { return; }
   for (const name of entries) {
@@ -242,26 +344,39 @@ function coverAround(
     let lst: ReturnType<typeof lstatSync>;
     try { lst = lstatSync(child); } catch { continue; }
     if (lst.isDirectory()) {
-      coverAround(child, keep, out, visited);
+      coverAround(child, keep, out, options);
     } else if (lst.isSymbolicLink()) {
       const childInside = keep.filter((path) => within(path, child));
       if (childInside.length > 0) {
         if (!childInside.some((path) => path === child)) {
           try {
-            if (statSync(child).isDirectory()) coverAround(child, keep, out, visited);
+            if (statSync(child).isDirectory()) coverAround(child, keep, out, options);
           } catch { /* broken symlink */ }
         }
       } else {
         // Cover the symlink's resolved target instead of mounting on the symlink leaf itself,
         // which causes bubblewrap to abort with "Can't mount on symlink destination".
-        // Never cover '/' or a system root (e.g. a symlink pointing into /etc or /usr).
+        // Never cover system/runtime roots, kept paths, or ancestors of kept paths / $HOME.
         try {
           const real = realpathSync(child);
-          if (real === '/' || SYSTEM_ROOTS.some((system) => within(real, system) || within(system, real))) continue;
-          if (keep.some((kept) => within(real, kept))) continue;
+          if (isProtectedCoverRoot(real)) continue;
+          if (keep.some((kept) => within(real, kept) || within(kept, real))) continue;
+          if (options.protectedAncestors.some((ancestor) => within(ancestor, real))) continue;
           const targetSt = statSync(real);
-          if (targetSt.isDirectory()) coverAround(real, keep, out, visited);
-          else out.push({ path: real, kind: 'file' });
+          const emitTarget = (target: string): void => {
+            if (isLeafSymlink(target)) return;
+            if (targetSt.isDirectory()) {
+              coverAround(target, keep, out, { ...options, visited: new Set(options.visited) });
+            } else {
+              out.push({ path: target, kind: 'file' });
+            }
+          };
+          emitTarget(real);
+          for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
+            if (lexicalRoot === canonicalRoot || !within(real, canonicalRoot)) continue;
+            const mapped = real === canonicalRoot ? lexicalRoot : `${lexicalRoot}${real.slice(canonicalRoot.length)}`;
+            emitTarget(mapped);
+          }
         } catch { /* broken symlink leaks nothing */ }
       }
     } else {
@@ -315,6 +430,32 @@ function projectKeptAcrossAlias(
   return [...projected];
 }
 
+/** The GoodVibes state roots (`.goodvibes` and `GOODVIBES_DAEMON_HOME`) that exist on disk. */
+export function goodVibesStateRoots(
+  env: NodeJS.ProcessEnv = process.env,
+  maskHomeDir?: string,
+): readonly string[] {
+  const root = resolveGoodVibesHome(env);
+  const candidates = [
+    join(root, '.goodvibes'),
+    resolveGoodVibesDaemonHome(root, env),
+    ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes')] : []),
+  ];
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    const lexical = resolve(raw);
+    const canonical = canonicalizePath(lexical);
+    if (!existsSync(canonical)) continue;
+    for (const variant of lexical === canonical ? [lexical] : [lexical, canonical]) {
+      if (seen.has(variant)) continue;
+      seen.add(variant);
+      resolved.push(variant);
+    }
+  }
+  return resolved;
+}
+
 export function goodVibesStateCovers(
   keep: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -326,6 +467,19 @@ export function goodVibesStateCovers(
     resolveGoodVibesDaemonHome(root, env),
     ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes')] : []),
   ];
+  const aliasPairs: (readonly [string, string])[] = [];
+  const addAliasPair = (rawBase: string): void => {
+    const lex = resolve(rawBase);
+    const can = canonicalizePath(lex);
+    if (lex !== can) aliasPairs.push([lex, can]);
+  };
+  addAliasPair(root);
+  if (maskHomeDir) addAliasPair(maskHomeDir);
+  const protectedAncestors = [...new Set([
+    resolve(root),
+    canonicalizePath(root),
+    ...(maskHomeDir ? [resolve(maskHomeDir), canonicalizePath(maskHomeDir)] : []),
+  ])];
   const baseKept = [...new Set(keep.flatMap((path) => {
     const lexical = resolve(path);
     const canonical = canonicalizePath(lexical);
@@ -354,10 +508,18 @@ export function goodVibesStateCovers(
     const chunk: { path: string; kind: 'file' | 'dir' }[] = [];
     if (!canonicalCovered) {
       seenCanonical.add(canonicalDir);
-      coverAround(canonicalDir, effectiveKept, chunk);
+      coverAround(canonicalDir, effectiveKept, chunk, {
+        visited: new Set<string>(),
+        protectedAncestors,
+        aliasPairs,
+      });
     }
     if (!lexicalCovered) {
-      coverAround(lexicalDir, effectiveKept, chunk);
+      coverAround(lexicalDir, effectiveKept, chunk, {
+        visited: new Set<string>(),
+        protectedAncestors,
+        aliasPairs,
+      });
     }
     for (const entry of chunk) {
       if (seenPaths.has(entry.path)) continue;

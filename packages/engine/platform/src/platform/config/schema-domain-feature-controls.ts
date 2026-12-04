@@ -146,7 +146,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
   {
     key: 'notifications.adaptiveSuppression',
     label: 'Quiet repeated notifications',
-    appliesWhen: 'now',
+    appliesWhen: 'restart',
     type: 'boolean',
     description:
       'When many notifications of one kind arrive close together, lists the first few and counts the rest in one entry instead of listing each. Critical, milestone, and alert notifications are always exempt. Turn off to record every one as its own entry. Read when the app starts.',
@@ -154,6 +154,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
   {
     key: 'notifications.burstThreshold',
     label: 'Repeats shown before notifications go quiet',
+    appliesWhen: 'restart',
     type: 'number',
     description:
       'How many notifications of one kind are listed one by one in a short time before the rest are counted together. The window follows the print level (behavior.hitlMode: 5 s quiet, 2 s balanced, 0.5 s operator) and runs from the first notification, so a steady trickle cannot keep one open. Critical, milestone and alert notifications never collapse. Read when the app starts.',

@@ -5449,7 +5449,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   {
     "key": "notifications.adaptiveSuppression",
     "label": "Quiet repeated notifications",
-    "appliesWhen": "now",
+    "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
     "description": "When many notifications of one kind arrive close together, lists the first few and counts the rest in one entry instead of listing each. Critical, milestone, and alert notifications are always exempt. Turn off to record every one as its own entry. Read when the app starts."
@@ -5457,6 +5457,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   {
     "key": "notifications.burstThreshold",
     "label": "Repeats shown before notifications go quiet",
+    "appliesWhen": "restart",
     "type": "number",
     "default": 3,
     "description": "How many notifications of one kind are listed one by one in a short time before the rest are counted together. The window follows the print level (behavior.hitlMode: 5 s quiet, 2 s balanced, 0.5 s operator) and runs from the first notification, so a steady trickle cannot keep one open. Critical, milestone and alert notifications never collapse. Read when the app starts.",
@@ -5986,7 +5987,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
   {
     "id": "runtime-tools-budget-enforcement",
     "name": "Runtime Budget Enforcement",
-    "description": "Applies the per-call limits in runtime.toolBudget.* to every tool call: a call is stopped when it reaches its wall-clock limit, and a call that returns over its token or cost limit is reported to the model as failed, output kept, with a note that its action may have taken effect.",
+    "description": "Applies the per-call limits in runtime.toolBudget.* to every tool call: a call is stopped when it reaches its wall-clock limit, and a call that finishes anyway or returns over its token or cost limit is reported to the model as succeeded, with its output and a note naming the limit it went over.",
     "domain": "runtime",
     "enablement": {
       "key": "runtime.toolBudget.enforced",
@@ -6230,7 +6231,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
       "notifications.adaptiveSuppression",
       "notifications.burstThreshold"
     ],
-    "restartRequired": false,
+    "restartRequired": true,
     "defaultEnabled": true,
     "operable": true,
     "inoperableDetail": null

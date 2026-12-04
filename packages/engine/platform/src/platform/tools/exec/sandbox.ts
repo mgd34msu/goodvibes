@@ -528,12 +528,8 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       }
     }
   }
-  for (const roPath of readOnlyExtraVariants) {
-    if ([...baseTmpWriteSubpaths].some((tmpPath) => isPathInside(roPath, tmpPath))) {
-      lines.push(`(deny file-write* (subpath "${escapeSbplString(roPath)}"))`);
-    }
-  }
 
+  const preWorkspaceWriteSubpaths: string[] = [...baseTmpWriteSubpaths];
   if (homeView) {
     // Flatten every bind's lexical + canonical variants and sort by each variant's OWN path
     // depth (never canonical depth of another variant) so shallower write allows always precede
@@ -559,9 +555,15 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       if (access === 'write') {
         lines.push(`(allow file-write* (subpath "${escapeSbplString(variant)}"))`);
         allowedHomeWriteSubpaths.push(variant);
+        preWorkspaceWriteSubpaths.push(variant);
       } else if (allowedHomeWriteSubpaths.some((writePath) => isPathInside(variant, writePath))) {
         lines.push(`(deny file-write* (subpath "${escapeSbplString(variant)}"))`);
       }
+    }
+  }
+  for (const roPath of readOnlyExtraVariants) {
+    if (preWorkspaceWriteSubpaths.some((writePath) => isPathInside(roPath, writePath))) {
+      lines.push(`(deny file-write* (subpath "${escapeSbplString(roPath)}"))`);
     }
   }
 

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 import { buildBwrapArgv, buildSeatbeltArgv, hostSandboxAvailability, runResolverConfigPath } from '../../tools/exec/sandbox.js';
 import { goodVibesStateRoots } from '../../tools/exec/sandbox-home.js';
@@ -167,6 +167,7 @@ const MAX_SPECIAL_NODE_SCAN_ENTRIES = 1024;
 const INSTALL_ROOT_RUNTIME_SUBDIRS = ['run', 'var', 'tmp', 'sockets'];
 const INSTALL_ROOT_SAFE_TOOLCHAIN_SUBDIRS = ['bin', 'lib', 'lib64', 'libexec', 'share', 'include'];
 const INSTALL_ROOT_STRICT_SUBDIRS = new Set(['bin', 'libexec']);
+const TRUSTED_SYSTEM_TOOLCHAIN_PREFIXES = ['/opt/homebrew', '/usr/local', '/nix/store', '/usr'];
 
 /**
  * Breadth-first scan for Unix sockets, FIFOs, and device nodes so shallow
@@ -305,9 +306,12 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
     }
     // Reject relocated GOODVIBES_HOME / GOODVIBES_DAEMON_HOME state roots and their ancestors/subdirectories.
     for (const stateRoot of goodVibesStateRoots(process.env, homeBase, { includeAbsent: true })) {
-      let resolvedState = resolve(stateRoot);
-      try { resolvedState = realpathSync(resolvedState); } catch { /* absent root */ }
-      if (within(candidate, resolvedState) || within(resolvedState, candidate)) return true;
+      const lexicalState = resolve(stateRoot);
+      if (within(candidate, lexicalState) || within(lexicalState, candidate)) return true;
+      try {
+        const realState = realpathSync(lexicalState);
+        if (realState !== lexicalState && (within(candidate, realState) || within(realState, candidate))) return true;
+      } catch { /* absent root */ }
     }
     // Reject symlinked targets of personal user folders when outside the workspace.
     if (!inWorkspace) {
@@ -366,16 +370,21 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
       if (existsSync(candidateSub) && scanDirectorySpecialNodes(candidateSub, 2) === 'found') return;
     }
     let addedAny = false;
-    for (const safeSub of INSTALL_ROOT_SAFE_TOOLCHAIN_SUBDIRS) {
-      const candidateSub = resolve(canonical, safeSub);
-      if (!existsSync(candidateSub)) continue;
-      const safeCanonical = normalizeSafeCandidate(candidateSub);
-      if (!safeCanonical) continue;
-      const subScan = scanDirectorySpecialNodes(safeCanonical, 2);
-      const allowed = INSTALL_ROOT_STRICT_SUBDIRS.has(safeSub) ? subScan === 'clean' : subScan !== 'found';
-      if (allowed) {
-        paths.add(safeCanonical);
-        addedAny = true;
+    if (basename(execDir) === 'bin' && canonical !== canonicalExecDir) {
+      const isTrustedSystemPrefix = TRUSTED_SYSTEM_TOOLCHAIN_PREFIXES.some((prefix) => within(canonical, prefix));
+      for (const safeSub of INSTALL_ROOT_SAFE_TOOLCHAIN_SUBDIRS) {
+        const candidateSub = resolve(canonical, safeSub);
+        if (!existsSync(candidateSub)) continue;
+        const safeCanonical = normalizeSafeCandidate(candidateSub);
+        if (!safeCanonical) continue;
+        const subScan = scanDirectorySpecialNodes(safeCanonical, 2);
+        const allowed = (INSTALL_ROOT_STRICT_SUBDIRS.has(safeSub) || !isTrustedSystemPrefix)
+          ? subScan === 'clean'
+          : subScan !== 'found';
+        if (allowed) {
+          paths.add(safeCanonical);
+          addedAny = true;
+        }
       }
     }
     // Fail closed on non-toolchain directories when the scan hits its depth/entry limit.
@@ -415,6 +424,7 @@ export interface SandboxWrapperOverrides {
   readonly extraWritable?: readonly string[] | undefined;
   readonly extraReadOnly?: readonly string[] | undefined;
   readonly network?: 'enabled' | 'disabled' | undefined;
+  readonly privateTmpDir?: string | undefined;
 }
 
 /**
@@ -444,6 +454,7 @@ export function sandboxCommandWrapper(
       workspaceDir: plan.workspaceRoot,
       writableExtras,
       ...(extraReadOnly.length > 0 ? { readOnlyExtras: extraReadOnly } : {}),
+      ...(overrides?.privateTmpDir ? { privateTmpDir: overrides.privateTmpDir } : {}),
       networkEnabled,
       maskHomeDir: home,
     });
@@ -547,38 +558,72 @@ export function executeSandboxCommand(
   } = {},
 ): Promise<SandboxCommandResult> {
   const baseEnv = options.inheritHostEnv === false ? {} : inheritedEnvWithoutCredentials();
-  const wrapper = sandboxCommandWrapper(launchPlan, command, args, options.cwd);
+  const seatbeltTmpDir = launchPlan.backend === 'seatbelt' && launchPlan.seatbeltPath
+    ? mkdtempSync(join(tmpdir(), 'goodvibes-sandbox-tmp-'))
+    : undefined;
+  let cleanedUp = false;
+  const cleanupSeatbeltTmp = (): void => {
+    if (cleanedUp || !seatbeltTmpDir) return;
+    cleanedUp = true;
+    try { rmSync(seatbeltTmpDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+  };
+  let wrapper: readonly string[];
+  try {
+    wrapper = sandboxCommandWrapper(
+      launchPlan,
+      command,
+      args,
+      options.cwd,
+      seatbeltTmpDir ? { privateTmpDir: seatbeltTmpDir } : undefined,
+    );
+  } catch (error) {
+    cleanupSeatbeltTmp();
+    throw error;
+  }
   const [program, ...programArgs] = wrapper.length > 0 ? [...wrapper, command, ...args] : [command, ...args];
   // Asynchronous so a slow command does not freeze the caller's event loop (the terminal UI).
   return new Promise((resolveResult) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (status: number | null): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
+      cleanupSeatbeltTmp();
       resolveResult(Object.freeze({ status, stdout, stderr }));
     };
-    const mergedEnv = { ...baseEnv, ...options.env };
-    const child = spawn(program!, programArgs, {
-      // Bubblewrap sets the working directory via --chdir; Seatbelt and host inherit spawn cwd.
-      cwd: launchPlan.backend === 'bubblewrap' && wrapper.length > 0
-        ? launchPlan.workspaceRoot
-        : (options.cwd ? resolve(launchPlan.workspaceRoot, options.cwd) : launchPlan.workspaceRoot),
-      env: wrapper.length > 0 ? stripDynamicLinkerEnv(mergedEnv) : mergedEnv,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const mergedEnv = {
+      ...baseEnv,
+      ...options.env,
+      ...(seatbeltTmpDir ? { TMPDIR: seatbeltTmpDir, TEMP: seatbeltTmpDir, TMP: seatbeltTmpDir } : {}),
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(program!, programArgs, {
+        // Bubblewrap sets the working directory via --chdir; Seatbelt and host inherit spawn cwd.
+        cwd: launchPlan.backend === 'bubblewrap' && wrapper.length > 0
+          ? launchPlan.workspaceRoot
+          : (options.cwd ? resolve(launchPlan.workspaceRoot, options.cwd) : launchPlan.workspaceRoot),
+        env: wrapper.length > 0 ? stripDynamicLinkerEnv(mergedEnv) : mergedEnv,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      stderr = error instanceof Error ? error.message : String(error);
+      finish(null);
+      return;
+    }
     // A timed-out command is killed and reported with no exit status.
-    const timer = setTimeout(() => { child.kill('SIGKILL'); finish(null); }, options.timeoutMs ?? 5000);
-    child.stdout.setEncoding('utf-8');
-    child.stderr.setEncoding('utf-8');
-    child.stdout.on('data', (chunk: string) => { stdout += chunk; });
-    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
-    child.stdin.on('error', () => { /* the command exited before reading its input */ });
+    timer = setTimeout(() => { child.kill('SIGKILL'); finish(null); }, options.timeoutMs ?? 5000);
+    child.stdout?.setEncoding('utf-8');
+    child.stderr?.setEncoding('utf-8');
+    child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
+    child.stdin?.on('error', () => { /* the command exited before reading its input */ });
     child.on('error', (error) => { stderr = stderr || error.message; finish(null); });
     child.on('close', (code) => finish(code));
-    child.stdin.end(options.input);
+    child.stdin?.end(options.input);
   });
 }

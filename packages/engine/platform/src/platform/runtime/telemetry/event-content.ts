@@ -340,9 +340,21 @@ const TELEMETRY_ARRAY_BUFFER_BYTE_LENGTH_GET = Object.getOwnPropertyDescriptor(A
 const TELEMETRY_SHARED_ARRAY_BUFFER_BYTE_LENGTH_GET = typeof SharedArrayBuffer === 'function'
   ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
   : undefined;
+const TELEMETRY_TYPED_ARRAY_CTOR = Object.getPrototypeOf(Uint8Array.prototype)?.constructor as (abstract new (...args: never[]) => unknown) | undefined;
+const TELEMETRY_NODE_IS_PROXY: ((value: unknown) => boolean) | undefined = (() => {
+  try {
+    const proc = (globalThis as { readonly process?: { readonly getBuiltinModule?: (id: string) => unknown } }).process;
+    if (!proc || typeof proc.getBuiltinModule !== 'function') return undefined;
+    const utilMod = proc.getBuiltinModule('node:util') as { readonly types?: { readonly isProxy?: (v: unknown) => boolean } } | undefined;
+    return typeof utilMod?.types?.isProxy === 'function' ? utilMod.types.isProxy : undefined;
+  } catch {
+    return undefined;
+  }
+})();
 
 function isAnyTelemetryBinaryBuffer(value: object): boolean {
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return true;
+  if (TELEMETRY_TYPED_ARRAY_CTOR && value instanceof TELEMETRY_TYPED_ARRAY_CTOR) return true;
   if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) return true;
   if (TELEMETRY_ARRAY_BUFFER_BYTE_LENGTH_GET) {
     try { TELEMETRY_ARRAY_BUFFER_BYTE_LENGTH_GET.call(value); return true; } catch { /* not an ArrayBuffer */ }
@@ -370,7 +382,14 @@ function tryUnboxTelemetryString(
     const len = Object.getOwnPropertyDescriptor(value, 'length');
     if (len && 'value' in len && typeof len.value === 'number' && !len.writable && !len.enumerable && !len.configurable) {
       try { return { kind: 'string', value: String.prototype.valueOf.call(value) }; }
-      catch { /* ordinary object with frozen non-enumerable length */ }
+      catch {
+        if (len.value > 0) {
+          const first = Object.getOwnPropertyDescriptor(value, '0');
+          if (first && 'value' in first && typeof first.value === 'string' && first.value.length === 1 && !first.writable && first.enumerable && !first.configurable) {
+            return { kind: 'fake' };
+          }
+        }
+      }
     }
   }
   return { kind: 'none' };
@@ -424,6 +443,7 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
     if (typeof value === 'string') return safeTelemetryText(value);
     if (typeof value === 'bigint') return value.toString();
     if (value === null || typeof value !== 'object') return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
+    if (TELEMETRY_NODE_IS_PROXY?.(value)) return '[REDACTED]';
     if (isAnyTelemetryBinaryBuffer(value)) {
       return '[REDACTED]';
     }
@@ -451,16 +471,21 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
     try {
       const descriptors = Object.getOwnPropertyDescriptors(value);
       if (Array.isArray(value)) {
-        const items: unknown[] = [];
-        for (let index = 0; index < value.length; index++) {
-          const descriptor = descriptors[String(index)];
-          items.push(
-            descriptor === undefined
-              ? undefined
-              : !('value' in descriptor)
-                ? '[REDACTED]'
-                : safeValue(descriptor.value, seen, withhold),
-          );
+        const lenDesc = Object.hasOwn(descriptors, 'length') ? descriptors['length'] : undefined;
+        const length = lenDesc && 'value' in lenDesc && typeof lenDesc.value === 'number' && Number.isInteger(lenDesc.value) && lenDesc.value >= 0 && lenDesc.value <= 0xffffffff
+          ? lenDesc.value
+          : 0;
+        const items: unknown[] = new Array<unknown>(length);
+        for (const [key, descriptor] of Object.entries(descriptors)) {
+          if (key === 'length') continue;
+          const index = Number(key);
+          if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
+          Object.defineProperty(items, index, {
+            value: !('value' in descriptor) ? '[REDACTED]' : safeValue(descriptor.value, seen, withhold),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
         return items;
       }
@@ -478,12 +503,16 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
           const rawChild: unknown = descriptor.value;
           let child: unknown = rawChild;
           if (rawChild !== null && typeof rawChild === 'object') {
-            try {
-              const childUnboxed = tryUnboxTelemetryString(rawChild);
-              if (childUnboxed.kind === 'fake') child = '[REDACTED]';
-              else if (childUnboxed.kind === 'string') child = childUnboxed.value;
-            } catch {
+            if (TELEMETRY_NODE_IS_PROXY?.(rawChild)) {
               child = '[REDACTED]';
+            } else {
+              try {
+                const childUnboxed = tryUnboxTelemetryString(rawChild);
+                if (childUnboxed.kind === 'fake') child = '[REDACTED]';
+                else if (childUnboxed.kind === 'string') child = childUnboxed.value;
+              } catch {
+                child = '[REDACTED]';
+              }
             }
           }
           const withheld = withheldFieldKind(fieldName(key));

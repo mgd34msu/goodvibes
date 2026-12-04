@@ -44,7 +44,9 @@ import { loadMcpEffectiveConfig, upsertMcpServerConfig } from '../platform/src/p
 import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
 import { CURSOR_MARKER, InlineViewportRenderer, sanitizeTerminalOutput, sanitizeTerminalPlainText } from '../terminal-shell/src/renderer/inline-renderer.js';
 import { projectSafeTelemetryEventPayload, projectSafeTelemetryValue } from '../platform/src/platform/runtime/telemetry/event-content.js';
-import { renderPluginPanelLines } from '../terminal-shell/src/plugin-ui-host.js';
+import { redactStructuredData } from '../platform/src/platform/utils/redaction.js';
+import { isProgramChangingEnvName } from '../platform/src/platform/runtime/remote/host/backends/types.js';
+import { createTerminalPluginUIHost, renderPluginPanelLines } from '../terminal-shell/src/plugin-ui-host.js';
 
 interface RecordedRequest {
   readonly path: string;
@@ -352,10 +354,25 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(String(safeProj['tag'])).not.toContain(boxedSecret);
     expect(safeProj['at']).toBe('2026-01-01T00:00:00.000Z');
     expect(JSON.stringify(safeProj)).not.toContain(boxedSecret);
-    // Revoked Proxy fails closed to '[REDACTED]' and withheld Error message in problems is masked.
+    // Revoked Proxy fails closed to '[REDACTED]' without collapsing sibling keys, Proxy-wrapped Buffer/String redact, sparse arrays preserve sparsity.
     const revocable = Proxy.revocable({ a: 1 }, {});
     revocable.revoke();
     expect(projectSafeTelemetryValue(revocable.proxy)).toBe('[REDACTED]');
+    expect(redactStructuredData({ id: 'keep', bad: revocable.proxy })).toEqual({ id: 'keep', bad: '[REDACTED]' });
+    expect(redactStructuredData(new Proxy(Buffer.from(boxedSecret), {}))).toBe('[REDACTED]');
+    expect(projectSafeTelemetryValue(new Proxy(Buffer.from(boxedSecret), {}))).toBe('[REDACTED]');
+    expect(projectSafeTelemetryValue(new Proxy(new String(boxedSecret), {}))).toBe('[REDACTED]');
+    const sparse: unknown[] = [];
+    sparse[10_000_000] = 'ok';
+    const safeSparse = projectSafeTelemetryValue(sparse) as unknown[];
+    expect(safeSparse.length).toBe(10_000_001);
+    expect(safeSparse[10_000_000]).toBe('ok');
+    expect(0 in safeSparse).toBe(false);
+    expect(isProgramChangingEnvName('OPENSSL_CONF')).toBe(true);
+    expect(isProgramChangingEnvName('OPENSSL_MODULES')).toBe(true);
+    expect(isProgramChangingEnvName('GOPROXY')).toBe(true);
+    expect(isProgramChangingEnvName('CGO_CFLAGS')).toBe(true);
+    expect(isProgramChangingEnvName('NODE_TLS_REJECT_UNAUTHORIZED')).toBe(true);
     const problemProj = projectSafeTelemetryEventPayload('TEST_EVENT', { problems: [new Error('TOP_SECRET_PROBLEM_MSG')] }) as Record<string, unknown>;
     expect(JSON.stringify(problemProj)).not.toContain('TOP_SECRET_PROBLEM_MSG');
     // stripDynamicLinkerEnv strips LD_PRELOAD / DYLD_INSERT_LIBRARIES / GLIBC_TUNABLES while preserving normal vars.
@@ -397,6 +414,19 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(sanitizeTerminalOutput('\x1b\u00dd52;c;YQ==\x07')).not.toContain('\x1b');
     expect(sanitizeTerminalOutput('\x1b \x1b[31mhi\x1b[0m')).toBe('\x1b[31mhi\x1b[0m');
     expect(renderPluginPanelLines({ id: 'p', title: 'T', render: () => ['line1\rline2'] }, 80, 24)).toEqual(['line1', 'line2']);
+    expect(sanitizeTerminalOutput('\x1b]8;id=1;https://example.com/a;b\x07link\x1b]8;;\x07')).toBe('\x1b]8;id=1;https://example.com/a;b\x07link\x1b]8;;\x07');
+    expect(sanitizeTerminalOutput(`\x1b]8;${';'.repeat(200)}`)).toBe('');
+    const uiNotices: string[] = [];
+    const uiHost = createTerminalPluginUIHost({
+      notify: (msg) => { uiNotices.push(msg); },
+      requestRender: () => {},
+    });
+    uiHost.notify?.('\x9d52;c;ZGF0YQ==\x9calert\r\nnext');
+    expect(uiNotices[0]).toBe('alert next');
+    uiHost.setStatus?.('k', '\x9d52;c;ZGF0YQ==\x9cok');
+    expect(uiHost.getStatusSummary()).toBe('ok');
+    uiHost.setWidget?.('w', { placement: 'footer', lines: ['\x9d52;c;ZGF0YQ==\x9cf1\rf2'] });
+    expect(uiHost.getWidgetLines('footer')).toEqual(['f1', 'f2']);
 
     const writes: string[] = [];
     const renderer = new InlineViewportRenderer(

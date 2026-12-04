@@ -74,7 +74,7 @@ const UNIFIED_TERMINAL_ESCAPE_RE = new RegExp(
 );
 // Strict allowlist for styled terminal output: SGR color/attribute sequences and well-formed terminated OSC 8 hyperlinks (excluding ALL C0, DEL, and C1 0x80-0x9f bytes).
 const SAFE_SGR_RE = /^\x1b\[[0-9;:]*m$/;
-const SAFE_OSC8_RE = /^\x1b\]8;[^\x00-\x1f\x7f-\x9f]*;[^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\)$/;
+const SAFE_OSC8_RE = /^\x1b\]8;[^\x00-\x1f;\x7f-\x9f]*;[^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\)$/;
 
 function isAllowedStyledEscape(matched: string): boolean {
   return SAFE_SGR_RE.test(matched) || SAFE_OSC8_RE.test(matched);

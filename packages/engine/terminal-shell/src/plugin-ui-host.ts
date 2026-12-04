@@ -80,15 +80,16 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
     },
 
     notify(message, level = 'info') {
-      deps.notify(message, level);
+      deps.notify(sanitizeInlineLabel(message), level);
       deps.requestRender();
     },
 
     setStatus(key, text) {
-      if (text === null || text === '') {
+      const clean = text === null ? '' : sanitizeInlineLabel(text);
+      if (clean === '') {
         statuses.delete(key);
       } else {
-        statuses.set(key, text);
+        statuses.set(key, clean);
       }
       deps.requestRender();
     },
@@ -97,7 +98,12 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       if (widget === null) {
         widgets.delete(id);
       } else {
-        widgets.set(id, widget);
+        widgets.set(id, {
+          ...widget,
+          lines: widget.lines
+            .flatMap((entry) => String(entry).split(/\r\n|\r|\n/))
+            .map((line) => sanitizeTerminalPlainText(line)),
+        });
       }
       deps.requestRender();
     },
@@ -124,9 +130,9 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
         };
         const items: SelectionItem[] = choices.map((choice) => ({
           id: choice.value,
-          label: choice.label,
+          label: sanitizeInlineLabel(choice.label),
         }));
-        openSelection(prompt, items, { allowSearch: items.length > 6 }, (result) => {
+        openSelection(sanitizeInlineLabel(prompt), items, { allowSearch: items.length > 6 }, (result) => {
           finish(result ? result.item.id : null);
         });
       });
@@ -146,7 +152,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
           { id: 'yes', label: 'Yes' },
           { id: 'no', label: 'No' },
         ];
-        openSelection(prompt, items, { allowSearch: false }, (result) => {
+        openSelection(sanitizeInlineLabel(prompt), items, { allowSearch: false }, (result) => {
           finish(result?.item.id === 'yes');
         });
       });
@@ -162,10 +168,12 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
           settled = true;
           resolve(value);
         };
-        const label = options?.placeholder ? `${prompt} (${options.placeholder})` : prompt;
+        const safePrompt = sanitizeInlineLabel(prompt);
+        const safePlaceholder = options?.placeholder ? sanitizeInlineLabel(options.placeholder) : undefined;
+        const label = safePlaceholder ? `${safePrompt} (${safePlaceholder})` : safePrompt;
         deps.notify(label, 'info');
         opener({
-          label: prompt,
+          label: safePrompt,
           ...(options?.defaultValue !== undefined ? { defaultValue: options.defaultValue } : {}),
           onSubmit(value) {
             finish(value);

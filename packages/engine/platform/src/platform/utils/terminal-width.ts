@@ -142,7 +142,7 @@ export function getDisplayWidth(text: string): number {
 
 export function center(text: string, width: number): string {
   const displayWidth = getDisplayWidth(text);
-  if (displayWidth >= width) return text;
+  if (!Number.isFinite(width) || displayWidth >= width) return text;
   const left = Math.floor((width - displayWidth) / 2);
   return ' '.repeat(left) + text;
 }
@@ -154,16 +154,34 @@ export function truncateDisplay(text: string, width: number, ellipsis = '…'): 
   if (ellipsisWidth >= width) return truncateDisplay(ellipsis, width, '');
 
   let result = '';
+  let pendingEscapes: string[] = [];
   let currentWidth = 0;
   let keptEscape = false;
+  let openOsc8Terminator: '\x07' | '\x1b\\' | null = null;
   let i = 0;
+  const flushEscapes = (): void => {
+    if (pendingEscapes.length === 0) return;
+    for (const seq of pendingEscapes) {
+      result += seq;
+      keptEscape = true;
+      if (seq.startsWith('\x1b]8;')) {
+        const term = seq.endsWith('\x07') ? '\x07' : seq.endsWith('\x1b\\') ? '\x1b\\' : null;
+        if (term) {
+          const body = seq.slice(4, seq.length - term.length);
+          const sepIdx = body.indexOf(';');
+          const uri = sepIdx >= 0 ? body.slice(sepIdx + 1) : '';
+          openOsc8Terminator = uri.length > 0 ? term : null;
+        }
+      }
+    }
+    pendingEscapes = [];
+  };
   while (i < text.length) {
     if (text[i] === '\x1b') {
-      // An escape sequence is zero width and must never be cut in half, so it is
-      // copied whole; the cut point is only ever a visible character boundary.
+      // Buffer escapes until the next visible character actually fits so opening
+      // styles/hyperlinks for dropped text are not emitted at the cut boundary.
       const end = escapeSequenceEnd(text, i);
-      result += text.slice(i, end);
-      keptEscape = true;
+      pendingEscapes.push(text.slice(i, end));
       i = end;
       continue;
     }
@@ -171,14 +189,16 @@ export function truncateDisplay(text: string, width: number, ellipsis = '…'): 
     const char = String.fromCodePoint(code);
     const charWidth = getDisplayWidth(char);
     if (currentWidth + charWidth + ellipsisWidth > width) break;
+    flushEscapes();
     result += char;
     currentWidth += charWidth;
     i += char.length;
   }
   // A joiner left dangling by the cut would fuse onto the ellipsis.
   result = result.replace(/\u200d+$/u, '');
-  // Styling opened before the cut would otherwise run on past the ellipsis, because the closing sequence was cut away.
-  return result + ellipsis + (keptEscape ? '\x1b[0m' : '');
+  // Close any open OSC-8 hyperlink before the ellipsis and reset SGR styling after it.
+  const osc8Close = openOsc8Terminator ? `\x1b]8;;${openOsc8Terminator}` : '';
+  return result + osc8Close + ellipsis + (keptEscape ? '\x1b[0m' : '');
 }
 
 /** Index just past the escape sequence that starts at `start` (same grammar as stripAnsi). */
@@ -228,6 +248,7 @@ export function joinPrioritizedSegments(
   separator: string,
   width: number,
 ): string {
+  if (!(width > 0)) return '';
   const join = (list: readonly PrioritizedSegment[]) => list.map(s => s.text).join(separator);
   let kept = segments;
   // Keep dropping whole segments while more than one remains; once a single
@@ -252,7 +273,7 @@ export function joinPrioritizedSegments(
 
 export function padDisplayEnd(text: string, width: number): string {
   const currentWidth = getDisplayWidth(text);
-  if (currentWidth >= width) return text;
+  if (!Number.isFinite(width) || currentWidth >= width) return text;
   return text + ' '.repeat(width - currentWidth);
 }
 
@@ -276,7 +297,7 @@ export function wrapText(text: string, width: number): string[] {
  * word), so a copy of the rows can give back the original line.
  */
 export function wrapTextRows(text: string, width: number): WrappedRow[] {
-  if (width <= 0) return [{ text }];
+  if (!(width > 0)) return [{ text }];
   const rows: WrappedRow[] = [];
   const paragraphs = text.split('\n');
 
@@ -371,6 +392,9 @@ export function wrapPreservingIndent(text: string, width: number): string[] {
  * a copy gives back the source line exactly.
  */
 export function wrapPreservingIndentRows(text: string, width: number): WrappedRow[] {
+  if (!(width > 0)) {
+    return expandTabs(text).split('\n').map((raw) => ({ text: raw.replace(/\s+$/, '') }));
+  }
   const out: WrappedRow[] = [];
   for (const raw of expandTabs(text).split('\n')) {
     const line = raw.replace(/\s+$/, '');

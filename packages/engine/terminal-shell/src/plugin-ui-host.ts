@@ -104,6 +104,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
         const rawLines = Array.isArray(widget.lines) ? widget.lines : [];
         widgets.set(safeId, {
           ...widget,
+          ...(widget.placement !== undefined ? { placement: widget.placement } : {}),
           ...(widget.title != null ? { title: sanitizeInlineLabel(widget.title) } : {}),
           lines: rawLines
             .flatMap((entry) => coerceText(entry).split(/\r\n|\r|\n/))
@@ -118,7 +119,6 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       const safeId = sanitizeInlineLabel(panel.id);
       const safeTitle = sanitizeInlineLabel(panel.title);
       const stored: PluginPanelDefinition = {
-        ...panel,
         id: safeId,
         title: safeTitle,
         render: (width, height) => panel.render(width, height),
@@ -255,6 +255,14 @@ function sanitizeInlineLabel(value: unknown): string {
   return sanitizeTerminalPlainText(coerceText(value).replace(/\r\n?/g, '\n')).replace(/[\t\r\n]+/g, ' ');
 }
 
+function safePanelId(panel: PluginPanelDefinition | undefined): string {
+  try {
+    return sanitizeInlineLabel(panel?.id);
+  } catch {
+    return '';
+  }
+}
+
 function safePanelTitle(panel: PluginPanelDefinition | undefined): string {
   try {
     return sanitizeInlineLabel(panel?.title);
@@ -273,7 +281,9 @@ export function renderPluginPanelLines(
   height: number,
 ): readonly string[] {
   try {
-    const rendered = panel.render(Math.max(10, width), Math.max(1, height));
+    const safeWidth = Number.isFinite(width) ? Math.max(10, Math.floor(width)) : 10;
+    const safeHeight = Number.isFinite(height) ? Math.max(1, Math.floor(height)) : 1;
+    const rendered = panel.render(safeWidth, safeHeight);
     const rawLines = (typeof rendered === 'string' ? [rendered] : [...rendered])
       .flatMap((entry) => coerceText(entry).split(/\r\n|\r|\n/));
     return rawLines.map((line) => sanitizeTerminalPlainText(line));
@@ -306,7 +316,7 @@ export function createPluginPanelsModal(
   const resolveActive = (): { readonly panels: readonly PluginPanelDefinition[]; readonly index: number } => {
     const panels = listPanels();
     if (!initialized && initialPanelId) {
-      const match = panels.findIndex((panel) => panel.id === initialPanelId);
+      const match = panels.findIndex((panel) => safePanelId(panel) === initialPanelId);
       if (match >= 0) selectedIndex = match;
       initialized = true;
     }
@@ -354,9 +364,11 @@ export function createPluginPanelsModal(
     render(screenWidth: number, screenHeight: number): SurfaceLayer {
       const t = activeTokens();
       const { panels, index } = resolveActive();
-      const width = Math.min(84, standardModalWidth(screenWidth));
+      const safeScreenWidth = Number.isFinite(screenWidth) ? Math.max(10, Math.floor(screenWidth)) : 80;
+      const safeScreenHeight = Number.isFinite(screenHeight) ? Math.max(7, Math.floor(screenHeight)) : 24;
+      const width = Math.min(84, standardModalWidth(safeScreenWidth));
       const innerWidth = modalInnerWidth(width);
-      const maxBodyHeight = Math.max(4, screenHeight - 8);
+      const maxBodyHeight = Math.max(4, safeScreenHeight - 8);
       const activePanel = panels[index];
       const safeActiveTitle = activePanel ? safePanelTitle(activePanel) : '';
       const title = activePanel
@@ -369,8 +381,8 @@ export function createPluginPanelsModal(
       const footerHint = panels.length > 1
         ? '←/→ or Tab switch panel · ↑/↓ scroll · Esc close'
         : '↑/↓ scroll · Esc close';
-      const frameHeight = Math.min(screenHeight - 2, Math.max(8, wrapped.length + 6));
-      const f = beginModal(screenWidth, screenHeight, { title, width, height: frameHeight, center: true });
+      const frameHeight = Math.min(safeScreenHeight - 2, Math.max(8, wrapped.length + 6));
+      const f = beginModal(safeScreenWidth, safeScreenHeight, { title, width, height: frameHeight, center: true });
       const capacity = Math.max(1, f.bottom - 1 - f.top);
       const maxScroll = Math.max(0, wrapped.length - capacity);
       scroll = Math.max(0, Math.min(scroll, maxScroll));
@@ -431,15 +443,16 @@ export function createPluginPanelCommand<Ctx extends PluginPanelCommandContext>(
         operator: { terminalOnly: PANEL_TERMINAL_ONLY },
         example: { id: 'status' },
         async run(values: ActionValues, ctx: Ctx) {
-          const requestedId = String(values.id ?? '').trim() || undefined;
+          const requestedId = coerceText(values.id).trim() || undefined;
           const panels = ctx.listPluginPanels?.() ?? [];
           if (panels.length === 0) {
             ctx.print('No plugin panels are registered in this session.');
             ctx.renderRequest?.();
             return;
           }
-          if (requestedId && !panels.some((panel) => panel.id === requestedId)) {
-            ctx.print(`Plugin panel "${sanitizeInlineLabel(requestedId)}" is not registered. Available panels: ${panels.map((p) => sanitizeInlineLabel(p.id)).join(', ')}.`);
+          const target = requestedId ? panels.find((panel) => safePanelId(panel) === requestedId) : panels[0];
+          if (!target) {
+            ctx.print(`Plugin panel "${sanitizeInlineLabel(requestedId)}" is not registered. Available panels: ${panels.map((p) => safePanelId(p)).join(', ')}.`);
             ctx.renderRequest?.();
             return;
           }
@@ -447,9 +460,8 @@ export function createPluginPanelCommand<Ctx extends PluginPanelCommandContext>(
             ctx.renderRequest?.();
             return;
           }
-          const target = requestedId ? panels.find((p) => p.id === requestedId)! : panels[0]!;
           const lines = renderPluginPanelLines(target, 80, 24);
-          ctx.print(`[Panel: ${sanitizeInlineLabel(target.title)}]\n${lines.join('\n')}`);
+          ctx.print(`[Panel: ${safePanelTitle(target)}]\n${lines.join('\n')}`);
           ctx.renderRequest?.();
         },
       },
@@ -473,7 +485,7 @@ export function createPluginPanelCommand<Ctx extends PluginPanelCommandContext>(
             ctx.renderRequest?.();
             return;
           }
-          ctx.print(panels.map((panel) => `  ${sanitizeInlineLabel(panel.id)} — ${sanitizeInlineLabel(panel.title)}`).join('\n'));
+          ctx.print(panels.map((panel) => `  ${safePanelId(panel)} — ${safePanelTitle(panel)}`).join('\n'));
           ctx.renderRequest?.();
         },
       },

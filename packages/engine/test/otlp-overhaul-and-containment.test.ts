@@ -48,7 +48,7 @@ import { redactStructuredData } from '../platform/src/platform/utils/redaction.j
 import { isProgramChangingEnvName } from '../platform/src/platform/runtime/remote/host/backends/types.js';
 import { createTerminalPluginUIHost, renderPluginPanelLines } from '../terminal-shell/src/plugin-ui-host.js';
 import { stringToLine } from '../terminal-shell/src/renderer/string-to-line.js';
-import { getDisplayWidth } from '../platform/src/platform/utils/terminal-width.js';
+import { getDisplayWidth, truncateDisplay } from '../platform/src/platform/utils/terminal-width.js';
 
 interface RecordedRequest {
   readonly path: string;
@@ -409,6 +409,21 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('KUBE_EDITOR')).toBe(true);
     expect(isProgramChangingEnvName('PGSSLMODE')).toBe(true);
     expect(isProgramChangingEnvName('COMPOSE_FILE')).toBe(true);
+    expect(isProgramChangingEnvName('_DirectoryBuildPropsBasePath')).toBe(true);
+    expect(isProgramChangingEnvName('CscToolPath')).toBe(true);
+    expect(isProgramChangingEnvName('PKG_CONFIG_LIBDIR')).toBe(true);
+    expect(isProgramChangingEnvName('LDLIBS')).toBe(true);
+    expect(isProgramChangingEnvName('TARGET_CC')).toBe(true);
+    expect(isProgramChangingEnvName('CC_x86_64_unknown_linux_gnu')).toBe(true);
+    expect(isProgramChangingEnvName('LIBMYSQL_PLUGINS')).toBe(true);
+    expect(isProgramChangingEnvName('HELM_PLUGINS')).toBe(true);
+    expect(isProgramChangingEnvName('TF_CLI_CONFIG_FILE')).toBe(true);
+    expect(isProgramChangingEnvName('TF_CLI_ARGS_plan')).toBe(true);
+    expect(isProgramChangingEnvName('CONTAINERS_CONF')).toBe(true);
+    expect(isProgramChangingEnvName('PYTEST_PLUGINS')).toBe(true);
+    expect(isProgramChangingEnvName('COMPOSER_DISABLE_TLS')).toBe(true);
+    expect(isProgramChangingEnvName('ANSIBLE_CONFIG')).toBe(true);
+    expect(isProgramChangingEnvName('NIX_CONFIG')).toBe(true);
     expect(isProgramChangingEnvName('CGO_CFLAGS')).toBe(true);
     // Error.name + Error.message credential/profile assignments (including quotes/prefixes/=/;/\n), dotted/variant card & config keys, and { key, value } / CONFIG_KEY_CHANGED sibling values are redacted.
     const crossBoundaryErr = new Error('dG9wc2VjcmV0=\nsecond-secret');
@@ -428,7 +443,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
       payment_card: { number: '1234-5678', expiry: '07/29' },
       cards: [{ number: '1234-5678', expiry: '07/29' }],
       surfaces: { ntfy: { topic: 'secret-ntfy-topic' } },
-      pair: { key: 'password', value: 'my-secret-pair-val' },
+      pair: { key: 'password', value: 'my-secret-pair-val', previousValue: 'old-secret-pair-val' },
+      boxedPair: { key: new String('password'), value: 'boxed-secret-val' },
+      nestedCardPair: { card: { key: 'number', value: 'card-num-fixture' } },
     }) as Record<string, unknown>;
     expect(cardAndConfigProj['cardholderName']).toBe('[REDACTED]');
     expect(cardAndConfigProj['cardholder_name']).toBe('[REDACTED]');
@@ -438,6 +455,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(((cardAndConfigProj['cards'] as Array<Record<string, unknown>>)[0])?.['expiry']).toBe('[REDACTED]');
     expect((cardAndConfigProj['surfaces'] as Record<string, Record<string, unknown>>)['ntfy']?.['topic']).toBe('[REDACTED]');
     expect((cardAndConfigProj['pair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
+    expect((cardAndConfigProj['pair'] as Record<string, unknown>)['previousValue']).toBe('[REDACTED]');
+    expect((cardAndConfigProj['boxedPair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
+    expect(((cardAndConfigProj['nestedCardPair'] as Record<string, Record<string, unknown>>)['card'])?.['value']).toBe('[REDACTED]');
     const cfgChangedProj = projectSafeTelemetryEventPayload('CONFIG_KEY_CHANGED', {
       type: 'CONFIG_KEY_CHANGED',
       key: 'surfaces.ntfy.topic',
@@ -501,6 +521,8 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(sanitizeTerminalOutput('a\x08b\rc\x0ed\x07e\x7f')).toBe('abcde');
     expect(getDisplayWidth('\x9d52;c;YQ==\x9c')).toBe('52;c;YQ=='.length);
     expect(getDisplayWidth('\ufe00')).toBe(0);
+    expect(truncateDisplay('\x1b]8;;https://example.com\x07Click here for details\x1b]8;;\x07', 10)).toBe('\x1b]8;;https://example.com\x07Click her\x1b]8;;\x07…\x1b[0m');
+    expect(truncateDisplay('1234\x1b]8;;https://evil.example\x07Click\x1b]8;;\x07', 5)).toBe('1234…');
     expect(extractCursorMarkerPosition([`> 你好${CURSOR_MARKER}世界`]).cursor).toEqual({ x: 6, y: 0 });
     expect(renderPluginPanelLines({ id: 'p-err', title: 'Err', render: () => { throw Object.create(null); } }, 80, 24)[0]).toContain('render error');
     const throwingTitlePanel = {

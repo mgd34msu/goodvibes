@@ -457,6 +457,7 @@ const CARD_MATERIAL_LEAF_NAMES = new Set([
   'number', 'expiry', 'expirymonth', 'expiryyear', 'cvv', 'cvc', 'csc', 'cardholdername', 'ccname',
 ]);
 const SIBLING_KEY_FIELDS = ['key', 'configKey', 'secretKey', 'name'] as const;
+const SIBLING_VALUE_FIELDS = new Set(['value', 'newvalue', 'oldvalue', 'previousvalue', 'rawvalue']);
 
 function isProtectedTelemetryKey(key: string, pathSegments: readonly string[] = []): boolean {
   const segs = [...pathSegments, ...key.split('.').filter(Boolean)].slice(-8);
@@ -475,7 +476,17 @@ function isProtectedTelemetryKey(key: string, pathSegments: readonly string[] = 
 }
 
 function trailingErrorKeyToken(rawName: string): string | undefined {
-  const stripped = rawName.replace(/[\s:="'`]+$/, '');
+  let end = rawName.length;
+  while (end > 0) {
+    const ch = rawName[end - 1]!;
+    if (ch === ':' || ch === '=' || ch === '"' || ch === "'" || ch === '`' || /\s/.test(ch)) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  if (end === 0) return undefined;
+  const stripped = end === rawName.length ? rawName : rawName.slice(0, end);
   const match = /(?:^|[\s{[,;:=("'\\])([A-Za-z_][A-Za-z0-9_.-]*)$/.exec(stripped);
   return match?.[1];
 }
@@ -566,22 +577,53 @@ function safeValue(
         }
         return items;
       }
-      // Inspect sibling `secret: true` and `key`/`configKey`/`secretKey`/`name` data descriptors (zero getter invocation)
-      // so structured key/value records like `{ key: 'password', value: '...' }` or `CONFIG_KEY_CHANGED` redact `value`.
+      // Inspect sibling `secret: true` and `key`/`configKey`/`secretKey`/`name` descriptors (zero getter invocation,
+      // failing closed on accessors/Proxies and unboxing boxed primitives) so structured key/value records redact values.
       const secretDesc = Object.hasOwn(descriptors, 'secret') ? descriptors['secret'] : undefined;
-      let siblingValueSensitivity: 'secret' | 'owner_profile' | undefined =
-        secretDesc?.enumerable === true && 'value' in secretDesc && secretDesc.value === true
-          ? 'secret'
-          : undefined;
+      let siblingValueSensitivity: 'secret' | 'owner_profile' | undefined;
+      if (secretDesc?.enumerable === true) {
+        if (!('value' in secretDesc) || secretDesc.value === true) {
+          siblingValueSensitivity = 'secret';
+        } else if (secretDesc.value !== null && typeof secretDesc.value === 'object') {
+          if (isOrInheritsFromTelemetryProxy(secretDesc.value)) {
+            siblingValueSensitivity = 'secret';
+          } else {
+            const unboxedSecret = tryUnboxTelemetryPrimitive(secretDesc.value);
+            if (unboxedSecret.kind === 'fake' || (unboxedSecret.kind === 'primitive' && unboxedSecret.value === true)) {
+              siblingValueSensitivity = 'secret';
+            }
+          }
+        }
+      }
       if (siblingValueSensitivity !== 'secret') {
         for (const sibField of SIBLING_KEY_FIELDS) {
           if (!Object.hasOwn(descriptors, sibField)) continue;
           const sibDesc = descriptors[sibField];
-          if (!sibDesc?.enumerable || !('value' in sibDesc) || typeof sibDesc.value !== 'string') continue;
-          const sibName = sibDesc.value.trim();
+          if (!sibDesc?.enumerable) continue;
+          if (!('value' in sibDesc)) {
+            siblingValueSensitivity = 'secret';
+            break;
+          }
+          let rawSibName: string | undefined;
+          if (typeof sibDesc.value === 'string') {
+            rawSibName = sibDesc.value;
+          } else if (sibDesc.value !== null && typeof sibDesc.value === 'object') {
+            if (isOrInheritsFromTelemetryProxy(sibDesc.value)) {
+              siblingValueSensitivity = 'secret';
+              break;
+            }
+            const unboxedSib = tryUnboxTelemetryString(sibDesc.value);
+            if (unboxedSib.kind === 'fake') {
+              siblingValueSensitivity = 'secret';
+              break;
+            }
+            if (unboxedSib.kind === 'string') rawSibName = unboxedSib.value;
+          }
+          if (rawSibName === undefined) continue;
+          const sibName = rawSibName.trim();
           if (sibName.length === 0) continue;
           const sibKind = withheldFieldKind(fieldName(sibName));
-          if (sibKind === 'secret' || isProtectedTelemetryKey(sibName)) {
+          if (sibKind === 'secret' || isProtectedTelemetryKey(sibName, pathSegments)) {
             siblingValueSensitivity = 'secret';
             break;
           }
@@ -616,16 +658,18 @@ function safeValue(
               }
             }
           }
-          const withheld = withheldFieldKind(fieldName(key));
+          const normalizedKey = fieldName(key);
+          const withheld = withheldFieldKind(normalizedKey);
           const declared = eventType !== undefined ? eventFieldClass(eventType, key) : undefined;
           const nextSegments = [...pathSegments, ...key.split('.').filter(Boolean)].slice(-8);
+          const isSiblingValueField = SIBLING_VALUE_FIELDS.has(normalizedKey);
           if (
             withheld === 'secret'
             || isProtectedTelemetryKey(key, pathSegments)
-            || (key === 'value' && siblingValueSensitivity === 'secret')
+            || (isSiblingValueField && siblingValueSensitivity === 'secret')
           ) {
             projected = child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : '[REDACTED]';
-          } else if (withheld === 'owner_profile' || (key === 'value' && siblingValueSensitivity === 'owner_profile')) {
+          } else if (withheld === 'owner_profile' || (isSiblingValueField && siblingValueSensitivity === 'owner_profile')) {
             projected = '[REDACTED_PROFILE]';
           } else if (withhold?.includes(key) || declared === 'content' || (declared === undefined && isTelemetryContentField(key))) {
             projected = withheldValue(child);

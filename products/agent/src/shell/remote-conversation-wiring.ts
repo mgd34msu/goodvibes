@@ -271,18 +271,30 @@ export function installRemoteConversationRouting(
     outcome: { readonly ok: boolean; readonly error?: string | undefined },
     callbacks: { readonly onAccepted?: (() => void) | undefined; readonly onFailed?: (() => void) | undefined },
   ): void => {
-    if (outcome.ok) {
-      callbacks.onAccepted?.();
-      return;
+    try {
+      if (outcome.ok) {
+        callbacks.onAccepted?.();
+        return;
+      }
+      if (outcome.error) {
+        options.notify(`Could not steer hosted turn: ${outcome.error}; prompt restored to composer.`);
+      }
+      callbacks.onFailed?.();
+      options.render();
+    } catch (error) {
+      logger.debug('[remote-conversation] steer outcome callback threw', { error: String(error) });
     }
-    if (outcome.error) {
-      options.notify(`Could not steer hosted turn: ${outcome.error}; prompt restored to composer.`);
+  };
+  const cancelSteerReconcileTimer = (hostedSessionId: string): void => {
+    const armedTimer = steerReconcileTimers.get(hostedSessionId);
+    if (armedTimer !== undefined) {
+      clearTimeout(armedTimer);
+      steerReconcileTimers.delete(hostedSessionId);
     }
-    callbacks.onFailed?.();
-    options.render();
   };
   const scheduleSteerReconcileRetry = (hostedSessionId: string, epoch: number): void => {
     if (disposed || epoch !== steerSessionEpoch) return;
+    if (observedIndicator?.hostedSessionId === hostedSessionId) return;
     if (steerReconcileTimers.has(hostedSessionId)) return;
     const timer = setTimeout(() => {
       steerReconcileTimers.delete(hostedSessionId);
@@ -293,6 +305,7 @@ export function installRemoteConversationRouting(
   };
   const settlePendingHostedSteers = (hostedSessionId: string, epoch = steerSessionEpoch): void => {
     if (disposed || epoch !== steerSessionEpoch || pendingHostedSteers.size === 0) return;
+    if (observedIndicator?.hostedSessionId === hostedSessionId) return;
     const targetIds = [...pendingHostedSteers.entries()]
       .filter(([, entry]) => entry.sessionId === hostedSessionId)
       .map(([id]) => id);
@@ -301,15 +314,17 @@ export function installRemoteConversationRouting(
       steerReconcileQueued.add(hostedSessionId);
       return;
     }
-    const armedTimer = steerReconcileTimers.get(hostedSessionId);
-    if (armedTimer !== undefined) {
-      clearTimeout(armedTimer);
-      steerReconcileTimers.delete(hostedSessionId);
-    }
+    cancelSteerReconcileTimer(hostedSessionId);
     steerReconcileInFlight.add(hostedSessionId);
     const finishPoll = (stillPending: boolean): void => {
-      steerReconcileInFlight.delete(hostedSessionId);
+      // Only clear in-flight state for our own epoch; a newer epoch already called
+      // clearHostedSteerState() and may have its own poll active for the same session id.
       if (disposed || epoch !== steerSessionEpoch) return;
+      steerReconcileInFlight.delete(hostedSessionId);
+      if (observedIndicator?.hostedSessionId === hostedSessionId) {
+        steerReconcileQueued.delete(hostedSessionId);
+        return;
+      }
       const hadQueued = steerReconcileQueued.delete(hostedSessionId);
       const hasRemaining = [...pendingHostedSteers.values()].some((entry) => entry.sessionId === hostedSessionId);
       if (!hasRemaining) return;
@@ -321,55 +336,55 @@ export function installRemoteConversationRouting(
     // stream closure, reconcile any remaining pending steers against `sessions.inputs.list`
     // with coalesced per-entry bounded retries while inputs settle or the daemon reconnects.
     void ctx.services.daemonVerbs.invoke<unknown>('sessions.inputs.list', { sessionId: hostedSessionId }).then((raw) => {
-      if (disposed || epoch !== steerSessionEpoch) {
-        steerReconcileInFlight.delete(hostedSessionId);
-        return;
-      }
-      const record = raw && typeof raw === 'object'
-        ? (raw as { readonly inputs?: ReadonlyArray<{ readonly id?: unknown; readonly state?: unknown; readonly error?: unknown }> | undefined })
-        : undefined;
-      const inputs = Array.isArray(record?.inputs) ? record.inputs : [];
+      if (disposed || epoch !== steerSessionEpoch) return;
       let stillPending = false;
-      for (const inputId of targetIds) {
-        const pending = pendingHostedSteers.get(inputId);
-        if (!pending) continue;
-        const matched = inputs.find((item) => item && typeof item === 'object' && item.id === inputId);
-        const state = typeof matched?.state === 'string' ? matched.state : undefined;
-        const error = typeof matched?.error === 'string' && matched.error.trim().length > 0 ? matched.error.trim() : undefined;
-        if (state === 'completed') {
-          pendingHostedSteers.delete(inputId);
-          applyHostedSteerOutcome({ ok: true }, pending);
-        } else if (state === 'failed' || state === 'rejected' || state === 'cancelled') {
-          pendingHostedSteers.delete(inputId);
-          applyHostedSteerOutcome({ ok: false, ...(error ? { error } : {}) }, pending);
-        } else {
+      try {
+        const record = raw && typeof raw === 'object'
+          ? (raw as { readonly inputs?: ReadonlyArray<{ readonly id?: unknown; readonly state?: unknown; readonly error?: unknown }> | undefined })
+          : undefined;
+        const inputs = Array.isArray(record?.inputs) ? record.inputs : [];
+        for (const inputId of targetIds) {
+          const pending = pendingHostedSteers.get(inputId);
+          if (!pending) continue;
+          const matched = inputs.find((item) => item && typeof item === 'object' && item.id === inputId);
+          const state = typeof matched?.state === 'string' ? matched.state : undefined;
+          const error = typeof matched?.error === 'string' && matched.error.trim().length > 0 ? matched.error.trim() : undefined;
+          if (state === 'completed') {
+            pendingHostedSteers.delete(inputId);
+            applyHostedSteerOutcome({ ok: true }, pending);
+          } else if (state === 'failed' || state === 'rejected' || state === 'cancelled') {
+            pendingHostedSteers.delete(inputId);
+            applyHostedSteerOutcome({ ok: false, ...(error ? { error } : {}) }, pending);
+          } else {
+            pending.attempts += 1;
+            if (pending.attempts <= MAX_STEER_RECONCILE_ATTEMPTS) {
+              stillPending = true;
+            } else {
+              // Bounded reconciliation exhausted for this entry; stop waiting without triggering unverified pins.
+              pendingHostedSteers.delete(inputId);
+            }
+          }
+        }
+      } finally {
+        finishPoll(stillPending);
+      }
+    }, () => {
+      if (disposed || epoch !== steerSessionEpoch) return;
+      let stillPending = false;
+      try {
+        for (const inputId of targetIds) {
+          const pending = pendingHostedSteers.get(inputId);
+          if (!pending) continue;
           pending.attempts += 1;
           if (pending.attempts <= MAX_STEER_RECONCILE_ATTEMPTS) {
             stillPending = true;
           } else {
-            // Bounded reconciliation exhausted for this entry; stop waiting without triggering unverified pins.
             pendingHostedSteers.delete(inputId);
           }
         }
+      } finally {
+        finishPoll(stillPending);
       }
-      finishPoll(stillPending);
-    }, () => {
-      if (disposed || epoch !== steerSessionEpoch) {
-        steerReconcileInFlight.delete(hostedSessionId);
-        return;
-      }
-      let stillPending = false;
-      for (const inputId of targetIds) {
-        const pending = pendingHostedSteers.get(inputId);
-        if (!pending) continue;
-        pending.attempts += 1;
-        if (pending.attempts <= MAX_STEER_RECONCILE_ATTEMPTS) {
-          stillPending = true;
-        } else {
-          pendingHostedSteers.delete(inputId);
-        }
-      }
-      finishPoll(stillPending);
     });
   };
 
@@ -500,19 +515,18 @@ export function installRemoteConversationRouting(
         || !result.hostedTurn || 'kind' in result.hostedTurn) throw new Error('Native cancellation is unconfirmed');
       report(result);
     }, current);
-    const activeAfterObserve = router.hostedSessionId();
-    if (previousHostedSessionId && previousHostedSessionId !== activeAfterObserve) {
-      clearHostedSteerState();
-    }
+    if (disposed || sequence !== routeSequence) return detachedHandle();
     if (!outcome.routed) {
       nativeMirrored.delete(key);
-      if (sequence === routeSequence) activity.end();
+      activity.end();
       options.notify(outcome.reason); options.render();
       return detachedHandle();
     }
     nativeOwnerUnconfirmed = false;
     const indicator = { sequence, hostedSessionId: outcome.hostedSessionId };
     observedIndicator = indicator;
+    // Pause any armed post-turn reconciliation timer while the live SSE stream is active.
+    cancelSteerReconcileTimer(outcome.hostedSessionId);
     const finish = (completion?: HostedTurnCompletion): void => {
       // An abandoned observation may be recovered, and must not repeat the
       // user's message; any other ending is final for this input.
@@ -675,8 +689,7 @@ export function installRemoteConversationRouting(
             })
           : undefined;
         if (record?.accepted === false || record?.steered === false) {
-          onFailed?.();
-          options.render();
+          applyHostedSteerOutcome({ ok: false }, { onAccepted, onFailed });
           return;
         }
         const inputRecord = record?.input && typeof record.input === 'object' ? record.input : undefined;
@@ -690,7 +703,7 @@ export function installRemoteConversationRouting(
           return;
         }
         if (inputState === 'completed') {
-          onAccepted?.();
+          applyHostedSteerOutcome({ ok: true }, { onAccepted, onFailed });
           return;
         }
         if (inputId) {
@@ -708,13 +721,14 @@ export function installRemoteConversationRouting(
           }
           return;
         }
-        onAccepted?.();
+        applyHostedSteerOutcome({ ok: true }, { onAccepted, onFailed });
       }, (error: unknown) => {
         if (disposed || epoch !== steerSessionEpoch) return;
         logger.debug('[remote-conversation] steering hosted turn failed', { hostedSessionId, error: String(error) });
-        options.notify(`Could not steer hosted turn: ${error instanceof Error ? error.message : String(error)}; prompt restored to composer.`);
-        onFailed?.();
-        options.render();
+        applyHostedSteerOutcome(
+          { ok: false, error: error instanceof Error ? error.message : String(error) },
+          { onAccepted, onFailed },
+        );
       });
       return true;
     },

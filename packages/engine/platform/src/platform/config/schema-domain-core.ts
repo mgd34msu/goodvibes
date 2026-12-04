@@ -696,7 +696,7 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
     appliesWhen: 'restart',
     type: 'boolean',
     description:
-      'Master switch for the per-command exec sandbox (bubblewrap on Linux): the workspace is writable, the rest of the filesystem is read-only, /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when bubblewrap is not present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command.',
+      'Master switch for the per-command exec sandbox (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem is read-only (with $HOME masked), /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when neither backend is present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command.',
   },
   {
     key: 'sandbox.judgment',

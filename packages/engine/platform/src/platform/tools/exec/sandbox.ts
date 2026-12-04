@@ -39,11 +39,13 @@ import { decideSandboxedExec, egressAllowed, readCommandNeeds } from '../../runt
 import { DEFAULT_CONTROL_PLANE_PORT } from '../../config/control-plane-base-url.js';
 import type { ExecCommandResult } from './schema.js';
 import {
+  buildHomeSecretsList,
   goodVibesStateCoverArgs,
   goodVibesStateCovers,
   goodVibesStateRoots,
   hiddenHomePathHint,
   homeSecretsUnderBindsCoverArgs,
+  isProtectedCoverRoot,
   sandboxHomeBindArgs,
   sandboxHomeCoverArgs,
   sandboxHomeView,
@@ -290,8 +292,13 @@ export function buildBwrapArgv(input: BwrapArgvInput): string[] {
     ));
   }
   // … and the GoodVibes state and the daemon's home wherever they are (outside $HOME, inside the workspace or a bound
-  // folder), keeping only the folders this boundary must show.
-  argv.push(...goodVibesStateCoverArgs([input.workspaceDir, input.cwd, ...input.writableExtras], process.env, input.maskHomeDir));
+  // folder), keeping only the workspace and writable extras (never untrusted `input.cwd`).
+  argv.push(...goodVibesStateCoverArgs(
+    [input.workspaceDir, ...input.writableExtras],
+    process.env,
+    input.maskHomeDir,
+    input.readOnlyExtras ?? [],
+  ));
   if (!input.networkEnabled) {
     argv.push('--unshare-net');
   }
@@ -482,6 +489,8 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       return canonicalDepth(a.path) - canonicalDepth(b.path)
         || canA.length - canB.length
         || (canA < canB ? -1 : canA > canB ? 1 : 0)
+        // On identical canonical paths, emit write allows before read-only write-denies so read-only wins.
+        || (a.access === 'write' ? 0 : 1) - (b.access === 'write' ? 0 : 1)
         || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     });
     const allowedHomeWriteSubpaths: string[] = [];
@@ -574,11 +583,13 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
         targetVariants.some((target) => isPathInside(candidate, target)),
       );
       if (!insideEligibleFolder) continue;
-      // When ~/Documents (or Desktop/Downloads) symlinks outside $HOME, Step 2 did not deny
-      // that external target; blanket-deny it here and carve out only the kept workspace/extra/tmp.
+      // When ~/Documents (or Desktop/Downloads) symlinks outside $HOME OR an ancestor (e.g. $HOME)
+      // is also allowed alongside a strictly nested candidate inside it, blanket-deny the folder
+      // and carve out only the strictly nested workspace/extra/tmp subpaths.
       for (const target of targetVariants) {
-        if (homeVariants.some((hv) => isPathInside(target, hv))) continue;
         if (eligibleFolderCandidates.some((candidate) => candidate === target)) continue;
+        const ancestorAllowed = eligibleFolderCandidates.some((candidate) => candidate !== target && isPathInside(target, candidate));
+        if (!ancestorAllowed && homeVariants.some((hv) => isPathInside(target, hv))) continue;
         pushDeny('dir', target);
         for (const wsPath of workspaceVariants) collectStrictCarveOut(target, wsPath, input.readOnlyWorkspace !== true);
         for (const extraPath of writableExtraVariants) collectStrictCarveOut(target, extraPath, true);
@@ -624,6 +635,19 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     for (const hidden of homeView.hidden) {
       for (const variant of sbplPathVariants(hidden.path)) {
         pushFinalDeny(hidden.kind, variant);
+      }
+    }
+  }
+  if (cleanHome) {
+    // Deny every HOME_SECRETS entry (plus relocated CARGO_HOME, XDG_CONFIG_HOME, and XDG_CACHE_HOME
+    // browser caches) even when workspace/writableExtras includes $HOME or a secret is symlinked
+    // outside $HOME. `.goodvibes` roots are handled with strict worktree carve-outs in Step 5A.
+    for (const secretPath of buildHomeSecretsList(cleanHome, process.env)) {
+      for (const variant of sbplPathVariants(secretPath)) {
+        if (stateRootSet.has(variant) || isProtectedCoverRoot(variant)) continue;
+        let kind: 'file' | 'dir' = 'dir';
+        try { kind = statSync(variant).isDirectory() ? 'dir' : 'file'; } catch { /* absent: subpath blocks creation */ }
+        pushFinalDeny(kind, variant);
       }
     }
   }

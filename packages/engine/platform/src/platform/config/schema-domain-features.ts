@@ -382,10 +382,10 @@ export const featureConfigSettings: ConfigSettingRow[] = [
   {
     key: 'policy.registryEnabled',
     label: 'Load versioned policy bundles',
-    appliesWhen: 'now',
+    appliesWhen: 'restart',
     type: 'boolean',
     description:
-      'Enable the versioned policy bundle registry with promote/rollback semantics, loaded, reviewed, enforced and restored in Permissions and safety, Policy. Enforcement requires passing divergence-gate evidence first; default off until that evidence exists.',
+      'Enable the versioned policy bundle registry with promote/rollback semantics, loaded, reviewed, enforced and restored in Permissions and safety, Policy. Before enforcement, review the rule diff and recorded calls the bundle would decide differently, then confirm promotion explicitly. Read at startup; changes require a restart.',
   },
   {
     key: 'policy.requireSignedBundles',
@@ -408,7 +408,7 @@ export const featureConfigSettings: ConfigSettingRow[] = [
     label: 'Policy bundle file',
     type: 'string',
     description:
-      'Filesystem path to the policy bundle JSON loaded at startup when policy.bundleSource is "file" and policy.registryEnabled is true. Empty disables file loading. The loaded bundle enters the registry as a candidate (subject to the divergence gate before promotion); once promoted, the same unchanged bundle is enforced again at every start.',
+      'Filesystem path to the policy bundle JSON loaded at startup when policy.bundleSource is "file" and policy.registryEnabled is true. Empty disables file loading. The loaded bundle enters the registry as a candidate (reviewed against recorded calls and confirmed explicitly before promotion); once promoted, the same unchanged bundle is enforced again at every start.',
   },
   {
     key: 'agents.passiveInjection.knowledge',

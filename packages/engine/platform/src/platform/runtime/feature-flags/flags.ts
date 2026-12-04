@@ -431,7 +431,7 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
       + '(Permissions and safety, Policy; the capabilities security.load-policy, simulate-policy, compare-policy, '
       + 'enforce-policy and restore-policy).',
     tier: 5,
-    runtimeToggleable: true,
+    runtimeToggleable: false,
     settings: { key: 'policy.registryEnabled', kind: 'boolean' },
     tuningKeys: ['policy.bundleSource', 'policy.bundlePath'],
   },
@@ -460,11 +460,11 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
     description:
       'Enforces delivery service-level objectives for the enabled channel surfaces '
       + '(Slack, Discord, webhooks): failures are classified as retryable or terminal, '
-      + 'retried with exponential backoff, and dead-letter events are logged at error '
-      + 'level and surfaced in integration diagnostics. Failed webhook notifications are listed '
-      + 'under Failed notifications in Mail, calendar and channels, where each, or all, is sent again. It runs alongside '
-      + 'the channel family it belongs to; disable to keep warn-level logging without '
-      + 'DLQ tracking.',
+      + 'retried with exponential backoff, and dead-lettered into the DLQ. When enabled, '
+      + 'dead-letter events log at error level as SLO violations and report sloEnforced: true '
+      + 'in integration diagnostics (failed webhook notifications are listed under Failed '
+      + 'notifications in Mail, calendar and channels, where each, or all, is sent again); '
+      + 'disable to keep retries and DLQ tracking active with warn-level dead-letter logging only.',
     tier: 6,
     runtimeToggleable: false,
     settings: { key: 'integrations.delivery.sloEnforced', kind: 'boolean' },
@@ -612,9 +612,9 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
     name: 'Web Surface',
     description:
       'Enables the browser-based operator surface backed by the shared control plane. '
-      + 'Bound to loopback by default (web.hostMode local, 127.0.0.1): a stock install '
-      + 'serves the web surface on this machine only and announces its URL once at start. '
-      + 'Widen deliberately via web.hostMode network/custom.',
+      + 'Served on the control-plane listener (loopback by default: controlPlane.hostMode local, '
+      + '127.0.0.1) and announces its URL once at start. Widen deliberately via '
+      + 'controlPlane.hostMode / controlPlane.host.',
     tier: 10,
     runtimeToggleable: true,
     settings: { key: 'web.enabled', kind: 'boolean' },
@@ -681,16 +681,16 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
     id: 'exec-sandbox',
     name: 'Per-Command Exec Sandbox',
     description:
-      'Enables the per-command OS-level exec boundary (bubblewrap on Linux): the workspace is '
-      + 'writable, the rest of the filesystem read-only, /tmp isolated, and network disabled unless '
+      'Enables the per-command OS-level exec boundary (bubblewrap on Linux, Seatbelt on macOS): the workspace is '
+      + 'writable, the rest of the filesystem read-only (with $HOME masked), /tmp isolated, and network disabled unless '
       + 'a command is on sandbox.egressAllowlist. When active, boundary-safe commands that would '
       + 'otherwise prompt can auto-allow, and commands needing host access (network, host-privilege '
       + 'escalation, package installs) surface as named escalation asks. The permission '
       + 'gate reads the catastrophic case before the call, inside the boundary as outside it. It applies where the '
-      + 'host probe passes (Linux with bubblewrap available); the first auto-allow announces '
-      + 'once that commands now run contained and escalations will ask. When bubblewrap is '
-      + 'absent (or on non-Linux hosts) the feature reports honestly unavailable and the exec '
-      + 'path is byte-for-byte unchanged. Set sandbox.enabled false to revert to unsandboxed exec.',
+      + 'host probe passes (Linux with bubblewrap or macOS with sandbox-exec available); the first auto-allow announces '
+      + 'once that commands now run contained and escalations will ask. When neither backend is '
+      + 'available the feature reports honestly unavailable and the exec '
+      + 'path is byte-for-byte unchanged. Set sandbox.enabled false (and restart) to revert to unsandboxed exec.',
     tier: 11,
     runtimeToggleable: false,
     settings: { key: 'sandbox.enabled', kind: 'boolean' },

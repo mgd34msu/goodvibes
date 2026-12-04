@@ -24,9 +24,9 @@ configurable capability, never unreachable machinery.
   OpenTelemetry pair rides `telemetry.otelMode`
   (`off`/`in-process`/`remote-export`).
 - Restart-gated features (the permissions engine and simulation, unified task
-  tracking, the OTel foundation and remote export, policy signing, the
-  overflow spill backend, adaptive notification suppression, integration
-  delivery SLO, daemon auto-update, exec sandbox) accept
+  tracking, the OTel foundation and remote export, policy signing, the policy
+  bundle registry, the overflow spill backend, adaptive notification
+  suppression, integration delivery SLO, daemon auto-update, exec sandbox) accept
   live settings changes but honestly report pending-restart instead of faking a
   live apply. The daemon's `flags.status` read lists each such feature with the
   state it is running in and the saved state that applies at the next start;
@@ -44,7 +44,7 @@ configurable capability, never unreachable machinery.
 | Divergence dashboard + enforce gate | `permissions.divergenceDashboard` | `true` | on | no | Tunes via `permissions.divergenceThreshold`, `permissions.maxDivergenceRecords`. |
 | Shell command parsing | `permissions.commandParser` | `ast` | `ast` (on) | no | Per-segment verdicts with automatic fallback to `flat`; catastrophic block identical in both modes. |
 | Policy signing | `policy.requireSignedBundles` | `true` | off | yes | HMAC validation of policy bundles; with it on, a bundle without a valid signature, or any bundle when `GOODVIBES_POLICY_SIGNING_KEY` is unset, is refused. |
-| Policy bundle registry | `policy.registryEnabled` | `true` | off | no | Promote/rollback registry + the Policy tab of Permissions and safety; tunes via `policy.bundleSource`, `policy.bundlePath`. |
+| Policy bundle registry | `policy.registryEnabled` | `true` | off | yes | Promote/rollback registry + the Policy tab of Permissions and safety; tunes via `policy.bundleSource`, `policy.bundlePath`. Read at startup. |
 | Notification verbosity modes | `behavior.hitlMode` | `quiet`/`balanced`/`operator` | `balanced` (on) | no | `off` keeps the baseline delivery policy and rejects mode changes. |
 | Tool-result reconciliation | `behavior.toolResultReconciliation` | `reconcile` | `reconcile` (on) | no | `warn-only` logs dangling tool calls without synthetic results. |
 | Session compaction | `behavior.compactionStrategy` | `structured`/`distiller` | `structured` (on) | no | `off` runs sessions uncompacted; threshold via `behavior.autoCompactThreshold`. |
@@ -62,7 +62,7 @@ configurable capability, never unreachable machinery.
 | Fetch sanitization | `fetch.sanitizeMode` | always active | `safe-text` | no | Content modes `none`/`safe-text`/`strict`; metadata blocking is absolute; private-network hosts a call writes are reachable when listed in `fetch.allowedPrivateHosts`; localhost asks once (`fetch.allowLocalhost`). |
 | Token scope/rotation audit | `security.tokenAudit.enabled` | `true` | on (advisory) | no | Blocking requires `security.tokenAudit.managed` too. |
 | Adaptive notification suppression | `notifications.adaptiveSuppression` | `true` | on | yes | Repeats of one notification (same domain, level and title) past `notifications.burstThreshold` in one collapse window go to the history without a toast; the window follows the print level. Read when the app starts. |
-| Integration delivery SLO | `integrations.delivery.sloEnforced` | `true` | on | yes | Retry/backoff/dead-letter enforcement; tunes via `integrations.delivery.*`. Read when the app starts. |
+| Integration delivery SLO | `integrations.delivery.sloEnforced` | `true` | on | yes | Logs dead-lettered channel deliveries at error level as SLO violations and reports `sloEnforced` in diagnostics (retries and DLQ tracking stay active when off, logging at warn level); tunes via `integrations.delivery.*`. Read when the app starts. |
 | Route binding | `integrations.routeBinding` | `true` | on | no | Durable conversation routes across channel surfaces. |
 | Delivery tracking | `integrations.deliveryTracking` | `true` | on | no | First-class delivery attempts, retries, dead letters. |
 | Automation | `automation.enabled` | `true` | on | no | Idles with a how-to-create-your-first-routine empty state until a routine exists. |
@@ -74,9 +74,9 @@ configurable capability, never unreachable machinery.
 | Webhook surface | `surfaces.webhook.enabled` | `true` | off (needs target/secret) | no | Same activation pattern. |
 | Home Assistant surface | `surfaces.homeassistant.enabled` | `true` | off (needs instance) | no | Same activation pattern. |
 | Further message surfaces | `surfaces.telegram.enabled`, `.whatsapp`, `.signal`, `.msteams`, `.matrix`, `.mattermost`, `.imessage`, `.bluebubbles`, `.googleChat`, `.telephony` | `true` | off (need credentials) | no | Same activation pattern as Slack; inbound messages gated by the per-surface owner allowlist. |
-| Web surface | `web.enabled` | `true` | on (loopback) | no | Announces its URL once at daemon start; widen via `web.hostMode`. |
+| Web surface | `web.enabled` | `true` | on (loopback) | no | Announces its URL once at daemon start; served on the control-plane listener (widen via `controlPlane.hostMode` / `controlPlane.host`). |
 | Watcher framework | `watchers.enabled` | `true` | on | no | Idles with no watchers configured. |
-| Service management | `service.enabled` | `true` | on | no | Install/start/stop/status verbs; nothing installs until requested (`service.autostart` stays off). |
+| Service management | `service.enabled` | `true` | on | no | Install/start/stop/status verbs; promotes a compiled daemon to a system service automatically the first time it is idle unless `service.enabled` is false. |
 | Daemon auto-update | `update.auto` | `true` | on | yes | Hourly release check, checksum-verified download, binary swap at a no-active-work moment, previous binary kept for one-command rollback; cadence via `update.intervalMinutes`. Read when the app starts. |
 | Exec sandbox | `sandbox.enabled` | `true` | on (probe-gated) | yes | bubblewrap boundary on Linux, Seatbelt on macOS; honestly unavailable elsewhere; first contained run announces once. Turning it on takes effect at the next start. |
 | Sandbox model judgment | `sandbox.judgment` | `annotate`/`auto-approve` | `annotate` (on) | no | Annotates escalation asks; `auto-approve` is a separate explicit opt-in. |
@@ -119,7 +119,7 @@ Minimal local-only host (no serving, no automation):
 }
 ```
 
-Headless automation with hard budgets:
+Headless automation with tool budgets (wall-clock cutoff and post-hoc cost notes):
 
 ```json
 {

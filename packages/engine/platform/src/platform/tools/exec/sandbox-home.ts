@@ -156,7 +156,7 @@ const EXACT_PROTECTED_ROOTS = new Set([
   '/var/home',
 ]);
 
-function isProtectedCoverRoot(rawPath: string): boolean {
+export function isProtectedCoverRoot(rawPath: string): boolean {
   const canonical = canonicalizePath(rawPath);
   if (EXACT_PROTECTED_ROOTS.has(rawPath) || EXACT_PROTECTED_ROOTS.has(canonical)) return true;
   for (const root of PREFIX_PROTECTED_ROOTS) {
@@ -172,7 +172,14 @@ function isProtectedCoverRoot(rawPath: string): boolean {
   return false;
 }
 
-function buildHomeSecretsList(home: string, env: NodeJS.ProcessEnv): readonly string[] {
+function projectSubpath(target: string, fromRoot: string, toRoot: string): string {
+  if (target === fromRoot) return toRoot;
+  const rel = fromRoot === sep ? target.slice(1) : target.slice(fromRoot.length + 1);
+  return join(toRoot, rel);
+}
+
+/** All home-directory secrets (including relocated CARGO_HOME, XDG_CONFIG_HOME, and XDG_CACHE_HOME browser caches). */
+export function buildHomeSecretsList(home: string, env: NodeJS.ProcessEnv = process.env): readonly string[] {
   const context = contextOf(resolve(home), env);
   const root = context.home;
   const canonicalRoot = canonicalizePath(root);
@@ -190,6 +197,10 @@ function buildHomeSecretsList(home: string, env: NodeJS.ProcessEnv): readonly st
     // Browser caches stay hidden wherever XDG_CACHE_HOME puts the cache folder.
     ...variantPair(context.cache).flatMap((base) => BROWSER_CACHE_SUBDIRS.map((sub) => join(base, sub))),
   ])];
+}
+
+function isTopLevelBindMountpoint(path: string, binds: readonly SandboxHomeBind[]): boolean {
+  return binds.some((b) => b.path === path) && !binds.some((b) => b.path !== path && within(path, b.path));
 }
 
 function collectHiddenSecretsForBinds(
@@ -214,11 +225,11 @@ function collectHiddenSecretsForBinds(
     const matchingRealBinds = bindsWithCanonical.filter((shown) => within(real, shown.canonicalPath));
     if (!secretInShownBind && matchingRealBinds.length === 0) continue;
     for (const shown of matchingRealBinds) {
-      const projected = real === shown.canonicalPath
-        ? shown.path
-        : `${shown.path}${real.slice(shown.canonicalPath.length)}`;
-      if (!isLeafSymlink(projected) && !isProtectedCoverRoot(projected)) pushHidden(projected, targetKind);
-      if (real !== projected && !isProtectedCoverRoot(real) && !isLeafSymlink(real)) {
+      const projected = projectSubpath(real, shown.canonicalPath, shown.path);
+      if ((!isLeafSymlink(projected) || isTopLevelBindMountpoint(projected, binds)) && !isProtectedCoverRoot(projected)) {
+        pushHidden(projected, targetKind);
+      }
+      if (real !== projected && !isProtectedCoverRoot(real) && (!isLeafSymlink(real) || isTopLevelBindMountpoint(real, binds))) {
         pushHidden(real, targetKind);
       }
     }
@@ -240,8 +251,10 @@ export function sandboxHomeView(home: string, env: NodeJS.ProcessEnv = process.e
   const root = context.home;
   const canonicalRoot = canonicalizePath(root);
   const rootVariants = canonicalRoot !== root ? [root, canonicalRoot] : [root];
+  const stateRoots = goodVibesStateRoots(env, root, { includeAbsent: true });
   const secrets = buildHomeSecretsList(home, env);
-  const canonicalSecrets = [...new Set(secrets.map((secret) => canonicalizePath(secret)))];
+  const excludedSecretRoots = [...new Set([...secrets, ...stateRoots])];
+  const canonicalExcludedSecretRoots = [...new Set(excludedSecretRoots.map((secret) => canonicalizePath(secret)))];
   const candidates: SandboxHomeBind[] = [];
   for (const row of HOME_BINDS) {
     for (const path of row.paths(context)) {
@@ -250,8 +263,8 @@ export function sandboxHomeView(home: string, env: NodeJS.ProcessEnv = process.e
       if (rootVariants.some((r) => within(r, path)) || within(canonicalRoot, canonicalPath)) continue; // home itself, or above it
       if (isProtectedCoverRoot(path)) continue;
       if (
-        secrets.some((secret) => within(path, secret))
-        || canonicalSecrets.some((secret) => within(canonicalPath, secret))
+        excludedSecretRoots.some((secret) => within(path, secret))
+        || canonicalExcludedSecretRoots.some((secret) => within(canonicalPath, secret))
         || !existsSync(path)
       ) continue;
       candidates.push({ path, access: row.access });
@@ -284,40 +297,56 @@ function isLeafSymlink(path: string): boolean {
 }
 
 /**
- * Whether `targetPath` lies outside every shown bind OR traverses an intermediate
- * symlink inside a shown bind whose target (evaluated in bwrap's lexical mount
+ * Whether `targetPath` lies outside every shown bind OR traverses a symlink chain
+ * inside a shown bind whose target (evaluated iteratively in bwrap's lexical mount
  * namespace) lies outside all mounted binds (making it dangling/ENOENT inside
  * bwrap, where mounting through it would abort).
  */
 function hasUnmountableBwrapHomePath(targetPath: string, binds: readonly SandboxHomeBind[]): boolean {
-  const deepestBind = [...binds].reverse().find((shown) => within(targetPath, shown.path));
-  if (!deepestBind) return true;
-  if (targetPath === deepestBind.path) return false;
-  const rel = targetPath.slice(deepestBind.path.endsWith(sep) ? deepestBind.path.length : deepestBind.path.length + 1);
-  const parts = rel.split(sep);
-  let cursor = deepestBind.path;
-  // Walk strictly intermediate components (leaf is checked by `isLeafSymlink`).
-  for (let i = 0; i < parts.length - 1; i++) {
-    cursor = join(cursor, parts[i]!);
-    if (isLeafSymlink(cursor)) {
-      let targetInBwrap: string;
-      try {
-        const rawLink = readlinkSync(cursor);
-        targetInBwrap = isAbsolute(rawLink) ? resolve(rawLink) : resolve(dirname(cursor), rawLink);
-      } catch {
-        return true;
+  const MAX_SYMLINK_HOPS = 40;
+  const deepestBindOf = (path: string): SandboxHomeBind | undefined =>
+    [...binds].reverse().find((shown) => within(path, shown.path));
+
+  const startBind = deepestBindOf(targetPath);
+  if (!startBind) return true;
+  if (targetPath === startBind.path) return false;
+
+  let hops = 0;
+  const resolveIntermediateDir = (dirPath: string): string | null => {
+    const bind = deepestBindOf(dirPath);
+    if (!bind) return null;
+    if (dirPath === bind.path) return dirPath;
+    const rel = bind.path === sep ? dirPath.slice(1) : dirPath.slice(bind.path.length + 1);
+    const parts = rel.split(sep).filter(Boolean);
+    let cursor = bind.path;
+    for (const part of parts) {
+      cursor = join(cursor, part);
+      if (isLeafSymlink(cursor) && !isTopLevelBindMountpoint(cursor, binds)) {
+        hops += 1;
+        if (hops > MAX_SYMLINK_HOPS) return null;
+        let nextTarget: string;
+        try {
+          const rawLink = readlinkSync(cursor);
+          nextTarget = isAbsolute(rawLink) ? resolve(rawLink) : resolve(dirname(cursor), rawLink);
+        } catch {
+          return null;
+        }
+        const resolvedNext = resolveIntermediateDir(nextTarget);
+        if (resolvedNext === null) return null;
+        cursor = resolvedNext;
       }
-      const reachableInBwrap = binds.some((b) => within(targetInBwrap, b.path));
-      if (!reachableInBwrap) return true;
     }
-  }
-  return false;
+    return cursor;
+  };
+
+  return resolveIntermediateDir(dirname(targetPath)) === null;
 }
 
 /** The bubblewrap arguments that cover the secrets inside the shown folders again; emitted after every other bind. */
 export function sandboxHomeCoverArgs(view: SandboxHomeView): string[] {
   return view.hidden
-    .filter((secret) => !isLeafSymlink(secret.path) && !hasUnmountableBwrapHomePath(secret.path, view.binds))
+    .filter((secret) => (!isLeafSymlink(secret.path) || isTopLevelBindMountpoint(secret.path, view.binds))
+      && !hasUnmountableBwrapHomePath(secret.path, view.binds))
     .flatMap((secret) => secret.kind === 'dir' ? ['--tmpfs', secret.path] : ['--ro-bind', '/dev/null', secret.path]);
 }
 
@@ -345,7 +374,8 @@ export function homeSecretsUnderBindsCoverArgs(
   if (syntheticBinds.length === 0) return [];
   const hidden = collectHiddenSecretsForBinds(secrets, syntheticBinds);
   return hidden
-    .filter((secret) => !isLeafSymlink(secret.path) && !hasUnmountableBwrapHomePath(secret.path, syntheticBinds))
+    .filter((secret) => (!isLeafSymlink(secret.path) || isTopLevelBindMountpoint(secret.path, syntheticBinds))
+      && !hasUnmountableBwrapHomePath(secret.path, syntheticBinds))
     .flatMap((secret) => secret.kind === 'dir' ? ['--tmpfs', secret.path] : ['--ro-bind', '/dev/null', secret.path]);
 }
 
@@ -412,7 +442,8 @@ function coverAround(
           emitTarget(real);
           for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
             if (lexicalRoot === canonicalRoot || !within(real, canonicalRoot)) continue;
-            const mapped = real === canonicalRoot ? lexicalRoot : `${lexicalRoot}${real.slice(canonicalRoot.length)}`;
+            const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
+            if (isProtectedCoverRoot(mapped) || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))) continue;
             emitTarget(mapped);
           }
         } catch { /* broken symlink leaks nothing */ }
@@ -459,18 +490,18 @@ function projectKeptAcrossAlias(
   const projected = new Set<string>(baseKept);
   for (const kept of baseKept) {
     if (within(kept, lexicalDir)) {
-      projected.add(kept === lexicalDir ? canonicalDir : `${canonicalDir}${kept.slice(lexicalDir.length)}`);
+      projected.add(projectSubpath(kept, lexicalDir, canonicalDir));
     }
     if (within(kept, canonicalDir)) {
-      projected.add(kept === canonicalDir ? lexicalDir : `${lexicalDir}${kept.slice(canonicalDir.length)}`);
+      projected.add(projectSubpath(kept, canonicalDir, lexicalDir));
     }
   }
   return [...projected];
 }
 
 /**
- * The GoodVibes state roots (`.goodvibes` and `GOODVIBES_DAEMON_HOME`), excluding
- * any symlink target that resolves to a system/runtime root or `$HOME` ancestor.
+ * The GoodVibes state roots (`.goodvibes`, `.goodvibes/daemon`, and `GOODVIBES_DAEMON_HOME`),
+ * excluding any symlink target that resolves to a system/runtime root or `$HOME` ancestor.
  */
 export function goodVibesStateRoots(
   env: NodeJS.ProcessEnv = process.env,
@@ -480,8 +511,9 @@ export function goodVibesStateRoots(
   const root = resolveGoodVibesHome(env);
   const candidates = [
     join(root, '.goodvibes'),
+    join(root, '.goodvibes', 'daemon'),
     resolveGoodVibesDaemonHome(root, env),
-    ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes')] : []),
+    ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes'), join(maskHomeDir, '.goodvibes', 'daemon')] : []),
   ];
   const protectedAncestors = [...new Set([
     resolve(root),
@@ -511,12 +543,14 @@ export function goodVibesStateCovers(
   keep: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
   maskHomeDir?: string,
+  extraAliasPaths: readonly string[] = [],
 ): readonly { readonly path: string; readonly kind: 'file' | 'dir' }[] {
   const root = resolveGoodVibesHome(env);
   const candidateRoots = [
     join(root, '.goodvibes'),
+    join(root, '.goodvibes', 'daemon'),
     resolveGoodVibesDaemonHome(root, env),
-    ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes')] : []),
+    ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes'), join(maskHomeDir, '.goodvibes', 'daemon')] : []),
   ];
   const aliasPairs: (readonly [string, string])[] = [];
   const seenAliases = new Set<string>();
@@ -530,21 +564,35 @@ export function goodVibesStateCovers(
     aliasPairs.push([lex, can]);
   };
   addAliasPair(root);
+  const homeBinds = maskHomeDir ? sandboxHomeView(maskHomeDir, env).binds : [];
   if (maskHomeDir) {
     addAliasPair(maskHomeDir);
-    for (const bind of sandboxHomeView(maskHomeDir, env).binds) {
+    for (const bind of homeBinds) {
       addAliasPair(bind.path);
     }
   }
   for (const kept of keep) {
     addAliasPair(kept);
   }
+  for (const aliasPath of extraAliasPaths) {
+    addAliasPair(aliasPath);
+  }
+  const bwrapTopLevelBinds: SandboxHomeBind[] = [
+    ...homeBinds,
+    ...[...keep, ...extraAliasPaths].map((p) => ({ path: resolve(p), access: 'write' as const })),
+  ];
+  const canMountInBwrap = (targetPath: string): boolean =>
+    !isLeafSymlink(targetPath) || isTopLevelBindMountpoint(targetPath, bwrapTopLevelBinds);
   const protectedAncestors = [...new Set([
     resolve(root),
     canonicalizePath(root),
     ...(maskHomeDir ? [resolve(maskHomeDir), canonicalizePath(maskHomeDir)] : []),
   ])];
+  const isProtected = (targetPath: string): boolean =>
+    isProtectedCoverRoot(targetPath) || protectedAncestors.some((ancestor) => within(ancestor, targetPath));
   const allStateRootPaths = new Set(goodVibesStateRoots(env, maskHomeDir, { includeAbsent: true }));
+  const isStateRootOrDir = (kept: string, dirPath: string): boolean =>
+    kept === dirPath || allStateRootPaths.has(kept) || allStateRootPaths.has(canonicalizePath(kept));
   const baseKept = [...new Set(keep.flatMap((path) => {
     const lexical = resolve(path);
     const canonical = canonicalizePath(lexical);
@@ -563,42 +611,40 @@ export function goodVibesStateCovers(
   for (const rawRoot of candidateRoots) {
     const lexicalDir = resolve(rawRoot);
     const canonicalDir = canonicalizePath(lexicalDir);
-    if (isProtectedCoverRoot(canonicalDir)) continue;
-    if (protectedAncestors.some((ancestor) => within(ancestor, canonicalDir))) continue;
+    if (isProtected(canonicalDir)) continue;
+    const lexicalProtected = isProtected(lexicalDir);
     let targetStat: ReturnType<typeof statSync>;
     try { targetStat = statSync(canonicalDir); } catch { continue; }
 
     // Non-directory state root (e.g. symlink to a regular file): emit a file cover, never --tmpfs.
     if (!targetStat.isDirectory()) {
       const fileEntries: { path: string; kind: 'file' | 'dir' }[] = [];
-      if (!isLeafSymlink(canonicalDir)) fileEntries.push({ path: canonicalDir, kind: 'file' });
-      if (lexicalDir !== canonicalDir && !isLeafSymlink(lexicalDir)) {
+      if (canMountInBwrap(canonicalDir)) fileEntries.push({ path: canonicalDir, kind: 'file' });
+      if (lexicalDir !== canonicalDir && !lexicalProtected && canMountInBwrap(lexicalDir)) {
         fileEntries.push({ path: lexicalDir, kind: 'file' });
       }
       for (const [lexicalRoot, canonicalRoot] of aliasPairs) {
         if (!within(canonicalDir, canonicalRoot)) continue;
-        const mapped = canonicalDir === canonicalRoot
-          ? lexicalRoot
-          : `${lexicalRoot}${canonicalDir.slice(canonicalRoot.length)}`;
-        if (!isLeafSymlink(mapped)) fileEntries.push({ path: mapped, kind: 'file' });
+        const mapped = projectSubpath(canonicalDir, canonicalRoot, lexicalRoot);
+        if (!isProtected(mapped) && canMountInBwrap(mapped)) fileEntries.push({ path: mapped, kind: 'file' });
       }
       pushUnique(fileEntries);
       continue;
     }
 
-    // Never allow a kept path that equals any top-level GoodVibes state root (e.g. ~/.goodvibes
-    // or ~/.goodvibes/daemon) to disable covering that state root; only strictly nested non-root
-    // subpaths such as worktrees may be carved out.
+    // Never allow a kept path whose lexical or canonical target equals any top-level GoodVibes
+    // state root (e.g. ~/.goodvibes or ~/.goodvibes/daemon) to disable covering that state root;
+    // only strictly nested non-root subpaths such as worktrees may be carved out.
     const effectiveKept = projectKeptAcrossAlias(baseKept, lexicalDir, canonicalDir)
-      .filter((kept) => !allStateRootPaths.has(kept));
+      .filter((kept) => !isStateRootOrDir(kept, canonicalDir) && !isStateRootOrDir(kept, lexicalDir));
     const canonicalCovered = seenCanonical.has(canonicalDir)
       || out.some((covered) => covered.kind === 'dir' && within(canonicalDir, covered.path));
-    // A leaf symlink (e.g. `.goodvibes -> /real/state`) must not be mounted over directly because
-    // bubblewrap refuses symlink destinations; covering its canonical target + any lexical alias
-    // mounted inside bwrap (e.g. `/home/alice/.cache/gv-daemon` on `/home -> /var/home`) hides it.
-    const leafSymlink = isLeafSymlink(lexicalDir);
+    // A leaf symlink (e.g. `.goodvibes -> /real/state`) must not be mounted over directly unless
+    // it is itself a top-level bwrap bind mountpoint; covering its canonical target + any lexical
+    // alias mounted inside bwrap hides it cleanly.
     const lexicalCovered = lexicalDir === canonicalDir
-      || leafSymlink
+      || lexicalProtected
+      || !canMountInBwrap(lexicalDir)
       || seenPaths.has(lexicalDir)
       || out.some((covered) => covered.kind === 'dir' && within(lexicalDir, covered.path));
 
@@ -618,23 +664,24 @@ export function goodVibesStateCovers(
         aliasPairs,
       });
     }
-    // When `lexicalDir` is a leaf symlink pointing into a mounted lexical alias (e.g.
-    // `/home/alice/.cache/gv-daemon` or `/home/alice/project/.gv-state` on `/home -> /var/home`),
-    // project `canonicalDir` across `aliasPairs` so bwrap covers the mounted lexical path too.
+    // Project `canonicalDir` across `aliasPairs` so bwrap covers any mounted lexical alias
+    // (including `/home/alice/.cache/gv-daemon` or symlinked `readOnlyExtras`).
     for (const [lexicalRoot, canonicalRoot] of aliasPairs) {
       if (!within(canonicalDir, canonicalRoot)) continue;
-      const mapped = canonicalDir === canonicalRoot
-        ? lexicalRoot
-        : `${lexicalRoot}${canonicalDir.slice(canonicalRoot.length)}`;
-      if (mapped === canonicalDir || mapped === lexicalDir || isLeafSymlink(mapped)) continue;
+      const mapped = projectSubpath(canonicalDir, canonicalRoot, lexicalRoot);
+      if (mapped === canonicalDir || mapped === lexicalDir || isProtected(mapped) || !canMountInBwrap(mapped)) continue;
       if (seenPaths.has(mapped) || out.some((covered) => covered.kind === 'dir' && within(mapped, covered.path))) continue;
       const mappedKept = projectKeptAcrossAlias(effectiveKept, mapped, canonicalDir)
-        .filter((kept) => !allStateRootPaths.has(kept));
-      coverAround(mapped, mappedKept, chunk, {
-        visited: new Set<string>(),
-        protectedAncestors,
-        aliasPairs,
-      });
+        .filter((kept) => !isStateRootOrDir(kept, mapped));
+      if (mappedKept.filter((p) => within(p, mapped)).length === 0) {
+        chunk.push({ path: mapped, kind: 'dir' });
+      } else {
+        coverAround(mapped, mappedKept, chunk, {
+          visited: new Set<string>(),
+          protectedAncestors,
+          aliasPairs,
+        });
+      }
     }
     pushUnique(chunk);
   }
@@ -646,9 +693,15 @@ export function goodVibesStateCoverArgs(
   keep: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
   maskHomeDir?: string,
+  extraAliasPaths: readonly string[] = [],
 ): string[] {
-  return goodVibesStateCovers(keep, env, maskHomeDir)
-    .filter((secret) => !isLeafSymlink(secret.path))
+  const homeBinds = maskHomeDir ? sandboxHomeView(maskHomeDir, env).binds : [];
+  const bwrapTopLevelBinds: SandboxHomeBind[] = [
+    ...homeBinds,
+    ...[...keep, ...extraAliasPaths].map((p) => ({ path: resolve(p), access: 'write' as const })),
+  ];
+  return goodVibesStateCovers(keep, env, maskHomeDir, extraAliasPaths)
+    .filter((secret) => !isLeafSymlink(secret.path) || isTopLevelBindMountpoint(secret.path, bwrapTopLevelBinds))
     .flatMap((secret) => secret.kind === 'dir' ? ['--tmpfs', secret.path] : ['--ro-bind', '/dev/null', secret.path]);
 }
 

@@ -7362,9 +7362,9 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 
 | Key | Type | Default | Allowed | Stored in | What it does |
 | --- | --- | --- | --- | --- | --- |
-| `policy.bundlePath` | string | `""` |  | each program | Filesystem path to the policy bundle JSON loaded at startup when policy.bundleSource is "file" and policy.registryEnabled is true. Empty disables file loading. The loaded bundle enters the registry as a candidate (subject to the divergence gate before promotion); once promoted, the same unchanged bundle is enforced again at every start. |
+| `policy.bundlePath` | string | `""` |  | each program | Filesystem path to the policy bundle JSON loaded at startup when policy.bundleSource is "file" and policy.registryEnabled is true. Empty disables file loading. The loaded bundle enters the registry as a candidate (reviewed against recorded calls and confirmed explicitly before promotion); once promoted, the same unchanged bundle is enforced again at every start. |
 | `policy.bundleSource` | enum | `"none"` | `none`, `file` | each program | Where the policy bundle registry loads its initial bundle from at startup: none (no bundle loaded; bundles supplied programmatically or via commands), or file (load policy.bundlePath). Only consulted when policy.registryEnabled is true. |
-| `policy.registryEnabled` | boolean | `false` |  | each program | Enable the versioned policy bundle registry with promote/rollback semantics, loaded, reviewed, enforced and restored in Permissions and safety, Policy. Enforcement requires passing divergence-gate evidence first; default off until that evidence exists. |
+| `policy.registryEnabled` | boolean | `false` |  | each program | Enable the versioned policy bundle registry with promote/rollback semantics, loaded, reviewed, enforced and restored in Permissions and safety, Policy. Before enforcement, review the rule diff and recorded calls the bundle would decide differently, then confirm promotion explicitly. Read at startup; changes require a restart. |
 | `policy.requireSignedBundles` | boolean | `false` |  | each program | Require a valid HMAC-SHA256 signature on every policy bundle: a bundle that is unsigned, altered or signed with another key is refused, and so is every bundle when no signing key is set. The key is read from the GOODVIBES_POLICY_SIGNING_KEY environment variable (hex, at least 16 bytes). Restart to apply. Default off until divergence evidence clears the governance gate. |
 
 Full entries (files, project rule, environment variable): "Settings" in the part "Reference", under "policy".
@@ -7372,7 +7372,7 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 | Key | Type | Default | Allowed | Stored in | What it does |
 | --- | --- | --- | --- | --- | --- |
 | `sandbox.egressAllowlist` | array | `[]` | list of non-empty command names, for example ["git", "npm"] | each program | Commands the exec sandbox lets reach the network, by base name; every other sandboxed command runs with the network off. The entry * lets every command reach the network. Applies from the next command. |
-| `sandbox.enabled` | boolean | `true` |  | daemon file | Master switch for the per-command exec sandbox (bubblewrap on Linux): the workspace is writable, the rest of the filesystem is read-only, /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when bubblewrap is not present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command. |
+| `sandbox.enabled` | boolean | `true` |  | daemon file | Master switch for the per-command exec sandbox (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem is read-only (with $HOME masked), /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when neither backend is present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command. |
 | `sandbox.judgment` | enum | `"annotate"` | `off`, `annotate`, `auto-approve` | each program | Model-judgment pass on sandbox escalation asks: off (plain asks), annotate (default, a proposed verdict with stated reasons annotates the ask, the human still decides), or auto-approve (additionally auto-approves looks-safe verdicts; explicit opt-in). Never auto-denies and never touches the frozen catastrophic block; every judgment leaves a receipt. |
 | `sandbox.mcpIsolation` | enum | `"disabled"` | `disabled`, `contained` | daemon file | How stdio MCP servers start: disabled runs each as a host process; contained runs each inside its own bubblewrap boundary (workspace and sandbox.workspaceWritable writable, system files and the server's own install read-only, $HOME and /tmp private, host network shared). On a host without bubblewrap a contained server is not started and its status says why. Applies when a server next connects. |
 | `sandbox.workspaceWritable` | array | `[]` | list of absolute paths | each program | Extra absolute paths the exec sandbox lets commands write besides the workspace. Applies from the next command. |
@@ -13957,7 +13957,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
 
 ### policy
 
-- `policy.bundlePath`: Filesystem path to the policy bundle JSON loaded at startup when policy.bundleSource is "file" and policy.registryEnabled is true. Empty disables file loading. The loaded bundle enters the registry as a candidate (subject to the divergence gate before promotion); once promoted, the same unchanged bundle is enforced again at every start.
+- `policy.bundlePath`: Filesystem path to the policy bundle JSON loaded at startup when policy.bundleSource is "file" and policy.registryEnabled is true. Empty disables file loading. The loaded bundle enters the registry as a candidate (reviewed against recorded calls and confirmed explicitly before promotion); once promoted, the same unchanged bundle is enforced again at every start.
   - type `string`; default `""`.
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it; a change that would change a safety-gate setting counts as loosening security.
@@ -13967,7 +13967,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it; a change that would change a safety-gate setting counts as loosening security.
 
-- `policy.registryEnabled`: Enable the versioned policy bundle registry with promote/rollback semantics, loaded, reviewed, enforced and restored in Permissions and safety, Policy. Enforcement requires passing divergence-gate evidence first; default off until that evidence exists.
+- `policy.registryEnabled`: Enable the versioned policy bundle registry with promote/rollback semantics, loaded, reviewed, enforced and restored in Permissions and safety, Policy. Before enforcement, review the rule diff and recorded calls the bundle would decide differently, then confirm promotion explicitly. Read at startup; changes require a restart.
   - type `boolean`; default `false`.
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it; a change that would turn the policy registry off counts as loosening security.
@@ -14235,7 +14235,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it; a change that would let another command reach the network from the sandbox counts as loosening security.
 
-- `sandbox.enabled`: Master switch for the per-command exec sandbox (bubblewrap on Linux): the workspace is writable, the rest of the filesystem is read-only, /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when bubblewrap is not present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command.
+- `sandbox.enabled`: Master switch for the per-command exec sandbox (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem is read-only (with $HOME masked), /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when neither backend is present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command.
   - type `boolean`; default `true`.
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may set it only to a stricter value; a change that would turn the sandbox off counts as loosening security.

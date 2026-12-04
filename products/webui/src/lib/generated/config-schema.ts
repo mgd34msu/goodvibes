@@ -758,7 +758,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
-    "description": "Master switch for the per-command exec sandbox (bubblewrap on Linux): the workspace is writable, the rest of the filesystem is read-only, /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when bubblewrap is not present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command."
+    "description": "Master switch for the per-command exec sandbox (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem is read-only (with $HOME masked), /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when neither backend is present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command."
   },
   {
     "key": "sandbox.judgment",
@@ -5187,10 +5187,10 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   {
     "key": "policy.registryEnabled",
     "label": "Load versioned policy bundles",
-    "appliesWhen": "now",
+    "appliesWhen": "restart",
     "type": "boolean",
     "default": false,
-    "description": "Enable the versioned policy bundle registry with promote/rollback semantics, loaded, reviewed, enforced and restored in Permissions and safety, Policy. Enforcement requires passing divergence-gate evidence first; default off until that evidence exists."
+    "description": "Enable the versioned policy bundle registry with promote/rollback semantics, loaded, reviewed, enforced and restored in Permissions and safety, Policy. Before enforcement, review the rule diff and recorded calls the bundle would decide differently, then confirm promotion explicitly. Read at startup; changes require a restart."
   },
   {
     "key": "policy.requireSignedBundles",
@@ -5216,7 +5216,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "label": "Policy bundle file",
     "type": "string",
     "default": "",
-    "description": "Filesystem path to the policy bundle JSON loaded at startup when policy.bundleSource is \"file\" and policy.registryEnabled is true. Empty disables file loading. The loaded bundle enters the registry as a candidate (subject to the divergence gate before promotion); once promoted, the same unchanged bundle is enforced again at every start."
+    "description": "Filesystem path to the policy bundle JSON loaded at startup when policy.bundleSource is \"file\" and policy.registryEnabled is true. Empty disables file loading. The loaded bundle enters the registry as a candidate (reviewed against recorded calls and confirmed explicitly before promotion); once promoted, the same unchanged bundle is enforced again at every start."
   },
   {
     "key": "agents.passiveInjection.knowledge",
@@ -6170,7 +6170,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
       "policy.bundleSource",
       "policy.bundlePath"
     ],
-    "restartRequired": false,
+    "restartRequired": true,
     "defaultEnabled": false,
     "operable": true,
     "inoperableDetail": null
@@ -6201,7 +6201,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
   {
     "id": "integration-delivery-slo",
     "name": "Integration Delivery SLO",
-    "description": "Enforces delivery service-level objectives for the enabled channel surfaces (Slack, Discord, webhooks): failures are classified as retryable or terminal, retried with exponential backoff, and dead-letter events are logged at error level and surfaced in integration diagnostics. Failed webhook notifications are listed under Failed notifications in Mail, calendar and channels, where each, or all, is sent again. It runs alongside the channel family it belongs to; disable to keep warn-level logging without DLQ tracking.",
+    "description": "Enforces delivery service-level objectives for the enabled channel surfaces (Slack, Discord, webhooks): failures are classified as retryable or terminal, retried with exponential backoff, and dead-lettered into the DLQ. When enabled, dead-letter events log at error level as SLO violations and report sloEnforced: true in integration diagnostics (failed webhook notifications are listed under Failed notifications in Mail, calendar and channels, where each, or all, is sent again); disable to keep retries and DLQ tracking active with warn-level dead-letter logging only.",
     "domain": "integrations",
     "enablement": {
       "key": "integrations.delivery.sloEnforced",
@@ -6693,7 +6693,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
   {
     "id": "web-surface",
     "name": "Web Surface",
-    "description": "Enables the browser-based operator surface backed by the shared control plane. Bound to loopback by default (web.hostMode local, 127.0.0.1): a stock install serves the web surface on this machine only and announces its URL once at start. Widen deliberately via web.hostMode network/custom.",
+    "description": "Enables the browser-based operator surface backed by the shared control plane. Served on the control-plane listener (loopback by default: controlPlane.hostMode local, 127.0.0.1) and announces its URL once at start. Widen deliberately via controlPlane.hostMode / controlPlane.host.",
     "domain": "web",
     "enablement": {
       "key": "web.enabled",
@@ -6776,7 +6776,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
   {
     "id": "exec-sandbox",
     "name": "Per-Command Exec Sandbox",
-    "description": "Enables the per-command OS-level exec boundary (bubblewrap on Linux): the workspace is writable, the rest of the filesystem read-only, /tmp isolated, and network disabled unless a command is on sandbox.egressAllowlist. When active, boundary-safe commands that would otherwise prompt can auto-allow, and commands needing host access (network, host-privilege escalation, package installs) surface as named escalation asks. The permission gate reads the catastrophic case before the call, inside the boundary as outside it. It applies where the host probe passes (Linux with bubblewrap available); the first auto-allow announces once that commands now run contained and escalations will ask. When bubblewrap is absent (or on non-Linux hosts) the feature reports honestly unavailable and the exec path is byte-for-byte unchanged. Set sandbox.enabled false to revert to unsandboxed exec.",
+    "description": "Enables the per-command OS-level exec boundary (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem read-only (with $HOME masked), /tmp isolated, and network disabled unless a command is on sandbox.egressAllowlist. When active, boundary-safe commands that would otherwise prompt can auto-allow, and commands needing host access (network, host-privilege escalation, package installs) surface as named escalation asks. The permission gate reads the catastrophic case before the call, inside the boundary as outside it. It applies where the host probe passes (Linux with bubblewrap or macOS with sandbox-exec available); the first auto-allow announces once that commands now run contained and escalations will ask. When neither backend is available the feature reports honestly unavailable and the exec path is byte-for-byte unchanged. Set sandbox.enabled false (and restart) to revert to unsandboxed exec.",
     "domain": "sandbox",
     "enablement": {
       "key": "sandbox.enabled",

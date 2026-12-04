@@ -85,22 +85,26 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
     },
 
     setStatus(key, text) {
+      const safeKey = sanitizeInlineLabel(key);
       const clean = text === null ? '' : sanitizeInlineLabel(text);
       if (clean === '') {
-        statuses.delete(key);
+        statuses.delete(safeKey);
       } else {
-        statuses.set(key, clean);
+        statuses.set(safeKey, clean);
       }
       deps.requestRender();
     },
 
     setWidget(id, widget) {
+      const safeId = sanitizeInlineLabel(id);
       if (widget === null) {
-        widgets.delete(id);
+        widgets.delete(safeId);
       } else {
-        widgets.set(id, {
+        const rawLines = Array.isArray(widget.lines) ? widget.lines : [];
+        widgets.set(safeId, {
           ...widget,
-          lines: widget.lines
+          ...(widget.title !== undefined ? { title: sanitizeInlineLabel(widget.title) } : {}),
+          lines: rawLines
             .flatMap((entry) => String(entry).split(/\r\n|\r|\n/))
             .map((line) => sanitizeTerminalPlainText(line)),
         });
@@ -109,10 +113,13 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
     },
 
     registerPanel(panel) {
-      panels.set(panel.id, panel);
+      const safeId = sanitizeInlineLabel(panel.id);
+      const safeTitle = sanitizeInlineLabel(panel.title);
+      const stored: PluginPanelDefinition = { ...panel, id: safeId, title: safeTitle };
+      panels.set(safeId, stored);
       deps.requestRender();
       return () => {
-        if (panels.delete(panel.id)) {
+        if (panels.get(safeId) === stored && panels.delete(safeId)) {
           deps.requestRender();
         }
       };
@@ -170,11 +177,12 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
         };
         const safePrompt = sanitizeInlineLabel(prompt);
         const safePlaceholder = options?.placeholder ? sanitizeInlineLabel(options.placeholder) : undefined;
+        const safeDefaultValue = options?.defaultValue !== undefined ? sanitizeInlineLabel(options.defaultValue) : undefined;
         const label = safePlaceholder ? `${safePrompt} (${safePlaceholder})` : safePrompt;
         deps.notify(label, 'info');
         opener({
           label: safePrompt,
-          ...(options?.defaultValue !== undefined ? { defaultValue: options.defaultValue } : {}),
+          ...(safeDefaultValue !== undefined ? { defaultValue: safeDefaultValue } : {}),
           onSubmit(value) {
             finish(value);
           },
@@ -218,7 +226,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
 }
 
 function sanitizeInlineLabel(value: string): string {
-  return sanitizeTerminalPlainText(value).replace(/[\r\n]+/g, ' ');
+  return sanitizeTerminalPlainText(value.replace(/\r\n?/g, '\n')).replace(/[\t\r\n]+/g, ' ');
 }
 
 /**

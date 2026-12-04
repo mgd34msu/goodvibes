@@ -64,12 +64,14 @@ const BLOCKED_CTRL_STRING_RE = new RegExp(
 // 3. CSI (7-bit or C1, terminated or unterminated, with VT500 C0/DEL tolerance)
 // 4. nF / 2-byte / dangling ESC (optional final byte [0-~]? catches every remaining \x1b in O(n))
 // 5. Bare C1 controls (0x80-0x9f)
+// 6. Bare C0 controls (except \t and \n) and DEL (0x7f); placed after OSC so \x07 terminating an allowed OSC 8 stays intact
 const UNIFIED_TERMINAL_ESCAPE_RE = new RegExp(
   `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
   + `|(?:\\x1b${VT500_ESC_IGN}\\]|\\x9d)(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
   + `|(?:\\x1b${VT500_ESC_IGN}\\[|\\x9b)${VT500_CSI_BODY}(?:[@-~]|$)`
   + `|\\x1b${VT500_NF_BODY}[0-~]?`
-  + `|[\\x80-\\x9f]`,
+  + `|[\\x80-\\x9f]`
+  + `|[\\x00-\\x08\\x0b-\\x1a\\x1c-\\x1f\\x7f]`,
   'g',
 );
 // Strict allowlist for styled terminal output: SGR color/attribute sequences and well-formed terminated OSC 8 hyperlinks (excluding ALL C0, DEL, and C1 0x80-0x9f bytes).
@@ -315,10 +317,10 @@ export class InlineViewportRenderer {
     rawLines: readonly string[],
     explicitCursor?: HardwareCursorPosition | null | undefined,
   ): HardwareCursorPosition | null {
-    const sanitizedRaw = rawLines.map((line) => sanitizeTerminalOutput(line, { preserveCursorMarker: true }));
+    const sanitizedRaw = rawLines.map((line) => sanitizeTerminalOutput(line, { preserveCursorMarker: true }).replace(/\n/g, ' '));
     const extracted = extractCursorMarkerPosition(sanitizedRaw);
     // Re-sanitize marker-free lines as defense-in-depth before writing to stdout.
-    const lines = extracted.lines.map((line) => sanitizeTerminalOutput(line));
+    const lines = extracted.lines.map((line) => sanitizeTerminalOutput(line).replace(/\n/g, ' '));
     const cursor = normalizeCursorPosition(explicitCursor ?? extracted.cursor, lines.length);
 
     if (this.accessible) {

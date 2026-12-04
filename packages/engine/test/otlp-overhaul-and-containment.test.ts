@@ -47,6 +47,8 @@ import { projectSafeTelemetryEventPayload, projectSafeTelemetryValue } from '../
 import { redactStructuredData } from '../platform/src/platform/utils/redaction.js';
 import { isProgramChangingEnvName } from '../platform/src/platform/runtime/remote/host/backends/types.js';
 import { createTerminalPluginUIHost, renderPluginPanelLines } from '../terminal-shell/src/plugin-ui-host.js';
+import { stringToLine } from '../terminal-shell/src/renderer/string-to-line.js';
+import { getDisplayWidth } from '../platform/src/platform/utils/terminal-width.js';
 
 interface RecordedRequest {
   readonly path: string;
@@ -371,8 +373,21 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('OPENSSL_CONF')).toBe(true);
     expect(isProgramChangingEnvName('OPENSSL_MODULES')).toBe(true);
     expect(isProgramChangingEnvName('GOPROXY')).toBe(true);
+    expect(isProgramChangingEnvName('GOCACHEPROG')).toBe(true);
+    expect(isProgramChangingEnvName('MAKEFILES')).toBe(true);
+    expect(isProgramChangingEnvName('PIP_PYTHON')).toBe(true);
+    expect(isProgramChangingEnvName('DOTNET_ROOT')).toBe(true);
+    expect(isProgramChangingEnvName('COMPLUS_StartupHooks')).toBe(true);
+    expect(isProgramChangingEnvName('GCC_EXEC_PREFIX')).toBe(true);
     expect(isProgramChangingEnvName('CGO_CFLAGS')).toBe(true);
     expect(isProgramChangingEnvName('NODE_TLS_REJECT_UNAUTHORIZED')).toBe(true);
+    // Cyclic Proxy prototype fails closed without hanging or invoking Proxy traps.
+    let protoTrapHits = 0;
+    const loopProto: object = new Proxy({}, { getPrototypeOf() { protoTrapHits += 1; return loopProto; } });
+    const cyclicProtoObj = Object.create(loopProto);
+    expect(redactStructuredData(cyclicProtoObj)).toBe('[REDACTED]');
+    expect(projectSafeTelemetryValue(cyclicProtoObj)).toBe('[REDACTED]');
+    expect(protoTrapHits).toBe(0);
     const problemProj = projectSafeTelemetryEventPayload('TEST_EVENT', { problems: [new Error('TOP_SECRET_PROBLEM_MSG')] }) as Record<string, unknown>;
     expect(JSON.stringify(problemProj)).not.toContain('TOP_SECRET_PROBLEM_MSG');
     // stripDynamicLinkerEnv strips LD_PRELOAD / DYLD_INSERT_LIBRARIES / GLIBC_TUNABLES while preserving normal vars.
@@ -416,17 +431,32 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(renderPluginPanelLines({ id: 'p', title: 'T', render: () => ['line1\rline2'] }, 80, 24)).toEqual(['line1', 'line2']);
     expect(sanitizeTerminalOutput('\x1b]8;id=1;https://example.com/a;b\x07link\x1b]8;;\x07')).toBe('\x1b]8;id=1;https://example.com/a;b\x07link\x1b]8;;\x07');
     expect(sanitizeTerminalOutput(`\x1b]8;${';'.repeat(200)}`)).toBe('');
+    expect(sanitizeTerminalOutput('a\x08b\rc\x0ed\x07e\x7f')).toBe('abcde');
+    expect(getDisplayWidth('\x9d52;c;YQ==\x9c')).toBe('52;c;YQ=='.length);
+    expect(stringToLine('\x9d52;c;YQ==\x9c', 20).map((cell) => cell.char).join('').trim()).toBe('52;c;YQ==');
     const uiNotices: string[] = [];
+    let capturedInputDefault: string | undefined;
     const uiHost = createTerminalPluginUIHost({
       notify: (msg) => { uiNotices.push(msg); },
       requestRender: () => {},
+      beginPlainInput: () => (opts) => {
+        capturedInputDefault = opts.defaultValue;
+        opts.onCancel?.();
+      },
     });
     uiHost.notify?.('\x9d52;c;ZGF0YQ==\x9calert\r\nnext');
     expect(uiNotices[0]).toBe('alert next');
-    uiHost.setStatus?.('k', '\x9d52;c;ZGF0YQ==\x9cok');
+    uiHost.setStatus?.('\x9d52;c;YQ==\x9ck', '\x9d52;c;ZGF0YQ==\x9cok');
+    expect(uiHost.getStatuses()).toEqual([{ key: 'k', text: 'ok' }]);
     expect(uiHost.getStatusSummary()).toBe('ok');
     uiHost.setWidget?.('w', { placement: 'footer', lines: ['\x9d52;c;ZGF0YQ==\x9cf1\rf2'] });
     expect(uiHost.getWidgetLines('footer')).toEqual(['f1', 'f2']);
+    await uiHost.input?.('Prompt', { defaultValue: '\x9d52;c;YQ==\x9cdef\r\nline2' });
+    expect(capturedInputDefault).toBe('def line2');
+    const disposeOld = uiHost.registerPanel?.({ id: '\x1b[31mp1', title: '\x9d0;Spoof\x9cT1', render: () => ['v1'] });
+    uiHost.registerPanel?.({ id: 'p1', title: 'T2', render: () => ['v2'] });
+    disposeOld?.();
+    expect(uiHost.listPanels().map((p) => ({ id: p.id, title: p.title }))).toEqual([{ id: 'p1', title: 'T2' }]);
 
     const writes: string[] = [];
     const renderer = new InlineViewportRenderer(

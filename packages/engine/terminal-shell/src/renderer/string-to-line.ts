@@ -9,8 +9,10 @@ export function stringToLine(text: string, width: number, style: Partial<Cell> =
     for (const char of text) {
       if (currentColumn >= width) break;
       const code = char.codePointAt(0) ?? 0;
-      if (code < 32 || code === 127) continue;
+      if (code < 32 || (code >= 0x7f && code <= 0x9f)) continue;
       const charWidth = getDisplayWidth(char);
+      if (charWidth <= 0) continue;
+      if (currentColumn + charWidth > width) break;
       line[currentColumn] = {
         char,
         fg: style.fg || '',

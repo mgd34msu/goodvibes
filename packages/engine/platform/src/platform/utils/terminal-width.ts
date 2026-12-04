@@ -56,7 +56,7 @@ export function getDisplayWidth(text: string): number {
     const code = text.codePointAt(i)!;
     const charLen = code > 0xFFFF ? 2 : 1;
 
-    if (code < 32 || code === 127) {
+    if (code < 32 || (code >= 0x7f && code <= 0x9f)) {
       i += charLen;
       continue;
     }

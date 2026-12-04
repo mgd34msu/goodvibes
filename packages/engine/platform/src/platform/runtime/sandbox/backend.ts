@@ -564,8 +564,10 @@ export function executeSandboxCommand(
   let cleanedUp = false;
   const cleanupSeatbeltTmp = (): void => {
     if (cleanedUp || !seatbeltTmpDir) return;
-    cleanedUp = true;
-    try { rmSync(seatbeltTmpDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+    try {
+      rmSync(seatbeltTmpDir, { recursive: true, force: true });
+      cleanedUp = true;
+    } catch { /* retry on post-exit close event */ }
   };
   let wrapper: readonly string[];
   try {
@@ -599,6 +601,7 @@ export function executeSandboxCommand(
       ...options.env,
       ...(seatbeltTmpDir ? { TMPDIR: seatbeltTmpDir, TEMP: seatbeltTmpDir, TMP: seatbeltTmpDir } : {}),
     };
+    const useProcessGroup = process.platform !== 'win32';
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(program!, programArgs, {
@@ -607,6 +610,7 @@ export function executeSandboxCommand(
           ? launchPlan.workspaceRoot
           : (options.cwd ? resolve(launchPlan.workspaceRoot, options.cwd) : launchPlan.workspaceRoot),
         env: wrapper.length > 0 ? stripDynamicLinkerEnv(mergedEnv) : mergedEnv,
+        detached: useProcessGroup,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -615,15 +619,24 @@ export function executeSandboxCommand(
       finish(null);
       return;
     }
+    const killTree = (): void => {
+      if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch { /* fall through to direct kill */ }
+      }
+      try { child.kill('SIGKILL'); } catch { /* already exited */ }
+    };
     // A timed-out command is killed and reported with no exit status.
-    timer = setTimeout(() => { child.kill('SIGKILL'); finish(null); }, options.timeoutMs ?? 5000);
+    timer = setTimeout(() => { killTree(); finish(null); }, options.timeoutMs ?? 5000);
     child.stdout?.setEncoding('utf-8');
     child.stderr?.setEncoding('utf-8');
     child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
     child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
     child.stdin?.on('error', () => { /* the command exited before reading its input */ });
-    child.on('error', (error) => { stderr = stderr || error.message; finish(null); });
-    child.on('close', (code) => finish(code));
+    child.on('error', (error) => { stderr = stderr || error.message; cleanupSeatbeltTmp(); finish(null); });
+    child.on('close', (code) => { cleanupSeatbeltTmp(); finish(code); });
     child.stdin?.end(options.input);
   });
 }

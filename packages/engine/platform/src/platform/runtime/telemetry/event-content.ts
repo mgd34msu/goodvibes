@@ -352,6 +352,21 @@ const TELEMETRY_NODE_IS_PROXY: ((value: unknown) => boolean) | undefined = (() =
   }
 })();
 
+const TELEMETRY_MAX_PROTOTYPE_CHAIN_DEPTH = 64;
+
+function isOrInheritsFromTelemetryProxy(value: object): boolean {
+  try {
+    let cur: object | null = value;
+    for (let depth = 0; cur !== null && depth < TELEMETRY_MAX_PROTOTYPE_CHAIN_DEPTH; depth++) {
+      if (TELEMETRY_NODE_IS_PROXY?.(cur)) return true;
+      cur = Object.getPrototypeOf(cur) as object | null;
+    }
+    return cur !== null;
+  } catch {
+    return true;
+  }
+}
+
 function isAnyTelemetryBinaryBuffer(value: object): boolean {
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return true;
   if (TELEMETRY_TYPED_ARRAY_CTOR && value instanceof TELEMETRY_TYPED_ARRAY_CTOR) return true;
@@ -423,6 +438,7 @@ function tryUnboxTelemetryDate(
 function readOwnOrInheritedStringData(obj: object, prop: string): string | null | undefined {
   let cur: object | null = obj;
   for (let depth = 0; cur !== null && depth < 16; depth++) {
+    if (TELEMETRY_NODE_IS_PROXY?.(cur)) return null;
     const desc = Object.getOwnPropertyDescriptor(cur, prop);
     if (desc !== undefined) {
       if (!('value' in desc) || typeof desc.value !== 'string') return null;
@@ -443,7 +459,7 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
     if (typeof value === 'string') return safeTelemetryText(value);
     if (typeof value === 'bigint') return value.toString();
     if (value === null || typeof value !== 'object') return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
-    if (TELEMETRY_NODE_IS_PROXY?.(value)) return '[REDACTED]';
+    if (isOrInheritsFromTelemetryProxy(value)) return '[REDACTED]';
     if (isAnyTelemetryBinaryBuffer(value)) {
       return '[REDACTED]';
     }
@@ -503,7 +519,7 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
           const rawChild: unknown = descriptor.value;
           let child: unknown = rawChild;
           if (rawChild !== null && typeof rawChild === 'object') {
-            if (TELEMETRY_NODE_IS_PROXY?.(rawChild)) {
+            if (isOrInheritsFromTelemetryProxy(rawChild)) {
               child = '[REDACTED]';
             } else {
               try {

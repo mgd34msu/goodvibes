@@ -765,6 +765,21 @@ const NODE_IS_PROXY: ((value: unknown) => boolean) | undefined = (() => {
   }
 })();
 
+const MAX_PROTOTYPE_CHAIN_DEPTH = 64;
+
+function isOrInheritsFromProxy(value: object): boolean {
+  try {
+    let cur: object | null = value;
+    for (let depth = 0; cur !== null && depth < MAX_PROTOTYPE_CHAIN_DEPTH; depth++) {
+      if (NODE_IS_PROXY?.(cur)) return true;
+      cur = Object.getPrototypeOf(cur) as object | null;
+    }
+    return cur !== null;
+  } catch {
+    return true;
+  }
+}
+
 function isAnyBinaryBuffer(value: object): boolean {
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return true;
   if (TYPED_ARRAY_CTOR && value instanceof TYPED_ARRAY_CTOR) return true;
@@ -838,6 +853,7 @@ function tryUnboxDate(
 function readOwnOrInheritedStringData(obj: object, prop: string): string | null | undefined {
   let cur: object | null = obj;
   for (let depth = 0; cur !== null && depth < 16; depth++) {
+    if (NODE_IS_PROXY?.(cur)) return null;
     const desc = Object.getOwnPropertyDescriptor(cur, prop);
     if (desc !== undefined) {
       if (!('value' in desc) || typeof desc.value !== 'string') return null;
@@ -859,7 +875,7 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     const rawChild: unknown = descriptor.value;
     let child: unknown = rawChild;
     if (rawChild !== null && typeof rawChild === 'object') {
-      if (NODE_IS_PROXY?.(rawChild)) return '[REDACTED]';
+      if (isOrInheritsFromProxy(rawChild)) return '[REDACTED]';
       try {
         const unboxed = tryUnboxString(rawChild);
         if (unboxed.kind === 'fake') return '[REDACTED]';
@@ -895,7 +911,7 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     if (typeof entry === 'bigint') return entry.toString();
     if (typeof entry === 'function' || typeof entry === 'symbol') return undefined;
     if (entry === null || typeof entry !== 'object') return entry;
-    if (NODE_IS_PROXY?.(entry)) return '[REDACTED]';
+    if (isOrInheritsFromProxy(entry)) return '[REDACTED]';
     if (seen.has(entry)) return '[Circular]';
     seen.add(entry);
     try {

@@ -935,7 +935,7 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
           },
           "label": "Compact the conversation now",
           "word": "",
-          "line": "/compact",
+          "line": "/compact [<focus instructions...>]",
           "sentence": "The conversation is made shorter: the older messages are replaced by a summary, so the model has room again; \"See what compaction removed\" lists what each compaction removed.",
           "done": "",
           "touches": "this-machine",
@@ -944,7 +944,22 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
           "operator": {
             "terminalOnly": "It is the terminal program's open conversation."
           },
-          "inputs": []
+          "inputs": [
+            {
+              "id": "instructions",
+              "label": "Focus instructions",
+              "help": "Optional note telling compaction what to keep or focus on",
+              "kind": "text",
+              "freeTextReason": "Focus instructions for compaction are free-form notes written by the person.",
+              "required": {
+                "default": "",
+                "defaultMeans": "compact with the default summary rubric"
+              },
+              "typed": {
+                "tail": true
+              }
+            }
+          ]
         }
       ]
     },

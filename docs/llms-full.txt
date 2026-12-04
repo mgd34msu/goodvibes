@@ -4046,6 +4046,9 @@ To make failover possible, give keys for several free providers, for example `GR
 | `provider.model` | string | `"openrouter:openrouter/free"` |  | daemon file | The model new conversations use, written as provider:model. |
 | `provider.optimizerMode` | enum | `"off"` | `off`, `manual`, `auto`, `pinned` | daemon file | How GoodVibes picks a provider for each request: off (the default), manual (it compares but never switches), auto (it picks the best provider that can do the request), or pinned (always the one model named in the next setting). Applies at once from any settings path; the Routing tab of Models and providers writes this setting. |
 | `provider.optimizerPinnedModel` | string | `""` |  | daemon file | The one model used while provider choice is pinned, written as provider:model (for example anthropic:claude-sonnet-4); a change applies at once. Empty leaves the optimizer unpinned (falls back to manual). |
+| `provider.promptCacheWarming.enabled` | boolean | `false` |  | each program | Send minimal 1-token keepalive pings while a session is briefly idle so expensive prompt caches stay warm. Off by default; strictly bounded by maxIdleWindowMinutes (up to 30m) and behavior.budgetAlertUsd. |
+| `provider.promptCacheWarming.intervalMinutes` | number | `4` | integer in [1, 15] | each program | Minutes between idle prompt-cache warming pings while inside the idle window (1 to 15 minutes). |
+| `provider.promptCacheWarming.maxIdleWindowMinutes` | number | `15` | integer in [1, 30] | each program | Stop sending idle prompt-cache warming pings once a session has been idle for this many minutes (hard ceiling 30 minutes). |
 | `provider.reasoningEffort` | string | `"medium"` | a known reasoning effort level; "See how hard the model thinks" in This conversation lists the current model's choices | daemon file | How much the model reasons before it answers, for models that can be told. |
 | `provider.refreshListsAtStart` | boolean | `true` |  | each program | Read every connected provider's model list and the model catalog again each time GoodVibes starts. Turn off on a machine with no network. |
 | `provider.systemPromptFile` | string | `""` |  | each program | A file of standing instructions the model gets at the start of every conversation; empty for none. |
@@ -5311,6 +5314,7 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 | `tools.llmProvider` | string | `""` |  | each program | The provider of that separate model; empty uses the conversation's provider. |
 | `tools.outputSchemaFingerprints` | boolean | `false` |  | each program | Append _meta.outputSchemaFingerprint (exact sorted result key names) and _meta.schemaShapeId to results from the find, analyze, and inspect tools, enabling schema drift detection. Default off. |
 | `tools.overflowSpillBackend` | enum | `"file"` | `file`, `ledger`, `diagnostics` | each program | Where large tool-output overflow content spills: file (on-disk .overflow, default), ledger (execution ledger), or diagnostics. An injected custom backend still takes precedence. |
+| `tools.profile` | enum | `"full"` | `full`, `codemode-first` | each program | Controls how many tool schemas are sent per model request: full (default, core tools in full plus compact one-line entries for secondary tools) or codemode-first (sends only core tools plus codemode and tool_schema for ~3x lower prompt overhead; secondary tools remain callable via codemode or loaded on demand). |
 | `tools.validators.build` | string | `""` |  | each program | Command the write and edit tools run for validate "build" in a project that declares no build command of its own (no package.json script, Cargo or Go toolchain, Makefile target or pyproject tool), e.g. "pnpm -r build" for a monorepo whose scripts live in its packages. Split like a shell command line, without pipes or substitution, and run through the exec tool's own path. Your own settings only: a project settings file cannot set a command. Empty: the validator is refused with what the project does declare. |
 | `tools.validators.lint` | string | `""` |  | each program | Command the write and edit tools run for validate "lint" in a project that declares no lint command of its own (no package.json script, Cargo or Go toolchain, Makefile target or pyproject tool), e.g. "pnpm -r lint" for a monorepo whose scripts live in its packages. Split like a shell command line, without pipes or substitution, and run through the exec tool's own path. Your own settings only: a project settings file cannot set a command. Empty: the validator is refused with what the project does declare. |
 | `tools.validators.test` | string | `""` |  | each program | Command the write and edit tools run for validate "test" in a project that declares no test command of its own (no package.json script, Cargo or Go toolchain, Makefile target or pyproject tool), e.g. "pnpm -r test" for a monorepo whose scripts live in its packages. Split like a shell command line, without pipes or substitution, and run through the exec tool's own path. Your own settings only: a project settings file cannot set a command. Empty: the validator is refused with what the project does declare. |
@@ -14087,6 +14091,21 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
 
+- `provider.promptCacheWarming.enabled`: Send minimal 1-token keepalive pings while a session is briefly idle so expensive prompt caches stay warm. Off by default; strictly bounded by maxIdleWindowMinutes (up to 30m) and behavior.budgetAlertUsd.
+  - type `boolean`; default `false`.
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it.
+
+- `provider.promptCacheWarming.intervalMinutes`: Minutes between idle prompt-cache warming pings while inside the idle window (1 to 15 minutes).
+  - type `number`; default `4`; allowed: integer in [1, 15].
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it.
+
+- `provider.promptCacheWarming.maxIdleWindowMinutes`: Stop sending idle prompt-cache warming pings once a session has been idle for this many minutes (hard ceiling 30 minutes).
+  - type `number`; default `15`; allowed: integer in [1, 30].
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it.
+
 - `provider.reasoningEffort`: How much the model reasons before it answers, for models that can be told.
   - type `string`; default `"medium"`; allowed: a known reasoning effort level; "See how hard the model thinks" in This conversation lists the current model's choices.
   - Stored in the daemon file (one value, which all three programs read).
@@ -15308,6 +15327,11 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
 
 - `tools.overflowSpillBackend`: Where large tool-output overflow content spills: file (on-disk .overflow, default), ledger (execution ledger), or diagnostics. An injected custom backend still takes precedence.
   - type `enum`; default `"file"`; allowed: `file`, `ledger`, `diagnostics`.
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it.
+
+- `tools.profile`: Controls how many tool schemas are sent per model request: full (default, core tools in full plus compact one-line entries for secondary tools) or codemode-first (sends only core tools plus codemode and tool_schema for ~3x lower prompt overhead; secondary tools remain callable via codemode or loaded on demand).
+  - type `enum`; default `"full"`; allowed: `full`, `codemode-first`.
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it.
 
@@ -18174,7 +18198,7 @@ Every slash command typed in the terminal app's prompt, in alphabetical order. E
   - `/checkpoint rewind` `<turn> [<what goes back>]   Go back to an earlier turn`
 - `/clear`: Start a fresh conversation; the current one is saved as its own session.
   - Category Sessions and history; depends on the subcommand.
-- `/compact`: Summarise the older part of the conversation to free the context window.
+- `/compact` `/compact [<focus instructions...>]`: Summarise the older part of the conversation to free the context window.
   - Category Sessions and history; depends on the subcommand.
 - `/fork` `/fork [<name...>]`: Save a copy of this session and go on in the copy.
   - Category Sessions and history; depends on the subcommand.
@@ -18339,7 +18363,7 @@ Every slash command typed in Agent's prompt, in alphabetical order, read the sam
   - `/checkpoint rewind` `<turn> [<what goes back>]   Go back to an earlier turn`
 - `/clear`: Start a fresh conversation; the current one is saved as its own session.
   - Depends on the subcommand.
-- `/compact`: Summarise the older part of the conversation to free the context window.
+- `/compact` `/compact [<focus instructions...>]`: Summarise the older part of the conversation to free the context window.
   - Depends on the subcommand.
 - `/fork` `/fork [<name...>]`: Save a copy of this session and go on in the copy.
   - Depends on the subcommand.
@@ -20780,6 +20804,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `GOODVIBES_RELAY_PORT` | relay server | The port the stand-alone relay server listens on; 8787 when unset. |
 | `GOODVIBES_RELEASE_DIR` | installer | A directory holding a release's files and its `SHA256SUMS.txt`: the installer copies every file from it, checks each against that list as it checks a download, and makes no request to GitHub. `--from-dir DIR` does the same. |
 | `GOODVIBES_RESTART_DAEMON` | installer | `0` leaves running daemons and Agents on their previous program until they are restarted by hand. A program attached to a terminal is never restarted by the installer. |
+| `GOODVIBES_SELF_UPDATE_COMMAND` | goodvibes, goodvibes-agent | Custom self-update command (JSON argv array or space-separated command line, e.g. for Nix, Homebrew, or distro package managers) invoked by `/update` instead of replacing installed release binaries in place. |
 | `GOODVIBES_SHADOW_REMOVE` | installer | What to do with an older GoodVibes command found earlier on `PATH`: `1` removes recognised copies without asking; `0` removes none and only names each with the command that removes it; unset (or `ask`) asks "Remove it now? [y/N]" for each on a terminal, and with no terminal to ask on leaves the copy in place and says how to remove it. |
 | `GOODVIBES_SKIP_WAKE_MODEL_DOWNLOAD` | goodvibes-daemon | When set, the daemon does not download the wake-word model files at install or start. The outcome message says how to fetch them later. |
 | `GOODVIBES_SUITE_RUNTIME` | every program | The private Bun and Node a checkout installation ships; its command wrappers set it, and the browser tools use those runtimes before the ones on `PATH`. Set by GoodVibes itself; do not set it by hand. |
@@ -21927,14 +21952,14 @@ These actions can be rebound in `~/.goodvibes/agent/keybindings.json`: a JSON ob
 
 The hook event paths, every hook point with what a hook there can do, and every field of a hook, a chain and a hook's result.
 
-A hook fires on an event path `Phase:Category:Specific`; a pattern may use `*` for any part. Phases: `Pre`, `Post`, `Fail`, `Change`, `Lifecycle`. Categories: `tool`, `file`, `git`, `agent`, `compact`, `llm`, `mcp`, `config`, `budget`, `session`, `contract`, `permission`, `transport`, `communication`, `webhook`, `input`, `shell`, `branch`. Hook types: `agent`, `command`, `prompt`, `http`, `ts`.
+A hook fires on an event path `Phase:Category:Specific`; a pattern may use `*` for any part. Phases: `Pre`, `Post`, `Fail`, `Change`, `Lifecycle`. Categories: `tool`, `file`, `git`, `agent`, `compact`, `llm`, `mcp`, `config`, `budget`, `session`, `contract`, `permission`, `transport`, `communication`, `webhook`, `input`, `shell`, `branch`. Hook types: `agent`, `command`, `prompt`, `http`, `ts`, `callback`.
 
 ### Hook points
 
 | Pattern | What a hook there can do | Runs | Can deny | Can change input | Can add context | If the hook fails |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Pre:tool:*` | Intercept a tool call before admission, in every permission mode (yolo included) and for a tool run inside another tool: deny it (`decision: "deny"`), put it to the owner (`decision: "ask"`, with `reason` shown to them; held for them in just-vibes), rewrite its arguments (`updatedInput`), or add a note the model reads with its result (`additionalContext`). `decision: "allow"` has no effect: the gate still decides. A hook that fails (error, timeout, non-zero exit) refuses the call. | blocking | yes | yes | yes | fail_closed |
-| `Post:tool:*` | Observe or transform a successful tool execution result. Hooks may return updatedInput ({ output?, error? }) or additionalContext to annotate/transform the tool result; errors fail open and log only. | non_blocking | no | yes | yes | log_only |
+| `Post:tool:*` | Observe or transform a successful tool execution result. Synchronous hooks wait before the result returns to the model and may return updatedInput ({ output?, error? }) or additionalContext; async hooks run in the background as observers. Errors fail open and log only. | blocking | no | yes | yes | log_only |
 | `Fail:tool:*` | Observe a failed tool execution. Runs beside the turn; the next call does not wait for it. | non_blocking | no | no | no | log_only |
 | `Post:file:*` | Observe file mutations or file-oriented tool success. Runs beside the turn; the next call does not wait for it. | non_blocking | no | no | no | log_only |
 | `Fail:file:*` | Observe file-related failures. Runs beside the turn; the next call does not wait for it. | non_blocking | no | no | no | log_only |
@@ -21980,6 +22005,7 @@ Each hook runs under its own `timeout` (default 30 s, 60 s for an agent hook), w
 - `prompt` (string, optional): For prompt/agent hooks: the prompt text. $ARGUMENTS replaced with event JSON.
 - `url` (string, optional): For http hooks: URL to POST to.
 - `path` (string, optional): For ts hooks: path to TypeScript file.
+- `handler` (((event: HookEvent) => void | HookResult | Promise<void | HookResult>), optional): For programmatic callback hooks (registered via PluginAPI.registerHook, never loaded from hooks.json).
 - `headers` (Record<string, string>, optional): For http hooks: custom headers.
 - `model` (string, optional): For prompt/agent hooks: LLM model to use.
 - `timeout` (number, optional): Timeout in seconds (default: 30 for command/prompt/http/ts, 60 for agent). At the deadline the hook is asked to stop; one that has not stopped 2 s later is left running and reported as failed, and the turn goes on. 0 means no deadline and is accepted only for an `async` hook.

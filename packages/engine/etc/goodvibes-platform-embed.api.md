@@ -6,6 +6,7 @@
 
 import { Buffer as Buffer_2 } from 'node:buffer';
 import { CallOptions } from '@goodvibes/judgment';
+import { Database } from 'bun:sqlite';
 import type { Fidelity } from '@goodvibes/judgment';
 import { JevContinuation } from '@goodvibes/judgment/decisions';
 import { JevDecision } from '@goodvibes/judgment/decisions';
@@ -23,6 +24,8 @@ import type { ReplyReadingName } from '@goodvibes/judgment';
 import type { SimpleGit } from 'simple-git';
 import { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { Stakes } from '@goodvibes/judgment';
+import { StatisticalDriftOptions } from '@goodvibes/judgment';
+import { StatisticalDriftReport } from '@goodvibes/judgment';
 import type { StoreApi } from 'zustand';
 import { z } from 'zod/v4';
 
@@ -599,12 +602,12 @@ export interface SubmitSharedSessionMessageInput {
 // Warnings were encountered during analysis:
 //
 // platform/src/platform/control-plane/approval-broker.ts:908:66 - (ae-forgotten-export) The symbol "OwnerApprovalGuard" needs to be exported by the entry point embed.d.ts
-// platform/src/platform/control-plane/session-broker.ts:255:5 - (ae-forgotten-export) The symbol "PersistentStore" needs to be exported by the entry point embed.d.ts
-// platform/src/platform/control-plane/session-broker.ts:255:5 - (ae-forgotten-export) The symbol "SharedSessionStoreSnapshot" needs to be exported by the entry point embed.d.ts
-// platform/src/platform/control-plane/session-broker.ts:257:5 - (ae-forgotten-export) The symbol "RouteBindingManager" needs to be exported by the entry point embed.d.ts
-// platform/src/platform/control-plane/session-broker.ts:258:5 - (ae-forgotten-export) The symbol "SharedSessionAgentStatusProvider" needs to be exported by the entry point embed.d.ts
-// platform/src/platform/control-plane/session-broker.ts:259:5 - (ae-forgotten-export) The symbol "SharedSessionMessageSender" needs to be exported by the entry point embed.d.ts
-// platform/src/platform/control-plane/session-broker.ts:264:5 - (ae-forgotten-export) The symbol "ConversationGateConfigReader" needs to be exported by the entry point embed.d.ts
-// platform/src/platform/daemon/facade.ts:691:5 - (ae-forgotten-export) The symbol "TurnInputParty" needs to be exported by the entry point embed.d.ts
+// platform/src/platform/control-plane/session-broker.ts:100:5 - (ae-forgotten-export) The symbol "PersistentStore" needs to be exported by the entry point embed.d.ts
+// platform/src/platform/control-plane/session-broker.ts:100:5 - (ae-forgotten-export) The symbol "SharedSessionStoreSnapshot" needs to be exported by the entry point embed.d.ts
+// platform/src/platform/control-plane/session-broker.ts:102:5 - (ae-forgotten-export) The symbol "RouteBindingManager" needs to be exported by the entry point embed.d.ts
+// platform/src/platform/control-plane/session-broker.ts:103:5 - (ae-forgotten-export) The symbol "SharedSessionAgentStatusProvider" needs to be exported by the entry point embed.d.ts
+// platform/src/platform/control-plane/session-broker.ts:104:5 - (ae-forgotten-export) The symbol "SharedSessionMessageSender" needs to be exported by the entry point embed.d.ts
+// platform/src/platform/control-plane/session-broker.ts:109:5 - (ae-forgotten-export) The symbol "ConversationGateConfigReader" needs to be exported by the entry point embed.d.ts
+// platform/src/platform/daemon/facade.ts:242:5 - (ae-forgotten-export) The symbol "TurnInputParty" needs to be exported by the entry point embed.d.ts
 
 ```

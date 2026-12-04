@@ -143,6 +143,12 @@ export interface BottomBarStyle {
 }
 
 // @public
+export function buildOsc7577ClearSequence(): string;
+
+// @public
+export function buildOsc7577ResumeSequence(argv: readonly string[]): string;
+
+// @public
 export function callDaemonMethod<T>(target: RemoteDaemonTarget, methodId: string, options?: {
     readonly input?: unknown;
     readonly readOnly?: boolean;
@@ -770,6 +776,7 @@ export interface GoodVibesCliFlags {
     readonly resume: string | undefined;
     // (undocumented)
     readonly session: string | undefined;
+    readonly ssh?: string | undefined;
     readonly strict: boolean;
     readonly timeout?: string | undefined;
     // (undocumented)
@@ -994,6 +1001,15 @@ export interface McpRuntimeReloadOptions {
     //
     // (undocumented)
     readonly roots: McpConfigRoots;
+}
+
+// @public (undocumented)
+export interface MermaidRenderResult {
+    // (undocumented)
+    readonly kind: 'flowchart' | 'sequence' | 'state' | 'pie';
+    // (undocumented)
+    readonly lines: readonly string[];
+    readonly links: ReadonlyMap<string, string>;
 }
 
 // @public
@@ -1353,6 +1369,12 @@ export function renderJoinKey(result: JoinKeyResult, isTerminal: boolean): JoinK
 // @public
 export function renderJoinKeyQr(joinKey: string): string[];
 
+// @public
+export function renderMermaidAscii(source: string, width: number): MermaidRenderResult | null;
+
+// @public
+export function renderMermaidBlock(codeLines: readonly string[], width: number): Line[] | null;
+
 // Warning: (ae-forgotten-export) The symbol "NodesResult" needs to be exported by the entry point index.d.ts
 //
 // @public
@@ -1651,6 +1673,7 @@ export interface TerminalExitGuards {
 
 // @public (undocumented)
 export interface TerminalLifecycle {
+    readonly emitResumeToken: (argv?: readonly string[] | undefined) => void;
     readonly enterTerminal: () => void;
     readonly isTerminalRestored: () => boolean;
     readonly restoreTerminal: () => void;
@@ -1661,6 +1684,7 @@ export interface TerminalLifecycle {
 export interface TerminalLifecycleDeps {
     readonly disposeOutputGuard?: () => void;
     readonly escapes?: TerminalSequenceSet;
+    readonly getResumeArgv?: (() => readonly string[] | undefined) | undefined;
     readonly guardedWrite?: (write: () => void) => void;
     readonly mouseCapture?: boolean | undefined;
     readonly noAltScreen: boolean;

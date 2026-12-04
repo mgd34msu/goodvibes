@@ -10,44 +10,71 @@ The full write-up is in
 - **DAG session tree (JSONL v3), `/tree`, branch summaries, and durable labels:**
   Added parent-linked `SessionTree` (`platform/sessions/session-tree.ts`), lossless v2 migration,
   `branch-summary.ts`, branch-scoped state, and `/tree` (`show|goto|label|labels`) in both
-  `goodvibes` and `goodvibes-agent`.
+  `goodvibes` and `goodvibes-agent`, persisting the tree on every save/fork/rename/clear/crash/handover
+  path, appending compaction and model-change entries, and prefilling the composer on `/tree goto`.
 - **Cross-provider reasoning and Gemini thought-signature replay:**
   Added canonical `ReasoningBlock` capture and replay across Anthropic (`thinking` and
   `redacted_thinking` with prompt-cache BP2 safety), OpenAI Responses (`reasoning` +
   `encrypted_content`), and Gemini (`part.thought` + persisted `thoughtSignature`).
-- **TypeScript `codemode` sandbox tool:**
+- **TypeScript `codemode` sandbox tool and lean `codemode-first` tool profile:**
   Added `platform/tools/codemode/` combining `Bun.Transpiler` with QuickJS-WASM
-  (`quickjs-emscripten-core`), 256 MB memory ceiling, timeout/abort interrupts, zero host ambient
-  globals, permission-gated `tools.<name>()`, parallel `Promise.all`, branch `store()`/`load()`,
-  BM25 `searchTools()`, Jev `models.classify()` (`codemodeClassify`), and `models.generateImages()`.
+  (`quickjs-emscripten-core`), 256 MB memory ceiling, leak-free timeout/abort interrupts, zero host
+  ambient globals, permission-gated `tools.<name>()`, parallel `Promise.all`, branch `store()`/`load()`,
+  BM25 `searchTools()`, Jev `models.classify()` (`codemodeClassify`), `models.generateImages()`, and
+  `tools.profile: 'codemode-first'` collapsing secondary tools behind `codemode` and `tool_schema`.
 - **Programmable virtual models and owner-configured subagent model pools:**
   Added `VirtualModelProvider`, `ProviderRegistry.registerVirtualModel`, and `agents.modelPool`
-  routing with ZeroEval benchmarks, pricing, and effort selection across `AgentManager`,
-  `RoutePlanner`, and contracts.
-- **Hooks revival, scoped `PluginAPI`, git plugin install, and `/reload`:**
-  Added `Pre:llm:chat` mutation, opt-in `Post:tool:*` transform/context injection, `Pre:compact:*`
-  overrides, `Pre:input:*`/`Pre:shell:*`/`Pre:branch:*`, `PluginAPI` (`registerHook`,
-  `registerVirtualModel`, `registerPanel`, capability-gated `ui.*`), `plugin install git:<url>[@ref]`
-  with SHA-256 confirmation, and `/reload`.
+  routing injecting live ZeroEval benchmarks, pricing, and effort selection across `AgentManager`,
+  `RoutePlanner`, the orchestrator prompt, and contracts.
+- **Hardened hooks, QuickJS-isolated limited plugins, scoped `PluginAPI`, git plugin install, and `/reload`:**
+  Wired `hookDispatcher` into plugin loading across TUI, Agent, and Daemon; dispatched
+  `Pre:input:submit`, fail-closed `Pre:shell:run`, `Pre:branch:navigate`, and `Pre:compact:manual`
+  (`/compact [focus note]`) live; moved `Pre:llm:chat` after `resolvedSystemPrompt`; aligned
+  `Post:tool:*` synchronous transforms with untrusted-content tainting; isolated `limited`-tier
+  plugins inside QuickJS-WASM (`plugins/sandbox-worker.ts`); wired concrete `PluginUIHost` and
+  `/reload`; and added `plugin install git:<url>[@ref] [-y|--yes]` with SHA-256 confirmation and
+  version/commit update changelogs.
 - **Split-turn compaction and cumulative file tracking:**
-  Added `platform/core/compaction-split.ts` and `noCacheWrite` on compaction summary requests.
-- **TUI/Agent parity, inline/accessible mode, and IME `Focusable`:**
-  Added local `Enter` steer vs `Alt+Enter` follow-up, `!!cmd` no-context shell passthrough,
-  `.agents/skills` discovery, `/skill:<name>` & `/<template-name>` argument expansion, custom user
-  theme JSON hot-reload, Kitty/iTerm2 inline images, standalone HTML transcript export, secret-scrubbed
-  `/bug` diagnostic zip bundles, `--inline` / `--accessible` main-screen rendering (`InlineViewportRenderer`),
-  hardware IME cursor placement, and blocked OSC escape sanitization.
-- **WebUI branch comparison, exact review totals, ownership badges, persisted compaction receipts, and guided LAN HTTPS:**
-  Added `BranchCompareDrawer`, exact `total`/`nextOffset` pagination on `memory.review-queue` and
+  Added `platform/core/compaction-split.ts` preserving `keptTailMessages` verbatim after compacted
+  summaries and setting `noCacheWrite` on compaction summary requests.
+- **TUI/Agent parity, inline/accessible mode, IME `Focusable`, Mermaid diagrams, and `OSC 7577`:**
+  Wired local `Enter` steer (including buffered `!cmd` context and remote hosted steering) vs
+  `Alt+Enter` follow-up, `!!cmd` no-context shell passthrough, `.agents/skills` discovery,
+  `/skill:<name>` & `/<template-name>` autocomplete and expansion, custom user theme JSON hot-reload
+  with watcher, Kitty/iTerm2 inline images, native pure-TS terminal Mermaid diagram rendering
+  (`flowchart`, `sequenceDiagram`, `stateDiagram`, `pie` with OSC 8 links), `OSC 7577` terminal
+  session-resume tokens, standalone HTML transcript export, secret-scrubbed `/bug` diagnostic zip
+  bundles, `--inline` / `--accessible` main-screen rendering (`InlineViewportRenderer`), live
+  composer hardware IME cursor placement, and blocked OSC escape sanitization.
+- **WebUI branch comparison with LCS diff, exact review totals, ownership badges, persisted compaction receipts, and guided LAN HTTPS:**
+  Added `BranchCompareDrawer` (reachable from every edited/regenerated message via `BranchSwitcher`
+  with a bounded LCS line diff), exact `total`/`nextOffset` pagination on `memory.review-queue` and
   `knowledge.candidates.list`, `owners` on hosted sessions, persisted compaction receipts, and guided
   HTTPS checklists on `webui enable --lan` and `pair`.
-- **ToS-clean subscriptions, SSH remote tool shim, macOS Seatbelt containment, and Nix flake:**
-  Added GitHub Copilot device-code OAuth (`github.com` and GHE), OpenRouter `/models/user` key-scoped
-  discovery with 24h offline cache, 5 plan-key providers (`opencode-go`, `kimi-code`, `zai-coding`,
-  `qwen-token-plan`, `xiaomi-token-plan`), local-gate-enforced `createSshRemoteToolClient` with
-  `~/.ssh/config` + Tailscale peer auto-discovery, macOS Seatbelt (`sandbox-exec`) containment,
-  `flake.nix`, `docs/llms-tiny.txt`, `setup.status`, `trustedDependencies` lifecycle auditing, and
-  A/B eval variants.
+- **ToS-clean subscriptions, prompt cache optimization, zero-install SSH shim, Seatbelt hardening, vector fallback, drift monitor, MCP `2026-07-28`, and OTLP `v1/metrics`:**
+  Wired GitHub Copilot device-code OAuth (`github.com` and GHE) with always-on prompt caching and
+  thinking-level cache preservation across Anthropic/OpenAI/Copilot, opt-in budget-capped idle prompt
+  cache warming (`provider.promptCacheWarming.*`), OpenRouter `/models/user` key-scoped discovery
+  with 24h offline cache, 5 plan-key providers (`opencode-go`, `kimi-code`, `zai-coding`,
+  `qwen-token-plan`, `xiaomi-token-plan`), zero-install `--ssh <target>` tool shim and `remote
+  discover` (`~/.ssh/config` + Tailscale), default-deny `$HOME` + private `TMPDIR` macOS Seatbelt
+  containment, Classic-mode `sandbox.egressAllowlist` support, pure-TS cosine similarity fallback
+  when native `sqlite-vec` is unsupported on macOS, online Jev statistical drift monitoring (ECE,
+  Brier score, rolling accuracy, model-alias shifts in `observe:report` and daemon startup
+  diagnostics), MCP `2026-07-28` negotiation plus workspace `prompts/*` and read-only `resources/*`,
+  `GOODVIBES_SELF_UPDATE_COMMAND`, OTLP/HTTP JSON `v1/metrics` export, `flake.nix`,
+  `docs/llms-tiny.txt`, `setup.status`, `trustedDependencies` lifecycle auditing, and A/B eval
+  variants.
+
+### Changed
+
+- **Modular decomposition of 14 platform monoliths:**
+  Decomposed `config/manager.ts`, `permissions/manager.ts`, `companion/companion-chat-manager.ts`,
+  `knowledge/store.ts`, `daemon/control-plane.ts`, `pairing/pairing-token-store.ts`,
+  `contract/runner.ts`, `daemon/facade.ts`, `providers/registry.ts`, `mcp/registry.ts`,
+  `core/orchestrator.ts`, `control-plane/session-broker.ts`, `tools/registry.ts`, and
+  `hosted-sessions/manager.ts` into cohesive, strictly acyclic sibling modules while preserving all
+  public exports and behavior.
 
 ## [3.7.0] - 2026-12-01
 

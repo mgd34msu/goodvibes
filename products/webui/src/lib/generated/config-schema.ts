@@ -303,6 +303,32 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "description": "Read every connected provider's model list and the model catalog again each time GoodVibes starts. Turn off on a machine with no network."
   },
   {
+    "key": "provider.promptCacheWarming.enabled",
+    "label": "Warm prompt cache while idle (opt-in)",
+    "appliesWhen": "now",
+    "type": "boolean",
+    "default": false,
+    "description": "Send minimal 1-token keepalive pings while a session is briefly idle so expensive prompt caches stay warm. Off by default; strictly bounded by maxIdleWindowMinutes (up to 30m) and behavior.budgetAlertUsd."
+  },
+  {
+    "key": "provider.promptCacheWarming.maxIdleWindowMinutes",
+    "label": "Idle prompt-cache warming window (minutes, max 30)",
+    "appliesWhen": "now",
+    "type": "number",
+    "default": 15,
+    "description": "Stop sending idle prompt-cache warming pings once a session has been idle for this many minutes (hard ceiling 30 minutes).",
+    "validationHint": "integer in [1, 30]"
+  },
+  {
+    "key": "provider.promptCacheWarming.intervalMinutes",
+    "label": "Idle prompt-cache warming interval (minutes)",
+    "appliesWhen": "now",
+    "type": "number",
+    "default": 4,
+    "description": "Minutes between idle prompt-cache warming pings while inside the idle window (1 to 15 minutes).",
+    "validationHint": "integer in [1, 15]"
+  },
+  {
     "key": "behavior.autoCompactThreshold",
     "label": "Shorten the conversation when context is this full (%)",
     "type": "number",
@@ -4631,6 +4657,18 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "default": 8000,
     "description": "Maximum estimated tokens returned inline from codemode before spilling the full output to a temporary file.",
     "validationHint": "integer in [500, 64000]"
+  },
+  {
+    "key": "tools.profile",
+    "label": "Tool definition profile sent to models",
+    "appliesWhen": "next-answer",
+    "type": "enum",
+    "default": "full",
+    "description": "Controls how many tool schemas are sent per model request: full (default, core tools in full plus compact one-line entries for secondary tools) or codemode-first (sends only core tools plus codemode and tool_schema for ~3x lower prompt overhead; secondary tools remain callable via codemode or loaded on demand).",
+    "enumValues": [
+      "full",
+      "codemode-first"
+    ]
   },
   {
     "key": "cache.enabled",

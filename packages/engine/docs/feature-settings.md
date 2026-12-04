@@ -25,7 +25,8 @@ configurable capability, never unreachable machinery.
   (`off`/`in-process`/`remote-export`).
 - Restart-gated features (the permissions engine and simulation, unified task
   tracking, the OTel foundation and remote export, policy signing, the
-  overflow spill backend, adaptive notification suppression) accept
+  overflow spill backend, adaptive notification suppression, integration
+  delivery SLO, daemon auto-update, exec sandbox) accept
   live settings changes but honestly report pending-restart instead of faking a
   live apply. The daemon's `flags.status` read lists each such feature with the
   state it is running in and the saved state that applies at the next start;
@@ -51,7 +52,7 @@ configurable capability, never unreachable machinery.
 | Unified runtime tasks | `runtime.unifiedTasks` | `true` | on | yes | Unified RuntimeTask tracking across subsystems, including the tasks of the Work place and operator interventions (cancel/pause/resume/retry). |
 | Plugin lifecycle | `runtime.pluginLifecycle` | `true` | on | no | Plugin lifecycle events (loading, loaded, active, error, unloading, disabled, with the reason) for the runtime store's plugin view, automation triggers on plugin loaded or failed, and tracing. Read at each event. Off: plugins run the same and nothing is reported. |
 | MCP lifecycle | `runtime.mcpLifecycle` | `true` | on | no | Automatic MCP reconnect: a server whose connect fails or whose process exits is reconnected with back-off (1 s doubling to 30 s, at most 5 attempts); after that it stays disconnected and a call to it says why and to run `/mcp reload`. Each server's state (connecting, connected, degraded, reconnecting, disconnected) shows in `/mcp servers`, the MCP workspace, the `mcp` tool and the health view. Read each time a server drops. Off: a dropped server stays down until `/mcp reload`. |
-| Tool budget enforcement | `runtime.toolBudget.enforced` | `true` | off | no | Hard wall-clock/token/cost limits via `runtime.toolBudget.maxMs`/`maxTokens`/`maxCostUsd`. |
+| Tool budget enforcement | `runtime.toolBudget.enforced` | `true` | off | no | Wall-clock cutoff (`runtime.toolBudget.maxMs`) plus post-hoc `[Over budget]` notes on completed calls exceeding `runtime.toolBudget.maxTokens`/`maxCostUsd`. |
 | Overflow spill backend | `tools.overflowSpillBackend` | `ledger`/`diagnostics` | `file` | yes | The backend is chosen when the runtime starts; `file` is the stock behavior. |
 | Output schema fingerprints | `tools.outputSchemaFingerprints` | `true` | off | no | `_meta` fingerprints on find/analyze/inspect results. |
 | OpenTelemetry foundation | `telemetry.otelMode` | `in-process`/`remote-export` | `off` | yes | platform init; spans for LLM calls, turns, tool calls, agents, tasks, plugins, MCP servers, transport, permission checks, sessions, compaction and health cascades. A turn's model requests (`llm.request`) and tool calls sit under the turn span, and a permission check under its tool call; the provider client's own `llm.call` span (retries included) stands alone. The daemon's telemetry traces API lists these spans (the same ones a collector receives). |
@@ -61,7 +62,7 @@ configurable capability, never unreachable machinery.
 | Fetch sanitization | `fetch.sanitizeMode` | always active | `safe-text` | no | Content modes `none`/`safe-text`/`strict`; metadata blocking is absolute; private-network hosts a call writes are reachable when listed in `fetch.allowedPrivateHosts`; localhost asks once (`fetch.allowLocalhost`). |
 | Token scope/rotation audit | `security.tokenAudit.enabled` | `true` | on (advisory) | no | Blocking requires `security.tokenAudit.managed` too. |
 | Adaptive notification suppression | `notifications.adaptiveSuppression` | `true` | on | yes | Repeats of one notification (same domain, level and title) past `notifications.burstThreshold` in one collapse window go to the history without a toast; the window follows the print level. Read when the app starts. |
-| Integration delivery SLO | `integrations.delivery.sloEnforced` | `true` | on | no | Retry/backoff/dead-letter enforcement; tunes via `integrations.delivery.*`. |
+| Integration delivery SLO | `integrations.delivery.sloEnforced` | `true` | on | yes | Retry/backoff/dead-letter enforcement; tunes via `integrations.delivery.*`. Read when the app starts. |
 | Route binding | `integrations.routeBinding` | `true` | on | no | Durable conversation routes across channel surfaces. |
 | Delivery tracking | `integrations.deliveryTracking` | `true` | on | no | First-class delivery attempts, retries, dead letters. |
 | Automation | `automation.enabled` | `true` | on | no | Idles with a how-to-create-your-first-routine empty state until a routine exists. |
@@ -76,8 +77,8 @@ configurable capability, never unreachable machinery.
 | Web surface | `web.enabled` | `true` | on (loopback) | no | Announces its URL once at daemon start; widen via `web.hostMode`. |
 | Watcher framework | `watchers.enabled` | `true` | on | no | Idles with no watchers configured. |
 | Service management | `service.enabled` | `true` | on | no | Install/start/stop/status verbs; nothing installs until requested (`service.autostart` stays off). |
-| Daemon auto-update | `update.auto` | `true` | on | no | Hourly release check, checksum-verified download, binary swap at a no-active-work moment, previous binary kept for one-command rollback; cadence via `update.intervalMinutes`. |
-| Exec sandbox | `sandbox.enabled` | `true` | on (probe-gated) | no | bubblewrap boundary on Linux; honestly unavailable elsewhere; first contained run announces once. |
+| Daemon auto-update | `update.auto` | `true` | on | yes | Hourly release check, checksum-verified download, binary swap at a no-active-work moment, previous binary kept for one-command rollback; cadence via `update.intervalMinutes`. Read when the app starts. |
+| Exec sandbox | `sandbox.enabled` | `true` | on (probe-gated) | yes | bubblewrap boundary on Linux, Seatbelt on macOS; honestly unavailable elsewhere; first contained run announces once. Turning it on takes effect at the next start. |
 | Sandbox model judgment | `sandbox.judgment` | `annotate`/`auto-approve` | `annotate` (on) | no | Annotates escalation asks; `auto-approve` is a separate explicit opt-in. |
 | Outbound relay | `relay.enabled` | `true` | on | no | No connection without an explicit `relay.url`; leave empty to stay LAN-only. |
 | Agent context-window guard | `agents.contextWindowGuard` | `true` | on | no | Pre-call token estimation + compaction at `agents.contextCompactThreshold`. |

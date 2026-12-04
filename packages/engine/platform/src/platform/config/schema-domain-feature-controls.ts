@@ -149,7 +149,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
     appliesWhen: 'restart',
     type: 'boolean',
     description:
-      'When many notifications of one kind arrive close together, lists the first few and counts the rest in one entry instead of listing each. Critical, milestone, and alert notifications are always exempt. Turn off to record every one as its own entry. Read when the app starts.',
+      'When many notifications of one kind arrive close together, lets the first few toast and holds repeats past notifications.burstThreshold off the screen into the notification history entry (instead of toasting each). Critical, milestone, and alert notifications are always exempt. Turn off to let repeats toast as their level and print level allow. Read when the app starts.',
   },
   {
     key: 'notifications.burstThreshold',
@@ -157,7 +157,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
     appliesWhen: 'restart',
     type: 'number',
     description:
-      'How many notifications of one kind are listed one by one in a short time before the rest are counted together. The window follows the print level (behavior.hitlMode: 5 s quiet, 2 s balanced, 0.5 s operator) and runs from the first notification, so a steady trickle cannot keep one open. Critical, milestone and alert notifications never collapse. Read when the app starts.',
+      'How many notifications of one kind may toast in one collapse window before repeats are held off the screen into the notification history entry (when notifications.adaptiveSuppression is on). The window follows the print level (behavior.hitlMode: 5 s quiet, 2 s balanced, 0.5 s operator) and runs from the first notification, so a steady trickle cannot keep one open. Critical, milestone and alert notifications never collapse. Read when the app starts.',
     ...intRange(1, 10_000),
   },
   {

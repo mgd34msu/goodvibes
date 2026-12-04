@@ -34,11 +34,20 @@ import { type CommandNeeds } from '../../runtime/permissions/normalization/index
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { decideSandboxedExec, egressAllowed, readCommandNeeds } from '../../runtime/permissions/sandbox-policy.js';
 import { DEFAULT_CONTROL_PLANE_PORT } from '../../config/control-plane-base-url.js';
 import type { ExecCommandResult } from './schema.js';
-import { goodVibesStateCoverArgs, goodVibesStateCovers, goodVibesStateRoots, hiddenHomePathHint, sandboxHomeBindArgs, sandboxHomeCoverArgs, sandboxHomeView } from './sandbox-home.js';
+import {
+  goodVibesStateCoverArgs,
+  goodVibesStateCovers,
+  goodVibesStateRoots,
+  hiddenHomePathHint,
+  homeSecretsUnderBindsCoverArgs,
+  sandboxHomeBindArgs,
+  sandboxHomeCoverArgs,
+  sandboxHomeView,
+} from './sandbox-home.js';
 
 // The one reading of the text an exec entry runs; an approval reader judges the same text.
 export { execCommandText } from './schema.js';
@@ -271,8 +280,15 @@ export function buildBwrapArgv(input: BwrapArgvInput): string[] {
   for (const extra of input.writableExtras) {
     argv.push('--bind', extra, extra);
   }
-  // … and cover the secrets inside any shown home folder again, last, so no bind above exposes them.
+  // … and cover the secrets inside any shown home folder or bound workspace/extra again, last, so no bind above exposes them.
   if (homeView) argv.push(...sandboxHomeCoverArgs(homeView));
+  if (input.maskHomeDir) {
+    argv.push(...homeSecretsUnderBindsCoverArgs(
+      input.maskHomeDir,
+      [...(input.readOnlyExtras ?? []), input.workspaceDir, ...input.writableExtras],
+      process.env,
+    ));
+  }
   // … and the GoodVibes state and the daemon's home wherever they are (outside $HOME, inside the workspace or a bound
   // folder), keeping only the folders this boundary must show.
   argv.push(...goodVibesStateCoverArgs([input.workspaceDir, input.cwd, ...input.writableExtras], process.env, input.maskHomeDir));
@@ -331,8 +347,9 @@ function escapeSbplString(value: string): string {
 }
 
 function normalizeSbplPath(rawPath: string): string {
-  if (rawPath === '/') return '/';
-  return rawPath.replace(/\/+$/, '') || '/';
+  const normalized = resolve(rawPath);
+  if (normalized === '/') return '/';
+  return normalized.replace(/\/+$/, '') || '/';
 }
 
 /**
@@ -458,13 +475,15 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   }
 
   if (homeView && input.readOnlyWorkspace !== true) {
-    const pathDepth = (rawPath: string): number => normalizeSbplPath(rawPath).split(sep).length;
-    const sortedBinds = [...homeView.binds].sort(
-      (a, b) =>
-        pathDepth(a.path) - pathDepth(b.path)
-        || a.path.length - b.path.length
-        || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
-    );
+    const canonicalDepth = (rawPath: string): number => canonicalizeSbplPath(rawPath).split(sep).length;
+    const sortedBinds = [...homeView.binds].sort((a, b) => {
+      const canA = canonicalizeSbplPath(a.path);
+      const canB = canonicalizeSbplPath(b.path);
+      return canonicalDepth(a.path) - canonicalDepth(b.path)
+        || canA.length - canB.length
+        || (canA < canB ? -1 : canA > canB ? 1 : 0)
+        || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    });
     const allowedHomeWriteSubpaths: string[] = [];
     for (const bind of sortedBinds) {
       const variants = sbplPathVariants(bind.path);
@@ -514,75 +533,59 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     }
   };
 
-  if (homeView) {
-    for (const hidden of homeView.hidden) {
-      for (const variant of sbplPathVariants(hidden.path)) {
-        pushDeny(hidden.kind, variant);
-      }
-    }
-  }
-
-  for (const cover of goodVibesStateCovers([...workspaceVariants, ...writableExtraVariants, ...privateTmpVariants], process.env, input.maskHomeDir)) {
-    for (const variant of sbplPathVariants(cover.path)) {
-      pushDeny(cover.kind, variant);
-    }
-  }
-
-  // Blanket-deny every GoodVibes state root (including relocated/symlinked roots outside $HOME)
-  // so `readdir` and concurrently-created token/state files stay inaccessible, then carve out ONLY
-  // kept worktree subpaths that lie strictly inside a state root (Seatbelt last-match-wins).
-  const stateRootVariants = [...new Set(goodVibesStateRoots(process.env, input.maskHomeDir).flatMap((rootPath) => sbplPathVariants(rootPath)))];
+  // 5A. Blanket-deny every GoodVibes state root (including configured absent roots and
+  // relocated/symlinked roots outside $HOME) plus any external symlinked Documents/Desktop/Downloads
+  // root, then carve out ONLY strictly nested kept subpaths (worktrees, projects, privateTmpDir)
+  // that are not themselves a GoodVibes state root. Emitted BEFORE Step 5B so every secret and
+  // sensitive-path deny in Step 5B has strictly higher precedence (SBPL last-match-wins).
+  const stateRootVariants = [...new Set(
+    goodVibesStateRoots(process.env, input.maskHomeDir, { includeAbsent: true })
+      .flatMap((rootPath) => sbplPathVariants(rootPath)),
+  )];
+  const stateRootSet = new Set(stateRootVariants);
+  const workspaceOrExtraVariants = [...workspaceVariants, ...writableExtraVariants];
+  const eligibleFolderCandidates = [...workspaceOrExtraVariants, ...privateTmpVariants];
   const carvedReadSubpaths = new Set<string>();
   const carvedWriteSubpaths = new Set<string>();
   const carvedMetadataLiterals = new Set<string>();
+  const collectStrictCarveOut = (rootToCarve: string, keptPath: string, writable: boolean): void => {
+    if (keptPath === rootToCarve || stateRootSet.has(keptPath) || !isPathInside(keptPath, rootToCarve)) return;
+    carvedReadSubpaths.add(keptPath);
+    if (writable) carvedWriteSubpaths.add(keptPath);
+    let cursor = dirname(keptPath);
+    while (cursor !== '/' && isPathInside(cursor, rootToCarve)) {
+      carvedMetadataLiterals.add(cursor);
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+    carvedMetadataLiterals.add(rootToCarve);
+  };
   for (const stateRoot of stateRootVariants) {
     pushDeny('dir', stateRoot);
-    const collectCarveOut = (keptPath: string, writable: boolean): void => {
-      if (keptPath === stateRoot || !isPathInside(keptPath, stateRoot)) return;
-      carvedReadSubpaths.add(keptPath);
-      if (writable) carvedWriteSubpaths.add(keptPath);
-      let cursor = dirname(keptPath);
-      while (cursor !== '/' && isPathInside(cursor, stateRoot)) {
-        carvedMetadataLiterals.add(cursor);
-        const parent = dirname(cursor);
-        if (parent === cursor) break;
-        cursor = parent;
-      }
-      carvedMetadataLiterals.add(stateRoot);
-    };
-    for (const wsPath of workspaceVariants) collectCarveOut(wsPath, input.readOnlyWorkspace !== true);
-    for (const extraPath of writableExtraVariants) collectCarveOut(extraPath, true);
+    for (const wsPath of workspaceVariants) collectStrictCarveOut(stateRoot, wsPath, input.readOnlyWorkspace !== true);
+    for (const extraPath of writableExtraVariants) collectStrictCarveOut(stateRoot, extraPath, true);
+    for (const tmpPath of privateTmpVariants) collectStrictCarveOut(stateRoot, tmpPath, true);
   }
-
   if (homeVariants.length > 0) {
-    const workspaceOrExtraVariants = [...workspaceVariants, ...writableExtraVariants];
-    const eligibleFolderCandidates = [...workspaceOrExtraVariants, ...privateTmpVariants];
-    for (const sub of SEATBELT_MACOS_SENSITIVE_HOME_SUBPATHS) {
+    for (const sub of SEATBELT_WORKSPACE_ELIGIBLE_HOME_SUBPATHS) {
       const targetVariants = [...new Set(homeVariants.flatMap((hv) => sbplPathVariants(`${hv}/${sub}`)))];
-      // When the workspace or a writableExtra lies inside ~/.goodvibes (e.g. a worktree under
-      // ~/.goodvibes/.worktrees/...), stateRootVariants above already denied ~/.goodvibes and
-      // scheduled the exact worktree carve-out below.
-      if (sub === '.goodvibes') {
-        const insideGoodVibes = workspaceOrExtraVariants.some((candidate) =>
-          targetVariants.some((target) => isPathInside(candidate, target)),
-        );
-        if (insideGoodVibes) continue;
-      }
-      // Do not block Documents/Desktop/Downloads when the workspace, a writableExtra, or
-      // privateTmpDir itself lives inside that folder; step 2 already denied the rest of $HOME
-      // so sibling files remain blocked.
-      if (SEATBELT_WORKSPACE_ELIGIBLE_HOME_SUBPATHS.has(sub)) {
-        const insideEligibleFolder = eligibleFolderCandidates.some((candidate) =>
-          targetVariants.some((target) => isPathInside(candidate, target)),
-        );
-        if (insideEligibleFolder) continue;
-      }
+      const insideEligibleFolder = eligibleFolderCandidates.some((candidate) =>
+        targetVariants.some((target) => isPathInside(candidate, target)),
+      );
+      if (!insideEligibleFolder) continue;
+      // When ~/Documents (or Desktop/Downloads) symlinks outside $HOME, Step 2 did not deny
+      // that external target; blanket-deny it here and carve out only the kept workspace/extra/tmp.
       for (const target of targetVariants) {
+        if (homeVariants.some((hv) => isPathInside(target, hv))) continue;
+        if (eligibleFolderCandidates.some((candidate) => candidate === target)) continue;
         pushDeny('dir', target);
+        for (const wsPath of workspaceVariants) collectStrictCarveOut(target, wsPath, input.readOnlyWorkspace !== true);
+        for (const extraPath of writableExtraVariants) collectStrictCarveOut(target, extraPath, true);
+        for (const tmpPath of privateTmpVariants) collectStrictCarveOut(target, tmpPath, true);
       }
     }
   }
-
   for (const ancestor of carvedMetadataLiterals) {
     lines.push(`(allow file-read-metadata (literal "${escapeSbplString(ancestor)}"))`);
   }
@@ -592,15 +595,61 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   for (const subpath of carvedWriteSubpaths) {
     lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
   }
-  // If another state root (e.g. a nested GOODVIBES_DAEMON_HOME) lies inside a carved worktree,
-  // deny it again after the carve-out so last-match-wins keeps it protected.
+
+  // 5B. LAST (highest precedence in SBPL): emit ALL secret, GoodVibes state-cover, nested
+  // state-root, and macOS sensitive-home denies after every allow/carve-out above.
+  const finalDeniedRules = new Set<string>();
+  const pushFinalDeny = (kind: 'file' | 'dir', targetPath: string): void => {
+    const predicate = kind === 'file' ? 'literal' : 'subpath';
+    const escaped = escapeSbplString(targetPath);
+    const readRule = `(deny file-read* (${predicate} "${escaped}"))`;
+    const writeRule = `(deny file-write* (${predicate} "${escaped}"))`;
+    if (!finalDeniedRules.has(readRule)) {
+      finalDeniedRules.add(readRule);
+      lines.push(readRule);
+    }
+    if (!finalDeniedRules.has(writeRule)) {
+      finalDeniedRules.add(writeRule);
+      lines.push(writeRule);
+    }
+  };
   if (carvedReadSubpaths.size > 0) {
     for (const stateRoot of stateRootVariants) {
-      const insideCarved = [...carvedReadSubpaths].some((carved) => stateRoot !== carved && isPathInside(stateRoot, carved));
-      if (!insideCarved) continue;
-      const escaped = escapeSbplString(stateRoot);
-      lines.push(`(deny file-read* (subpath "${escaped}"))`);
-      lines.push(`(deny file-write* (subpath "${escaped}"))`);
+      const insideOrEqualCarved = [...carvedReadSubpaths].some((carved) => isPathInside(stateRoot, carved));
+      if (!insideOrEqualCarved) continue;
+      pushFinalDeny('dir', stateRoot);
+    }
+  }
+  if (homeView) {
+    for (const hidden of homeView.hidden) {
+      for (const variant of sbplPathVariants(hidden.path)) {
+        pushFinalDeny(hidden.kind, variant);
+      }
+    }
+  }
+  for (const cover of goodVibesStateCovers([...workspaceVariants, ...writableExtraVariants, ...privateTmpVariants], process.env, input.maskHomeDir)) {
+    for (const variant of sbplPathVariants(cover.path)) {
+      pushFinalDeny(cover.kind, variant);
+    }
+  }
+  if (homeVariants.length > 0) {
+    for (const sub of SEATBELT_MACOS_SENSITIVE_HOME_SUBPATHS) {
+      const targetVariants = [...new Set(homeVariants.flatMap((hv) => sbplPathVariants(`${hv}/${sub}`)))];
+      // Do not block Documents/Desktop/Downloads when the workspace, a writableExtra, or
+      // privateTmpDir itself lives inside that folder; Step 2 (for $HOME) and Step 5A (for
+      // external symlink targets) already denied sibling files.
+      if (SEATBELT_WORKSPACE_ELIGIBLE_HOME_SUBPATHS.has(sub)) {
+        const insideEligibleFolder = eligibleFolderCandidates.some((candidate) =>
+          targetVariants.some((target) => isPathInside(candidate, target)),
+        );
+        if (insideEligibleFolder) continue;
+      }
+      for (const target of targetVariants) {
+        // `.goodvibes` roots already blanket-denied in Step 5A (with strict worktree carve-outs)
+        // must not be re-denied wholesale here when a valid worktree was carved out.
+        if (sub === '.goodvibes' && stateRootSet.has(target)) continue;
+        pushFinalDeny('dir', target);
+      }
     }
   }
 

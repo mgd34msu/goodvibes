@@ -156,12 +156,12 @@ const SECURITY_SETTINGS: readonly SecuritySettingEntry[] = [
     securityRelevant: true,
     summary: 'Controls runtime budget enforcement for tool execution pipelines.',
     insecureWhen:
-      'When off, a tool call runs as long as it takes, and one over a token or cost limit is not reported as failed.',
+      'When off, a tool call runs as long as it takes, and one finishing over a token or cost limit carries no over-budget note.',
     enablementEffect:
-      'When on, a tool call is stopped at its wall-clock limit and the model is told so; a call that finishes over its token or cost limit is reported as failed, with its output kept and a note that its action may have taken effect.',
+      'When on, a tool call is stopped at its wall-clock limit and the model is told so; a call that finishes anyway or finishes over its token or cost limit is reported to the model as succeeded, with its output kept and an [Over budget] note naming the limit it went over.',
     enablementRequirements: [
       'Configure appropriate budget limits (runtime.toolBudget.maxMs/maxTokens/maxCostUsd) for the host surface.',
-      'Ensure callers handle budget-exceeded tool errors as normal failures.',
+      'Ensure callers handle wall-clock budget-stopped tool errors and inspect [Over budget] notes on completed calls.',
     ],
     operationalNotes: [
       'Long-running tools or large batch operations may fail earlier once budgets are enforced.',

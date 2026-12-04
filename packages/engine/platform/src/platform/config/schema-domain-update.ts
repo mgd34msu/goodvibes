@@ -52,9 +52,9 @@ export const updateConfigSettings: ConfigSettingDefinition[] = [
   {
     key: 'update.auto',
     label: 'Update while running',
-    appliesWhen: 'now',
+    appliesWhen: 'restart',
     type: 'boolean',
-    description: 'While-running self-update of this installation (the daemon, and the Agent): check for a new release hourly, download and checksum-verify it, swap at a no-active-work moment, and restart (the previous binary is kept for one-command rollback). A daemon setting: one value for every program on this machine, kept in the daemon\'s settings file; a project settings file cannot set it. The release installer\'s --no-auto-update sets it false',
+    description: 'While-running self-update of this installation (the daemon, and the Agent): check for a new release hourly, download and checksum-verify it, swap at a no-active-work moment, and restart (the previous binary is kept for one-command rollback). A daemon setting: one value for every program on this machine, kept in the daemon\'s settings file; a project settings file cannot set it. The release installer\'s --no-auto-update sets it false. Changes require a restart.',
   },
   {
     key: 'update.autoUpdateAtLaunch',

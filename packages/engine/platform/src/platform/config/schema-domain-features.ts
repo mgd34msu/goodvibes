@@ -374,7 +374,7 @@ export const featureConfigSettings: ConfigSettingRow[] = [
   {
     key: 'integrations.delivery.sloEnforced',
     label: 'Hold chat-app deliveries to their delivery targets',
-    appliesWhen: 'now',
+    appliesWhen: 'restart',
     type: 'boolean',
     description:
       'Enforce delivery service-level objectives for channel integrations: failures are classified retryable/terminal, retried with exponential backoff, and dead-letter events are logged at error level and surfaced in integration diagnostics; failed webhook notifications are listed under Failed notifications in Mail, calendar and channels, where each, or all, is sent again. When false, dead letters are warn-level only. An explicit per-queue sloEnforced option still overrides this default.',

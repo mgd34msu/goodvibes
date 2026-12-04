@@ -755,6 +755,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   {
     "key": "sandbox.enabled",
     "label": "Run commands in a sandbox",
+    "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
     "description": "Master switch for the per-command exec sandbox (bubblewrap on Linux): the workspace is writable, the rest of the filesystem is read-only, /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when bubblewrap is not present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command."
@@ -4402,10 +4403,10 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   {
     "key": "update.auto",
     "label": "Update while running",
-    "appliesWhen": "now",
+    "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
-    "description": "While-running self-update of this installation (the daemon, and the Agent): check for a new release hourly, download and checksum-verify it, swap at a no-active-work moment, and restart (the previous binary is kept for one-command rollback). A daemon setting: one value for every program on this machine, kept in the daemon's settings file; a project settings file cannot set it. The release installer's --no-auto-update sets it false"
+    "description": "While-running self-update of this installation (the daemon, and the Agent): check for a new release hourly, download and checksum-verify it, swap at a no-active-work moment, and restart (the previous binary is kept for one-command rollback). A daemon setting: one value for every program on this machine, kept in the daemon's settings file; a project settings file cannot set it. The release installer's --no-auto-update sets it false. Changes require a restart."
   },
   {
     "key": "update.autoUpdateAtLaunch",
@@ -5178,7 +5179,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   {
     "key": "integrations.delivery.sloEnforced",
     "label": "Hold chat-app deliveries to their delivery targets",
-    "appliesWhen": "now",
+    "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
     "description": "Enforce delivery service-level objectives for channel integrations: failures are classified retryable/terminal, retried with exponential backoff, and dead-letter events are logged at error level and surfaced in integration diagnostics; failed webhook notifications are listed under Failed notifications in Mail, calendar and channels, where each, or all, is sent again. When false, dead letters are warn-level only. An explicit per-queue sloEnforced option still overrides this default."
@@ -5452,7 +5453,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
-    "description": "When many notifications of one kind arrive close together, lists the first few and counts the rest in one entry instead of listing each. Critical, milestone, and alert notifications are always exempt. Turn off to record every one as its own entry. Read when the app starts."
+    "description": "When many notifications of one kind arrive close together, lets the first few toast and holds repeats past notifications.burstThreshold off the screen into the notification history entry (instead of toasting each). Critical, milestone, and alert notifications are always exempt. Turn off to let repeats toast as their level and print level allow. Read when the app starts."
   },
   {
     "key": "notifications.burstThreshold",
@@ -5460,7 +5461,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "appliesWhen": "restart",
     "type": "number",
     "default": 3,
-    "description": "How many notifications of one kind are listed one by one in a short time before the rest are counted together. The window follows the print level (behavior.hitlMode: 5 s quiet, 2 s balanced, 0.5 s operator) and runs from the first notification, so a steady trickle cannot keep one open. Critical, milestone and alert notifications never collapse. Read when the app starts.",
+    "description": "How many notifications of one kind may toast in one collapse window before repeats are held off the screen into the notification history entry (when notifications.adaptiveSuppression is on). The window follows the print level (behavior.hitlMode: 5 s quiet, 2 s balanced, 0.5 s operator) and runs from the first notification, so a steady trickle cannot keep one open. Critical, milestone and alert notifications never collapse. Read when the app starts.",
     "validationHint": "integer in [1, 10000]"
   },
   {
@@ -6213,7 +6214,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
       "integrations.delivery.maxDelayMs",
       "integrations.delivery.maxDlqSize"
     ],
-    "restartRequired": false,
+    "restartRequired": true,
     "defaultEnabled": true,
     "operable": true,
     "inoperableDetail": null
@@ -6767,7 +6768,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
       "update.intervalMinutes",
       "update.releasesUrl"
     ],
-    "restartRequired": false,
+    "restartRequired": true,
     "defaultEnabled": true,
     "operable": true,
     "inoperableDetail": null
@@ -6785,7 +6786,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
       "sandbox.enabled",
       "sandbox.mcpIsolation"
     ],
-    "restartRequired": false,
+    "restartRequired": true,
     "defaultEnabled": true,
     "operable": true,
     "inoperableDetail": null

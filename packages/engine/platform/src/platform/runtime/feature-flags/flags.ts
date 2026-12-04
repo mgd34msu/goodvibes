@@ -466,7 +466,7 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
       + 'the channel family it belongs to; disable to keep warn-level logging without '
       + 'DLQ tracking.',
     tier: 6,
-    runtimeToggleable: true,
+    runtimeToggleable: false,
     settings: { key: 'integrations.delivery.sloEnforced', kind: 'boolean' },
     tuningKeys: [
       'integrations.delivery.maxRetries',
@@ -671,7 +671,7 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
       + 'one-command rollback, and restarts via the service manager. update.auto turns it off, '
       + 'update.intervalMinutes tunes the cadence.',
     tier: 10,
-    runtimeToggleable: true,
+    runtimeToggleable: false,
     settings: { key: 'update.auto', kind: 'boolean' },
     tuningKeys: ['update.auto', 'update.intervalMinutes', 'update.releasesUrl'],
   },
@@ -692,7 +692,7 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
       + 'absent (or on non-Linux hosts) the feature reports honestly unavailable and the exec '
       + 'path is byte-for-byte unchanged. Set sandbox.enabled false to revert to unsandboxed exec.',
     tier: 11,
-    runtimeToggleable: true,
+    runtimeToggleable: false,
     settings: { key: 'sandbox.enabled', kind: 'boolean' },
     tuningKeys: ['sandbox.enabled', 'sandbox.mcpIsolation'],
   },

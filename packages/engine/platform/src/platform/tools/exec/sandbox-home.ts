@@ -219,6 +219,26 @@ function canonicalizePath(rawPath: string): string {
  * or inside a folder a boundary binds, where the home mask does not reach. Covered after every other bind in every
  * boundary, whatever else it shows. Absent ones are skipped.
  */
+function coverAroundCanonicalAndLexical(
+  lexicalDir: string,
+  canonicalDir: string,
+  canonicalKept: readonly string[],
+  out: { path: string; kind: 'file' | 'dir' }[],
+): void {
+  const start = out.length;
+  coverAround(canonicalDir, canonicalKept, out);
+  if (lexicalDir === canonicalDir) return;
+  const added = out.slice(start);
+  for (const cover of added) {
+    if (cover.path === canonicalDir) {
+      out.push({ path: lexicalDir, kind: cover.kind });
+    } else if (cover.path.startsWith(`${canonicalDir}${sep}`)) {
+      const rel = cover.path.slice(canonicalDir.length + 1);
+      out.push({ path: `${lexicalDir}${sep}${rel}`, kind: cover.kind });
+    }
+  }
+}
+
 export function goodVibesStateCovers(
   keep: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -230,14 +250,36 @@ export function goodVibesStateCovers(
     resolveGoodVibesDaemonHome(root, env),
     ...(maskHomeDir ? [join(maskHomeDir, '.goodvibes')] : []),
   ];
-  const roots = [...new Set(candidateRoots.map((path) => canonicalizePath(path)))];
-  const kept = [...new Set(keep.map((path) => canonicalizePath(path)))];
+  const canonicalKept = [...new Set(keep.map((path) => canonicalizePath(path)))];
   const out: { path: string; kind: 'file' | 'dir' }[] = [];
-  for (const dir of roots) {
-    if (!existsSync(dir)) continue;
+  const seenCanonical = new Set<string>();
+  const seenPaths = new Set<string>();
+  for (const rawRoot of candidateRoots) {
+    const lexicalDir = resolve(rawRoot);
+    const canonicalDir = canonicalizePath(lexicalDir);
+    if (!existsSync(canonicalDir)) continue;
     // A folder already covered by another root's cover needs none of its own.
-    if (out.some((covered) => covered.kind === 'dir' && within(dir, covered.path))) continue;
-    coverAround(dir, kept, out);
+    if (seenCanonical.has(canonicalDir)) {
+      if (lexicalDir !== canonicalDir && !seenPaths.has(lexicalDir)) {
+        const extra: { path: string; kind: 'file' | 'dir' }[] = [];
+        coverAroundCanonicalAndLexical(lexicalDir, canonicalDir, canonicalKept, extra);
+        for (const entry of extra) {
+          if (seenPaths.has(entry.path)) continue;
+          seenPaths.add(entry.path);
+          out.push(entry);
+        }
+      }
+      continue;
+    }
+    if (out.some((covered) => covered.kind === 'dir' && within(canonicalDir, covered.path))) continue;
+    seenCanonical.add(canonicalDir);
+    const chunk: { path: string; kind: 'file' | 'dir' }[] = [];
+    coverAroundCanonicalAndLexical(lexicalDir, canonicalDir, canonicalKept, chunk);
+    for (const entry of chunk) {
+      if (seenPaths.has(entry.path)) continue;
+      seenPaths.add(entry.path);
+      out.push(entry);
+    }
   }
   return out;
 }

@@ -67,6 +67,7 @@ export async function runNativeHeadlessCommand(runtime: HeadlessCommandRuntime, 
           title: () => ctx.conversation.title ?? '',
           writeSessionPointer: (sessionId) => ctx._writeLastSessionPointer(sessionId),
         });
+        const freshSessionId = ctx.runtime.sessionId;
         let sessionReady = false;
         return settleHeadlessTurn(async () => {
           // A session another running copy has open is refused, not written to.
@@ -116,6 +117,8 @@ export async function runNativeHeadlessCommand(runtime: HeadlessCommandRuntime, 
           },
           sessionReady: () => sessionReady,
           discardUnusedSession: () => {
+            if (ctx.runtime.sessionId !== freshSessionId) return;
+            if (ctx.conversation.getSessionTree().size() > 0) return;
             if ((ctx.conversation.toJSON() as { messages: unknown[] }).messages.length === 0) ctx.services.sessionManager.delete(ctx.runtime.sessionId);
           },
           writeSessionPointer: () => ctx._writeLastSessionPointer(ctx.runtime.sessionId),

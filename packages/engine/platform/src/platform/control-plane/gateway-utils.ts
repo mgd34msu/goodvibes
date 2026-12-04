@@ -60,9 +60,9 @@ type ScopedSend = (event: string, payload: unknown, id?: string) => void;
  */
 export function frameSessionId(payload: unknown): string | undefined {
   if (!payload || typeof payload !== 'object') return undefined;
-  const record = payload as { sessionId?: unknown; approval?: unknown; metadata?: unknown };
+  const record = payload as { sessionId?: unknown; approval?: unknown; metadata?: unknown; payload?: unknown };
   if (typeof record.sessionId === 'string') return record.sessionId;
-  for (const nested of [record.approval, record.metadata]) {
+  for (const nested of [record.approval, record.metadata, record.payload]) {
     if (nested && typeof nested === 'object') {
       const id = (nested as { sessionId?: unknown }).sessionId;
       if (typeof id === 'string') return id;

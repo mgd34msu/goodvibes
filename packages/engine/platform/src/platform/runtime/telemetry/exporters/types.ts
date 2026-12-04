@@ -112,10 +112,15 @@ export interface OtlpConfig {
    */
   readonly flushIntervalMs?: number | undefined;
   /**
-   * Optional HTTP headers to include in OTLP requests
+   * Optional HTTP headers to include in OTLP trace requests
    * (e.g. authentication tokens).
    */
   readonly headers?: Record<string, string> | undefined;
+  /**
+   * Optional HTTP headers to include in OTLP metrics requests
+   * (defaults to `headers` when omitted).
+   */
+  readonly metricsHeaders?: Record<string, string> | undefined;
   /** Export queue configuration. Defaults to DEFAULT_QUEUE_CONFIG. */
   readonly queue?: Partial<ExportQueueConfig> | undefined;
   /** Retry configuration. Overrides queue.retry when provided. */

@@ -5382,7 +5382,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "label": "Record traces of what GoodVibes does",
     "type": "enum",
     "default": "off",
-    "description": "OpenTelemetry instrumentation: off (default, no OTel SDK initialization; a daemon left at the default records spans in-process so its telemetry traces list answers, and setting off explicitly turns that off too), in-process (spans for LLM calls, turns, tool calls, agents, tasks, plugins, MCP servers, transport, permission checks, sessions, compaction and health cascades, recorded and exported in-process only; a turn span records the prompt length, not its text), or remote-export (additionally export spans and derived metrics as OTLP/HTTP JSON to the collector named by OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, or OTEL_EXPORTER_OTLP_ENDPOINT with /v1/traces and /v1/metrics appended). Switching away from off requires a restart; in-process <-> remote-export applies live.",
+    "description": "OpenTelemetry instrumentation: off (default, no OTel SDK initialization; a daemon left at the default records spans in-process so its telemetry traces list answers, and setting off explicitly turns that off too), in-process (spans for LLM calls, turns, tool calls, agents, tasks, plugins, MCP servers, transport, permission checks, sessions, compaction and health cascades, recorded and exported in-process only; a turn span records the prompt length, not its text), or remote-export (additionally export spans and derived v1/metrics as OTLP/HTTP JSON to the collector named by OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, or OTEL_EXPORTER_OTLP_ENDPOINT with /v1/traces and /v1/metrics appended). Changes require a restart.",
     "enumValues": [
       "off",
       "in-process",
@@ -5861,7 +5861,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
   {
     "id": "otel-remote-export",
     "name": "OTel Remote Export",
-    "description": "Enables OTLP/HTTP JSON remote export of spans to a configured collector endpoint. Requires otel-foundation.",
+    "description": "Enables OTLP/HTTP JSON remote export of spans and derived v1/metrics to a configured collector endpoint. Requires otel-foundation.",
     "domain": "telemetry",
     "enablement": {
       "key": "telemetry.otelMode",
@@ -5876,7 +5876,7 @@ export const FEATURE_SETTINGS: readonly FeatureSettingMeta[] = [
       "telemetry.decisionOtlpEndpoint",
       "telemetry.decisionOtlpSignal"
     ],
-    "restartRequired": false,
+    "restartRequired": true,
     "defaultEnabled": false,
     "operable": true,
     "inoperableDetail": null

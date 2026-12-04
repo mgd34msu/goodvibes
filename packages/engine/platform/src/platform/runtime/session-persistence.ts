@@ -324,8 +324,18 @@ export function loadLastConversation(options?: SessionPersistenceOptions): Sessi
       return null;
     }
 
-    const { messages } = manager.load(lastId);
-    return { messages: messages as Array<Record<string, unknown>> };
+    const loaded = manager.load(lastId);
+    return {
+      messages: loaded.messages as Array<Record<string, unknown>>,
+      ...(loaded.meta.timestamp ? { timestamp: loaded.meta.timestamp } : {}),
+      ...(loaded.meta.title ? { title: loaded.meta.title } : {}),
+      ...(loaded.meta.titleSource ? { titleSource: loaded.meta.titleSource } : {}),
+      ...(loaded.meta.returnContext ? { returnContext: loaded.meta.returnContext } : {}),
+      ...(loaded.meta.mirroredFrom ? { mirroredFrom: loaded.meta.mirroredFrom } : {}),
+      ...(loaded.contracts.length > 0 ? { contracts: loaded.contracts } : {}),
+      ...(loaded.branches ? { branches: loaded.branches.branches, currentBranch: loaded.branches.currentBranch } : {}),
+      tree: loaded.tree,
+    };
   } catch (error) {
     logger.warn('loadLastConversation failed', { error: summarizeError(error) });
   }

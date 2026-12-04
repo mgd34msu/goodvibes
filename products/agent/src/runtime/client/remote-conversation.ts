@@ -385,10 +385,12 @@ export function createRemoteConversationRouter(
         if (_domain === 'session-update') {
           const updateRecord = payload as { readonly event?: unknown; readonly payload?: unknown };
           if (typeof updateRecord.event === 'string' && updateRecord.payload && typeof updateRecord.payload === 'object') {
+            const inner = updateRecord.payload as Readonly<Record<string, unknown>>;
+            if (typeof inner['sessionId'] === 'string' && inner['sessionId'] !== sessionId) return;
             try {
               options.onSessionUpdate?.({
                 event: updateRecord.event,
-                payload: updateRecord.payload as Readonly<Record<string, unknown>>,
+                payload: inner,
               });
             } catch (error) {
               logger.debug('[remote-conversation] a session-update observer threw', { error: String(error) });

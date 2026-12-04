@@ -370,6 +370,9 @@ function postProcess(
   if (command === 'run' && flags.fork !== undefined) {
     errors.push('--fork is not supported with run; use --resume <id> or --session <id> to continue a session headlessly.');
   }
+  if (command !== 'tui' && flags.ssh !== undefined) {
+    errors.push('--ssh is only supported in interactive sessions, not non-interactive commands.');
+  }
   // `do` and `find` reach the daemon this program is set to; --hostname (--host) and --port only say where a server or
   // web command listens. Read as an address, they were ignored and the call went to this machine's daemon instead.
   if ((command === 'do' || command === 'find') && (flags.hostname !== undefined || flags.port !== undefined)) {

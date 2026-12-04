@@ -857,6 +857,7 @@ export class SessionManager {
       titleSource: meta?.titleSource ?? 'system',
       returnContext: meta?.returnContext,
       ...(meta?.mirroredFrom ? { mirroredFrom: meta.mirroredFrom } : {}),
+      ...(meta?.activeLeafId !== undefined ? { activeLeafId: meta.activeLeafId } : {}),
     };
   }
 

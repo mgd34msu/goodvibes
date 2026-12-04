@@ -174,9 +174,9 @@ export const FEATURE_FLAGS: FeatureFlag[] = [
     id: 'otel-remote-export',
     name: 'OTel Remote Export',
     description:
-      'Enables OTLP/HTTP JSON remote export of spans to a configured collector endpoint. Requires otel-foundation.',
+      'Enables OTLP/HTTP JSON remote export of spans and derived v1/metrics to a configured collector endpoint. Requires otel-foundation.',
     tier: 5,
-    runtimeToggleable: true,
+    runtimeToggleable: false,
     settings: { key: 'telemetry.otelMode', kind: 'enum', enabledValues: ['remote-export'] },
     tuningKeys: [
       'telemetry.decisionOtlpEnabled',

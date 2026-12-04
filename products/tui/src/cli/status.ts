@@ -234,14 +234,23 @@ export function readPersistedJudgmentDriftStatus(
   homeDirectory: string,
 ): CliJudgmentDriftStatus {
   const candidates = new Set<string>();
-  const configDir = configManager.getControlPlaneConfigDir?.();
-  if (configDir) candidates.add(join(configDir, 'control-plane', 'judgment-drift-state.json'));
   const daemonHome = resolveGoodVibesDaemonHome(homeDirectory);
-  candidates.add(join(homeDirectory, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
-  candidates.add(join(daemonHome, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
-  candidates.add(join(daemonHome, 'control-plane', 'judgment-drift-state.json'));
-  candidates.add(join(homeDirectory, '.goodvibes', 'daemon', 'control-plane', 'judgment-drift-state.json'));
-  candidates.add(join(homeDirectory, '.goodvibes', 'control-plane', 'judgment-drift-state.json'));
+  const isolatedDaemonHome = Boolean(process.env['GOODVIBES_DAEMON_HOME']?.trim())
+    && !process.env['GOODVIBES_HOME']?.trim();
+  if (isolatedDaemonHome) {
+    // When GOODVIBES_DAEMON_HOME is set without GOODVIBES_HOME, the daemon writes exclusively
+    // under daemonHome; never fall back to the unrelated login homeDirectory.
+    candidates.add(join(daemonHome, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(daemonHome, 'control-plane', 'judgment-drift-state.json'));
+  } else {
+    candidates.add(join(daemonHome, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
+    const configDir = configManager.getControlPlaneConfigDir?.();
+    if (configDir) candidates.add(join(configDir, 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(homeDirectory, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(daemonHome, 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(homeDirectory, '.goodvibes', 'daemon', 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(homeDirectory, '.goodvibes', 'control-plane', 'judgment-drift-state.json'));
+  }
 
   let authoritative: CliJudgmentDriftStatus | null = null;
   for (const path of candidates) {

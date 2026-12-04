@@ -31,8 +31,9 @@ export function discardUnusedSession(
   sessionId: string,
   sessionReady: boolean,
   messageCount: number,
+  treeEntryCount = 0,
 ): boolean {
-  if (sessionReady || messageCount > 0) return false;
+  if (sessionReady || messageCount > 0 || treeEntryCount > 0) return false;
   try {
     sessionManager.delete(sessionId);
     return true;
@@ -101,6 +102,7 @@ export async function runNativeHeadlessCommand(runtime: HeadlessCommandRuntime, 
               title: () => ctx.conversation.title ?? '',
               writeSessionPointer: (sessionId) => ctx._writeLastSessionPointer(sessionId),
             });
+            const freshSessionId = ctx.runtime.sessionId;
             let sessionReady = false;
             return settleHeadlessTurn(async () => {
               // A session another running copy has open is refused, not written to.
@@ -150,7 +152,14 @@ export async function runNativeHeadlessCommand(runtime: HeadlessCommandRuntime, 
               },
               sessionReady: () => sessionReady,
               discardUnusedSession: () => {
-                discardUnusedSession(ctx.services.sessionManager, ctx.runtime.sessionId, sessionReady, ctx.conversation.getMessageSnapshot().length);
+                if (ctx.runtime.sessionId !== freshSessionId) return;
+                discardUnusedSession(
+                  ctx.services.sessionManager,
+                  ctx.runtime.sessionId,
+                  sessionReady,
+                  ctx.conversation.getMessageSnapshot().length,
+                  ctx.conversation.getSessionTree().size(),
+                );
               },
               writeSessionPointer: () => ctx._writeLastSessionPointer(ctx.runtime.sessionId),
             });

@@ -198,7 +198,7 @@ export const ENV_CATALOG: readonly EnvEntry[] = [
   { name: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT', readBy: 'every program', does: 'The OpenTelemetry collector address OTLP/HTTP JSON `v1/metrics` (token and cost counters derived from spans) are exported to when `telemetry.otelMode` is `remote-export`. When unset, metrics go to `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/metrics` if `OTEL_EXPORTER_OTLP_ENDPOINT` is set.' },
   { name: 'OTEL_EXPORTER_OTLP_ENDPOINT', readBy: 'every program', does: 'The collector base address; traces go to `<value>/v1/traces` when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is not set, and metrics go to `<value>/v1/metrics` when `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is not set.' },
   { name: 'OTEL_EXPORTER_OTLP_TRACES_HEADERS', readBy: 'every program', does: 'Request headers for the trace collector, as `key=value,key=value` with URL-encoded values.' },
-  { name: 'OTEL_EXPORTER_OTLP_METRICS_HEADERS', readBy: 'every program', does: 'Request headers for metrics-only OTLP export (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` without traces), as `key=value,key=value` with URL-encoded values.' },
+  { name: 'OTEL_EXPORTER_OTLP_METRICS_HEADERS', readBy: 'every program', does: 'Request headers for the OTLP metrics collector, as `key=value,key=value` with URL-encoded values.' },
   { name: 'OTEL_EXPORTER_OTLP_HEADERS', readBy: 'every program', does: 'Fallback request headers for OTLP trace and metrics collectors when signal-specific headers are not set.' },
 
   // Channels: addresses and ids (credentials are listed from the credential registry)

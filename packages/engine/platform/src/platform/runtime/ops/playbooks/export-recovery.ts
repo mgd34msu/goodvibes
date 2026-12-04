@@ -28,8 +28,8 @@ export const exportRecoveryPlaybook: Playbook = {
         return {
           passed: active,
           summary: active
-            ? `Trace export is on, sending to ${trace.endpoints.join(', ')}.`
-            : trace.recording ? 'Spans are recorded in this app but not exported: set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, or OTEL_EXPORTER_OTLP_ENDPOINT.' : 'Trace export is off in this app.',
+            ? `OTLP export is on, sending to ${trace.endpoints.join(', ')}.`
+            : trace.recording ? 'Spans are recorded in this app but not exported: set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT for traces, or OTEL_EXPORTER_OTLP_METRICS_ENDPOINT for derived metrics.' : 'OTLP export is off in this app.',
           severity: active ? 'info' : 'warning',
         };
       }),

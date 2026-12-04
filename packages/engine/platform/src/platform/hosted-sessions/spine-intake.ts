@@ -464,7 +464,7 @@ export class HostedSessionSpineIntake {
           // Its turn already ran; only the consumed mark is outstanding.
           if (this.unconsumed.has(pendingKey(record.id, input.id))) continue;
           const operatorInput = input.surfaceKind !== undefined && OPERATOR_SURFACE_KINDS.has(input.surfaceKind);
-          const preInputChecked = isSurfaceInputPreInputChecked(record.id, input.id);
+          const preInputChecked = isSurfaceInputPreInputChecked(record.id, input.id, input.metadata);
           const answers = input.metadata?.['answersContractQuestion'];
           const delivery: PendingDelivery = {
             sessionId: record.id,

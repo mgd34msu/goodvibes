@@ -195,27 +195,29 @@ export function otlpFromEnvironment(env: NodeJS.ProcessEnv = process.env): OtlpC
       ? deriveOtlpMetricsEndpoint(general)
       : undefined;
   if (tracesEndpoint === undefined && metricsEndpoint === undefined) return undefined;
-  const headers = otlpHeadersFromEnvironment(env, tracesEndpoint !== undefined);
+  const traceHeaders = otlpHeadersFromEnvironment(env, 'traces');
+  const metricsHeaders = otlpHeadersFromEnvironment(env, 'metrics');
   return {
     endpoint: tracesEndpoint ?? '',
     batchSize: 512,
     timeoutMs: 10_000,
-    ...(metricsEndpoint !== undefined ? { emitMetrics: true, metricsEndpoint } : {}),
-    ...(headers ? { headers } : {}),
+    ...(metricsEndpoint !== undefined ? { emitMetrics: true, metricsEndpoint, metricsHeaders: metricsHeaders ?? {} } : {}),
+    ...(tracesEndpoint !== undefined ? (traceHeaders ? { headers: traceHeaders } : {}) : (metricsHeaders ? { headers: metricsHeaders } : {})),
   };
 }
 
 /**
  * The collector's request headers (its credentials, usually) from
- * `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (or `OTEL_EXPORTER_OTLP_METRICS_HEADERS`
- * in metrics-only mode), else `OTEL_EXPORTER_OTLP_HEADERS`, in the
- * specification's `key=value,key=value` form with URL-encoded values.
+ * `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (for traces) or
+ * `OTEL_EXPORTER_OTLP_METRICS_HEADERS` (for metrics), else
+ * `OTEL_EXPORTER_OTLP_HEADERS`, in the specification's `key=value,key=value`
+ * form with URL-encoded values.
  */
 function otlpHeadersFromEnvironment(
   env: NodeJS.ProcessEnv = process.env,
-  includeTraceHeaders = true,
+  signal: 'traces' | 'metrics' = 'traces',
 ): Record<string, string> | undefined {
-  const specific = includeTraceHeaders
+  const specific = signal === 'traces'
     ? env['OTEL_EXPORTER_OTLP_TRACES_HEADERS']?.trim()
     : env['OTEL_EXPORTER_OTLP_METRICS_HEADERS']?.trim();
   const raw = specific && specific.length > 0 ? specific : env['OTEL_EXPORTER_OTLP_HEADERS']?.trim();

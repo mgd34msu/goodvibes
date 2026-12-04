@@ -9,6 +9,7 @@
  * (a conversation acts only on what it started) and the same handling of the
  * conversation gate's answers.
  */
+import { randomUUID } from 'node:crypto';
 import type { AutomationRouteBinding } from '../automation/routes.js';
 import type { UpsertRouteBindingInput } from '../channels/route-manager.js';
 import type { SharedSessionSubmission } from '../control-plane/session-types.js';
@@ -46,26 +47,42 @@ export function attachSurfacePreInputRunner(target: object, runner: SurfacePreIn
   surfacePreInputRunners.set(target, runner);
 }
 
+export const PRE_INPUT_CHECK_TOKEN_METADATA_KEY = '__goodvibesPreInputCheckToken';
+
 const MAX_CHECKED_SURFACE_INPUTS = 2_048;
 const checkedSurfaceInputs = new Set<string>();
+const checkedSurfaceTokens = new Set<string>();
 
 function surfaceInputKey(sessionId: string, inputId: string): string {
   return `${sessionId}\u0000${inputId}`;
 }
 
-function markSurfaceInputPreInputChecked(sessionId: string, inputId: string): void {
-  const key = surfaceInputKey(sessionId, inputId);
-  checkedSurfaceInputs.delete(key);
-  checkedSurfaceInputs.add(key);
-  if (checkedSurfaceInputs.size > MAX_CHECKED_SURFACE_INPUTS) {
-    const oldest = checkedSurfaceInputs.values().next();
-    if (!oldest.done) checkedSurfaceInputs.delete(oldest.value);
+function recordBounded(set: Set<string>, value: string): void {
+  set.delete(value);
+  set.add(value);
+  if (set.size > MAX_CHECKED_SURFACE_INPUTS) {
+    const oldest = set.values().next();
+    if (!oldest.done) set.delete(oldest.value);
   }
 }
 
-/** Whether `(sessionId, inputId)` already passed `Pre:input:submit` inside `submitSurfaceMessage`. */
-export function isSurfaceInputPreInputChecked(sessionId: string, inputId: string): boolean {
-  return checkedSurfaceInputs.has(surfaceInputKey(sessionId, inputId));
+function markSurfaceInputPreInputChecked(sessionId: string, inputId: string): void {
+  recordBounded(checkedSurfaceInputs, surfaceInputKey(sessionId, inputId));
+}
+
+function markSurfaceTokenPreInputChecked(token: string): void {
+  recordBounded(checkedSurfaceTokens, token);
+}
+
+/** Whether `(sessionId, inputId)` or its server-minted pre-input token already passed `Pre:input:submit` inside `submitSurfaceMessage`. */
+export function isSurfaceInputPreInputChecked(
+  sessionId: string,
+  inputId: string,
+  metadata?: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  if (checkedSurfaceInputs.has(surfaceInputKey(sessionId, inputId))) return true;
+  const token = metadata?.[PRE_INPUT_CHECK_TOKEN_METADATA_KEY];
+  return typeof token === 'string' && checkedSurfaceTokens.has(token);
 }
 
 type IngressInput = Parameters<SurfaceAdapterContext['authorizeSurfaceIngress']>[0];
@@ -324,6 +341,18 @@ export async function submitSurfaceMessage(
     preInputChecked = true;
   }
 
+  let preInputCheckToken: string | undefined;
+  if (preInputChecked) {
+    // Register a server-minted token BEFORE broker submission so HostedSessionSpineIntake
+    // never races ahead of markSurfaceInputPreInputChecked on persist()/notifyChanged().
+    preInputCheckToken = randomUUID();
+    markSurfaceTokenPreInputChecked(preInputCheckToken);
+  }
+  const baseMetadata = input.metadata ?? binding.metadata;
+  const submissionMetadata = preInputCheckToken !== undefined
+    ? { ...(baseMetadata ?? {}), [PRE_INPUT_CHECK_TOKEN_METADATA_KEY]: preInputCheckToken }
+    : baseMetadata;
+
   const submission = await (followUp ?? context.sessionBroker.submitMessage.bind(context.sessionBroker))({
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     routeId: binding.id,
@@ -336,7 +365,7 @@ export async function submitSurfaceMessage(
     displayName: input.displayName ?? input.userId,
     title: input.title ?? binding.title,
     body: effectiveText,
-    metadata: input.metadata ?? binding.metadata,
+    metadata: submissionMetadata,
   });
   if (submission.mode === 'rejected') {
     const error = submission.input.error ?? 'The session did not accept the message.';

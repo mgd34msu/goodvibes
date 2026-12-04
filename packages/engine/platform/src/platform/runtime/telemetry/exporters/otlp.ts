@@ -346,8 +346,9 @@ const DEFAULT_FLUSH_INTERVAL_MS = 5000;
 export class OtlpExporter implements SpanExporter {
   readonly name = 'otlp';
 
-  private readonly _config: Required<Omit<OtlpConfig, 'queue' | 'retry' | 'headers' | 'onResult' | 'metricsEndpoint' | 'emitMetrics'>> & {
+  private readonly _config: Required<Omit<OtlpConfig, 'queue' | 'retry' | 'headers' | 'metricsHeaders' | 'onResult' | 'metricsEndpoint' | 'emitMetrics'>> & {
     readonly headers: Record<string, string>;
+    readonly metricsHeaders: Record<string, string>;
     readonly metricsEndpoint: string | undefined;
     readonly emitMetrics: boolean;
   };
@@ -375,6 +376,7 @@ export class OtlpExporter implements SpanExporter {
       timeoutMs: config.timeoutMs ?? DEFAULT_OTLP_CONFIG.timeoutMs,
       flushIntervalMs: config.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS,
       headers: config.headers ?? {},
+      metricsHeaders: config.metricsHeaders ?? config.headers ?? {},
     };
 
     const queueConfig = {
@@ -565,7 +567,7 @@ export class OtlpExporter implements SpanExporter {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...this._config.headers,
+          ...this._config.metricsHeaders,
         },
         body: JSON.stringify(metricsDoc),
         signal: metricsController.signal,

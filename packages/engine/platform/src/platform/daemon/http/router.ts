@@ -127,6 +127,14 @@ import { isSurfaceIngressEnabled } from '../surface-policy.js';
 import { dispatchCloudflareRoutes } from './cloudflare-routes.js';
 import { CloudflareControlPlaneManager } from '../../cloudflare/manager.js';
 import { dispatchMcpRoutes } from './mcp-routes.js';
+import {
+  CAPABILITY_MCP_INSTRUCTIONS,
+  CAPABILITY_MCP_TOOL_SET,
+  createStreamableHttpMcpHandler,
+  createWorkspaceMcpPromptProvider,
+  createWorkspaceMcpResourceProvider,
+  OperatorMcpServer,
+} from '../../mcp/server/index.js';
 import { HomeAssistantConversationRoutes } from './homeassistant-routes.js';
 import { HomeGraphRoutes } from './home-graph-routes.js';
 import { startsWork } from '../work-admission.js';
@@ -1074,6 +1082,33 @@ export class DaemonHttpRouter {
         if (adminError) return adminError;
         const cloudflareResponse = await dispatchCloudflareRoutes(req, cloudflare);
         if (cloudflareResponse) return cloudflareResponse;
+      }
+
+      if (url.pathname === '/mcp' && (req.method === 'POST' || req.method === 'DELETE' || req.method === 'GET')) {
+        const authToken = context.extractAuthToken(req);
+        const workingDirectory = context.mcpConfigRoots.workingDirectory;
+        const server = new OperatorMcpServer({
+          toolSet: CAPABILITY_MCP_TOOL_SET,
+          instructions: CAPABILITY_MCP_INSTRUCTIONS,
+          prompts: createWorkspaceMcpPromptProvider({ workingDirectory }),
+          resources: createWorkspaceMcpResourceProvider({ workingDirectory }),
+          invoke: async (methodId, input, callOpts) => {
+            const res = await context.invokeGatewayMethodCall({
+              authToken,
+              methodId,
+              body: input,
+              ...(callOpts?.signal ? { signal: callOpts.signal } : {}),
+            });
+            if (!res.ok) {
+              const detail = typeof res.body === 'object' && res.body !== null && 'error' in res.body
+                ? String((res.body as { error?: unknown }).error ?? `HTTP ${res.status}`)
+                : `HTTP ${res.status}`;
+              throw new Error(detail);
+            }
+            return res.body;
+          },
+        });
+        return createStreamableHttpMcpHandler(server)(req);
       }
 
       if (url.pathname.startsWith('/api/mcp')) {

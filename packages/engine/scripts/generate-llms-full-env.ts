@@ -274,4 +274,9 @@ export const ENV_CATALOG: readonly EnvEntry[] = [
   { name: 'GOODVIBES_DAEMON_NATIVE_PREFIX', readBy: 'goodvibes-daemon', does: 'The installation prefix the daemon launcher starts the native daemon from.', internal: true },
   { name: 'GOODVIBES_NATIVE_STARTUP_OBSERVATION', readBy: 'goodvibes-daemon', does: '`1` makes the daemon print each start-up phase, for the installer\'s start check.', internal: true },
   { name: 'GOODVIBES_ENGINE_TEST_RUNNER', readBy: 'every program', does: '`1` checks every emitted event against its declared fields; set by the test runner.', internal: true },
+  { name: 'HTTP_PROXY', readBy: 'every program', does: 'HTTP proxy URL; set inside sandboxed commands when `sandbox.egressDomains` routes outbound traffic through the host-side egress proxy.', internal: true },
+  { name: 'HTTPS_PROXY', readBy: 'every program', does: 'HTTPS proxy URL; set inside sandboxed commands when `sandbox.egressDomains` routes outbound traffic through the host-side egress proxy.', internal: true },
+  { name: 'ALL_PROXY', readBy: 'every program', does: 'Default proxy URL; set inside sandboxed commands when `sandbox.egressDomains` routes outbound traffic through the host-side egress proxy.', internal: true },
+  { name: 'GOODVIBES_EGRESS_SOCKET', readBy: 'every program', does: 'Path to the read-only host egress proxy Unix socket mounted inside a Linux `--unshare-net` sandbox when `sandbox.egressDomains` is configured.', internal: true },
+  { name: 'GOODVIBES_EGRESS_GATEWAY', readBy: 'every program', does: 'Local host-terminated HTTPS gateway base URL (`/__gv_https__`) inside a sandbox for requests using host-side `sandbox.secretInjections` without exposing raw credentials.', internal: true },
 ];

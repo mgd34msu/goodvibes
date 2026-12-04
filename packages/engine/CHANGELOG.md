@@ -7,6 +7,28 @@ The full write-up is in
 
 ### Added
 
+- **Host-side sandbox egress proxy and secret injection (`sandbox.egressDomains`, `sandbox.secretInjections`):**
+  Added an ephemeral host-side HTTP/CONNECT and host-terminated TLS gateway (`/__gv_https__/`)
+  egress proxy with fail-closed domain allowlists, pinned-DNS SSRF/private-IP blocking, and
+  host-only `SecretStore` credential injection so sandboxed processes never receive raw API keys.
+  Bridged into Linux `bwrap --unshare-net` via a read-only Unix domain socket and loopback relay,
+  and into macOS Seatbelt via per-command `(allow network-outbound (remote ip "localhost:<port>"))`,
+  never enabled on read-only third-party turns.
+- **Measurement-only live Jev truth notes and 15-task pass@k eval suite:**
+  Wired passive owner-feedback (`sandbox-escalation`) and deterministic retry-outcome (`exec-retry`)
+  truth notes onto logged Jev decisions so online statistical drift monitoring computes real ECE,
+  Brier score, and accuracy floors on live traffic without granting Jev extra authority. Expanded
+  `packages/engine/eval/tasks/` to 15 deterministic multi-file/security/parsing tasks with unbiased
+  `pass@k`, token/cache-hit, USD cost, and A/B comparison scorecards (`--trials`).
+- **In-TUI `/login`, authenticated Streamable HTTP `POST /mcp`, RFC 9207 OAuth `iss`, `RuntimeMeter` OTLP export, and runnable Nix flake:**
+  Added `/login` (`status|copilot|openai|logout`) in both `goodvibes` and `goodvibes-agent`,
+  exposed authenticated Streamable HTTP MCP (`POST /mcp` speaking `2026-07-28` `server/discover` and
+  `resources/templates/list`), added tracked `mcp.schema.json`, enforced RFC 9207 `iss` callback
+  verification in `oauth-core.ts`, bridged `RuntimeMeter` snapshots into `OtlpMetricsExporter`
+  (`v1/metrics`), upgraded `flake.nix` with runnable `bin/goodvibes`, `bin/goodvibes-agent`, and
+  `bin/goodvibes-daemon` wrappers, eliminated the last Agent runtime import cycle, and hardened SSH
+  `write`/`edit`/`find` realpath guards, startup `ping`, codemode timeout abort + QuickJS handle
+  cleanup, virtual-model branch `route_state`, and hosted session tree pruning.
 - **DAG session tree (JSONL v3), `/tree`, branch summaries, and durable labels:**
   Added parent-linked `SessionTree` (`platform/sessions/session-tree.ts`), lossless v2 migration,
   `platform/core/branch-summary.ts`, branch-scoped state, and `/tree` (`show|goto|label|labels`) in both

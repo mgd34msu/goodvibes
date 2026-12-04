@@ -98,14 +98,14 @@ export interface OperatorMcpServerOptions {
   readonly resources?: OperatorMcpResourceProvider | undefined;
 }
 
-interface JsonRpcRequest {
+export interface JsonRpcRequest {
   readonly jsonrpc: '2.0';
   readonly id?: string | number | null | undefined;
   readonly method: string;
   readonly params?: Record<string, unknown> | undefined;
 }
 
-interface JsonRpcResponse {
+export interface JsonRpcResponse {
   readonly jsonrpc: '2.0';
   readonly id: string | number | null;
   readonly result?: unknown;

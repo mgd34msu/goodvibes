@@ -71,6 +71,10 @@ export {
   createWorkspaceMcpResourceProvider,
   type WorkspaceMcpProviderOptions,
 } from './workspace-providers.js';
+export {
+  createStreamableHttpMcpHandler,
+  type StreamableHttpMcpHandlerOptions,
+} from './http-server.js';
 
 /** Options for the one-call server factory. */
 export interface CreateOperatorMcpServerOptions {

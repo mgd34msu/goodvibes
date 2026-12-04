@@ -8,6 +8,7 @@
  * Compatible with the OTLP/HTTP JSON format for traces (v1/traces).
  */
 import type { ReadableSpan, SpanExporter } from '../types.js';
+import type { RuntimeMeter } from '../meter.js';
 import type { OtlpConfig } from './types.js';
 import { DEFAULT_OTLP_CONFIG, DEFAULT_QUEUE_CONFIG } from './types.js';
 import { ExportQueue } from './queue.js';
@@ -624,6 +625,15 @@ export class OtlpMetricsExporter {
 
   async exportFromSpans(spans: readonly ReadableSpan[]): Promise<boolean> {
     const doc = buildOtlpMetricsDocumentFromSpans(spans, this.serviceName);
+    return this.postDocument(doc);
+  }
+
+  async exportFromMeter(meter: RuntimeMeter, timestampMs = Date.now()): Promise<boolean> {
+    const doc = buildOtlpMetricsDocumentFromMeter(meter, { serviceName: this.serviceName, timestampMs });
+    return this.postDocument(doc);
+  }
+
+  private async postDocument(doc: OtlpMetricsDocument): Promise<boolean> {
     const metrics = doc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
     if (metrics.length === 0) return true;
     const controller = new AbortController();
@@ -642,10 +652,119 @@ export class OtlpMetricsExporter {
         await drainResponseBody(response);
       }
     } catch (error: unknown) {
-      logger.warn('[OtlpMetricsExporter] exportFromSpans failed', { error: summarizeError(error) });
+      logger.warn('[OtlpMetricsExporter] export failed', { error: summarizeError(error) });
       return false;
     } finally {
       clearTimeout(timer);
     }
   }
+}
+
+/**
+ * Convert a {@link RuntimeMeter} snapshot (counters, histograms, and gauges)
+ * into a standard OTLP/HTTP JSON `v1/metrics` document.
+ */
+export function buildOtlpMetricsDocumentFromMeter(
+  meter: RuntimeMeter,
+  options: { readonly serviceName?: string | undefined; readonly timestampMs?: number | undefined } = {},
+): OtlpMetricsDocument {
+  const snap = meter.snapshotAll();
+  const timeUnixNano = msToUnixNanoString(options.timestampMs ?? Date.now());
+  const metrics: OtlpMetricEntry[] = [];
+
+  const toAttrs = (labels: Readonly<Record<string, string>>) =>
+    Object.entries(labels).map(([key, value]) => ({ key, value: { stringValue: value } }));
+
+  for (const counter of snap.counters) {
+    metrics.push({
+      name: counter.name,
+      description: `GoodVibes runtime counter ${counter.name}`,
+      unit: '1',
+      sum: {
+        aggregationTemporality: 2, // AGGREGATION_TEMPORALITY_CUMULATIVE
+        isMonotonic: true,
+        dataPoints: counter.points.map((pt) => ({
+          attributes: toAttrs(pt.labels),
+          startTimeUnixNano: '0',
+          timeUnixNano,
+          ...(Number.isInteger(pt.value) ? { asInt: String(pt.value) } : { asDouble: pt.value }),
+        })),
+      },
+    });
+  }
+
+  for (const gauge of snap.gauges) {
+    metrics.push({
+      name: gauge.name,
+      description: `GoodVibes runtime gauge ${gauge.name}`,
+      unit: '1',
+      gauge: {
+        dataPoints: gauge.points.map((pt) => ({
+          attributes: toAttrs(pt.labels),
+          startTimeUnixNano: timeUnixNano,
+          timeUnixNano,
+          ...(Number.isInteger(pt.value) ? { asInt: String(pt.value) } : { asDouble: pt.value }),
+        })),
+      },
+    });
+  }
+
+  for (const hist of snap.histograms) {
+    // Emit cumulative sum, count, and mean as standard OTLP metric series for broad collector compatibility.
+    metrics.push({
+      name: `${hist.name}.count`,
+      description: `GoodVibes runtime histogram observation count for ${hist.name}`,
+      unit: '1',
+      sum: {
+        aggregationTemporality: 2,
+        isMonotonic: true,
+        dataPoints: hist.points.map((pt) => ({
+          attributes: toAttrs(pt.labels),
+          startTimeUnixNano: '0',
+          timeUnixNano,
+          asInt: String(pt.snapshot.count),
+        })),
+      },
+    });
+    metrics.push({
+      name: `${hist.name}.sum`,
+      description: `GoodVibes runtime histogram sum for ${hist.name}`,
+      unit: hist.name.endsWith('.ms') ? 'ms' : '1',
+      sum: {
+        aggregationTemporality: 2,
+        isMonotonic: true,
+        dataPoints: hist.points.map((pt) => ({
+          attributes: toAttrs(pt.labels),
+          startTimeUnixNano: '0',
+          timeUnixNano,
+          asDouble: pt.snapshot.sum,
+        })),
+      },
+    });
+    metrics.push({
+      name: `${hist.name}.mean`,
+      description: `GoodVibes runtime histogram mean for ${hist.name}`,
+      unit: hist.name.endsWith('.ms') ? 'ms' : '1',
+      gauge: {
+        dataPoints: hist.points.map((pt) => ({
+          attributes: toAttrs(pt.labels),
+          startTimeUnixNano: timeUnixNano,
+          timeUnixNano,
+          asDouble: pt.snapshot.mean,
+        })),
+      },
+    });
+  }
+
+  return {
+    resourceMetrics: [{
+      resource: {
+        attributes: [{ key: 'service.name', value: { stringValue: options.serviceName ?? 'goodvibes' } }],
+      },
+      scopeMetrics: [{
+        scope: { name: snap.scope || 'goodvibes.runtime' },
+        metrics,
+      }],
+    }],
+  };
 }

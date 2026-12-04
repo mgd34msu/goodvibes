@@ -149,6 +149,60 @@ function expiresInSeconds(value: unknown): number | undefined {
   return undefined;
 }
 
+/**
+ * RFC 9207 OAuth 2.0 Authorization Server Issuer Identification verification.
+ * Defends against authorization-server mix-up attacks by ensuring any `iss`
+ * parameter on the redirect callback matches the expected issuer exactly.
+ */
+export function verifyOAuthCallbackIssuer(input: {
+  readonly expectedIssuer?: string | undefined;
+  readonly callbackIss?: string | null | undefined;
+  readonly requireIssuer?: boolean | undefined;
+}): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const expected = input.expectedIssuer?.trim();
+  const actual = typeof input.callbackIss === 'string' ? input.callbackIss.trim() : undefined;
+  if (!actual) {
+    if (input.requireIssuer === true) {
+      return { ok: false, reason: 'OAuth callback is missing required RFC 9207 "iss" parameter.' };
+    }
+    return { ok: true };
+  }
+  if (!expected) {
+    return { ok: false, reason: 'OAuth callback included an "iss" parameter but no expected issuer is configured.' };
+  }
+  const normalizeIssuer = (raw: string): string | null => {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+      if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+      const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+      return `${parsed.origin}${pathname}`;
+    } catch {
+      return null;
+    }
+  };
+  const normExpected = normalizeIssuer(expected);
+  const normActual = normalizeIssuer(actual);
+  if (!normExpected || !normActual || normExpected !== normActual) {
+    return {
+      ok: false,
+      reason: `OAuth callback issuer mismatch (RFC 9207): expected "${expected}", received "${actual}".`,
+    };
+  }
+  return { ok: true };
+}
+
+export function assertOAuthCallbackIssuer(input: {
+  readonly expectedIssuer?: string | undefined;
+  readonly callbackIss?: string | null | undefined;
+  readonly requireIssuer?: boolean | undefined;
+}): void {
+  const check = verifyOAuthCallbackIssuer(input);
+  if (!check.ok) {
+    throw new OAuthTokenExchangeError(check.reason, 400, 'invalid_issuer');
+  }
+}
+
 export async function exchangeOAuthAuthorizationCode(
   config: OAuthProviderConfig,
   input: {
@@ -156,8 +210,20 @@ export async function exchangeOAuthAuthorizationCode(
     readonly verifier: string;
     readonly redirectUri: string;
     readonly state?: string | undefined;
+    readonly callbackIss?: string | null | undefined;
+    readonly expectedIssuer?: string | undefined;
+    readonly requireIssuer?: boolean | undefined;
   },
 ): Promise<OAuthTokenPayload> {
+  if (input.callbackIss !== undefined || input.requireIssuer === true) {
+    let derivedIssuer: string | undefined;
+    try { derivedIssuer = new URL(config.authUrl).origin; } catch { derivedIssuer = undefined; }
+    assertOAuthCallbackIssuer({
+      expectedIssuer: input.expectedIssuer ?? derivedIssuer,
+      callbackIss: input.callbackIss,
+      requireIssuer: input.requireIssuer,
+    });
+  }
   const payload: Record<string, string | number | boolean> = {
     grant_type: 'authorization_code',
     client_id: config.clientId,

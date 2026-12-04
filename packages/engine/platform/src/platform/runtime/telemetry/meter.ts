@@ -38,6 +38,40 @@ function recordedLabelKey(labels?: MetricLabels): string {
 
 // ── CounterImpl ──────────────────────────────────────────────────────────────────
 
+/** Snapshot of all recorded series in a {@link RuntimeMeter} (for OTLP `v1/metrics` export). */
+export interface RuntimeMeterCounterSeries {
+  readonly name: string;
+  readonly points: readonly { readonly labels: Readonly<Record<string, string>>; readonly value: number }[];
+}
+
+export interface RuntimeMeterHistogramSeries {
+  readonly name: string;
+  readonly points: readonly { readonly labels: Readonly<Record<string, string>>; readonly snapshot: HistogramSnapshot }[];
+}
+
+export interface RuntimeMeterGaugeSeries {
+  readonly name: string;
+  readonly points: readonly { readonly labels: Readonly<Record<string, string>>; readonly value: number }[];
+}
+
+export interface RuntimeMeterSnapshot {
+  readonly scope: string;
+  readonly counters: readonly RuntimeMeterCounterSeries[];
+  readonly histograms: readonly RuntimeMeterHistogramSeries[];
+  readonly gauges: readonly RuntimeMeterGaugeSeries[];
+}
+
+function parseLabelKey(key: string): Record<string, string> {
+  if (!key || key === '__default__') return {};
+  const out: Record<string, string> = {};
+  for (const part of key.split(',')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    out[part.slice(0, eq)] = part.slice(eq + 1);
+  }
+  return out;
+}
+
 class CounterImpl implements Counter {
   private readonly _values = new Map<string, number>();
 
@@ -49,6 +83,10 @@ class CounterImpl implements Counter {
 
   value(labels?: MetricLabels): number {
     return this._values.get(recordedLabelKey(labels)) ?? 0;
+  }
+
+  _entries(): { readonly labels: Readonly<Record<string, string>>; readonly value: number }[] {
+    return [...this._values.entries()].map(([k, value]) => ({ labels: parseLabelKey(k), value }));
   }
 
   /** reset all accumulated values (for test isolation). */
@@ -96,6 +134,19 @@ class HistogramImpl implements Histogram {
     };
   }
 
+  _entries(): { readonly labels: Readonly<Record<string, string>>; readonly snapshot: HistogramSnapshot }[] {
+    return [...this._accumulators.entries()].map(([k, acc]) => ({
+      labels: parseLabelKey(k),
+      snapshot: {
+        count: acc.count,
+        sum: acc.sum,
+        min: acc.min,
+        max: acc.max,
+        mean: acc.count > 0 ? acc.sum / acc.count : 0,
+      },
+    }));
+  }
+
   /** reset all accumulated values (for test isolation). */
   _clear(): void {
     this._accumulators.clear();
@@ -113,6 +164,10 @@ class GaugeImpl implements Gauge {
 
   value(labels?: MetricLabels): number {
     return this._values.get(recordedLabelKey(labels)) ?? 0;
+  }
+
+  _entries(): { readonly labels: Readonly<Record<string, string>>; readonly value: number }[] {
+    return [...this._values.entries()].map(([k, value]) => ({ labels: parseLabelKey(k), value }));
   }
 
   /** reset all accumulated values (for test isolation). */
@@ -190,6 +245,26 @@ export class RuntimeMeter {
       this._gauges.set(name, g);
     }
     return g;
+  }
+
+  /** Return a read-only snapshot of every recorded counter, histogram, and gauge series. */
+  snapshotAll(): RuntimeMeterSnapshot {
+    const counters: RuntimeMeterCounterSeries[] = [];
+    for (const [name, c] of this._counters) {
+      const points = (c as CounterImpl)._entries();
+      if (points.length > 0) counters.push({ name, points });
+    }
+    const histograms: RuntimeMeterHistogramSeries[] = [];
+    for (const [name, h] of this._histograms) {
+      const points = (h as HistogramImpl)._entries();
+      if (points.length > 0) histograms.push({ name, points });
+    }
+    const gauges: RuntimeMeterGaugeSeries[] = [];
+    for (const [name, g] of this._gauges) {
+      const points = (g as GaugeImpl)._entries();
+      if (points.length > 0) gauges.push({ name, points });
+    }
+    return { scope: this.config.scope, counters, histograms, gauges };
   }
 
   /**

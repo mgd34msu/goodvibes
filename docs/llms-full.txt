@@ -7372,9 +7372,11 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 | Key | Type | Default | Allowed | Stored in | What it does |
 | --- | --- | --- | --- | --- | --- |
 | `sandbox.egressAllowlist` | array | `[]` | list of non-empty command names, for example ["git", "npm"] | each program | Commands the exec sandbox lets reach the network, by base name; every other sandboxed command runs with the network off. The entry * lets every command reach the network. Applies from the next command. |
+| `sandbox.egressDomains` | array | `[]` | list of domain names or *.domain wildcards, for example ["api.github.com", "*.npmjs.org"] | each program | Domain patterns (exact or *.domain) reachable from sandboxed commands through the host-side egress proxy while keeping direct network access off. Rejects wildcards (*), IP literals, localhost, and private/SSRF targets. Applies from the next command. |
 | `sandbox.enabled` | boolean | `true` |  | daemon file | Master switch for the per-command exec sandbox (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem is read-only (with $HOME masked), /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when neither backend is present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command. |
 | `sandbox.judgment` | enum | `"annotate"` | `off`, `annotate`, `auto-approve` | each program | Model-judgment pass on sandbox escalation asks: off (plain asks), annotate (default, a proposed verdict with stated reasons annotates the ask, the human still decides), or auto-approve (additionally auto-approves looks-safe verdicts; explicit opt-in). Never auto-denies and never touches the frozen catastrophic block; every judgment leaves a receipt. |
 | `sandbox.mcpIsolation` | enum | `"disabled"` | `disabled`, `contained` | daemon file | How stdio MCP servers start: disabled runs each as a host process; contained runs each inside its own bubblewrap boundary (workspace and sandbox.workspaceWritable writable, system files and the server's own install read-only, $HOME and /tmp private, host network shared). On a host without bubblewrap a contained server is not started and its status says why. Applies when a server next connects. |
+| `sandbox.secretInjections` | array | `[]` | list of "domain\|Header\|secretKey" or "domain\|Header\|prefix\|secretKey" rules | each program | Rules of the form "domain\|Header-Name\|secretKey" or "domain\|Header-Name\|prefix\|secretKey" resolved strictly on the host from the secret store and injected only into matching egress-proxy requests, so sandboxed processes never see raw credentials. Applies from the next command. |
 | `sandbox.workspaceWritable` | array | `[]` | list of absolute paths | each program | Extra absolute paths the exec sandbox lets commands write besides the workspace. Applies from the next command. |
 
 Full entries (files, project rule, environment variable): "Settings" in the part "Reference", under "sandbox".
@@ -14235,6 +14237,11 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it; a change that would let another command reach the network from the sandbox counts as loosening security.
 
+- `sandbox.egressDomains`: Domain patterns (exact or *.domain) reachable from sandboxed commands through the host-side egress proxy while keeping direct network access off. Rejects wildcards (*), IP literals, localhost, and private/SSRF targets. Applies from the next command.
+  - type `array`; default `[]`; allowed: list of domain names or *.domain wildcards, for example ["api.github.com", "*.npmjs.org"].
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it; a change that would let sandboxed commands reach another domain through the egress proxy counts as loosening security.
+
 - `sandbox.enabled`: Master switch for the per-command exec sandbox (bubblewrap on Linux, Seatbelt on macOS): the workspace is writable, the rest of the filesystem is read-only (with $HOME masked), /tmp is isolated, and network is disabled unless a command is on sandbox.egressAllowlist. Default ON where the host probe passes; honestly reported unavailable when neither backend is present, leaving the exec path unchanged. Turning it on takes effect at the next start (the host is probed then); sandbox.egressAllowlist and sandbox.workspaceWritable apply from the next command.
   - type `boolean`; default `true`.
   - Stored in the daemon file (one value, which all three programs read).
@@ -14249,6 +14256,11 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - type `enum`; default `"disabled"`; allowed: `disabled`, `contained`.
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it; a change that would run MCP servers outside their sandbox counts as loosening security.
+
+- `sandbox.secretInjections`: Rules of the form "domain|Header-Name|secretKey" or "domain|Header-Name|prefix|secretKey" resolved strictly on the host from the secret store and injected only into matching egress-proxy requests, so sandboxed processes never see raw credentials. Applies from the next command.
+  - type `array`; default `[]`; allowed: list of "domain|Header|secretKey" or "domain|Header|prefix|secretKey" rules.
+  - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
+  - A project file may not set it; a change that would inject another host secret into sandboxed egress requests counts as loosening security.
 
 - `sandbox.workspaceWritable`: Extra absolute paths the exec sandbox lets commands write besides the workspace. Applies from the next command.
   - type `array`; default `[]`; allowed: list of absolute paths.
@@ -18223,6 +18235,12 @@ Every slash command typed in the terminal app's prompt, in alphabetical order. E
   - Category Sessions and history; depends on the subcommand.
 - `/help` `/help [<about>]`: The commands that remain and every key in one searchable list; everything else is in the menu.
   - Category Sessions and history; reads only.
+- `/login` `/login status | copilot [--domain <github domain>] | openai | logout <provider>`: Check provider login status or sign in via OpenAI Codex OAuth or GitHub Copilot device code.
+  - Category Settings and safety; depends on the subcommand.
+  - `/login copilot` `[--domain <github domain>]   Sign in to GitHub Copilot`
+  - `/login logout` `<provider>   Sign out of a provider`
+  - `/login openai` `Sign in to OpenAI Codex`
+  - `/login status` `Show provider login status`
 - `/mcp` `/mcp servers | tools [<server>] | add <name> [--url <address>] [--trust <trust>] [--role <role>] [--scope <kept for>] [--path <folders it may use>]... [--host <sites it may reach>]... [--env <environment>]... [--header <request header>]... [-- <command>...] | remove <server> [--scope <from>] | block <server> <tool> [--keep] | unblock <server> <tool> | exempt <server> <tool> | unexempt <server> <tool> | trust <server> <trust> | restore-trust <server> | role <server> <role> | restore-role <server> | quarantine <server> [<why...>] | accept-tools <server> | reload | review | repair [<server>] | files`: Opens Tools and extensions, where your tool servers (MCP) are.
   - Category Tools and extensions; depends on the subcommand (`servers`, `tools`, `review`, `repair`, `files` only read); not on the first screen of the command list and /help; found as soon as its name is typed.
   - `/mcp accept-tools` `<server>   Accept a server's changed tools`
@@ -18392,6 +18410,12 @@ Every slash command typed in Agent's prompt, in alphabetical order, read the sam
   - Depends on the subcommand.
 - `/help` `/help [<about>]`: The commands that remain and every key in one searchable list; everything else is in the menu.
   - Reads only.
+- `/login` `/login status | copilot [--domain <github domain>] | openai | logout <provider>`: Check provider login status or sign in via OpenAI Codex OAuth or GitHub Copilot device code.
+  - Depends on the subcommand.
+  - `/login copilot` `[--domain <github domain>]   Sign in to GitHub Copilot`
+  - `/login logout` `<provider>   Sign out of a provider`
+  - `/login openai` `Sign in to OpenAI Codex`
+  - `/login status` `Show provider login status`
 - `/mcp` `/mcp servers | tools [<server>] | add <name> [--url <address>] [--trust <trust>] [--role <role>] [--scope <kept for>] [--path <folders it may use>]... [--host <sites it may reach>]... [--env <environment>]... [--header <request header>]... [-- <command>...] | remove <server> [--scope <from>] | block <server> <tool> [--keep] | unblock <server> <tool> | exempt <server> <tool> | unexempt <server> <tool> | trust <server> <trust> | restore-trust <server> | role <server> <role> | restore-role <server> | quarantine <server> [<why...>] | accept-tools <server> | reload | review | repair [<server>] | files`: Opens Tools and extensions, where your tool servers (MCP) are.
   - Depends on the subcommand (`servers`, `tools`, `review`, `repair`, `files` only read); not on the first screen of the command list and /help; found as soon as its name is typed.
   - `/mcp accept-tools` `<server>   Accept a server's changed tools`
@@ -20702,6 +20726,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `ACP_AGENT_CMD` | every program | The command a helper agent is started with over the Agent Client Protocol: a JSON array of program and arguments (`["/path/to/agent", "acp"]`), a path to an existing file, or a command line split on spaces. Unset uses the running program's own `acp` command. |
 | `AIHUBMIX_API_KEY` | every program | A sign-in value (key, token, profile or project) the `aihubmix` provider reads; read before a secret of the same name in the secret store. |
 | `AI_GATEWAY_API_KEY` | every program | A sign-in value (key, token, profile or project) the `vercel-ai-gateway` provider reads; read before a secret of the same name in the secret store. |
+| `ALL_PROXY` | every program | Default proxy URL; set inside sandboxed commands when `sandbox.egressDomains` routes outbound traffic through the host-side egress proxy. Set by GoodVibes itself; do not set it by hand. |
 | `ANTHROPIC_API_KEY` | every program | A sign-in value (key, token, profile or project) the `anthropic` provider reads; read before a secret of the same name in the secret store. |
 | `ANTHROPIC_VERTEX_BASE_URL` | every program | The Vertex AI address for the `anthropic-vertex` provider, in place of the one built from the region. |
 | `ANTHROPIC_VERTEX_PROJECT_ID` | every program | A sign-in value (key, token, profile or project) the `anthropic-vertex` provider reads; read before a secret of the same name in the secret store. |
@@ -20806,6 +20831,8 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `GOODVIBES_DAEMON_TOKEN` | goodvibes, goodvibes-agent, goodvibes-daemon | This machine's operator token. When set and not blank, every call the program makes to the daemon on this machine uses it as the bearer token, ahead of any stored token or login session; it is never sent to a daemon on another machine. A daemon started with it set also accepts it as its operator token. |
 | `GOODVIBES_DAEMON_URL` | Cloudflare Worker | The daemon address the Worker forwards to; must be `https://` unless `GOODVIBES_ALLOW_INSECURE_DAEMON_URL` is `true`. GoodVibes sets it when it deploys the Worker. |
 | `GOODVIBES_DAEMON_VERSION` | installer | The daemon release to install, when it should differ from `GOODVIBES_VERSION`. |
+| `GOODVIBES_EGRESS_GATEWAY` | every program | Local host-terminated HTTPS gateway base URL (`/__gv_https__`) inside a sandbox for requests using host-side `sandbox.secretInjections` without exposing raw credentials. Set by GoodVibes itself; do not set it by hand. |
+| `GOODVIBES_EGRESS_SOCKET` | every program | Path to the read-only host egress proxy Unix socket mounted inside a Linux `--unshare-net` sandbox when `sandbox.egressDomains` is configured. Set by GoodVibes itself; do not set it by hand. |
 | `GOODVIBES_ENGINE_TEST_RUNNER` | every program | `1` checks every emitted event against its declared fields; set by the test runner. Set by GoodVibes itself; do not set it by hand. |
 | `GOODVIBES_FREE_TIER_MODE` | Cloudflare Worker | `true` holds queue use to the daily limits below. GoodVibes sets it when it deploys the Worker. |
 | `GOODVIBES_HOME` | goodvibes, goodvibes-agent, goodvibes-daemon | The directory the GoodVibes tree is put under in place of the login home, for the terminal app, the Agent and the daemon: everything under `~/.goodvibes/` moves to `$GOODVIBES_HOME/.goodvibes/` (each app's and the daemon's settings, the shared file, local users and device tokens, stores, the voice tree, the secret stores and `secrets.key`), and the daemon home with it unless `GOODVIBES_DAEMON_HOME` is set. A relative value is taken from the current directory; an empty value counts as unset. The checkout installer sets it to its data directory in each command wrapper. `GOODVIBES_AGENT_HOME`, when set, moves the Agent alone instead. |
@@ -20873,6 +20900,8 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `HOME_ASSISTANT_ACCESS_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon calls Home Assistant with it; alternate spelling of the same credential. |
 | `HOME_ASSISTANT_URL` | goodvibes-daemon | Read like `HOMEASSISTANT_URL` when that is not set. |
 | `HOME_ASSISTANT_WEBHOOK_SECRET` | every program | A credential, read before a stored secret of the same name. The daemon verifies inbound Home Assistant webhook calls with it; alternate spelling. |
+| `HTTPS_PROXY` | every program | HTTPS proxy URL; set inside sandboxed commands when `sandbox.egressDomains` routes outbound traffic through the host-side egress proxy. Set by GoodVibes itself; do not set it by hand. |
+| `HTTP_PROXY` | every program | HTTP proxy URL; set inside sandboxed commands when `sandbox.egressDomains` routes outbound traffic through the host-side egress proxy. Set by GoodVibes itself; do not set it by hand. |
 | `HUGGINGFACE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `huggingface` provider reads; read before a secret of the same name in the secret store. |
 | `HUGGING_FACE_HUB_TOKEN` | every program | A sign-in value (key, token, profile or project) the `huggingface` provider reads; read before a secret of the same name in the secret store. |
 | `IMESSAGE_BRIDGE_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon authenticates to the iMessage bridge with it. |

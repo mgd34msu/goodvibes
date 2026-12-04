@@ -63,6 +63,11 @@ export const DAEMON_ROUTE_MANIFEST: readonly DaemonRouteDeclaration[] = [
   // effect, on an upload its caller may reach (a file is its maker's: caller-reach.ts `artifact`).
   { method: 'DELETE', path: /^\/api\/artifacts\/(?<artifactId>[^/]+)$/, id: 'route DELETE /api/artifacts/:id', kind: 'effects', effects: ['artifacts.administer'],
     addresses: { inputs: { artifactId: 'artifact' }, decided: 'none' } },
+  // Authenticated Streamable HTTP MCP server endpoint (2026-07-28 server/discover + JSON-RPC tools/prompts/resources):
+  // every invoked tool still runs through invokeGatewayMethodCall with the caller's own authToken and scopes.
+  { method: 'POST', path: /^\/mcp$/, id: 'route POST /mcp', kind: 'effects', effects: ['mcp.administer'], addresses: NOTHING },
+  { method: 'DELETE', path: /^\/mcp$/, id: 'route DELETE /mcp', kind: 'effects', effects: ['mcp.administer'], addresses: NOTHING },
+  { method: 'GET', path: /^\/mcp$/, id: 'route GET /mcp', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
   // Aliases of a cataloged path.
   { method: 'GET', path: /^\/api\/events$/, id: 'route GET /api/events', kind: 'alias', aliasOf: { method: 'GET', path: '/api/control-plane/events' } },
   { method: 'PATCH', path: /^\/api\/channels\/policies\/[^/]+$/, id: 'route PATCH /api/channels/policies/:surface', kind: 'alias', aliasOf: { method: 'POST', path: '/api/channels/policies/x' } },

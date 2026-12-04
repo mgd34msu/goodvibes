@@ -375,3 +375,7 @@ export {
   type InlineImageConversationSource,
   type InlineImageEmitterOptions,
 } from './interactive-session-helpers.js';
+export {
+  createLoginCommand,
+  type LoginCommandContext,
+} from './login-command.js';

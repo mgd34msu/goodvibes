@@ -51,6 +51,9 @@ export class OAuthClient {
     readonly verifier: string;
     readonly redirectUri: string;
     readonly state?: string | undefined;
+    readonly callbackIss?: string | null | undefined;
+    readonly expectedIssuer?: string | undefined;
+    readonly requireIssuer?: boolean | undefined;
   }): Promise<OAuthTokenPayload> {
     return exchangeOAuthAuthorizationCode(this.#config, input);
   }

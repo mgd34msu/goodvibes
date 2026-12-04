@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://goodvibes.sh/schemas/mcp.schema.json",
+  "title": "GoodVibes MCP Server Configuration",
+  "description": "Configuration schema for .goodvibes/mcp.json and ~/.goodvibes/mcp.json.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference."
+    },
+    "mcpServers": {
+      "type": "object",
+      "description": "Named MCP servers connected over stdio or Streamable HTTP.",
+      "additionalProperties": {
+        "$ref": "#/$defs/serverConfig"
+      }
+    },
+    "servers": {
+      "type": "object",
+      "description": "Alias for mcpServers accepted for compatibility with editor configs.",
+      "additionalProperties": {
+        "$ref": "#/$defs/serverConfig"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "serverConfig": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Executable for a stdio MCP server (mutually exclusive with url)."
+        },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Command-line arguments passed to the stdio MCP server."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Environment variables for a stdio MCP server (supports goodvibes://secrets/ references)."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory for a stdio MCP server."
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Endpoint URL for a Streamable HTTP / SSE MCP server (mutually exclusive with command)."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "HTTP headers sent to a URL MCP server (supports goodvibes://secrets/ references)."
+        },
+        "trustMode": {
+          "type": "string",
+          "enum": ["constrained", "ask-on-risk", "blocked", "allow-all"],
+          "default": "constrained",
+          "description": "Permission posture for tools advertised by this MCP server."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["general", "docs", "filesystem", "git", "database", "browser", "automation", "ops", "remote"],
+          "default": "general",
+          "description": "Functional role used by tool selection and sandbox containment."
+        },
+        "allowedTools": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Optional allowlist of tool names exposed from this server."
+        },
+        "deniedTools": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Optional denylist of tool names suppressed from this server."
+        },
+        "disabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Skip connecting to this server without deleting its entry."
+        }
+      },
+      "oneOf": [
+        { "required": ["command"] },
+        { "required": ["url"] }
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,5 +1,6 @@
 import { redactSensitiveData } from '../../utils/redaction.js';
 import { withheldFieldKind } from '../../utils/field-kind-reading.js';
+import { judgmentInputProblem } from '../../gate/judgment-input.js';
 import type { AnyRuntimeEvent } from '../events/index.js';
 
 /**
@@ -449,12 +450,38 @@ function readOwnOrInheritedStringData(obj: object, prop: string): string | null 
   return cur !== null ? null : undefined;
 }
 
+function isProtectedTelemetryKey(key: string, pathSuffixes: readonly string[] = []): boolean {
+  const candidateKeys = [...pathSuffixes.map((suffix) => `${suffix}.${key}`), key];
+  for (const candidateKey of candidateKeys) {
+    const probe = Object.create(null) as Record<string, string>;
+    probe[candidateKey] = '0';
+    const problem = judgmentInputProblem(probe);
+    if (problem === 'credential-material' || problem === 'card-material') return true;
+  }
+  const parentKey = pathSuffixes[pathSuffixes.length - 1];
+  if (parentKey === 'card' || parentKey === 'cardMaterial') {
+    const inner = Object.create(null) as Record<string, string>;
+    inner[key] = '0';
+    const outer = Object.create(null) as Record<string, Record<string, string>>;
+    outer[parentKey] = inner;
+    const problem = judgmentInputProblem(outer);
+    if (problem === 'credential-material' || problem === 'card-material') return true;
+  }
+  return false;
+}
+
 /**
  * `withhold` names fields of this object (or of each element of this array)
  * that an event's classification withholds; `eventType` is set only for the
  * top level of a runtime event payload.
  */
-function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly string[], eventType?: string): unknown {
+function safeValue(
+  value: unknown,
+  seen: WeakSet<object>,
+  withhold?: readonly string[],
+  eventType?: string,
+  pathSuffixes: readonly string[] = [],
+): unknown {
   try {
     if (typeof value === 'string') return safeTelemetryText(value);
     if (typeof value === 'bigint') return value.toString();
@@ -465,7 +492,7 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
     }
     const unboxedStr = tryUnboxTelemetryString(value);
     if (unboxedStr.kind === 'fake') return '[REDACTED]';
-    if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold);
+    if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold, undefined, pathSuffixes);
     const unboxedPrim = tryUnboxTelemetryPrimitive(value);
     if (unboxedPrim.kind === 'fake') return '[REDACTED]';
     if (unboxedPrim.kind === 'primitive') return unboxedPrim.value;
@@ -478,8 +505,22 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
       if (name === null || message === null) return '[REDACTED]';
       const rawName = name ?? 'Error';
       const rawMessage = message ?? '';
+      const trimmedName = rawName.trim();
+      const nameWithheld = trimmedName.length > 0 ? withheldFieldKind(fieldName(trimmedName)) : undefined;
       const safeName = withhold?.includes('name') && rawName.length > 0 ? WITHHELD_TEXT : safeTelemetryText(rawName);
-      const safeMessage = withhold?.includes('message') && rawMessage.length > 0 ? WITHHELD_TEXT : safeTelemetryText(rawMessage);
+      let safeMessage: string;
+      if (withhold?.includes('message') && rawMessage.length > 0) {
+        safeMessage = WITHHELD_TEXT;
+      } else if (rawMessage.length > 0 && nameWithheld === 'owner_profile') {
+        safeMessage = '[REDACTED_PROFILE]';
+      } else if (
+        rawMessage.length > 0
+        && (nameWithheld === 'secret' || (trimmedName.length > 0 && isProtectedTelemetryKey(trimmedName)))
+      ) {
+        safeMessage = '[REDACTED]';
+      } else {
+        safeMessage = safeTelemetryText(rawMessage);
+      }
       return safeTelemetryText(`${safeName}: ${safeMessage}`);
     }
     if (seen.has(value)) return '[Circular]';
@@ -497,7 +538,7 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
           const index = Number(key);
           if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
           Object.defineProperty(items, index, {
-            value: !('value' in descriptor) ? '[REDACTED]' : safeValue(descriptor.value, seen, withhold),
+            value: !('value' in descriptor) ? '[REDACTED]' : safeValue(descriptor.value, seen, withhold, undefined, pathSuffixes),
             enumerable: true,
             writable: true,
             configurable: true,
@@ -533,16 +574,17 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
           }
           const withheld = withheldFieldKind(fieldName(key));
           const declared = eventType !== undefined ? eventFieldClass(eventType, key) : undefined;
-          if (withheld === 'secret') {
+          const nextSuffixes = [...pathSuffixes.slice(-7).map((s) => `${s}.${key}`), key];
+          if (withheld === 'secret' || isProtectedTelemetryKey(key, pathSuffixes)) {
             projected = child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : '[REDACTED]';
           } else if (withheld === 'owner_profile') {
             projected = '[REDACTED_PROFILE]';
           } else if (withhold?.includes(key) || declared === 'content' || (declared === undefined && isTelemetryContentField(key))) {
             projected = withheldValue(child);
           } else if (declared !== undefined && declared !== 'shown') {
-            projected = safeValue(child, seen, declared.withhold);
+            projected = safeValue(child, seen, declared.withhold, undefined, nextSuffixes);
           } else {
-            projected = safeValue(child, seen);
+            projected = safeValue(child, seen, undefined, undefined, nextSuffixes);
           }
         }
         Object.defineProperty(result, outputKey, {

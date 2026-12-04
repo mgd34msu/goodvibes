@@ -15,6 +15,7 @@ import type {
   PluginWidgetDefinition,
 } from '@goodvibes/engine/platform/platform/plugins';
 import type { InputToken } from '@goodvibes/engine/platform/platform/core';
+import { truncateDisplay } from '@goodvibes/engine/platform/platform/utils/terminal-width';
 import type { OpenSelection, SelectionItem } from './selection-modal.js';
 import type { ConcealedInputRequest } from './concealed-input.js';
 import type { PlainLineInputRequest } from './plain-line-input.js';
@@ -210,7 +211,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
     getStatusSummary(maxLength = 64) {
       if (statuses.size === 0) return '';
       const joined = [...statuses.values()].join(' · ');
-      return joined.length > maxLength ? `${joined.slice(0, Math.max(1, maxLength - 1))}…` : joined;
+      return truncateDisplay(joined, maxLength);
     },
 
     getWidgetLines(placement) {
@@ -270,7 +271,12 @@ export function renderPluginPanelLines(
     } catch {
       errMsg = 'unknown error';
     }
-    const safeTitle = sanitizeInlineLabel(panel?.title);
+    let safeTitle = '';
+    try {
+      safeTitle = sanitizeInlineLabel(panel?.title);
+    } catch {
+      safeTitle = '';
+    }
     const msg = `[Panel "${safeTitle}" render error: ${errMsg}]`;
     return msg.split(/\r\n|\r|\n/).map((line) => sanitizeTerminalPlainText(line));
   }

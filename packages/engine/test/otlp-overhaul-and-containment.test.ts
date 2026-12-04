@@ -386,11 +386,28 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('RIPGREP_CONFIG_PATH')).toBe(true);
     expect(isProgramChangingEnvName('GRADLE_OPTS')).toBe(true);
     expect(isProgramChangingEnvName('DENO_CERT')).toBe(true);
+    expect(isProgramChangingEnvName('pnpm_config_script_shell')).toBe(true);
+    expect(isProgramChangingEnvName('LUA_CPATH_5_4')).toBe(true);
+    expect(isProgramChangingEnvName('CCC_OVERRIDE_OPTIONS')).toBe(true);
+    expect(isProgramChangingEnvName('COREPACK_HOME')).toBe(true);
+    expect(isProgramChangingEnvName('CMAKE_C_COMPILER_LAUNCHER')).toBe(true);
+    expect(isProgramChangingEnvName('KUBECTL_EXTERNAL_DIFF')).toBe(true);
+    expect(isProgramChangingEnvName('NODE_COMPILE_CACHE')).toBe(true);
+    expect(isProgramChangingEnvName('BUNDLE_PATH')).toBe(true);
     expect(isProgramChangingEnvName('CGO_CFLAGS')).toBe(true);
-    // Error.name + Error.message credential assignment spanning ": " is redacted in telemetry.
-    const crossBoundaryErr = new Error('super-secret-passphrase');
+    // Error.name + Error.message credential/profile assignments (including =/;/\n) and declared secret/card keys are redacted in telemetry.
+    const crossBoundaryErr = new Error('dG9wc2VjcmV0=\nsecond-secret');
     crossBoundaryErr.name = 'password';
-    expect(String(projectSafeTelemetryValue(crossBoundaryErr))).not.toContain('super-secret-passphrase');
+    expect(String(projectSafeTelemetryValue(crossBoundaryErr))).toBe('password: [REDACTED]');
+    const profileErr = new Error('alice@example.com');
+    profileErr.name = 'emailAddress';
+    expect(String(projectSafeTelemetryValue(profileErr))).toBe('emailAddress: [REDACTED_PROFILE]');
+    const cardAndConfigProj = projectSafeTelemetryValue({
+      cardholderName: 'Alice Smith',
+      surfaces: { ntfy: { topic: 'secret-ntfy-topic' } },
+    }) as Record<string, unknown>;
+    expect(cardAndConfigProj['cardholderName']).toBe('[REDACTED]');
+    expect((cardAndConfigProj['surfaces'] as Record<string, Record<string, unknown>>)['ntfy']?.['topic']).toBe('[REDACTED]');
     expect(isProgramChangingEnvName('NODE_TLS_REJECT_UNAUTHORIZED')).toBe(true);
     // Cyclic Proxy prototype fails closed without hanging or invoking Proxy traps.
     let protoTrapHits = 0;
@@ -447,6 +464,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(getDisplayWidth('\ufe00')).toBe(0);
     expect(extractCursorMarkerPosition([`> 你好${CURSOR_MARKER}世界`]).cursor).toEqual({ x: 6, y: 0 });
     expect(renderPluginPanelLines({ id: 'p-err', title: 'Err', render: () => { throw Object.create(null); } }, 80, 24)[0]).toContain('render error');
+    const throwingTitlePanel = {
+      id: 'p-err-2',
+      get title(): string { throw new Error('title boom'); },
+      render: () => { throw new Error('render boom'); },
+    };
+    expect(renderPluginPanelLines(throwingTitlePanel, 80, 24)[0]).toContain('render error');
     expect(stringToLine('\x9d52;c;YQ==\x9c', 20).map((cell) => cell.char).join('').trim()).toBe('52;c;YQ==');
     const uiNotices: string[] = [];
     let capturedInputDefault: string | undefined;
@@ -463,6 +486,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     uiHost.setStatus?.('\x9d52;c;YQ==\x9ck', '\x9d52;c;ZGF0YQ==\x9cok');
     expect(uiHost.getStatuses()).toEqual([{ key: 'k', text: 'ok' }]);
     expect(uiHost.getStatusSummary()).toBe('ok');
+    uiHost.setStatus?.('emoji', '🚀'.repeat(40));
+    expect(uiHost.getStatusSummary(20).isWellFormed()).toBe(true);
+    expect(getDisplayWidth(uiHost.getStatusSummary(20))).toBeLessThanOrEqual(20);
     uiHost.setWidget?.('w', { placement: 'footer', lines: ['\x9d52;c;ZGF0YQ==\x9cf1\rf2'] });
     expect(uiHost.getWidgetLines('footer')).toEqual(['f1', 'f2']);
     await uiHost.input?.('Prompt', { defaultValue: '\x9d52;c;YQ==\x9cdef\r\nline2' });

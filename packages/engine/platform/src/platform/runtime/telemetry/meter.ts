@@ -19,21 +19,30 @@ import { filterMetricLabels } from './api-helpers.js';
 
 // ── Label key serialisation ─────────────────────────────────────────────────────
 
-/**
- * Serialise a label set to a stable, deterministic string key.
- * Sorts keys to ensure `{a:1,b:2}` and `{b:2,a:1}` produce the same key.
- */
-function labelKey(labels?: MetricLabels): string {
-  if (!labels || Object.keys(labels).length === 0) return '__default__';
-  return Object.keys(labels)
-    .sort()
-    .map((k) => `${k}=${labels[k]}`)
-    .join(',');
+interface NormalizedLabelSet {
+  readonly key: string;
+  readonly labels: Readonly<Record<string, string>>;
 }
 
-/** Writes and reads key on the same allowlisted labels, so a read of a recorded series finds it. */
-function recordedLabelKey(labels?: MetricLabels): string {
-  return labelKey(labels ? (filterMetricLabels(labels) as MetricLabels) : labels);
+/**
+ * Filter labels through the cardinality allowlist and produce both a lossless
+ * collision-free Map key (`JSON.stringify` of sorted `[k, v]` pairs) and a
+ * frozen string-map copy so commas or `=` inside values never collide or forge
+ * non-allowlisted attributes on export.
+ */
+function normalizeRecordedLabels(labels?: MetricLabels): NormalizedLabelSet {
+  if (!labels) return { key: '[]', labels: Object.freeze({}) };
+  const filtered = filterMetricLabels(labels) as MetricLabels;
+  const keys = Object.keys(filtered).sort();
+  if (keys.length === 0) return { key: '[]', labels: Object.freeze({}) };
+  const entries: [string, string][] = [];
+  const copy: Record<string, string> = {};
+  for (const k of keys) {
+    const str = String(filtered[k]);
+    entries.push([k, str]);
+    copy[k] = str;
+  }
+  return { key: JSON.stringify(entries), labels: Object.freeze(copy) };
 }
 
 // ── CounterImpl ──────────────────────────────────────────────────────────────────
@@ -56,37 +65,38 @@ export interface RuntimeMeterGaugeSeries {
 
 export interface RuntimeMeterSnapshot {
   readonly scope: string;
+  /** Epoch milliseconds when this meter (or its last reset) began accumulating cumulative series. */
+  readonly startedAtMs: number;
   readonly counters: readonly RuntimeMeterCounterSeries[];
   readonly histograms: readonly RuntimeMeterHistogramSeries[];
   readonly gauges: readonly RuntimeMeterGaugeSeries[];
 }
 
-function parseLabelKey(key: string): Record<string, string> {
-  if (!key || key === '__default__') return {};
-  const out: Record<string, string> = {};
-  for (const part of key.split(',')) {
-    const eq = part.indexOf('=');
-    if (eq <= 0) continue;
-    out[part.slice(0, eq)] = part.slice(eq + 1);
-  }
-  return out;
+interface CounterEntry {
+  readonly labels: Readonly<Record<string, string>>;
+  value: number;
 }
 
 class CounterImpl implements Counter {
-  private readonly _values = new Map<string, number>();
+  private readonly _values = new Map<string, CounterEntry>();
 
   add(delta = 1, labels?: MetricLabels): void {
-    if (delta < 0) return; // Counters are monotonically increasing
-    const key = recordedLabelKey(labels);
-    this._values.set(key, (this._values.get(key) ?? 0) + delta);
+    if (!Number.isFinite(delta) || delta < 0) return; // Counters are finite and monotonically increasing
+    const { key, labels: normalized } = normalizeRecordedLabels(labels);
+    const existing = this._values.get(key);
+    if (existing === undefined) {
+      this._values.set(key, { labels: normalized, value: delta });
+    } else {
+      existing.value += delta;
+    }
   }
 
   value(labels?: MetricLabels): number {
-    return this._values.get(recordedLabelKey(labels)) ?? 0;
+    return this._values.get(normalizeRecordedLabels(labels).key)?.value ?? 0;
   }
 
   _entries(): { readonly labels: Readonly<Record<string, string>>; readonly value: number }[] {
-    return [...this._values.entries()].map(([k, value]) => ({ labels: parseLabelKey(k), value }));
+    return [...this._values.values()].map((entry) => ({ labels: entry.labels, value: entry.value }));
   }
 
   /** reset all accumulated values (for test isolation). */
@@ -98,6 +108,7 @@ class CounterImpl implements Counter {
 // ── HistogramImpl ─────────────────────────────────────────────────────────────
 
 interface HistogramAccumulator {
+  readonly labels: Readonly<Record<string, string>>;
   count: number;
   sum: number;
   min: number;
@@ -108,10 +119,11 @@ class HistogramImpl implements Histogram {
   private readonly _accumulators = new Map<string, HistogramAccumulator>();
 
   record(value: number, labels?: MetricLabels): void {
-    const key = recordedLabelKey(labels);
+    if (!Number.isFinite(value)) return;
+    const { key, labels: normalized } = normalizeRecordedLabels(labels);
     const acc = this._accumulators.get(key);
     if (acc === undefined) {
-      this._accumulators.set(key, { count: 1, sum: value, min: value, max: value });
+      this._accumulators.set(key, { labels: normalized, count: 1, sum: value, min: value, max: value });
     } else {
       acc.count += 1;
       acc.sum += value;
@@ -121,7 +133,7 @@ class HistogramImpl implements Histogram {
   }
 
   snapshot(labels?: MetricLabels): HistogramSnapshot {
-    const acc = this._accumulators.get(recordedLabelKey(labels));
+    const acc = this._accumulators.get(normalizeRecordedLabels(labels).key);
     if (!acc) {
       return { count: 0, sum: 0, min: 0, max: 0, mean: 0 };
     }
@@ -135,8 +147,8 @@ class HistogramImpl implements Histogram {
   }
 
   _entries(): { readonly labels: Readonly<Record<string, string>>; readonly snapshot: HistogramSnapshot }[] {
-    return [...this._accumulators.entries()].map(([k, acc]) => ({
-      labels: parseLabelKey(k),
+    return [...this._accumulators.values()].map((acc) => ({
+      labels: acc.labels,
       snapshot: {
         count: acc.count,
         sum: acc.sum,
@@ -155,19 +167,31 @@ class HistogramImpl implements Histogram {
 
 // ── GaugeImpl ───────────────────────────────────────────────────────────────────
 
+interface GaugeEntry {
+  readonly labels: Readonly<Record<string, string>>;
+  value: number;
+}
+
 class GaugeImpl implements Gauge {
-  private readonly _values = new Map<string, number>();
+  private readonly _values = new Map<string, GaugeEntry>();
 
   set(value: number, labels?: MetricLabels): void {
-    this._values.set(recordedLabelKey(labels), value);
+    if (!Number.isFinite(value)) return;
+    const { key, labels: normalized } = normalizeRecordedLabels(labels);
+    const existing = this._values.get(key);
+    if (existing === undefined) {
+      this._values.set(key, { labels: normalized, value });
+    } else {
+      existing.value = value;
+    }
   }
 
   value(labels?: MetricLabels): number {
-    return this._values.get(recordedLabelKey(labels)) ?? 0;
+    return this._values.get(normalizeRecordedLabels(labels).key)?.value ?? 0;
   }
 
   _entries(): { readonly labels: Readonly<Record<string, string>>; readonly value: number }[] {
-    return [...this._values.entries()].map(([k, value]) => ({ labels: parseLabelKey(k), value }));
+    return [...this._values.values()].map((entry) => ({ labels: entry.labels, value: entry.value }));
   }
 
   /** reset all accumulated values (for test isolation). */
@@ -198,6 +222,7 @@ export class RuntimeMeter {
   private readonly _counters = new Map<string, Counter>();
   private readonly _histograms = new Map<string, Histogram>();
   private readonly _gauges = new Map<string, Gauge>();
+  private _startedAtMs = Date.now();
 
   constructor(config: MeterConfig) {
     this.config = config;
@@ -264,7 +289,7 @@ export class RuntimeMeter {
       const points = (g as GaugeImpl)._entries();
       if (points.length > 0) gauges.push({ name, points });
     }
-    return { scope: this.config.scope, counters, histograms, gauges };
+    return { scope: this.config.scope, startedAtMs: this._startedAtMs, counters, histograms, gauges };
   }
 
   /**
@@ -273,6 +298,7 @@ export class RuntimeMeter {
    * and gauge values on the singleton meter so tests do not bleed state.
    */
   reset(): void {
+    this._startedAtMs = Date.now();
     for (const c of this._counters.values()) {
       (c as CounterImpl)._clear();
     }

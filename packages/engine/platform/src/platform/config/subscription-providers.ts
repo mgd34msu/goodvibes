@@ -30,6 +30,7 @@ const OPENAI_SUBSCRIPTION_PROVIDER: BuiltinSubscriptionProvider = {
   oauth: {
     authUrl: 'https://auth.openai.com/oauth/authorize',
     tokenUrl: 'https://auth.openai.com/oauth/token',
+    issuer: 'https://auth.openai.com',
     clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
     redirectUri: 'http://localhost:1455/auth/callback',
     scopes: ['openid', 'profile', 'email', 'offline_access'],

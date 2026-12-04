@@ -18,8 +18,10 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
+import { verifyOAuthCallbackIssuer } from '../runtime/auth/oauth-core.js';
 
 const AUTHORIZATION_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_OAUTH_ISSUER = 'https://accounts.google.com';
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 
 // ---------------------------------------------------------------------------
@@ -233,8 +235,25 @@ export function classifyLoopbackRedirect(
   const errorParam = url.searchParams.get('error');
   const stateParam = url.searchParams.get('state');
   const codeParam = url.searchParams.get('code');
+  const issParam = url.searchParams.get('iss');
 
   const stateMatches = stateParam === expectedState;
+  if (issParam !== null) {
+    const issVerdict = verifyOAuthCallbackIssuer({
+      callbackIss: issParam,
+      expectedIssuer: GOOGLE_OAUTH_ISSUER,
+      requireIssuer: true,
+    });
+    if (!issVerdict.ok) {
+      return {
+        kind: 'error',
+        error: new Error(issVerdict.reason),
+        body: renderLoopbackErrorPage('The sign-in response came from an unexpected issuer. Please try again.'),
+        status: 400,
+        settlesWait: stateMatches,
+      };
+    }
+  }
   if (errorParam) {
     return {
       kind: 'error',

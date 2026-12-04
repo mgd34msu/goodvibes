@@ -16,7 +16,7 @@ import type { OAuthProviderConfig, ProviderSubscription, SubscriptionManager } f
 import type { ServiceConfig } from './service-registry.js';
 
 export type AuthorizationInput =
-  | { readonly ok: true; readonly code: string }
+  | { readonly ok: true; readonly code: string; readonly iss?: string | undefined }
   | { readonly ok: false; readonly reason: string };
 
 /**
@@ -46,7 +46,8 @@ export function readAuthorizationInput(input: string, pendingState?: string | un
   }
   const code = url.searchParams.get('code');
   if (!code) return { ok: false, reason: 'The pasted address has no code parameter. Paste the full redirect address or the code itself.' };
-  return { ok: true, code };
+  const iss = url.searchParams.get('iss');
+  return { ok: true, code, ...(iss !== null ? { iss } : {}) };
 }
 
 /** What a sign-in needs from its host. */
@@ -123,7 +124,9 @@ export async function beginSubscriptionSignIn(deps: SubscriptionSignInDeps, prov
   const autoComplete = Boolean(listener) && (resolved.oauth.localCallback?.autoComplete ?? true);
   const finalConfig = config;
   const completion = autoComplete && listener
-    ? listener.waitForCode().then((callback) => deps.manager.completeOAuthLogin(provider, finalConfig, callback.code)).finally(() => listener?.close())
+    ? listener.waitForCode().then((callback) => deps.manager.completeOAuthLogin(provider, finalConfig, callback.code, {
+      ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
+    })).finally(() => listener?.close())
     : null;
   if (!autoComplete) listener?.close();
   // A caller that does not wait (the paste path won, the listener was closed) leaves no unhandled rejection.
@@ -145,5 +148,7 @@ export async function finishSubscriptionSignIn(deps: SubscriptionSignInDeps, pro
   if (!resolved) throw new SubscriptionSignInUnavailableError(provider);
   const authorization = readAuthorizationInput(codeOrAddress, deps.manager.getPending(provider)?.state);
   if (!authorization.ok) throw new Error(authorization.reason);
-  return deps.manager.completeOAuthLogin(provider, returnConfig(resolved.oauth, false), authorization.code);
+  return deps.manager.completeOAuthLogin(provider, returnConfig(resolved.oauth, false), authorization.code, {
+    ...(authorization.iss !== undefined ? { callbackIss: authorization.iss } : {}),
+  });
 }

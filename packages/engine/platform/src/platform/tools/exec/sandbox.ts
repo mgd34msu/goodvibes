@@ -41,7 +41,7 @@ import type { ExecCommandResult } from './schema.js';
 import {
   parseEgressDomainPattern,
   parseSecretInjectionRule,
-  resolveHostPython3Path,
+  resolveSandboxPython3Path,
   SANDBOX_EGRESS_BRIDGE_PATH,
   SANDBOX_EGRESS_MOUNT_DIR,
   startSandboxEgressProxy,
@@ -768,7 +768,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       && input.egressProxyPort >= 1
       && input.egressProxyPort <= 65535
     ) {
-      lines.push(`(allow network-outbound (remote ip "localhost:${input.egressProxyPort}"))`);
+      lines.push(`(allow network-outbound (remote tcp "localhost:${input.egressProxyPort}"))`);
     }
   }
   return lines.join('\n');
@@ -800,10 +800,11 @@ export type SandboxNetworkState = 'disabled' | 'enabled' | 'unknown';
 export interface ActiveSandboxEgressProxy {
   readonly mode: 'unix' | 'tcp';
   readonly port?: number | undefined;
+  readonly authToken?: string | undefined;
   readonly socketDir?: string | undefined;
   readonly allowedDomains: readonly string[];
   readonly injectionTargets: readonly string[];
-  /** Command wrapper prefix inside Linux `--unshare-net` (e.g. `['/usr/bin/python3', '/run/gv-egress/bridge.py', '--']`). */
+  /** Command wrapper prefix inside Linux `--unshare-net` (e.g. `['/usr/bin/python3', '-I', '/run/gv-egress/bridge.py', '--']`). */
   readonly bridgeArgv: readonly string[];
   readonly close: () => Promise<void>;
 }
@@ -1069,45 +1070,63 @@ export async function resolveRuntimeSandboxPlan(
   command: string,
   workspaceDir: string,
   cwd: string,
-  options: Pick<JudgmentReadingOptions, 'signal' | 'assertCurrent'> = {},
+  options: Pick<JudgmentReadingOptions, 'signal' | 'assertCurrent'> & {
+    /**
+     * When true, allocate per-command runtime resources (macOS private TMPDIR and
+     * host-side egress proxy) that the caller MUST tear down after command exit.
+     * Defaults to false so admission/policy-only callers never leak servers or temp dirs.
+     */
+    readonly allocateRunResources?: boolean | undefined;
+  } = {},
   /** The command writes no file anyone keeps (a turn on someone else's input, {@link ResolveSandboxPlanInput.readOnly}). */
   readOnly = false,
 ): Promise<ExecSandboxPlan | null> {
   if (!sandbox) return null;
   options.signal?.throwIfAborted(); options.assertCurrent?.();
+  // Snapshot live config getters once so planning and resource allocation cannot diverge mid-await.
+  const configSnapshot: ExecSandboxConfig = {
+    enabled: sandbox.config.enabled,
+    egressAllowlist: [...sandbox.config.egressAllowlist],
+    egressDomains: [...(sandbox.config.egressDomains ?? [])],
+    secretInjections: [...(sandbox.config.secretInjections ?? [])],
+    workspaceWritable: [...sandbox.config.workspaceWritable],
+    ...(sandbox.config.daemonPort !== undefined ? { daemonPort: sandbox.config.daemonPort } : {}),
+    ...(sandbox.config.ignoredEntries !== undefined ? { ignoredEntries: [...sandbox.config.ignoredEntries] } : {}),
+  };
   // The network is opened only for a command Jev reads as needing it AND whose
   // every command the owner listed (resolveExecSandboxPlan ANDs the two). The
   // allowlist alone never opens it: `*` or a listed `git` must not give a
   // command that needs no network the host network. A Classic fallback reads
   // no need (null), so the network stays closed.
   const needs = await readCommandNeeds(command, workspaceDir, options);
+  const allocateResources = options.allocateRunResources === true;
   const isSandboxedEligible = sandbox.featureEnabled
-    && sandbox.config.enabled
+    && configSnapshot.enabled
     && sandbox.availability.available
     && (
       (sandbox.availability.backend === 'seatbelt' && Boolean(sandbox.availability.seatbeltPath))
       || (sandbox.availability.backend === 'bubblewrap' && Boolean(sandbox.availability.bwrapPath))
     );
-  const privateTmpDir = isSandboxedEligible && sandbox.availability.backend === 'seatbelt'
+  const privateTmpDir = allocateResources && isSandboxedEligible && sandbox.availability.backend === 'seatbelt'
     ? mkdtempSync(join(tmpdir(), 'gv-seatbelt-tmp-'))
     : undefined;
-  const parsedDomains = (sandbox.config.egressDomains ?? [])
+  const parsedDomains = (configSnapshot.egressDomains ?? [])
     .map(parseEgressDomainPattern)
     .filter((d): d is string => d !== null);
   const classicFallback = needs.needsNetwork === null && needs.provenance === 'classic';
   const explicitClassicAllowlist = classicFallback
-    ? sandbox.config.egressAllowlist.filter((entry) => entry !== '*')
+    ? configSnapshot.egressAllowlist.filter((entry) => entry !== '*')
     : [];
   const willEnableDirectNetwork = needs.needsNetwork === true
-    ? egressAllowed(command, sandbox.config.egressAllowlist)
+    ? egressAllowed(command, configSnapshot.egressAllowlist)
     : classicFallback
       && explicitClassicAllowlist.length > 0
       && egressAllowed(command, explicitClassicAllowlist);
   let startedProxy: RunningSandboxEgressProxy | undefined;
   try {
     let activeProxy: ActiveSandboxEgressProxy | undefined;
-    if (isSandboxedEligible && !readOnly && !willEnableDirectNetwork && parsedDomains.length > 0) {
-      const secretRules = (sandbox.config.secretInjections ?? [])
+    if (allocateResources && isSandboxedEligible && !readOnly && !willEnableDirectNetwork && parsedDomains.length > 0) {
+      const secretRules = (configSnapshot.secretInjections ?? [])
         .map(parseSecretInjectionRule)
         .filter((rule): rule is NonNullable<typeof rule> => rule !== null);
       startedProxy = await startSandboxEgressProxy({
@@ -1116,24 +1135,22 @@ export async function resolveRuntimeSandboxPlan(
         ...(sandbox.resolveSecret ? { resolveSecret: sandbox.resolveSecret } : {}),
         listenMode: sandbox.availability.backend === 'seatbelt' ? 'tcp' : 'unix',
       });
-      const hostPython = sandbox.availability.backend === 'bubblewrap' ? resolveHostPython3Path() : null;
-      const sandboxPython = hostPython && (hostPython.startsWith('/usr/') || hostPython.startsWith('/bin/'))
-        ? hostPython
-        : null;
+      const sandboxPython = sandbox.availability.backend === 'bubblewrap' ? resolveSandboxPython3Path() : null;
       activeProxy = {
         mode: startedProxy.mode,
         ...(startedProxy.port !== undefined ? { port: startedProxy.port } : {}),
+        ...(startedProxy.authToken !== undefined ? { authToken: startedProxy.authToken } : {}),
         ...(startedProxy.socketDir !== undefined ? { socketDir: startedProxy.socketDir } : {}),
         allowedDomains: startedProxy.allowedDomains,
         injectionTargets: startedProxy.injectionTargets,
-        bridgeArgv: sandboxPython ? [sandboxPython, SANDBOX_EGRESS_BRIDGE_PATH, '--'] : [],
+        bridgeArgv: sandboxPython ? [sandboxPython, '-I', SANDBOX_EGRESS_BRIDGE_PATH, '--'] : [],
         close: startedProxy.close,
       };
     }
     const plan = resolveExecSandboxPlan({
       needs,
       ...(readOnly ? { readOnly: true } : {}),
-      config: sandbox.config,
+      config: configSnapshot,
       availability: sandbox.availability,
       featureEnabled: sandbox.featureEnabled,
       command,
@@ -1143,13 +1160,11 @@ export async function resolveRuntimeSandboxPlan(
       ...(privateTmpDir ? { privateTmpDir } : {}),
       ...(activeProxy ? { egressProxy: activeProxy } : {}),
     });
-    if (!plan.sandboxed) {
-      if (privateTmpDir) {
-        try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
-      }
-      if (startedProxy) {
-        await startedProxy.close();
-      }
+    if (privateTmpDir && !plan.privateTmpDir) {
+      try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+    }
+    if (startedProxy && !plan.egressProxy) {
+      await startedProxy.close();
     }
     return plan;
   } catch (err) {

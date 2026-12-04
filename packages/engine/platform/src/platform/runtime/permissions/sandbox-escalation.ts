@@ -171,8 +171,12 @@ export function createSandboxEscalationApprovalHandler(
 
     // Measurement-only: record how the owner's actual decision compared against
     // Jev's advisory reading so online drift monitoring measures real calibration
-    // without granting Jev any additional runtime authority.
-    if (resolvedAdvisory?.decisionId && resolvedAdvisory.verdict !== 'uncertain') {
+    // without granting Jev any additional runtime authority. Skip unanswered,
+    // held-for-owner, or sandbox-settled outcomes since no owner actually voted.
+    const ownerAnswered = decision.unanswered === undefined
+      && decision.heldForOwner !== true
+      && decision.settledBy === undefined;
+    if (ownerAnswered && resolvedAdvisory?.decisionId && resolvedAdvisory.verdict !== 'uncertain') {
       const expected = decision.approved ? 'no' : 'yes';
       const got = resolvedAdvisory.verdict === 'flags-risk' ? 'yes' : 'no';
       const signal = got === 'yes' ? resolvedAdvisory.riskProbability : 1 - resolvedAdvisory.riskProbability;

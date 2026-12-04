@@ -35,25 +35,35 @@
           dontBuild = true;
           installPhase = ''
             mkdir -p $out/share/goodvibes $out/bin
-            cp -r package.json bun.lock packages products docs scripts $out/share/goodvibes/
+            cp -r package.json bun.lock tsconfig.json tsconfig.base.json packages products docs scripts $out/share/goodvibes/
+            for optional_dir in patches vendor; do
+              if [ -d "$optional_dir" ]; then
+                cp -r "$optional_dir" $out/share/goodvibes/
+              fi
+            done
             if [ -d node_modules ]; then
               cp -r node_modules $out/share/goodvibes/
+            else
+              echo "WARNING: node_modules not present in flake source; run inside 'nix develop' after 'bun install --frozen-lockfile' or pass a vendored checkout." >&2
             fi
 
             makeWrapper ${pkgs.bun}/bin/bun $out/bin/goodvibes \
               --prefix PATH : "${runtimePath}" \
               --set GOODVIBES_NIX_PACKAGE "1" \
-              --add-flags "run $out/share/goodvibes/products/tui/src/index.ts"
+              --add-flag run \
+              --add-flag "$out/share/goodvibes/products/tui/src/main.ts"
 
             makeWrapper ${pkgs.bun}/bin/bun $out/bin/goodvibes-agent \
               --prefix PATH : "${runtimePath}" \
               --set GOODVIBES_NIX_PACKAGE "1" \
-              --add-flags "run $out/share/goodvibes/products/agent/src/index.ts"
+              --add-flag run \
+              --add-flag "$out/share/goodvibes/products/agent/src/main.ts"
 
             makeWrapper ${pkgs.bun}/bin/bun $out/bin/goodvibes-daemon \
               --prefix PATH : "${runtimePath}" \
               --set GOODVIBES_NIX_PACKAGE "1" \
-              --add-flags "run $out/share/goodvibes/products/daemon/src/index.ts"
+              --add-flag run \
+              --add-flag "$out/share/goodvibes/products/daemon/src/cli/entrypoint.ts"
           '';
           meta = with pkgs.lib; {
             description = "GoodVibes multi-surface AI platform with Jev judgment";

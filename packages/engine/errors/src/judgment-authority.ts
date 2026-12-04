@@ -127,7 +127,7 @@ function capture(site: string, options: JudgmentReadingOptions): JudgmentPortCap
     ...(options.signal ? [options.signal] : [])]);
   const { model, health, recorder } = base;
   const ownedAsk = base.ask.bind(base);
-  const recordReadings = recorder?.recordReadings, recordAction = recorder?.recordAction;
+  const recordReadings = recorder?.recordReadings, recordAction = recorder?.recordAction, recordTruth = recorder?.recordTruth;
   const callerCurrent = options.assertCurrent, assertResult = options.assertResult, captureResult = options.captureResult, prepareResultCapture = options.prepareResultCapture;
   const current = () => {
     if (consumed || signal.aborted || !installed()) throw new JudgmentAuthorityRetiredError();
@@ -142,6 +142,7 @@ function capture(site: string, options: JudgmentReadingOptions): JudgmentPortCap
     ...(recorder ? { recorder: {
       recordReadings(id, readings) { checkDecision(id); recordReadings!.call(recorder, id, readings); },
       recordAction(id, action) { checkDecision(id); recordAction!.call(recorder, id, action); },
+      ...(recordTruth ? { recordTruth(id, truth) { checkDecision(id); recordTruth.call(recorder, id, truth); } } : {}),
     } satisfies NonNullable<JudgmentPort['recorder']> } : {}),
     ...(health ? { health: () => { current(); return health.call(base); } } : {}),
     async ask<const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {

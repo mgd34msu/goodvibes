@@ -36,6 +36,19 @@ describe('Wave 5 OAuth RFC 9207, Streamable HTTP MCP, OTLP meter export, and /lo
       callbackIss: null,
       requireIssuer: true,
     }).ok).toBe(false);
+    // Reject empty/whitespace iss, dot-segment iss, and non-loopback http: iss
+    expect(verifyOAuthCallbackIssuer({
+      expectedIssuer: 'https://auth.openai.com',
+      callbackIss: '   ',
+    }).ok).toBe(false);
+    expect(verifyOAuthCallbackIssuer({
+      expectedIssuer: 'https://auth.openai.com/tenant',
+      callbackIss: 'https://auth.openai.com/other/../tenant',
+    }).ok).toBe(false);
+    expect(verifyOAuthCallbackIssuer({
+      expectedIssuer: 'http://auth.openai.com',
+      callbackIss: 'http://auth.openai.com',
+    }).ok).toBe(false);
 
     // Must fail BEFORE making any network call
     let caught: unknown;
@@ -111,7 +124,7 @@ describe('Wave 5 OAuth RFC 9207, Streamable HTTP MCP, OTLP meter export, and /lo
     }));
     expect(notifRes.status).toBe(202);
 
-    // 4. DELETE returns 204, GET returns 405, wrong Content-Type returns 415
+    // 4. DELETE returns 204, GET returns 405, wrong Content-Type returns 415, bad MCP-Protocol-Version returns 400, untrusted Origin returns 403
     expect((await handler(new Request('http://127.0.0.1/mcp', { method: 'DELETE' }))).status).toBe(204);
     expect((await handler(new Request('http://127.0.0.1/mcp', { method: 'GET' }))).status).toBe(405);
     expect((await handler(new Request('http://127.0.0.1/mcp', {
@@ -119,6 +132,30 @@ describe('Wave 5 OAuth RFC 9207, Streamable HTTP MCP, OTLP meter export, and /lo
       headers: { 'Content-Type': 'text/plain' },
       body: '{}',
     }))).status).toBe(415);
+    expect((await handler(new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'MCP-Protocol-Version': '1999-01-01' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'ping' }),
+    }))).status).toBe(400);
+    const originGuarded = createStreamableHttpMcpHandler(server, {
+      allowedOrigins: new Set(['http://127.0.0.1:4193']),
+      maxBodyBytes: 64,
+    });
+    expect((await originGuarded(new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ping' }),
+    }))).status).toBe(403);
+    expect((await originGuarded(new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': 'abc' },
+      body: '{}',
+    }))).status).toBe(400);
+    expect((await originGuarded(new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping', params: { pad: 'x'.repeat(200) } }),
+    }))).status).toBe(413);
 
     // 5. Tracked mcp.schema.json parses as valid JSON Schema
     const schemaPath = resolve(import.meta.dir, '../platform/src/platform/mcp/mcp.schema.json');
@@ -129,18 +166,33 @@ describe('Wave 5 OAuth RFC 9207, Streamable HTTP MCP, OTLP meter export, and /lo
 
   test('RuntimeMeter snapshots convert to OTLP v1/metrics and export to loopback collector, and /login status runs cleanly', async () => {
     const meter = new RuntimeMeter({ scope: 'goodvibes.test' });
-    meter.counter('turn.completed').add(3, { provider: 'anthropic' });
+    meter.counter('turn.completed').add(3, { provider: 'anthropic,forged=yes' });
+    meter.counter('turn.completed').add(Number.NaN, { provider: 'anthropic' });
+    meter.counter('huge.counter').add(1e21);
     meter.gauge('mcp.connections.active').set(2);
+    meter.gauge('mcp.connections.active').set(Number.POSITIVE_INFINITY);
     meter.histogram('llm.latency.ms').record(100, { provider: 'anthropic' });
     meter.histogram('llm.latency.ms').record(200, { provider: 'anthropic' });
 
     const doc = buildOtlpMetricsDocumentFromMeter(meter, { serviceName: 'goodvibes-test', timestampMs: 1_700_000_000_000 });
-    const names = doc.resourceMetrics[0]!.scopeMetrics[0]!.metrics.map((m) => m.name);
+    const metrics = doc.resourceMetrics[0]!.scopeMetrics[0]!.metrics;
+    const names = metrics.map((m) => m.name);
     expect(names).toContain('turn.completed');
+    expect(names).toContain('huge.counter');
     expect(names).toContain('mcp.connections.active');
     expect(names).toContain('llm.latency.ms.count');
     expect(names).toContain('llm.latency.ms.sum');
     expect(names).toContain('llm.latency.ms.mean');
+    // Commas/= inside allowlisted label values must stay intact without forging extra attributes
+    const turnMetric = metrics.find((m) => m.name === 'turn.completed')!;
+    expect(turnMetric.sum!.dataPoints[0]!.attributes).toEqual([
+      { key: 'provider', value: { stringValue: 'anthropic,forged=yes' } },
+    ]);
+    expect(turnMetric.sum!.dataPoints[0]!.startTimeUnixNano).not.toBe('0');
+    // Unsafe integer (> MAX_SAFE_INTEGER) emits asDouble rather than scientific-notation asInt
+    const hugeMetric = metrics.find((m) => m.name === 'huge.counter')!;
+    expect(hugeMetric.sum!.dataPoints[0]!.asInt).toBeUndefined();
+    expect(hugeMetric.sum!.dataPoints[0]!.asDouble).toBe(1e21);
 
     const received: string[] = [];
     const collector = http.createServer((req, res) => {

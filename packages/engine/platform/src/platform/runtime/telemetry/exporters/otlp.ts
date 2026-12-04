@@ -669,13 +669,19 @@ export function buildOtlpMetricsDocumentFromMeter(
   options: { readonly serviceName?: string | undefined; readonly timestampMs?: number | undefined } = {},
 ): OtlpMetricsDocument {
   const snap = meter.snapshotAll();
-  const timeUnixNano = msToUnixNanoString(options.timestampMs ?? Date.now());
+  const endMs = options.timestampMs ?? Date.now();
+  const startMs = Math.min(snap.startedAtMs, endMs);
+  const startTimeUnixNano = msToUnixNanoString(startMs);
+  const timeUnixNano = msToUnixNanoString(endMs);
   const metrics: OtlpMetricEntry[] = [];
 
   const toAttrs = (labels: Readonly<Record<string, string>>) =>
     Object.entries(labels).map(([key, value]) => ({ key, value: { stringValue: value } }));
 
   for (const counter of snap.counters) {
+    const finitePoints = counter.points.filter((pt) => Number.isFinite(pt.value));
+    if (finitePoints.length === 0) continue;
+    const allSafeInt = finitePoints.every((pt) => Number.isSafeInteger(pt.value));
     metrics.push({
       name: counter.name,
       description: `GoodVibes runtime counter ${counter.name}`,
@@ -683,33 +689,43 @@ export function buildOtlpMetricsDocumentFromMeter(
       sum: {
         aggregationTemporality: 2, // AGGREGATION_TEMPORALITY_CUMULATIVE
         isMonotonic: true,
-        dataPoints: counter.points.map((pt) => ({
+        dataPoints: finitePoints.map((pt) => ({
           attributes: toAttrs(pt.labels),
-          startTimeUnixNano: '0',
+          startTimeUnixNano,
           timeUnixNano,
-          ...(Number.isInteger(pt.value) ? { asInt: String(pt.value) } : { asDouble: pt.value }),
+          ...(allSafeInt ? { asInt: String(pt.value) } : { asDouble: pt.value }),
         })),
       },
     });
   }
 
   for (const gauge of snap.gauges) {
+    const finitePoints = gauge.points.filter((pt) => Number.isFinite(pt.value));
+    if (finitePoints.length === 0) continue;
+    const allSafeInt = finitePoints.every((pt) => Number.isSafeInteger(pt.value));
     metrics.push({
       name: gauge.name,
       description: `GoodVibes runtime gauge ${gauge.name}`,
       unit: '1',
       gauge: {
-        dataPoints: gauge.points.map((pt) => ({
+        dataPoints: finitePoints.map((pt) => ({
           attributes: toAttrs(pt.labels),
           startTimeUnixNano: timeUnixNano,
           timeUnixNano,
-          ...(Number.isInteger(pt.value) ? { asInt: String(pt.value) } : { asDouble: pt.value }),
+          ...(allSafeInt ? { asInt: String(pt.value) } : { asDouble: pt.value }),
         })),
       },
     });
   }
 
   for (const hist of snap.histograms) {
+    const validPoints = hist.points.filter((pt) => (
+      Number.isSafeInteger(pt.snapshot.count)
+      && Number.isFinite(pt.snapshot.sum)
+      && Number.isFinite(pt.snapshot.mean)
+      && Number.isFinite(pt.snapshot.min)
+    ));
+    if (validPoints.length === 0) continue;
     // Emit cumulative sum, count, and mean as standard OTLP metric series for broad collector compatibility.
     metrics.push({
       name: `${hist.name}.count`,
@@ -718,9 +734,9 @@ export function buildOtlpMetricsDocumentFromMeter(
       sum: {
         aggregationTemporality: 2,
         isMonotonic: true,
-        dataPoints: hist.points.map((pt) => ({
+        dataPoints: validPoints.map((pt) => ({
           attributes: toAttrs(pt.labels),
-          startTimeUnixNano: '0',
+          startTimeUnixNano,
           timeUnixNano,
           asInt: String(pt.snapshot.count),
         })),
@@ -732,10 +748,10 @@ export function buildOtlpMetricsDocumentFromMeter(
       unit: hist.name.endsWith('.ms') ? 'ms' : '1',
       sum: {
         aggregationTemporality: 2,
-        isMonotonic: true,
-        dataPoints: hist.points.map((pt) => ({
+        isMonotonic: validPoints.every((pt) => pt.snapshot.min >= 0),
+        dataPoints: validPoints.map((pt) => ({
           attributes: toAttrs(pt.labels),
-          startTimeUnixNano: '0',
+          startTimeUnixNano,
           timeUnixNano,
           asDouble: pt.snapshot.sum,
         })),
@@ -746,7 +762,7 @@ export function buildOtlpMetricsDocumentFromMeter(
       description: `GoodVibes runtime histogram mean for ${hist.name}`,
       unit: hist.name.endsWith('.ms') ? 'ms' : '1',
       gauge: {
-        dataPoints: hist.points.map((pt) => ({
+        dataPoints: validPoints.map((pt) => ({
           attributes: toAttrs(pt.labels),
           startTimeUnixNano: timeUnixNano,
           timeUnixNano,

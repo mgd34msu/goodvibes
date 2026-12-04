@@ -24,9 +24,10 @@
  *    `(allow network-outbound (remote ip "localhost:<ephemeralPort>"))`.
  */
 
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { accessSync, chmodSync, constants as fsConstants, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -115,6 +116,8 @@ export interface RunningSandboxEgressProxy {
   readonly mode: 'unix' | 'tcp';
   /** Listening TCP port on `127.0.0.1` when `mode === 'tcp'`. */
   readonly port?: number | undefined;
+  /** Per-command bearer/basic auth token required on TCP loopback connections (`mode === 'tcp'`). */
+  readonly authToken?: string | undefined;
   /** Host directory holding `egress.sock` and `bridge.py` when `mode === 'unix'`. */
   readonly socketDir?: string | undefined;
   /** Host path to the Unix domain socket when `mode === 'unix'`. */
@@ -275,7 +278,13 @@ function expandIpv6Groups(ip: string): number[] | null {
   return groups;
 }
 
-/** Return true when `ip` is a loopback, private, link-local, metadata, or reserved address. */
+/**
+ * Return true when `ip` is a loopback, private, link-local, metadata, or reserved address.
+ * IPv6 uses a fail-closed Global Unicast (`2000::/3`) allowlist (plus `::ffff:0:0/96`
+ * delegated to IPv4 checks, and `::1` only when `allowLoopback` is true) so local-use
+ * NAT64 (`64:ff9b:1::/48`), IPv4-compatible (`::/96`), IPv4-translated (`::ffff:0:0:0/96`),
+ * 6to4 (`2002::/16`), Teredo (`2001::/32`), ULA, link-local, and reserved ranges are all blocked.
+ */
 export function isBlockedIpAddress(ip: string, allowLoopback = false): boolean {
   const trimmed = ip.trim();
   const kind = net.isIP(trimmed);
@@ -285,32 +294,21 @@ export function isBlockedIpAddress(ip: string, allowLoopback = false): boolean {
   if (!groups) return true;
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number];
   const allZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
-  // :: unspecified
-  if (allZeroPrefix6 && g6 === 0 && g7 === 0) return true;
-  // ::1 loopback
+  // ::1 loopback (allowed only when allowLoopback is true)
   if (allZeroPrefix6 && g6 === 0 && g7 === 1) return !allowLoopback;
-  // ::ffff:0:0/96 IPv4-mapped IPv6
+  // ::ffff:0:0/96 IPv4-mapped IPv6 -> delegate strictly to IPv4 policy
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
     const mapped = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
     return isBlockedIpv4(mapped, allowLoopback);
   }
-  // 64:ff9b::/96 NAT64 well-known prefix
-  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
-    const mapped = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
-    return isBlockedIpv4(mapped, allowLoopback);
-  }
-  // fc00::/7 unique local addresses (ULA)
-  if ((g0 & 0xfe00) === 0xfc00) return true;
-  // fe80::/10 link-local
-  if ((g0 & 0xffc0) === 0xfe80) return true;
-  // fec0::/10 deprecated site-local
-  if ((g0 & 0xffc0) === 0xfec0) return true;
-  // ff00::/8 multicast
-  if ((g0 & 0xff00) === 0xff00) return true;
-  // 2001:db8::/32 documentation
+  // Fail-closed: only Global Unicast 2000::/3 may pass
+  if ((g0 & 0xe000) !== 0x2000) return true;
+  // Block IETF protocol assignments 2001::/23 (includes Teredo 2001::/32 and benchmarking 2001:2::/48)
+  if (g0 === 0x2001 && (g1 & 0xfe00) === 0x0000) return true;
+  // Block documentation 2001:db8::/32
   if (g0 === 0x2001 && g1 === 0x0db8) return true;
-  // 100::/64 discard prefix
-  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  // Block 6to4 2002::/16 (embeds arbitrary IPv4 addresses)
+  if (g0 === 0x2002) return true;
   return false;
 }
 
@@ -408,12 +406,45 @@ function parseConnectAuthority(authority: string): { readonly host: string; read
   return { host, port };
 }
 
+function constantTimeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function verifyProxyBasicAuth(headerValue: string | string[] | undefined, expectedToken: string): boolean {
+  const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+  if (!raw || !raw.startsWith('Basic ')) return false;
+  let decoded: string;
+  try {
+    decoded = Buffer.from(raw.slice(6).trim(), 'base64').toString('utf8');
+  } catch {
+    return false;
+  }
+  const sep = decoded.indexOf(':');
+  if (sep === -1) return false;
+  return constantTimeEqual(decoded.slice(sep + 1), expectedToken);
+}
+
 function parseForwardTarget(
   rawUrl: string,
-): { readonly scheme: 'http' | 'https'; readonly host: string; readonly port: number; readonly path: string } | null {
-  // 1. Host-terminated TLS gateway path: /__gv_https__/<host>[:<port>]/<path>
+  requiredGatewayToken?: string,
+): { readonly scheme: 'http' | 'https'; readonly host: string; readonly port: number; readonly path: string; readonly gatewayAuthFailed?: boolean } | null {
+  // 1. Host-terminated TLS gateway path:
+  //    - Unix socket mode: /__gv_https__/<host>[:<port>]/<path>
+  //    - Authenticated TCP mode: /__gv_https__/<token>/<host>[:<port>]/<path>
   if (rawUrl.startsWith(SANDBOX_EGRESS_GATEWAY_PREFIX)) {
-    const rest = rawUrl.slice(SANDBOX_EGRESS_GATEWAY_PREFIX.length);
+    let rest = rawUrl.slice(SANDBOX_EGRESS_GATEWAY_PREFIX.length);
+    if (requiredGatewayToken !== undefined) {
+      const tokSlash = rest.indexOf('/');
+      if (tokSlash <= 0) return { scheme: 'https', host: '', port: 443, path: '/', gatewayAuthFailed: true };
+      const suppliedToken = rest.slice(0, tokSlash);
+      if (!constantTimeEqual(suppliedToken, requiredGatewayToken)) {
+        return { scheme: 'https', host: '', port: 443, path: '/', gatewayAuthFailed: true };
+      }
+      rest = rest.slice(tokSlash + 1);
+    }
     const slashIdx = rest.indexOf('/');
     const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
     const path = slashIdx === -1 ? '/' : rest.slice(slashIdx);
@@ -568,31 +599,47 @@ def main():
             listener.close()
         except OSError:
             pass
-    sys.exit(rc)
+    sys.exit(128 - rc if rc < 0 else rc)
 
 if __name__ == "__main__":
     main()
 `;
 
-let cachedPython3Path: string | null | undefined;
+let cachedSandboxPython3Path: string | null | undefined;
 
-/** Locate an executable `python3` on PATH without spawning a subprocess. */
-export function resolveHostPython3Path(env: NodeJS.ProcessEnv = process.env): string | null {
-  if (env === process.env && cachedPython3Path !== undefined) return cachedPython3Path;
-  const searchDirs = (env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin').split(delimiter).filter(Boolean);
+const BWRAP_MOUNTED_SYSTEM_PREFIXES = ['/usr/', '/bin/', '/lib/', '/lib64/'] as const;
+
+/**
+ * Locate an executable `python3` whose canonical `realpath` resides inside the
+ * read-only system trees mounted by bubblewrap (`/usr`, `/bin`, `/lib`, `/lib64`),
+ * skipping pyenv/mise/conda/venv shims earlier on PATH.
+ */
+export function resolveSandboxPython3Path(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env === process.env && cachedSandboxPython3Path !== undefined) return cachedSandboxPython3Path;
+  const pathDirs = (env['PATH'] ?? '').split(delimiter).filter(Boolean);
+  const searchDirs = [...new Set([...pathDirs, '/usr/bin', '/bin'])];
   let found: string | null = null;
   for (const dir of searchDirs) {
     const candidate = join(dir, 'python3');
     try {
-      accessSync(candidate, fsConstants.X_OK);
-      found = candidate;
-      break;
+      const canonical = realpathSync(candidate);
+      if (!statSync(canonical).isFile()) continue;
+      accessSync(canonical, fsConstants.X_OK);
+      if (BWRAP_MOUNTED_SYSTEM_PREFIXES.some((prefix) => canonical.startsWith(prefix))) {
+        found = canonical;
+        break;
+      }
     } catch {
-      // continue searching PATH
+      // continue searching
     }
   }
-  if (env === process.env) cachedPython3Path = found;
+  if (env === process.env) cachedSandboxPython3Path = found;
   return found;
+}
+
+/** Backwards-compatible alias for {@link resolveSandboxPython3Path}. */
+export function resolveHostPython3Path(env: NodeJS.ProcessEnv = process.env): string | null {
+  return resolveSandboxPython3Path(env);
 }
 
 /**
@@ -611,6 +658,7 @@ export async function startSandboxEgressProxy(
   const allowedPorts = new Set<number>(options.allowedPorts ?? DEFAULT_ALLOWED_PORTS);
   const allowLoopback = options.allowLoopbackTargetsForTest === true;
   const allowInsecureTls = options.allowInsecureTlsForTest === true;
+  const tcpAuthToken = options.listenMode === 'tcp' ? randomBytes(16).toString('hex') : undefined;
   const lookup: HostDnsLookup = options.dnsLookup
     ?? ((hostname) => dnsLookup(hostname, { all: true, verbatim: true }));
 
@@ -626,8 +674,31 @@ export async function startSandboxEgressProxy(
   };
 
   const server = http.createServer({ maxHeaderSize: MAX_HEADER_BYTES }, (req, res) => {
+    const method = (req.method ?? 'GET').toUpperCase();
+    // Reject TRACE/TRACK unconditionally to prevent XST reflection of host-injected secret headers.
+    if (method === 'TRACE' || method === 'TRACK') {
+      res.writeHead(405, { 'Content-Type': 'text/plain' });
+      res.end('TRACE/TRACK methods are disabled by sandbox egress policy.\n');
+      return;
+    }
+
     const rawUrl = req.url ?? '';
-    const parsed = parseForwardTarget(rawUrl);
+    const isGatewayUrl = rawUrl.startsWith(SANDBOX_EGRESS_GATEWAY_PREFIX);
+    if (tcpAuthToken !== undefined && !isGatewayUrl && !verifyProxyBasicAuth(req.headers['proxy-authorization'], tcpAuthToken)) {
+      res.writeHead(407, {
+        'Content-Type': 'text/plain',
+        'Proxy-Authenticate': 'Basic realm="goodvibes-sandbox-egress"',
+      });
+      res.end('Proxy authentication required.\n');
+      return;
+    }
+
+    const parsed = parseForwardTarget(rawUrl, tcpAuthToken);
+    if (parsed?.gatewayAuthFailed) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Invalid sandbox egress gateway token.\n');
+      return;
+    }
     if (!parsed) {
       res.writeHead(400, { 'Content-Type': 'text/plain' });
       res.end('Sandbox egress proxy requires an absolute http:// URL or /__gv_https__/<host>/<path> gateway path.\n');
@@ -647,6 +718,16 @@ export async function startSandboxEgressProxy(
         if (!res.headersSent) {
           res.writeHead(resolved.status, { 'Content-Type': 'text/plain' });
           res.end(`${resolved.reason}\n`);
+        }
+        return;
+      }
+
+      // Never transmit host-injected credentials over cleartext HTTP in production.
+      const hasMatchingSecretRule = secretInjections.some((r) => matchesEgressDomain(resolved.target.hostname, [r.domain]));
+      if (hasMatchingSecretRule && parsed.scheme !== 'https' && !allowLoopback) {
+        if (!res.headersSent) {
+          res.writeHead(403, { 'Content-Type': 'text/plain' });
+          res.end('Host-side secret injection requires HTTPS via GOODVIBES_EGRESS_GATEWAY (cleartext HTTP refused).\n');
         }
         return;
       }
@@ -680,15 +761,18 @@ export async function startSandboxEgressProxy(
         upRes.pipe(res);
       };
 
+      // Use `agent: false` so each command owns isolated upstream sockets and never
+      // shares or destroys pooled keep-alive sockets in globalAgent.
       const upstreamReq = parsed.scheme === 'https'
         ? https.request(
             {
+              agent: false,
               host: resolved.target.pinnedAddress,
               port: resolved.target.port,
               family: resolved.target.family,
               servername: resolved.target.hostname,
               rejectUnauthorized: !allowInsecureTls,
-              method: req.method ?? 'GET',
+              method,
               path: parsed.path,
               headers: outHeaders,
               timeout: IDLE_SOCKET_TIMEOUT_MS,
@@ -697,10 +781,11 @@ export async function startSandboxEgressProxy(
           )
         : http.request(
             {
+              agent: false,
               host: resolved.target.pinnedAddress,
               port: resolved.target.port,
               family: resolved.target.family,
-              method: req.method ?? 'GET',
+              method,
               path: parsed.path,
               headers: outHeaders,
               timeout: IDLE_SOCKET_TIMEOUT_MS,
@@ -740,6 +825,14 @@ export async function startSandboxEgressProxy(
   server.on('connect', (req, clientSocket, head) => {
     const netClient = clientSocket as net.Socket;
     trackSocket(netClient);
+    if (tcpAuthToken !== undefined && !verifyProxyBasicAuth(req.headers['proxy-authorization'], tcpAuthToken)) {
+      netClient.end(
+        'HTTP/1.1 407 Proxy Authentication Required\r\n'
+        + 'Proxy-Authenticate: Basic realm="goodvibes-sandbox-egress"\r\n'
+        + 'Content-Type: text/plain\r\n\r\nProxy authentication required.\n',
+      );
+      return;
+    }
     const parsed = parseConnectAuthority(req.url ?? '');
     if (!parsed) {
       netClient.end('HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid CONNECT authority.\n');
@@ -825,6 +918,7 @@ export async function startSandboxEgressProxy(
       });
       chmodSync(socketPath, 0o600);
     } catch (err) {
+      try { server.close(); } catch { /* best-effort */ }
       try { rmSync(socketDir, { recursive: true, force: true }); } catch { /* best-effort */ }
       throw err;
     }
@@ -869,6 +963,7 @@ export async function startSandboxEgressProxy(
   return {
     mode: options.listenMode,
     ...(port !== undefined ? { port } : {}),
+    ...(tcpAuthToken !== undefined ? { authToken: tcpAuthToken } : {}),
     ...(socketDir !== undefined ? { socketDir } : {}),
     ...(socketPath !== undefined ? { socketPath } : {}),
     allowedDomains,

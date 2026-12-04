@@ -12,6 +12,8 @@ export interface OAuthLocalListenerConfig {
 
 export interface OAuthLocalListenerResult {
   readonly code: string;
+  /** RFC 9207 `iss` query parameter from the authorization redirect, when present. */
+  readonly iss?: string | undefined;
 }
 
 export interface OAuthLocalListener {
@@ -93,6 +95,7 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
       const state = url.searchParams.get('state');
       const code = url.searchParams.get('code');
       const error = url.searchParams.get('error');
+      const iss = url.searchParams.get('iss');
 
       if (state !== expectedState) {
         res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -116,7 +119,7 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(successHtml('Authentication completed.'));
-      settleSuccess({ code });
+      settleSuccess({ code, ...(iss !== null ? { iss } : {}) });
       close();
     } catch (error) {
       res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });

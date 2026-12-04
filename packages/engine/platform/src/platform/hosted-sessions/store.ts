@@ -331,7 +331,7 @@ export class HostedSessionStore {
       }
     }
     let nextTree = rawTree;
-    if (isRecordObject(rawTree) && Array.isArray(rawTree['entries'])) {
+    if (this.limits.maxMessagesPerSession > 0 && isRecordObject(rawTree) && Array.isArray(rawTree['entries'])) {
       const maxTreeEntries = Math.max(this.limits.maxMessagesPerSession * 2, 64);
       const entries = rawTree['entries'] as ReadonlyArray<Record<string, unknown>>;
       if (entries.length > maxTreeEntries) {
@@ -341,6 +341,7 @@ export class HostedSessionStore {
             byId.set(entry['id'], entry);
           }
         }
+        const hasExplicitNullLeaf = rawTree['activeLeafId'] === null;
         const activeLeafId = typeof rawTree['activeLeafId'] === 'string' ? rawTree['activeLeafId'] : null;
         const retainedIds = new Set<string>();
         const activeChain: string[] = [];
@@ -361,6 +362,20 @@ export class HostedSessionStore {
             retainedIds.add(entry['id']);
           }
         }
+        // Drop label entries whose targetId was pruned so listLabels() never returns dangling targets.
+        for (const entry of entries) {
+          if (
+            isRecordObject(entry)
+            && entry['type'] === 'label'
+            && typeof entry['id'] === 'string'
+            && retainedIds.has(entry['id'])
+          ) {
+            const targetId = typeof entry['targetId'] === 'string' ? entry['targetId'] : null;
+            if (!targetId || !retainedIds.has(targetId)) {
+              retainedIds.delete(entry['id']);
+            }
+          }
+        }
         const pruned = entries
           .filter((entry) => isRecordObject(entry) && typeof entry['id'] === 'string' && retainedIds.has(entry['id']))
           .map((entry) => {
@@ -369,11 +384,23 @@ export class HostedSessionStore {
               ? { ...entry, parentId: null }
               : entry;
           });
-        const nextActiveLeaf = activeLeafId && retainedIds.has(activeLeafId)
-          ? activeLeafId
-          : (pruned.length > 0 && typeof pruned[pruned.length - 1]?.['id'] === 'string'
-              ? String(pruned[pruned.length - 1]!['id'])
-              : null);
+        let nextActiveLeaf: string | null;
+        if (hasExplicitNullLeaf) {
+          nextActiveLeaf = null;
+        } else if (activeLeafId && retainedIds.has(activeLeafId)) {
+          nextActiveLeaf = activeLeafId;
+        } else {
+          // Never select a `label` node as activeLeafId (SessionTree hides children of label nodes).
+          let fallbackLeaf: string | null = null;
+          for (let i = pruned.length - 1; i >= 0; i--) {
+            const cand = pruned[i];
+            if (cand && cand['type'] !== 'label' && typeof cand['id'] === 'string') {
+              fallbackLeaf = cand['id'];
+              break;
+            }
+          }
+          nextActiveLeaf = fallbackLeaf;
+        }
         nextTree = { ...rawTree, activeLeafId: nextActiveLeaf, entries: pruned };
         changed = true;
       }

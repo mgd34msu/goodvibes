@@ -1,5 +1,5 @@
 import {
-  listBuiltinSubscriptionProviders,
+  beginSubscriptionSignIn,
   subscriptionState,
   type SecretsManager,
   type SubscriptionManager,
@@ -29,12 +29,28 @@ const LOGIN_OWNER_ONLY = {
 } as const;
 
 const COPILOT_SECRET_KEY = 'COPILOT_GITHUB_TOKEN';
-const COPILOT_DOMAIN_SECRET_KEY = 'COPILOT_GITHUB_DOMAIN';
+const MAX_COPILOT_POLL_MS = 15 * 60_000;
+
+function extractStoredCopilotDomain(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const domain = (parsed as { domain?: unknown }).domain;
+      if (typeof domain === 'string' && domain.trim()) return domain.trim();
+    }
+  } catch {
+    // Plain token string
+  }
+  return undefined;
+}
 
 /**
  * `/login` slash command shared between `goodvibes` (TUI) and `goodvibes-agent` (Agent).
  * Supports checking login status, GitHub Copilot device-code OAuth (including GitHub
- * Enterprise domains), OpenAI Codex PKCE OAuth start, and signing out.
+ * Enterprise domains), OpenAI Codex PKCE OAuth with local callback auto-completion,
+ * and signing out.
  */
 export function createLoginCommand<Ctx extends LoginCommandContext>(): DescribedCommand<Ctx> {
   return defineCommand<Ctx>({
@@ -69,8 +85,8 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
           }
           const copilotSecret = secrets ? await secrets.get(COPILOT_SECRET_KEY) : null;
           const copilotEnv = Boolean(process.env[COPILOT_SECRET_KEY]);
-          const copilotDomain = secrets ? (await secrets.get(COPILOT_DOMAIN_SECRET_KEY))?.reveal('owner-screen') : undefined;
           if (copilotSecret && !copilotSecret.empty) {
+            const copilotDomain = extractStoredCopilotDomain(copilotSecret.reveal('owner-screen'));
             lines.push(`  github-copilot: signed in via stored credential${copilotDomain ? ` (${copilotDomain})` : ''}`);
           } else if (copilotEnv) {
             lines.push('  github-copilot: active via COPILOT_GITHUB_TOKEN environment variable');
@@ -113,22 +129,34 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
           }
           const domain = normalizeGitHubDomain(String(values['domain'] ?? 'github.com'));
           const challenge = await startCopilotDeviceFlow({ domain });
+          let verificationOriginValid = false;
+          try {
+            verificationOriginValid = new URL(challenge.verificationUri).origin === `https://${challenge.domain}`;
+          } catch {
+            verificationOriginValid = false;
+          }
+          if (!verificationOriginValid) {
+            ctx.print(`Refusing GitHub Copilot verification URL "${challenge.verificationUri}" because its origin does not match https://${challenge.domain}.`);
+            ctx.renderRequest?.();
+            return;
+          }
           ctx.print([
-            `GitHub Copilot sign-in (${domain}):`,
+            `GitHub Copilot sign-in (${challenge.domain}):`,
             `  1. Open: ${challenge.verificationUri}`,
             `  2. Enter code: ${challenge.userCode}`,
             'Waiting for GitHub authorization...',
           ].join('\n'));
           ctx.renderRequest?.();
-          try { void openExternalUrl(challenge.verificationUri); } catch { /* headless / no browser */ }
-          const token = await pollCopilotDeviceToken(challenge);
-          await secrets.set(COPILOT_SECRET_KEY, token.accessToken, { scope: 'user' });
-          if (domain !== 'github.com') {
-            await secrets.set(COPILOT_DOMAIN_SECRET_KEY, domain, { scope: 'user' });
-          } else {
-            await secrets.delete(COPILOT_DOMAIN_SECRET_KEY, { scope: 'user' }).catch(() => {});
-          }
-          ctx.print(`GitHub Copilot sign-in succeeded for ${domain}. Token saved in the encrypted secret store.`);
+          void openExternalUrl(challenge.verificationUri).catch(() => { /* headless / no browser */ });
+          const pollTimeoutMs = Math.min(Math.max(60_000, (challenge.expiresIn || 900) * 1000), MAX_COPILOT_POLL_MS);
+          const token = await pollCopilotDeviceToken(challenge, { signal: AbortSignal.timeout(pollTimeoutMs) });
+          // Persist the GHE domain inside COPILOT_GITHUB_TOKEN (classified daemon-needed)
+          // while keeping plain github.com tokens stored verbatim for backward compatibility.
+          const persistedCredential = token.domain !== 'github.com'
+            ? JSON.stringify({ token: token.accessToken, domain: token.domain })
+            : token.accessToken;
+          await secrets.set(COPILOT_SECRET_KEY, persistedCredential);
+          ctx.print(`GitHub Copilot sign-in succeeded for ${token.domain}. Token saved in the encrypted secret store.`);
           ctx.renderRequest?.();
         },
       },
@@ -152,20 +180,37 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
             ctx.renderRequest?.();
             return;
           }
-          const builtin = listBuiltinSubscriptionProviders().find((p) => p.provider === 'openai');
-          if (!builtin) {
-            ctx.print('OpenAI Codex OAuth provider configuration is not available.');
-            ctx.renderRequest?.();
-            return;
-          }
-          const started = await subs.beginOAuthLogin('openai', builtin.oauth);
-          ctx.print([
+          const started = await beginSubscriptionSignIn(
+            { manager: subs, service: () => undefined },
+            'openai',
+            true,
+          );
+          const lines = [
             'OpenAI Codex OAuth sign-in started:',
             `  Open: ${started.authorizationUrl}`,
-            'Complete sign-in in your browser. If the callback does not auto-complete, run `goodvibes subscriptions login openai` in a terminal.',
-          ].join('\n'));
+          ];
+          if (started.finishes === 'on-its-own') {
+            lines.push('Complete sign-in in your browser; this session is listening for the OAuth callback and will save your login automatically.');
+          } else {
+            if (started.listenerNote) lines.push(`  Note: ${started.listenerNote}`);
+            lines.push('After signing in, run `goodvibes subscription login openai finish <code-or-url>` to complete login.');
+          }
+          ctx.print(lines.join('\n'));
           ctx.renderRequest?.();
-          try { void openExternalUrl(started.authorizationUrl); } catch { /* headless / no browser */ }
+          void openExternalUrl(started.authorizationUrl).catch(() => { /* headless / no browser */ });
+          if (started.completion) {
+            void started.completion.then(
+              () => {
+                ctx.print('OpenAI Codex OAuth sign-in completed and saved.');
+                ctx.renderRequest?.();
+              },
+              (err: unknown) => {
+                const detail = err instanceof Error ? err.message : String(err);
+                ctx.print(`OpenAI Codex OAuth callback did not complete (${detail}). Run \`goodvibes subscription login openai finish <code-or-url>\` if you copied the redirect URL.`);
+                ctx.renderRequest?.();
+              },
+            );
+          }
         },
       },
       {
@@ -203,8 +248,8 @@ export function createLoginCommand<Ctx extends LoginCommandContext>(): Described
           } else if (provider === 'github-copilot' || provider === 'copilot') {
             const secrets = ctx.platform?.secretsManager;
             if (secrets) {
+              await secrets.delete(COPILOT_SECRET_KEY).catch(() => {});
               await secrets.delete(COPILOT_SECRET_KEY, { scope: 'user' }).catch(() => {});
-              await secrets.delete(COPILOT_DOMAIN_SECRET_KEY, { scope: 'user' }).catch(() => {});
             }
             ctx.print('Cleared stored GitHub Copilot credentials.');
           } else {

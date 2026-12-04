@@ -89,8 +89,12 @@ describe('sandbox host-side egress proxy and secret injection', () => {
       expect(isValidSecretInjectionRule(bad)).toBe(false);
     }
 
-    // SSRF IP blocklist (IPv4, IPv6, IPv4-mapped IPv6, NAT64, cloud metadata, CGNAT)
-    for (const blocked of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '::1', '::', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254', '64:ff9b::169.254.169.254']) {
+    // SSRF IP blocklist (IPv4, IPv6, IPv4-mapped/compatible IPv6, NAT64 well-known & local-use, 6to4, doc, cloud metadata, CGNAT)
+    for (const blocked of [
+      '127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
+      '::1', '::', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254', '::127.0.0.1',
+      '64:ff9b::169.254.169.254', '64:ff9b:1::169.254.169.254', '2002:7f00:0001::1', '2001:db8::1',
+    ]) {
       expect(isBlockedIpAddress(blocked)).toBe(true);
     }
     expect(isBlockedIpAddress('1.1.1.1')).toBe(false);
@@ -120,31 +124,48 @@ describe('sandbox host-side egress proxy and secret injection', () => {
       },
     });
     try {
+      expect(proxy.authToken).toBeTruthy();
+      const proxyAuth = `Proxy-Authorization: Basic ${Buffer.from(`gv:${proxy.authToken!}`).toString('base64')}\r\n`;
+
+      // 0. Unauthenticated TCP proxy request is refused with 407
+      const unauth = await rawHttpViaTcp(
+        proxy.port!,
+        `GET http://api.allowed.example:${upstream.port}/v1/me HTTP/1.1\r\nHost: api.allowed.example:${upstream.port}\r\nConnection: close\r\n\r\n`,
+      );
+      expect(unauth).toContain('407');
+
+      // 0b. TRACE method is refused with 405 before secret injection or upstream dispatch
+      const traceResp = await rawHttpViaTcp(
+        proxy.port!,
+        `TRACE http://api.allowed.example:${upstream.port}/v1/me HTTP/1.1\r\nHost: api.allowed.example:${upstream.port}\r\n${proxyAuth}Connection: close\r\n\r\n`,
+      );
+      expect(traceResp).toContain('405');
+
       // 1. Unlisted domain is denied (403)
       const deniedDomain = await rawHttpViaTcp(
         proxy.port!,
-        `GET http://blocked.example:${upstream.port}/hello HTTP/1.1\r\nHost: blocked.example:${upstream.port}\r\nConnection: close\r\n\r\n`,
+        `GET http://blocked.example:${upstream.port}/hello HTTP/1.1\r\nHost: blocked.example:${upstream.port}\r\n${proxyAuth}Connection: close\r\n\r\n`,
       );
       expect(deniedDomain).toContain('403');
 
       // 2. Non-allowlisted port is denied (403)
       const deniedPort = await rawHttpViaTcp(
         proxy.port!,
-        `CONNECT api.allowed.example:22 HTTP/1.1\r\nHost: api.allowed.example:22\r\n\r\n`,
+        `CONNECT api.allowed.example:22 HTTP/1.1\r\nHost: api.allowed.example:22\r\n${proxyAuth}\r\n`,
       );
       expect(deniedPort).toContain('403');
 
       // 3. SSRF DNS target resolving to metadata IP is denied (403)
       const deniedSsrf = await rawHttpViaTcp(
         proxy.port!,
-        `GET http://ssrf.allowed.example:${upstream.port}/latest/meta-data HTTP/1.1\r\nHost: ssrf.allowed.example:${upstream.port}\r\nConnection: close\r\n\r\n`,
+        `GET http://ssrf.allowed.example:${upstream.port}/latest/meta-data HTTP/1.1\r\nHost: ssrf.allowed.example:${upstream.port}\r\n${proxyAuth}Connection: close\r\n\r\n`,
       );
       expect(deniedSsrf).toContain('403');
 
       // 4. Matched domain gets host-injected Authorization (overwriting any spoofed client Authorization)
       const matched = await rawHttpViaTcp(
         proxy.port!,
-        `GET http://api.allowed.example:${upstream.port}/v1/me HTTP/1.1\r\nHost: api.allowed.example:${upstream.port}\r\nAuthorization: Bearer spoofed\r\nConnection: close\r\n\r\n`,
+        `GET http://api.allowed.example:${upstream.port}/v1/me HTTP/1.1\r\nHost: api.allowed.example:${upstream.port}\r\n${proxyAuth}Authorization: Bearer spoofed\r\nConnection: close\r\n\r\n`,
       );
       expect(matched).toContain('200 OK');
       expect(upstream.requests.at(-1)?.auth).toBe(`Bearer ${secretValue}`);
@@ -152,7 +173,7 @@ describe('sandbox host-side egress proxy and secret injection', () => {
       // 5. Other allowlisted domain NEVER receives api.allowed.example's secret
       const other = await rawHttpViaTcp(
         proxy.port!,
-        `GET http://other.allowed.example:${upstream.port}/v1/public HTTP/1.1\r\nHost: other.allowed.example:${upstream.port}\r\nConnection: close\r\n\r\n`,
+        `GET http://other.allowed.example:${upstream.port}/v1/public HTTP/1.1\r\nHost: other.allowed.example:${upstream.port}\r\n${proxyAuth}Connection: close\r\n\r\n`,
       );
       expect(other).toContain('200 OK');
       expect(upstream.requests.at(-1)?.auth).toBeUndefined();
@@ -160,7 +181,7 @@ describe('sandbox host-side egress proxy and secret injection', () => {
       // 6. 302 Redirect is returned raw to client (proxy never follows cross-domain redirect)
       const redirect = await rawHttpViaTcp(
         proxy.port!,
-        `GET http://api.allowed.example:${upstream.port}/redirect HTTP/1.1\r\nHost: api.allowed.example:${upstream.port}\r\nConnection: close\r\n\r\n`,
+        `GET http://api.allowed.example:${upstream.port}/redirect HTTP/1.1\r\nHost: api.allowed.example:${upstream.port}\r\n${proxyAuth}Connection: close\r\n\r\n`,
       );
       expect(redirect).toContain('302');
       expect(redirect).toContain('Location: http://evil.example/steal');
@@ -168,7 +189,7 @@ describe('sandbox host-side egress proxy and secret injection', () => {
       // 7. CONNECT tunnel succeeds for allowlisted domain+port
       const connectResp = await new Promise<string>((resolveConn, rejectConn) => {
         const sock = net.connect({ host: '127.0.0.1', port: proxy.port! }, () => {
-          sock.write(`CONNECT api.allowed.example:${upstream.port} HTTP/1.1\r\nHost: api.allowed.example:${upstream.port}\r\n\r\n`);
+          sock.write(`CONNECT api.allowed.example:${upstream.port} HTTP/1.1\r\nHost: api.allowed.example:${upstream.port}\r\n${proxyAuth}\r\n`);
         });
         let buf = '';
         sock.on('data', (chunk) => {
@@ -181,6 +202,26 @@ describe('sandbox host-side egress proxy and secret injection', () => {
         sock.on('error', rejectConn);
       });
       expect(connectResp).toContain('200 Connection Established');
+
+      // 8. Cleartext HTTP secret injection is refused (403) in production mode (allowLoopbackTargetsForTest: false)
+      const tlsStrictProxy = await startSandboxEgressProxy({
+        allowedDomains: ['api.allowed.example'],
+        secretInjections: [rule],
+        resolveSecret: async (key) => (key === 'api_tok' ? secretValue : null),
+        listenMode: 'tcp',
+        allowedPorts: [80, 443],
+        dnsLookup: async () => [{ address: '1.1.1.1', family: 4 }],
+      });
+      try {
+        const strictAuth = `Proxy-Authorization: Basic ${Buffer.from(`gv:${tlsStrictProxy.authToken!}`).toString('base64')}\r\n`;
+        const cleartextRefused = await rawHttpViaTcp(
+          tlsStrictProxy.port!,
+          `GET http://api.allowed.example:80/v1/me HTTP/1.1\r\nHost: api.allowed.example:80\r\n${strictAuth}Connection: close\r\n\r\n`,
+        );
+        expect(cleartextRefused).toContain('403');
+      } finally {
+        await tlsStrictProxy.close();
+      }
     } finally {
       await proxy.close();
       await upstream.close();
@@ -196,7 +237,7 @@ describe('sandbox host-side egress proxy and secret injection', () => {
       egressProxyPort: 43210,
     });
     const denyIdx = sbpl.indexOf('(deny network*)');
-    const allowIdx = sbpl.indexOf('(allow network-outbound (remote ip "localhost:43210"))');
+    const allowIdx = sbpl.indexOf('(allow network-outbound (remote tcp "localhost:43210"))');
     expect(denyIdx).toBeGreaterThan(-1);
     expect(allowIdx).toBeGreaterThan(denyIdx);
 

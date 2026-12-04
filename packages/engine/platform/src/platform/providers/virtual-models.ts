@@ -69,12 +69,18 @@ export interface VirtualModelProviderHost {
  * `DecisionRouterProvider` so a virtual model can never recurse into itself
  * or another virtual provider.
  */
+export interface VirtualModelRouteStateHooks {
+  readonly readRouteState?: ((sessionId?: string) => Record<string, unknown>) | undefined;
+  readonly writeRouteState?: ((virtualModelId: string, state: Record<string, unknown>, sessionId?: string) => void) | undefined;
+}
+
 export class VirtualModelProvider implements LLMProvider {
   readonly name: string;
   readonly modelSource: ProviderModelSource = { kind: 'dated-static', asOf: '2026-12-03' };
   readonly credentialAuthority = 'anonymous' as const;
 
   private readonly definitions = new Map<string, VirtualModelDefinition>();
+  private readonly routeStateHooks = new Map<string, VirtualModelRouteStateHooks>();
   private activeModelId: string | undefined;
 
   constructor(
@@ -88,14 +94,20 @@ export class VirtualModelProvider implements LLMProvider {
     return [...this.definitions.keys()];
   }
 
-  addDefinition(def: VirtualModelDefinition): () => void {
+  addDefinition(def: VirtualModelDefinition, hooks?: VirtualModelRouteStateHooks): () => void {
     const id = def.id.trim();
     if (!id) throw new Error('Virtual model definition requires a non-empty id.');
     this.definitions.set(id, def);
+    if (hooks && (hooks.readRouteState || hooks.writeRouteState)) {
+      this.routeStateHooks.set(id, hooks);
+    } else {
+      this.routeStateHooks.delete(id);
+    }
     this.activeModelId ??= id;
     return () => {
       if (this.definitions.get(id) === def) {
         this.definitions.delete(id);
+        this.routeStateHooks.delete(id);
         if (this.activeModelId === id) {
           this.activeModelId = this.definitions.keys().next().value;
         }
@@ -154,7 +166,10 @@ export class VirtualModelProvider implements LLMProvider {
 
     const sessionId = input.context?.sessionId;
     const turnId = input.context?.turnId;
-    let routeState: Record<string, unknown> = this.host.readRouteState?.(sessionId) ?? {};
+    const modelHooks = this.routeStateHooks.get(def.id);
+    const readState = modelHooks?.readRouteState ?? this.host.readRouteState;
+    const writeState = modelHooks?.writeRouteState ?? this.host.writeRouteState;
+    let routeState: Record<string, unknown> = readState?.(sessionId) ?? {};
     let stateMutated = false;
 
     const userTurns = input.messages.filter((m) => m.role === 'user').length;
@@ -181,7 +196,7 @@ export class VirtualModelProvider implements LLMProvider {
       stateMutated = true;
     }
     if (stateMutated) {
-      this.host.writeRouteState?.(def.id, routeState, sessionId);
+      writeState?.(def.id, routeState, sessionId);
     }
 
     const resolved = this.host.resolveTarget({

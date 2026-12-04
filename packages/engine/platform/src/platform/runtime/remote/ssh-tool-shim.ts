@@ -622,14 +622,30 @@ const REMOTE_SHIM_PYTHON = [
   '  if is_prot_gv(root) or is_prot_gv(os.path.realpath(root)): return []',
   '  rel=os.path.basename(root)',
   '  return [] if any(match_glob(rel,ep) for ep in ex) else [(rel,root)]',
-  ' out_files=[]',
+  ' out_files=[]; seen_dirs=set()',
+  ' try:',
+  '  rs=os.stat(root); seen_dirs.add((rs.st_dev,rs.st_ino))',
+  ' except OSError: pass',
   ' for dirpath,dirnames,filenames in os.walk(root,followlinks=follow_links):',
+  '  in_gv_root=os.path.basename(dirpath).lower()==".goodvibes"',
   '  kept_dirs=[]',
   '  for d in sorted(dirnames):',
   '   if d in (".git","node_modules"): continue',
-  '   if not include_hidden and d.startswith("."): continue',
+  '   if not include_hidden and d.startswith(".") and not in_gv_root: continue',
   '   sub=os.path.join(dirpath,d)',
-  '   if d.lower()!=".goodvibes" and (is_prot_gv(sub,True) or is_prot_gv(os.path.realpath(sub),True)): continue',
+  '   if in_gv_root:',
+  '    if d not in ("worktrees",".worktrees") or os.path.islink(sub): continue',
+  '   elif d.lower()==".goodvibes":',
+  '    if os.path.islink(sub) or not os.path.isdir(sub): continue',
+  '   elif os.path.basename(os.path.dirname(dirpath)).lower()==".goodvibes" and os.path.basename(dirpath) in ("worktrees",".worktrees"):',
+  '    if is_prot_gv(sub,True) or is_prot_gv(os.path.realpath(sub),True): continue',
+  '   elif is_prot_gv(sub,True) or is_prot_gv(os.path.realpath(sub),True): continue',
+  '   if follow_links:',
+  '    try:',
+  '     st=os.stat(sub); key=(st.st_dev,st.st_ino)',
+  '     if key in seen_dirs: continue',
+  '     seen_dirs.add(key)',
+  '    except OSError: continue',
   '   kept_dirs.append(d)',
   '  dirnames[:]=kept_dirs',
   '  for fn in sorted(filenames):',
@@ -708,7 +724,8 @@ const REMOTE_SHIM_PYTHON = [
   '      full=rp(pt,cwd); check_gv_path(full,False,True); mode=str(it_d.get("mode") or "fail_if_exists")',
   '      if mode=="restore": raise ValueError("Remote SSH shim does not support backup restore mode")',
   '      if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
-  '      if mode=="fail_if_exists" and os.path.exists(full): raise FileExistsError(f"File already exists: {pt}")',
+  '      if mode=="fail_if_exists" and os.path.lexists(full): raise FileExistsError(f"File already exists: {pt}")',
+  '      if mode=="backup": check_gv_path(full+".bak",False,True)',
   '      bts=write_bytes_of(it_d)',
   '      planned.append((pt,full,mode,bts))',
   '     except Exception as ie:',
@@ -719,8 +736,18 @@ const REMOTE_SHIM_PYTHON = [
   '     for pt,full,mode,bts in planned:',
   '      try:',
   '       if not dry:',
+  '        check_gv_path(full,False,True)',
   '        os.makedirs(os.path.dirname(full) or ".",exist_ok=True)',
-  '        if mode=="backup" and os.path.exists(full): shutil.copy2(full,full+".bak")',
+  '        if mode=="backup" and os.path.exists(full):',
+  '         bak=full+".bak"; check_gv_path(bak,False,True)',
+  '         if os.path.islink(bak): raise PermissionError("Refusing to write backup through symlink")',
+  '         fd_b=os.open(bak,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|getattr(os,"O_NOFOLLOW",0),0o600)',
+  '         try:',
+  '          with open(full,"rb") as sf, os.fdopen(fd_b,"wb") as df: shutil.copyfileobj(sf,df)',
+  '         except Exception:',
+  '          try: os.close(fd_b)',
+  '          except OSError: pass',
+  '          raise',
   '        with open(full,"wb") as f: f.write(bts)',
   '       results.append({"path":pt,"ok":True,"bytes":len(bts),"dry_run":dry})',
   '      except Exception as ie:',
@@ -761,6 +788,7 @@ const REMOTE_SHIM_PYTHON = [
   '    else:',
   '     if not dry:',
   '      for full in dirty:',
+  '       check_gv_path(full,False,True)',
   '       with open(full,"wb") as f: f.write(staged[full].encode("utf-8"))',
   '     out={"output":json.dumps({"edits":results})}',
   '     if failed>0: out["exitCode"]=1',
@@ -1025,6 +1053,9 @@ export function createSshStdioTransport(
     if (!id) {
       return Promise.reject(new Error('SSH tool shim frame is missing request id.'));
     }
+    if (pending.has(id)) {
+      return Promise.reject(new Error(`Duplicate in-flight SSH tool shim request id "${id}".`));
+    }
     return new Promise<string>((resolve, reject) => {
       const onAbort = (): void => {
         pending.delete(id);
@@ -1054,11 +1085,13 @@ export function createSshStdioTransport(
     });
   };
 
+  let pingSeq = 0;
   return {
     sendFrame,
     async ping(signal?: AbortSignal): Promise<void> {
+      const pingId = `ssh_ping_${++pingSeq}`;
       const raw = await sendFrame(
-        `${JSON.stringify({ jsonrpc: '2.0', id: 'ssh_ping', method: 'ping', params: {} })}\n`,
+        `${JSON.stringify({ jsonrpc: '2.0', id: pingId, method: 'ping', params: {} })}\n`,
         signal,
       );
       const reply = decodeShimFrame(raw);
@@ -1087,6 +1120,7 @@ export function readLocalTailscaleStatusJson(): string | undefined {
     const res = Bun.spawnSync(['tailscale', 'status', '--json'], {
       stdout: 'pipe',
       stderr: 'pipe',
+      timeout: 3_000,
     });
     if (res.exitCode !== 0) return undefined;
     const text = new TextDecoder().decode(res.stdout).trim();

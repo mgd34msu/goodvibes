@@ -1060,7 +1060,7 @@ async function runAgentTaskWithPolicy(context: AgentOrchestratorRunContext, reco
           // Core tools in full, the rest one line each; a closing request keeps them (providers reject a tool history without them) and its calls are not run.
           toolDefinitions = toolRegistry.getModelToolDefinitions();
           const answersCarried = inlet.beforeRequest();
-          response = await chat({
+          response = await subagentConversationStorage.run(activeConversation, () => chat({
             model: activeRoute.modelId,
             messages: activeConversation.getMessagesForRequest(),
             tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
@@ -1073,7 +1073,7 @@ async function runAgentTaskWithPolicy(context: AgentOrchestratorRunContext, reco
             onDelta,
             // The turn loop owns retrying this request; the provider does not retry it again.
             maxRetries: 0,
-          });
+          }));
           terminal.assertCurrent();
           activeConversation.hostInstructions.delivered();
           inlet.accepted(answersCarried);

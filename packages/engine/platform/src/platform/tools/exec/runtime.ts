@@ -363,8 +363,11 @@ async function runCommand(
   const assertCurrent = () => { signal?.throwIfAborted(); policy.assertCurrent?.(); };
   const cwd = resolveCwd(cmdInput.cwd, workingDirectory);
   // A turn on someone else's input: its project read-only, none of the owner's writable extras (containment.ts).
-  const resolved = await resolveRuntimeSandboxPlan(policy.sandbox, cmdStr, workingDirectory, cwd, { signal, assertCurrent },
-    !policy.capturedInput && turnWritesNoFile());
+  const resolved = await resolveRuntimeSandboxPlan(policy.sandbox, cmdStr, workingDirectory, cwd, {
+    signal,
+    assertCurrent,
+    allocateRunResources: !policy.capturedInput,
+  }, !policy.capturedInput && turnWritesNoFile());
   let plan: ExecSandboxPlan | null = resolved;
   let admission: SandboxEscalationPermit | undefined;
   let privateTmpHandedOff = false;
@@ -480,7 +483,9 @@ async function runAdmittedCommand(
   const egressEnv: Record<string, string> = {};
   if (sandboxPlan?.sandboxed && sandboxPlan.egressProxy) {
     if (sandboxPlan.egressProxy.mode === 'tcp' && sandboxPlan.egressProxy.port !== undefined) {
-      const proxyUrl = `http://127.0.0.1:${sandboxPlan.egressProxy.port}`;
+      const authSegment = sandboxPlan.egressProxy.authToken ? `gv:${sandboxPlan.egressProxy.authToken}@` : '';
+      const proxyUrl = `http://${authSegment}127.0.0.1:${sandboxPlan.egressProxy.port}`;
+      const gatewayBase = `http://127.0.0.1:${sandboxPlan.egressProxy.port}${SANDBOX_EGRESS_GATEWAY_PREFIX.slice(0, -1)}`;
       egressEnv['HTTP_PROXY'] = proxyUrl;
       egressEnv['HTTPS_PROXY'] = proxyUrl;
       egressEnv['http_proxy'] = proxyUrl;
@@ -488,7 +493,9 @@ async function runAdmittedCommand(
       egressEnv['ALL_PROXY'] = proxyUrl;
       egressEnv['NO_PROXY'] = 'localhost,127.0.0.1,::1';
       egressEnv['no_proxy'] = 'localhost,127.0.0.1,::1';
-      egressEnv['GOODVIBES_EGRESS_GATEWAY'] = `${proxyUrl}${SANDBOX_EGRESS_GATEWAY_PREFIX.slice(0, -1)}`;
+      egressEnv['GOODVIBES_EGRESS_GATEWAY'] = sandboxPlan.egressProxy.authToken
+        ? `${gatewayBase}/${sandboxPlan.egressProxy.authToken}`
+        : gatewayBase;
     } else if (sandboxPlan.egressProxy.mode === 'unix') {
       egressEnv['GOODVIBES_EGRESS_SOCKET'] = SANDBOX_EGRESS_SOCKET_PATH;
     }
@@ -1148,34 +1155,16 @@ async function runWithRetry(
   const backoff = cmdInput.retry.backoff ?? 'exponential';
   const retryOn = cmdInput.retry.on;
   let lastResult: ExecCommandResult | undefined;
-  let pendingObservation: RetryJudgmentObservation | undefined;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    signal?.throwIfAborted();
-    lastResult = await runCommand(processManager, overflowHandler, featureFlags, cmdStr, cmdInput, workingDirectory, globalTimeout, scrub, policy, signal);
-    if (pendingObservation) {
-      // Measurement-only: attach deterministic retry outcome truth to the prior Jev decision.
-      const obs = pendingObservation;
-      pendingObservation = undefined;
-      const answers = Object.keys(EXEC_FAILURE_OPTIONS);
-      if (lastResult.success) {
-        recordDecisionTruth(obs.decisionId, {
-          source: 'outcome',
-          checks: [{
-            fixture: 'live:exec-retry',
-            aspect: 'category',
-            expected: obs.category,
-            got: obs.category,
-            correct: true,
-            signal: obs.signal,
-            outcome: obs.outcome,
-            answers,
-          }],
-        }, { site: EXEC_RETRY_SITE });
-      } else if (
-        lastResult.exit_code === obs.priorExitCode
+  const pendingObservations: RetryJudgmentObservation[] = [];
+  const flushFinalFailureObservations = (finalResult: ExecCommandResult): void => {
+    if (pendingObservations.length === 0 || finalResult.timed_out || finalResult.cancelled) return;
+    const answers = Object.keys(EXEC_FAILURE_OPTIONS);
+    const finalTail = outputTail(finalResult.stderr).trim();
+    for (const obs of pendingObservations) {
+      if (
+        finalResult.exit_code === obs.priorExitCode
         && obs.priorStderrTail.length > 0
-        && outputTail(lastResult.stderr).trim() === obs.priorStderrTail
+        && finalTail === obs.priorStderrTail
       ) {
         recordDecisionTruth(obs.decisionId, {
           source: 'outcome',
@@ -1192,17 +1181,44 @@ async function runWithRetry(
         }, { site: EXEC_RETRY_SITE });
       }
     }
+    pendingObservations.length = 0;
+  };
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    signal?.throwIfAborted();
+    lastResult = await runCommand(processManager, overflowHandler, featureFlags, cmdStr, cmdInput, workingDirectory, globalTimeout, scrub, policy, signal);
     if (lastResult.success) {
+      if (pendingObservations.length > 0) {
+        // Measurement-only: an eventual retry succeeded, proving all prior retryable classifications were transient.
+        const answers = Object.keys(EXEC_FAILURE_OPTIONS);
+        for (const obs of pendingObservations) {
+          recordDecisionTruth(obs.decisionId, {
+            source: 'outcome',
+            checks: [{
+              fixture: 'live:exec-retry',
+              aspect: 'category',
+              expected: obs.category,
+              got: obs.category,
+              correct: true,
+              signal: obs.signal,
+              outcome: obs.outcome,
+              answers,
+            }],
+          }, { site: EXEC_RETRY_SITE });
+        }
+        pendingObservations.length = 0;
+      }
       return { ...lastResult, retries: attempt };
     }
     if (attempt < maxRetries) {
       const decision = await decideRetry(lastResult, retryOn, signal);
       if (!decision.retry) {
+        flushFinalFailureObservations(lastResult);
         logger.debug('exec: not retrying', { cmd: cmdStr, attempt, stderr: lastResult.stderr.slice(0, 200) });
         return { ...lastResult, retries: attempt,
           ...(decision.note === undefined ? {} : { warnings: [...(lastResult.warnings ?? []), decision.note] }) };
       }
-      pendingObservation = decision.observation;
+      if (decision.observation) pendingObservations.push(decision.observation);
       const delay = computeRetryDelay(attempt, delayMs, backoff, maxDelayMs);
       logger.debug('exec: retrying after jittered delay', { cmd: cmdStr, attempt, delay: Math.round(delay) });
       await sleep(delay, signal === undefined ? {} : { signal });
@@ -1210,6 +1226,7 @@ async function runWithRetry(
     }
   }
 
+  flushFinalFailureObservations(lastResult!);
   return { ...lastResult!, retries: maxRetries };
 }
 

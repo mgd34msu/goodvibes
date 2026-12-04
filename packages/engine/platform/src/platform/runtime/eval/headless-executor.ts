@@ -27,9 +27,12 @@ function extractTelemetry(result: Record<string, unknown> | undefined): TaskSess
   const inputTokens = numField(usage, 'inputTokens', 'input_tokens', 'promptTokens') ?? numField(result, 'inputTokens');
   const outputTokens = numField(usage, 'outputTokens', 'output_tokens', 'completionTokens') ?? numField(result, 'outputTokens');
   const cachedInputTokens = numField(usage, 'cachedInputTokens', 'cacheReadTokens', 'cache_read_input_tokens') ?? numField(result, 'cachedInputTokens');
-  const costUsd = numField(usage, 'costUsd', 'cost_usd', 'cost') ?? numField(result, 'costUsd', 'cost');
-  const turns = numField(result, 'turns', 'turnCount');
-  const toolCalls = numField(result, 'toolCalls', 'toolCallCount');
+  const costUsdCents = numField(usage, 'costUsdCents', 'cost_usd_cents') ?? numField(result, 'costUsdCents');
+  const costUsd = numField(usage, 'costUsd', 'cost_usd', 'cost')
+    ?? numField(result, 'costUsd', 'cost')
+    ?? (costUsdCents !== undefined ? costUsdCents / 100 : undefined);
+  const turns = numField(result, 'turns', 'turnCount') ?? numField(usage, 'modelCalls', 'turns', 'turnCount');
+  const toolCalls = numField(result, 'toolCalls', 'toolCallCount') ?? numField(usage, 'toolCalls', 'toolCallCount');
   if (
     inputTokens === undefined
     && outputTokens === undefined

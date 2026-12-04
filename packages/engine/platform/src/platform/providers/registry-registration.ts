@@ -309,7 +309,15 @@ export class RegistryRegistrationController {
       throw new Error(`Provider '${providerName}' is already registered as a non-virtual provider.`);
     }
 
-    const removeDef = virtualProvider.addDefinition(def);
+    const removeDef = virtualProvider.addDefinition(
+      def,
+      options && (options.readRouteState || options.writeRouteState)
+        ? {
+            ...(options.readRouteState ? { readRouteState: options.readRouteState } : {}),
+            ...(options.writeRouteState ? { writeRouteState: options.writeRouteState } : {}),
+          }
+        : undefined,
+    );
     const modelDef: ModelDefinition = withRegistryKey({
       id: def.id.trim(),
       provider: providerName,

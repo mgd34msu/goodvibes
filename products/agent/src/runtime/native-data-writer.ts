@@ -2,7 +2,7 @@ import {
   admitInstalledDataWriterOrExplain,
   type InstalledDataWriter,
   type InstalledDataWriterAdmission,
-} from '@goodvibes/engine/terminal-shell';
+} from '@goodvibes/engine/terminal-shell/native-data-writer';
 import { COMPILED_VERSION } from '../version.ts';
 
 export { admitInstalledDataWriterOrExplain, type InstalledDataWriterAdmission };

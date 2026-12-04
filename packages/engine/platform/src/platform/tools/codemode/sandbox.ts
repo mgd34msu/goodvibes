@@ -195,18 +195,23 @@ export async function executeCodemodeScript(
   runtime.setMemoryLimit(memoryBytes);
   runtime.setMaxStackSize(1024 * 1024);
 
-  const effectiveTimeoutMs = Math.max(50, Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000);
+  const MAX_TIMER_MS = 2_147_483_647;
+  const effectiveTimeoutMs = Math.min(
+    MAX_TIMER_MS,
+    Math.max(50, Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000),
+  );
   const deadline = Date.now() + effectiveTimeoutMs;
   let interruptedReason: string | null = null;
+  let aborted = false;
   let disposed = false;
 
   runtime.setInterruptHandler(() => {
-    if (signal?.aborted) {
+    if (aborted || signal?.aborted) {
       interruptedReason = 'Codemode execution aborted.';
       return true;
     }
     if (Date.now() > deadline) {
-      interruptedReason = `Codemode execution exceeded timeout of ${options.timeoutMs}ms.`;
+      interruptedReason = `Codemode execution exceeded timeout of ${effectiveTimeoutMs}ms.`;
       return true;
     }
     return false;
@@ -220,8 +225,8 @@ export async function executeCodemodeScript(
   let toolCallsInvoked = 0;
 
   const drainPendingJobs = (): void => {
-    if (disposed) return;
-    while (!disposed) {
+    if (disposed || aborted) return;
+    while (!disposed && !aborted) {
       const pending = runtime.executePendingJobs();
       if (pending.error) {
         pending.error.dispose();
@@ -242,9 +247,10 @@ export async function executeCodemodeScript(
   let onAbort: (() => void) | undefined;
   const abortPromise = new Promise<never>((_, reject) => {
     onAbort = () => {
+      aborted = true;
       interruptedReason = 'Codemode execution aborted.';
-      if (!localAbort.signal.aborted) localAbort.abort(new Error(interruptedReason));
       reject(new Error(interruptedReason));
+      if (!localAbort.signal.aborted) localAbort.abort(new Error(interruptedReason));
     };
     if (signal) {
       if (signal.aborted) {
@@ -254,9 +260,10 @@ export async function executeCodemodeScript(
       signal.addEventListener('abort', onAbort, { once: true });
     }
     timeoutTimer = setTimeout(() => {
-      interruptedReason = `Codemode execution exceeded timeout of ${options.timeoutMs}ms.`;
-      if (!localAbort.signal.aborted) localAbort.abort(new Error(interruptedReason));
+      aborted = true;
+      interruptedReason = `Codemode execution exceeded timeout of ${effectiveTimeoutMs}ms.`;
       reject(new Error(interruptedReason));
+      if (!localAbort.signal.aborted) localAbort.abort(new Error(interruptedReason));
     }, effectiveTimeoutMs);
     if (typeof (timeoutTimer as { unref?: () => void }).unref === 'function') {
       (timeoutTimer as { unref: () => void }).unref();
@@ -265,6 +272,7 @@ export async function executeCodemodeScript(
   // Prevent unhandledRejection if the script fails/returns early or signal aborts before Promise.race.
   abortPromise.catch(() => {});
 
+  let unconsumedSettled: Awaited<ReturnType<typeof ctx.resolvePromise>> | undefined;
   try {
     // 1. console.{log,info,warn,error}
     const consoleObj = ctx.newObject();
@@ -374,40 +382,39 @@ export async function executeCodemodeScript(
       void host
         .invokeTool(toolName, args, localExecuteOptions)
         .then((toolResult) => {
-          if (disposed) return;
-          pendingDeferreds.delete(deferred);
-          if (!toolResult.success) {
-            const errHandle = ctx.newError(toolResult.error ?? `Tool "${toolName}" failed.`);
-            deferred.reject(errHandle);
-            errHandle.dispose();
-          } else {
-            // Try parsing JSON output so scripts can inspect structured objects ergonomically,
-            // falling back to the raw string output when not JSON.
-            let payload: unknown = toolResult.output ?? '';
-            if (typeof payload === 'string') {
-              const trimmed = payload.trim();
-              if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-                try {
-                  payload = JSON.parse(trimmed);
-                } catch {
-                  // Keep raw string
+          if (disposed || aborted) return;
+          try {
+            if (!toolResult.success) {
+              const errHandle = ctx.newError(toolResult.error ?? `Tool "${toolName}" failed.`);
+              try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
+            } else {
+              let payload: unknown = toolResult.output ?? '';
+              if (typeof payload === 'string') {
+                const trimmed = payload.trim();
+                if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+                  try { payload = JSON.parse(trimmed); } catch { /* Keep raw string */ }
                 }
               }
+              const valHandle = hostValueToQuickJS(ctx, payload);
+              try { deferred.resolve(valHandle); } finally { valHandle.dispose(); }
             }
-            const valHandle = hostValueToQuickJS(ctx, payload);
-            deferred.resolve(valHandle);
-            valHandle.dispose();
+            pendingDeferreds.delete(deferred);
+            drainPendingJobs();
+          } catch {
+            // Leave deferred in pendingDeferreds for clean teardown in finally
           }
-          drainPendingJobs();
         })
         .catch((err) => {
-          if (disposed) return;
-          pendingDeferreds.delete(deferred);
-          const msg = err instanceof Error ? err.message : String(err);
-          const errHandle = ctx.newError(msg);
-          deferred.reject(errHandle);
-          errHandle.dispose();
-          drainPendingJobs();
+          if (disposed || aborted) return;
+          try {
+            const msg = err instanceof Error ? err.message : String(err);
+            const errHandle = ctx.newError(msg);
+            try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
+            pendingDeferreds.delete(deferred);
+            drainPendingJobs();
+          } catch {
+            // Leave deferred in pendingDeferreds for clean teardown in finally
+          }
         });
       return deferred.handle;
     });
@@ -431,20 +438,26 @@ export async function executeCodemodeScript(
       void host
         .classify(prompt, labels, localSignal)
         .then((res) => {
-          if (disposed) return;
-          pendingDeferreds.delete(deferred);
-          const h = hostValueToQuickJS(ctx, res);
-          deferred.resolve(h);
-          h.dispose();
-          drainPendingJobs();
+          if (disposed || aborted) return;
+          try {
+            const h = hostValueToQuickJS(ctx, res);
+            try { deferred.resolve(h); } finally { h.dispose(); }
+            pendingDeferreds.delete(deferred);
+            drainPendingJobs();
+          } catch {
+            // Leave deferred in pendingDeferreds for clean teardown in finally
+          }
         })
         .catch((err) => {
-          if (disposed) return;
-          pendingDeferreds.delete(deferred);
-          const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
-          deferred.reject(errHandle);
-          errHandle.dispose();
-          drainPendingJobs();
+          if (disposed || aborted) return;
+          try {
+            const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
+            try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
+            pendingDeferreds.delete(deferred);
+            drainPendingJobs();
+          } catch {
+            // Leave deferred in pendingDeferreds for clean teardown in finally
+          }
         });
       return deferred.handle;
     });
@@ -469,20 +482,26 @@ export async function executeCodemodeScript(
       void host
         .generateImages(prompt, optsObj, localSignal)
         .then((res) => {
-          if (disposed) return;
-          pendingDeferreds.delete(deferred);
-          const h = hostValueToQuickJS(ctx, res);
-          deferred.resolve(h);
-          h.dispose();
-          drainPendingJobs();
+          if (disposed || aborted) return;
+          try {
+            const h = hostValueToQuickJS(ctx, res);
+            try { deferred.resolve(h); } finally { h.dispose(); }
+            pendingDeferreds.delete(deferred);
+            drainPendingJobs();
+          } catch {
+            // Leave deferred in pendingDeferreds for clean teardown in finally
+          }
         })
         .catch((err) => {
-          if (disposed) return;
-          pendingDeferreds.delete(deferred);
-          const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
-          deferred.reject(errHandle);
-          errHandle.dispose();
-          drainPendingJobs();
+          if (disposed || aborted) return;
+          try {
+            const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
+            try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
+            pendingDeferreds.delete(deferred);
+            drainPendingJobs();
+          } catch {
+            // Leave deferred in pendingDeferreds for clean teardown in finally
+          }
         });
       return deferred.handle;
     });
@@ -553,9 +572,14 @@ export async function executeCodemodeScript(
 
     const promiseState = ctx.resolvePromise(evalResult.value);
     evalResult.value.dispose();
+    void promiseState.then((res) => {
+      if (disposed) return;
+      unconsumedSettled = res;
+    }).catch(() => {});
     drainPendingJobs();
 
     const settled = await Promise.race([promiseState, abortPromise]);
+    unconsumedSettled = undefined;
 
     if (settled.error) {
       const errText = formatQuickJSError(ctx.dump(settled.error));
@@ -602,8 +626,18 @@ export async function executeCodemodeScript(
     if (signal && onAbort) {
       signal.removeEventListener('abort', onAbort);
     }
+    aborted = true;
     if (!localAbort.signal.aborted) localAbort.abort(new Error('Codemode execution finished.'));
     disposed = true;
+    if (unconsumedSettled) {
+      try {
+        if (unconsumedSettled.error) unconsumedSettled.error.dispose();
+        else unconsumedSettled.value.dispose();
+      } catch {
+        // ignore settled handle cleanup errors
+      }
+      unconsumedSettled = undefined;
+    }
     for (const deferred of pendingDeferreds) {
       try {
         deferred.dispose();

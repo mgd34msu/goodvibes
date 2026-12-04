@@ -17,18 +17,39 @@
       }
     },
     "servers": {
-      "type": "object",
-      "description": "Alias for mcpServers accepted for compatibility with editor configs.",
-      "additionalProperties": {
-        "$ref": "#/$defs/serverConfig"
+      "type": "array",
+      "description": "GoodVibes array format of named MCP server configurations.",
+      "items": {
+        "$ref": "#/$defs/namedServerConfig"
       }
     }
   },
   "additionalProperties": false,
   "$defs": {
+    "namedServerConfig": {
+      "allOf": [
+        { "$ref": "#/$defs/serverConfig" },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique identifier for this MCP server."
+            }
+          },
+          "required": ["name"]
+        }
+      ]
+    },
     "serverConfig": {
       "type": "object",
       "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Server identifier (required inside the `servers` array; optional in `mcpServers`)."
+        },
         "command": {
           "type": "string",
           "minLength": 1,
@@ -44,10 +65,6 @@
           "additionalProperties": { "type": "string" },
           "description": "Environment variables for a stdio MCP server (supports goodvibes://secrets/ references)."
         },
-        "cwd": {
-          "type": "string",
-          "description": "Working directory for a stdio MCP server."
-        },
         "url": {
           "type": "string",
           "format": "uri",
@@ -61,7 +78,7 @@
         "trustMode": {
           "type": "string",
           "enum": ["constrained", "ask-on-risk", "blocked", "allow-all"],
-          "default": "constrained",
+          "default": "ask-on-risk",
           "description": "Permission posture for tools advertised by this MCP server."
         },
         "role": {
@@ -69,6 +86,21 @@
           "enum": ["general", "docs", "filesystem", "git", "database", "browser", "automation", "ops", "remote"],
           "default": "general",
           "description": "Functional role used by tool selection and sandbox containment."
+        },
+        "allowedPaths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Filesystem paths this MCP server is allowed to access."
+        },
+        "allowedHosts": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Network hostnames this MCP server is allowed to reach."
+        },
+        "toolTimeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Tool-call deadline in milliseconds (0 disables the per-call deadline)."
         },
         "allowedTools": {
           "type": "array",

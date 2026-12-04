@@ -28,6 +28,7 @@ import { PluginClosedError, PluginQuiescingError, type PluginInFlightTracker } f
 import { enforceBundleCapability, type BundleCapabilityGuard } from '../runtime/ecosystem/bundle-manifest.js';
 import type { PluginGrant } from '../runtime/plugins/manifest.js';
 import { describeUnappliedTier, type PluginUnappliedTier } from '../runtime/plugins/trust.js';
+import { currentSubagentConversation } from '../agents/orchestrator-runner.js';
 
 /**
  * PluginProviderConfig, minimal config for registering a custom LLM provider
@@ -237,7 +238,7 @@ export interface PluginAPIContext {
   /** Optional declarative UI host for plugins declaring `register.panel`. */
   uiHost?: PluginUIHost | undefined;
   /** Optional resolver for branch-scoped virtual-model routing state on the active conversation. */
-  resolveConversation?: (() => { getRouteState(routerId: string): unknown; recordRouteState(routerId: string, state: unknown): void } | undefined) | undefined;
+  resolveConversation?: ((sessionId?: string) => { getRouteState(routerId: string): unknown; recordRouteState(routerId: string, state: unknown): void } | undefined) | undefined;
   /** Plugin-specific config key-value pairs from plugins.json state. */
   pluginConfig: Record<string, unknown>;
   /** Collect cleanup callbacks so the manager can teardown on disable/reload. */
@@ -668,21 +669,21 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
           ...definition,
           route: (routeCtx) => track(() => definition.route(routeCtx)),
         };
+        const resolveConv = (sessionId?: string) =>
+          currentSubagentConversation() ?? ctx.resolveConversation?.(sessionId);
         const unregister = ctx.providerRegistry.registerVirtualModel(
           wrapped,
-          ctx.resolveConversation
-            ? {
-                readRouteState: () => {
-                  const val = ctx.resolveConversation?.()?.getRouteState(definition.id);
-                  return val && typeof val === 'object' && !Array.isArray(val)
-                    ? (val as Record<string, unknown>)
-                    : {};
-                },
-                writeRouteState: (virtualModelId, state) => {
-                  ctx.resolveConversation?.()?.recordRouteState(virtualModelId, state);
-                },
-              }
-            : undefined,
+          {
+            readRouteState: (sessionId) => {
+              const val = resolveConv(sessionId)?.getRouteState(definition.id);
+              return val && typeof val === 'object' && !Array.isArray(val)
+                ? (val as Record<string, unknown>)
+                : {};
+            },
+            writeRouteState: (virtualModelId, state, sessionId) => {
+              resolveConv(sessionId)?.recordRouteState(virtualModelId, state);
+            },
+          },
         );
         ctx.cleanup.push(unregister);
         logger.info(`[plugin:${ctx.pluginName}] Registered virtual model '${definition.id}'`);

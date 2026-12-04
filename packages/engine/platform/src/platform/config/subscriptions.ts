@@ -57,6 +57,10 @@ export interface OAuthProviderConfig {
   readonly tokenUrl: string;
   readonly clientId: string;
   readonly redirectUri: string;
+  /** Optional expected OAuth 2.0 issuer URL for RFC 9207 `iss` verification. */
+  readonly issuer?: string | undefined;
+  /** When true, reject callbacks missing the RFC 9207 `iss` parameter. */
+  readonly requireIssuer?: boolean | undefined;
   readonly manualRedirectUri?: string | undefined;
   readonly scopes?: readonly string[] | undefined;
   readonly audience?: string | undefined;
@@ -664,6 +668,7 @@ export class SubscriptionManager {
     provider: string,
     config: OAuthProviderConfig,
     code: string,
+    options?: { readonly callbackIss?: string | null | undefined },
   ): Promise<ProviderSubscription> {
     const started = this.read();
     const pending = livePending(started, provider);
@@ -676,6 +681,9 @@ export class SubscriptionManager {
       verifier: pending.verifier,
       redirectUri: pending.redirectUri,
       state: pending.state,
+      ...(options?.callbackIss !== undefined ? { callbackIss: options.callbackIss } : {}),
+      ...(config.issuer !== undefined ? { expectedIssuer: config.issuer } : {}),
+      ...(config.requireIssuer !== undefined ? { requireIssuer: config.requireIssuer } : {}),
     });
     const now = Date.now();
     const subscription: SubscriptionGrant = {

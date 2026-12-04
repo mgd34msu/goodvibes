@@ -144,6 +144,7 @@ export interface CreateDaemonFacadeCollaboratorsOptions {
     readonly signal?: AbortSignal | undefined;
     readonly query?: Record<string, unknown> | undefined;
     readonly body?: unknown | undefined;
+    readonly principal?: import('./http-policy.js').RequestPrincipal | undefined;
     readonly context?: {
       readonly principalId?: string | undefined;
       readonly principalKind?: 'user' | 'bot' | 'service' | 'token' | 'remote-peer' | undefined;

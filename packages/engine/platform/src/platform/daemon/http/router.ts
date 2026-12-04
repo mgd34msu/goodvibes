@@ -238,6 +238,7 @@ interface DaemonHttpRouterContext {
     readonly signal?: AbortSignal | undefined;
     readonly query?: Record<string, unknown> | undefined;
     readonly body?: unknown | undefined;
+    readonly principal?: RequestPrincipal | undefined;
     readonly context?: {
       readonly principalId?: string | undefined;
       readonly principalKind?: 'user' | 'bot' | 'service' | 'token' | 'remote-peer' | undefined;
@@ -1084,20 +1085,35 @@ export class DaemonHttpRouter {
         if (cloudflareResponse) return cloudflareResponse;
       }
 
-      if (url.pathname === '/mcp' && (req.method === 'POST' || req.method === 'DELETE' || req.method === 'GET')) {
+      if (url.pathname === '/mcp' && (req.method === 'POST' || req.method === 'DELETE')) {
         const authToken = context.extractAuthToken(req);
-        const workingDirectory = context.mcpConfigRoots.workingDirectory;
+        const principal = this.principalOf(req);
+        const { workingDirectory, homeDirectory } = context.mcpConfigRoots;
+        const allowedOrigins = new Set(ownBrowserOrigins(context.configManager, context.listenerBinding));
         const server = new OperatorMcpServer({
           toolSet: CAPABILITY_MCP_TOOL_SET,
           instructions: CAPABILITY_MCP_INSTRUCTIONS,
-          prompts: createWorkspaceMcpPromptProvider({ workingDirectory }),
-          resources: createWorkspaceMcpResourceProvider({ workingDirectory }),
+          prompts: createWorkspaceMcpPromptProvider({ workingDirectory, homeDirectory }),
+          resources: createWorkspaceMcpResourceProvider({ workingDirectory, homeDirectory }),
           invoke: async (methodId, input, callOpts) => {
+            const combinedSignal = callOpts?.signal
+              ? AbortSignal.any([req.signal, callOpts.signal])
+              : req.signal;
             const res = await context.invokeGatewayMethodCall({
               authToken,
               methodId,
               body: input,
-              ...(callOpts?.signal ? { signal: callOpts.signal } : {}),
+              signal: combinedSignal,
+              ...(principal ? { principal } : {}),
+              ...(principal ? {
+                context: {
+                  principalId: principal.principalId,
+                  principalKind: principal.principalKind,
+                  admin: principal.admin,
+                  scopes: principal.scopes,
+                  clientKind: 'mcp-http',
+                },
+              } : {}),
             });
             if (!res.ok) {
               const detail = typeof res.body === 'object' && res.body !== null && 'error' in res.body
@@ -1108,7 +1124,7 @@ export class DaemonHttpRouter {
             return res.body;
           },
         });
-        return createStreamableHttpMcpHandler(server)(req);
+        return createStreamableHttpMcpHandler(server, { allowedOrigins })(req);
       }
 
       if (url.pathname.startsWith('/api/mcp')) {

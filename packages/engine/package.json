@@ -4542,6 +4542,11 @@
       "bun": "./terminal-shell/src/renderer/inline-renderer.ts",
       "types": "./terminal-shell/dist/renderer/inline-renderer.d.ts",
       "import": "./terminal-shell/dist/renderer/inline-renderer.js"
+    },
+    "./terminal-shell/native-data-writer": {
+      "bun": "./terminal-shell/src/native-data-writer.ts",
+      "types": "./terminal-shell/dist/native-data-writer.d.ts",
+      "import": "./terminal-shell/dist/native-data-writer.js"
     }
   },
   "publishConfig": {

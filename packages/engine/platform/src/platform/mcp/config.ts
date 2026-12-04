@@ -164,6 +164,7 @@ function optionalToolTimeout(server: string, value: unknown): number | undefined
 }
 
 function normalizeServerConfig(name: string, raw: Record<string, unknown>): McpServerConfig | null {
+  if (raw.disabled === true) return null;
   const command = typeof raw.command === 'string' && raw.command.trim() ? raw.command : undefined;
   const url = typeof raw.url === 'string' && raw.url.trim() ? raw.url : undefined;
   if (!command && !url) return null;
@@ -244,6 +245,7 @@ function parseMcpServers(raw: unknown): McpServerConfig[] | null {
   if (Array.isArray(raw.servers)) {
     const servers: McpServerConfig[] = [];
     for (const entry of raw.servers) {
+      if (isRecord(entry) && entry.disabled === true) continue;
       const server = readServerEntry(entry);
       if (server) servers.push(server);
       else logger.warn('[MCP] Skipped a server entry that is missing a name, or a command or url; fix it in the file', { entry: describeEntry(entry) });

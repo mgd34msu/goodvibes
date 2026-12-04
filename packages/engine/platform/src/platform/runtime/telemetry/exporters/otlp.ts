@@ -419,7 +419,7 @@ export class OtlpExporter implements SpanExporter {
       this._pending.push(...spans);
       while (this._pending.length >= this._config.batchSize) {
         const batch = this._pending.splice(0, this._config.batchSize);
-        this._queue.enqueue(batch);
+        this._enqueueBatch(batch);
       }
       this._scheduleFlush();
     } catch (err) {
@@ -464,8 +464,23 @@ export class OtlpExporter implements SpanExporter {
       this._flushTimer = undefined;
     }
     if (this._pending.length > 0) {
-      this._queue.enqueue(this._pending.splice(0));
+      this._enqueueBatch(this._pending.splice(0));
     }
+  }
+
+  /**
+   * Enqueue one span batch, skipping no-op batches in metrics-only mode so non-metric
+   * spans never falsely flip a dead metrics collector back to `reachable = true`.
+   */
+  private _enqueueBatch(batch: ReadableSpan[]): void {
+    if (batch.length === 0) return;
+    if (this._config.endpoint.length === 0) {
+      if (!this._config.emitMetrics || !this._config.metricsEndpoint) return;
+      const doc = buildOtlpMetricsDocumentFromSpans(batch);
+      const metricEntries = doc.resourceMetrics[0]?.scopeMetrics[0]?.metrics ?? [];
+      if (metricEntries.length === 0) return;
+    }
+    this._queue.enqueue(batch);
   }
 
   private _scheduleFlush(): void {

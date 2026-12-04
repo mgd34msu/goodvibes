@@ -110,6 +110,8 @@ export interface RemoteConversationRouterOptions {
    * way the local path counts turn events. Rendering does not depend on it.
    */
   readonly onFrame?: ((frame: HostedSessionFrame) => void) | undefined;
+  /** Called when a broker `session-update` lifecycle event arrives on the hosted session stream. */
+  readonly onSessionUpdate?: ((update: { readonly event: string; readonly payload: Readonly<Record<string, unknown>> }) => void) | undefined;
   readonly onCancellationNotice?: ((message: string) => void) | undefined;
   /**
    * Reconnect policy for the hosted event stream. Defaults to the platform's, which
@@ -380,6 +382,20 @@ export function createRemoteConversationRouter(
           return;
         }
         if (!ownsWatch() || !payload || typeof payload !== 'object') return;
+        if (_domain === 'session-update') {
+          const updateRecord = payload as { readonly event?: unknown; readonly payload?: unknown };
+          if (typeof updateRecord.event === 'string' && updateRecord.payload && typeof updateRecord.payload === 'object') {
+            try {
+              options.onSessionUpdate?.({
+                event: updateRecord.event,
+                payload: updateRecord.payload as Readonly<Record<string, unknown>>,
+              });
+            } catch (error) {
+              logger.debug('[remote-conversation] a session-update observer threw', { error: String(error) });
+            }
+          }
+          return;
+        }
         const received = payload as HostedSessionFrame;
         if (typeof received.type !== 'string') return;
         const whole = streamText.complete(received.payload);

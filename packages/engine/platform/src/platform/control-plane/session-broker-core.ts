@@ -463,6 +463,7 @@ export class SessionBrokerCore {
       state: input.state,
       correlationId: input.correlationId,
       causationId: input.causationId ?? null,
+      ...(input.error ? { error: input.error } : {}),
       ...(input.activeAgentId ? { activeAgentId: input.activeAgentId } : {}),
       ...extra,
     });

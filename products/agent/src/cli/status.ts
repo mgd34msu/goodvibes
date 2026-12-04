@@ -263,10 +263,12 @@ export function readPersistedJudgmentDriftStatus(
   const candidates = new Set<string>();
   // The daemon writes to ~/.goodvibes/<DAEMON_STATE_SURFACE_ROOT>/control-plane/judgment-drift-state.json;
   // check that primary location first before the Agent surface configDir and legacy fallbacks.
+  const daemonHome = resolveGoodVibesDaemonHome(homeDirectory);
+  candidates.add(join(daemonHome, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
   candidates.add(join(homeDirectory, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
   const configDir = configManager.getControlPlaneConfigDir?.();
   if (configDir) candidates.add(join(configDir, 'control-plane', 'judgment-drift-state.json'));
-  candidates.add(join(resolveGoodVibesDaemonHome(homeDirectory), 'control-plane', 'judgment-drift-state.json'));
+  candidates.add(join(daemonHome, 'control-plane', 'judgment-drift-state.json'));
   candidates.add(join(homeDirectory, '.goodvibes', 'daemon', 'control-plane', 'judgment-drift-state.json'));
   candidates.add(join(homeDirectory, '.goodvibes', 'control-plane', 'judgment-drift-state.json'));
 

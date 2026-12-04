@@ -275,7 +275,7 @@ export function buildBwrapArgv(input: BwrapArgvInput): string[] {
   if (homeView) argv.push(...sandboxHomeCoverArgs(homeView));
   // … and the GoodVibes state and the daemon's home wherever they are (outside $HOME, inside the workspace or a bound
   // folder), keeping only the folders this boundary must show.
-  argv.push(...goodVibesStateCoverArgs([input.workspaceDir, input.cwd, ...input.writableExtras]));
+  argv.push(...goodVibesStateCoverArgs([input.workspaceDir, input.cwd, ...input.writableExtras], process.env, input.maskHomeDir));
   if (!input.networkEnabled) {
     argv.push('--unshare-net');
   }

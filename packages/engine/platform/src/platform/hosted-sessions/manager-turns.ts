@@ -89,7 +89,7 @@ export async function steerRunningSession(
   sessionId: string,
   text: string,
   correlationId?: string,
-  delivery?: { readonly operatorInput?: boolean | undefined; readonly ownerTyped?: boolean | undefined },
+  delivery?: Pick<HostedSubmitOptions, 'operatorInput' | 'ownerTyped' | 'preInputChecked'>,
 ): Promise<boolean> {
   const live = state.sessions.get(sessionId);
   if (!live?.runtime || !live.runtime.isRunning()) return false;

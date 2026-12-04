@@ -67,7 +67,7 @@ export function composerOf<Ctx extends ComposerContext>(ctx: Ctx, attachImage: (
 /** What the queue controls read from a program's command context (the terminal app's composer). */
 export interface QueueContext {
   readonly listQueuedMessages?: (() => ReadonlyArray<{ readonly id: string; readonly text: string }>) | undefined;
-  readonly editQueuedMessage?: ((id: string, text: string) => boolean) | undefined;
+  readonly editQueuedMessage?: ((id: string, text: string) => boolean | Promise<boolean>) | undefined;
   readonly deleteQueuedMessage?: ((id: string) => boolean) | undefined;
 }
 

@@ -90,8 +90,8 @@ export interface ConversationComposer {
 /** The messages typed while a turn runs, waiting to be sent. */
 export interface ConversationQueue {
   list(): readonly { readonly id: string; readonly text: string }[];
-  /** False when the message was sent meanwhile. */
-  edit(id: string, text: string): boolean;
+  /** False when the message was sent meanwhile or blocked by an input hook. */
+  edit(id: string, text: string): boolean | Promise<boolean>;
   /** False when the message was sent meanwhile. */
   remove(id: string): boolean;
 }
@@ -612,7 +612,7 @@ export const QUEUE_EDIT: CapabilityDefinition<QueueServices> = {
   async run(values, services) {
     const queue = need(services.queue, 'The message queue');
     const target = queuedAt(queue, values.message!);
-    if (!queue.edit(target.id, values.text!)) throw new CapabilityRefusal(`The queued message ${quoted(target.text)} was already sent, so it was not changed.`);
+    if (!(await queue.edit(target.id, values.text!))) throw new CapabilityRefusal(`The queued message ${quoted(target.text)} was already sent or blocked, so it was not changed.`);
     return { text: `Changed the queued message ${quoted(target.text)}.` };
   },
 };

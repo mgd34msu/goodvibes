@@ -21,4 +21,4 @@
 
 ## Everything in one file (seekable corpus)
 
-- [GoodVibes, complete](llms-full.txt): every part above in one file, with the generated lists filled in (3111736 bytes — seek via `llms-index.json` or `goodvibes docs <topic>`).
+- [GoodVibes, complete](llms-full.txt): every part above in one file, with the generated lists filled in (3112129 bytes — seek via `llms-index.json` or `goodvibes docs <topic>`).

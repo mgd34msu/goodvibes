@@ -1,7 +1,7 @@
 import { decisionModelUse } from '@goodvibes/engine/platform/platform/runtime/decision-policy';
 import { isTerminalContractStatus } from '@goodvibes/engine/platform/platform/contract/types';
 import type { ContractRunner, ContractStatus } from '@goodvibes/engine/platform/platform/contract';
-import type { ConversationMessageSnapshot, Orchestrator, TurnFailoverMove } from '@goodvibes/engine/platform/platform/core';
+import type { ConversationManager, ConversationMessageSnapshot, Orchestrator, TurnFailoverMove } from '@goodvibes/engine/platform/platform/core';
 import { describePermissionModeInForce, setRunAnswersEveryQuestion, setRunHoldsForOwner, type PermissionManager, type PermissionRequestHandler } from '@goodvibes/engine/platform/platform/permissions';
 import { combinePreInputHookText, firePreInputHook, type HookDispatcherFire } from '@goodvibes/engine/platform/platform/hooks';
 import { VERSION } from '@goodvibes/engine/platform/platform/version';
@@ -39,6 +39,8 @@ export interface HeadlessTurnContext {
     readonly hookActivityTracker?: HookRunsSource | undefined;
     readonly hookDispatcher?: HookDispatcherFire | undefined;
   } | undefined;
+  /** Optional conversation manager so native headless turns deliver Pre:input:submit rewrites/context without mutating permit-sealed text. */
+  readonly conversation?: Pick<ConversationManager, 'hostInstructions' | 'onRequest' | 'onRequestAccepted'> | undefined;
   /** Optional hook dispatcher for Pre:input:submit gating in headless CLI runs. */
   readonly hookDispatcher?: HookDispatcherFire | undefined;
   /** The gate: calls just-vibes held during this run are reported on the result. */
@@ -144,6 +146,7 @@ export async function executeHeadlessTurn(
   try {
     if (signal.aborted) return { exitCode: 130, response: '', stopReason: 'cancelled' };
     let effectiveInput = input;
+    let nativeHookNote: string | undefined;
     const hookDispatcher = ctx.hookDispatcher ?? ctx.services?.hookDispatcher;
     const rawInputText = typeof input === 'string'
       ? input
@@ -176,14 +179,46 @@ export async function executeHeadlessTurn(
       if (typeof input === 'string') {
         effectiveInput = nextText;
       } else if (nextText !== rawInputText && input.result?.kind === 'turn') {
-        effectiveInput = {
-          ...input,
-          result: { ...input.result, text: nextText },
-        };
+        // Keep `input.result.text` intact for native permit identity validation while delivering
+        // the hook rewrite/context via the non-turn-cleared `replay` host instruction slot.
+        const notes: string[] = [];
+        if (preInput.text !== rawInputText) {
+          notes.push(`[Pre:input:submit hook rewrite] Treat the user prompt as rewritten to:\n${preInput.text}`);
+        }
+        const trimmedCtx = preInput.additionalContext?.trim();
+        if (trimmedCtx) {
+          notes.push(`[Pre:input:submit hook] ${trimmedCtx}`);
+        }
+        if (notes.length > 0) nativeHookNote = notes.join('\n\n');
       }
     }
-    if (typeof effectiveInput === 'string') await ctx.orchestrator.handleUserInput(effectiveInput);
-    else await dispatchNativeConversationTurn(effectiveInput, ctx.orchestrator);
+    if (typeof effectiveInput === 'string') {
+      await ctx.orchestrator.handleUserInput(effectiveInput);
+    } else if (nativeHookNote !== undefined && ctx.conversation) {
+      const conversation = ctx.conversation;
+      const note = nativeHookNote;
+      let nativeHookPlaced = false;
+      let nativeHookDelivered = false;
+      const stopNativeHookRequest = conversation.onRequest(() => {
+        if (nativeHookPlaced || nativeHookDelivered) return;
+        conversation.hostInstructions.set('replay', note, { once: true, append: true });
+        nativeHookPlaced = true;
+      });
+      const stopNativeHookAccepted = conversation.onRequestAccepted(() => {
+        if (nativeHookPlaced) nativeHookDelivered = true;
+      });
+      try {
+        await dispatchNativeConversationTurn(effectiveInput, ctx.orchestrator);
+      } finally {
+        stopNativeHookRequest();
+        stopNativeHookAccepted();
+        if (nativeHookPlaced && !nativeHookDelivered) {
+          conversation.hostInstructions.clear('replay');
+        }
+      }
+    } else {
+      await dispatchNativeConversationTurn(effectiveInput, ctx.orchestrator);
+    }
     // Delegation completes the foreground model turn before the delegated work.
     // Keep this invocation alive so the deliverable, or the failure, is what the run reports.
     const collected = new Set<string>();

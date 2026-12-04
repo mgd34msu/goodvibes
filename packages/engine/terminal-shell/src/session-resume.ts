@@ -159,7 +159,10 @@ export async function resumeSessionCore(sessionId: string, deps: SessionResumeDe
     // so no turn or other resume can slip in between the check and the commit.
     deps.beforeRestore?.();
     leftOut = restoreSessionConversation(sessionId, {
-      meta: loaded.meta, messages: loaded.messages, ...(loaded.branches ? { branches: loaded.branches } : {}),
+      meta: loaded.meta,
+      messages: loaded.messages,
+      ...(loaded.branches ? { branches: loaded.branches } : {}),
+      ...(loaded.tree ? { tree: loaded.tree } : {}),
     }, deps.conversation, deps.runtime, deps.surface);
   } catch (error) {
     // Not opened: this terminal goes back to holding the session it still shows.

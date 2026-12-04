@@ -100,8 +100,8 @@ export interface CommandUiActions extends TerminalCommandUiActions<import('./mod
   cancelToolCall?: () => boolean;
   /** The still-undelivered mid-turn messages, in delivery order (the /queue editable list). */
   listQueuedMessages?: () => ReadonlyArray<{ id: string; queuedAt: number; text: string }>;
-  /** Replace a still-queued message's text; false once delivered (immutable). */
-  editQueuedMessage?: (id: string, text: string) => boolean;
+  /** Replace a still-queued message's text; false once delivered or blocked by a hook. */
+  editQueuedMessage?: (id: string, text: string) => boolean | Promise<boolean>;
   /** Remove a still-queued message before delivery; false once delivered. */
   deleteQueuedMessage?: (id: string) => boolean;
   /** Toggle the drill-in of the "used N memories" provenance chip (memory.showProvenance). */

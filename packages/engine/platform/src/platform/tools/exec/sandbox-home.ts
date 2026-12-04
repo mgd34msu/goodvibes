@@ -243,8 +243,12 @@ export function goodVibesStateCovers(
 }
 
 /** The bubblewrap arguments of those covers; emitted after every other bind. */
-export function goodVibesStateCoverArgs(keep: readonly string[], env: NodeJS.ProcessEnv = process.env): string[] {
-  return goodVibesStateCovers(keep, env).flatMap((secret) => secret.kind === 'dir' ? ['--tmpfs', secret.path] : ['--ro-bind', '/dev/null', secret.path]);
+export function goodVibesStateCoverArgs(
+  keep: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  maskHomeDir?: string,
+): string[] {
+  return goodVibesStateCovers(keep, env, maskHomeDir).flatMap((secret) => secret.kind === 'dir' ? ['--tmpfs', secret.path] : ['--ro-bind', '/dev/null', secret.path]);
 }
 
 const MISSING = /no such file|not found|cannot access|enoent|does not exist|could not (?:open|read|find)/i;

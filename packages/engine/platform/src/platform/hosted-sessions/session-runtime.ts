@@ -185,6 +185,8 @@ export interface HostedSubmitOptions {
   readonly operatorInput?: boolean | undefined;
   readonly answersContractQuestion?: string | undefined;
   readonly ownerTyped?: boolean | undefined;
+  /** True when `Pre:input:submit` already ran at the ingress surface before broker submission. */
+  readonly preInputChecked?: boolean | undefined;
 }
 
 /** What a hosted session's message carries into its turn, submitted or sent into the running one. */
@@ -670,23 +672,26 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       // not erase the evidence that turn's pending send is judged against.
       // Channel and automation input never starts one, so their exposure accumulates.
       const ownerTyped = submitOptions?.operatorInput === true && submitOptions.ownerTyped === true;
-      const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
-        text,
-        surface: 'daemon',
-        delivery: orchestrator.isTurnInFlight || orchestrator.isThinking ? 'follow-up' : 'turn',
-      });
-      if (disposed) {
-        busyEnded();
-        throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
-      }
-      if (!inputHook.allowed) {
-        busyEnded();
-        throw new PreInputHookBlockedError(inputHook.reason);
-      }
-      const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
-      if (!finalText.trim()) {
-        busyEnded();
-        throw new PreInputHookBlockedError('Input rewritten to empty text by Pre:input:submit hook.');
+      let finalText = text;
+      if (submitOptions?.preInputChecked !== true) {
+        const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
+          text,
+          surface: 'daemon',
+          delivery: orchestrator.isTurnInFlight || orchestrator.isThinking ? 'follow-up' : 'turn',
+        });
+        if (disposed) {
+          busyEnded();
+          throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
+        }
+        if (!inputHook.allowed) {
+          busyEnded();
+          throw new PreInputHookBlockedError(inputHook.reason);
+        }
+        finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+        if (!finalText.trim()) {
+          busyEnded();
+          throw new PreInputHookBlockedError('Input rewritten to empty text by Pre:input:submit hook.');
+        }
       }
       try {
         await withUntrustedContentScope(contentScope, async () => {
@@ -704,7 +709,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       // options a submitted message would have had.
       const ownerTyped = submitOptions?.operatorInput === true && submitOptions.ownerTyped === true;
       const inputOpts = hostedInputOptions(ownerTyped, correlationId, submitOptions);
-      if (!sessionHookDispatcher) {
+      if (!sessionHookDispatcher || submitOptions?.preInputChecked === true) {
         return orchestrator.steerRunningTurn(text, inputOpts);
       }
       const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {

@@ -16,6 +16,7 @@ import {
   projectionSignal,
   type ProjectedToolCall,
 } from './input-projection.js';
+import { createUntrustedContentPort } from '../security/untrusted-content.js';
 import { mcpResultIngest } from './mcp/result-ingest.js';
 import { executePrepared } from './registry-dispatch.js';
 import {
@@ -222,7 +223,15 @@ export async function executeNested(
         }
       }
       const ingest = mcpResultIngest(current.name, current.args, result);
-      if (ingest) parent.pendingIngests.push(ingest);
+      if (ingest) {
+        // Route through createUntrustedContentPort so nested MCP ingests defer cleanly into
+        // parent.deferredIngests AND register in deferredScope.ledgers for subsequent nested Post:tool:* hooks.
+        createUntrustedContentPort({ surface: ingest.surface, toolName: current.name }).recordIngest({
+          origin: ingest.origin,
+          at: ingest.at,
+          content: ingest.content,
+        });
+      }
       const postTransform = await manager.postToolHooks(current.callId, current.name, current.args, result);
       return applyNestedPostTransform(result, postTransform);
     }

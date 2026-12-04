@@ -198,7 +198,8 @@ export const ENV_CATALOG: readonly EnvEntry[] = [
   { name: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT', readBy: 'every program', does: 'The OpenTelemetry collector address OTLP/HTTP JSON `v1/metrics` (token and cost counters derived from spans) are exported to when `telemetry.otelMode` is `remote-export`. When unset, metrics go to `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/metrics` if `OTEL_EXPORTER_OTLP_ENDPOINT` is set.' },
   { name: 'OTEL_EXPORTER_OTLP_ENDPOINT', readBy: 'every program', does: 'The collector base address; traces go to `<value>/v1/traces` when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is not set, and metrics go to `<value>/v1/metrics` when `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is not set.' },
   { name: 'OTEL_EXPORTER_OTLP_TRACES_HEADERS', readBy: 'every program', does: 'Request headers for the trace collector, as `key=value,key=value` with URL-encoded values.' },
-  { name: 'OTEL_EXPORTER_OTLP_HEADERS', readBy: 'every program', does: 'Read like `OTEL_EXPORTER_OTLP_TRACES_HEADERS` when that is not set.' },
+  { name: 'OTEL_EXPORTER_OTLP_METRICS_HEADERS', readBy: 'every program', does: 'Request headers for metrics-only OTLP export (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` without traces), as `key=value,key=value` with URL-encoded values.' },
+  { name: 'OTEL_EXPORTER_OTLP_HEADERS', readBy: 'every program', does: 'Fallback request headers for OTLP trace and metrics collectors when signal-specific headers are not set.' },
 
   // Channels: addresses and ids (credentials are listed from the credential registry)
   { name: 'SLACK_CLIENT_ID', readBy: 'goodvibes-daemon', does: 'The Slack app\'s OAuth client id for building the Slack install link, when the request gives none.' },

@@ -47,7 +47,7 @@ export function wireInteractionSeams(cc: CommandContext, deps: InteractionSeamDe
     deps.render();
   });
   cc.listQueuedMessages = () => deps.orchestrator.listQueuedMessages();
-  cc.editQueuedMessage = (id, text) => {
+  cc.editQueuedMessage = async (id, text): Promise<boolean> => {
     if (!text.trim()) return false;
     const exists = deps.orchestrator.listQueuedMessages().some((m) => m.id === id);
     if (!exists) return false;
@@ -56,27 +56,30 @@ export function wireInteractionSeams(cc: CommandContext, deps: InteractionSeamDe
       if (ok) deps.render();
       return ok;
     }
-    void firePreInputHook(deps.hookDispatcher, deps.getSessionId?.() ?? '', {
-      text,
-      surface: 'tui',
-      delivery: 'follow-up',
-    }).then((outcome) => {
+    try {
+      const outcome = await firePreInputHook(deps.hookDispatcher, deps.getSessionId?.() ?? '', {
+        text,
+        surface: 'tui',
+        delivery: 'follow-up',
+      });
       if (!outcome.allowed) {
         deps.notify(`[Queue] Edit blocked by Pre:input:submit hook: ${outcome.reason ?? 'denied'}`);
         deps.render();
-        return;
+        return false;
       }
       const finalText = combinePreInputHookText(outcome.text, outcome.additionalContext);
       if (!finalText.trim()) {
         deps.notify('[Queue] Edit skipped: Pre:input:submit hook rewrote text to empty.');
         deps.render();
-        return;
+        return false;
       }
-      if (deps.orchestrator.editQueuedMessage(id, finalText)) deps.render();
-    }).catch((error: unknown) => {
+      const ok = deps.orchestrator.editQueuedMessage(id, finalText);
+      if (ok) deps.render();
+      return ok;
+    } catch (error: unknown) {
       logger.warn('[tui] Pre:input:submit hook for editQueuedMessage failed', { error: summarizeError(error) });
-    });
-    return true;
+      return false;
+    }
   };
   cc.deleteQueuedMessage = (id) => { const ok = deps.orchestrator.deleteQueuedMessage(id); if (ok) deps.render(); return ok; };
   cc.toggleMemoryProvenance = deps.toggleMemoryProvenance;

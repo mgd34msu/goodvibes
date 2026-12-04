@@ -39,6 +39,7 @@ import { summarizeError } from '../utils/error-display.js';
 import type { HostedSessionRecord } from './types.js';
 import { HostedSessionNotFoundError, HostedSessionNotReadyError, HostedSessionUnavailableError } from './errors.js';
 import { PreInputHookBlockedError } from './session-runtime.js';
+import { isSurfaceInputPreInputChecked } from '../adapters/surface-message.js';
 
 /**
  * The narrow view of the shared session broker hosted sessions use.
@@ -123,12 +124,12 @@ export interface HostedSessionSpineIntakeOptions {
   /** Attribute awaited registration/close callbacks to their session owner. */
   readonly withLifecycle?: <T>(sessionId: string, callback: () => Promise<T>) => Promise<T>;
   /** Hand one collected input to its session's loop. */
-  readonly deliver: (sessionId: string, text: string, correlationId?: string | undefined, delivery?: { readonly operatorInput?: boolean | undefined; readonly answersContractQuestion?: string | undefined; readonly ownerTyped?: boolean | undefined }) => Promise<void>;
+  readonly deliver: (sessionId: string, text: string, correlationId?: string | undefined, delivery?: { readonly operatorInput?: boolean | undefined; readonly answersContractQuestion?: string | undefined; readonly ownerTyped?: boolean | undefined; readonly preInputChecked?: boolean | undefined }) => Promise<void>;
   /**
    * A steer while the session runs a turn: put it into that turn (before its next request) and say true, without
    * waiting in the session's lane behind the turn being delivered. False when no turn runs: it is delivered as usual.
    */
-  readonly steerRunning?: ((sessionId: string, text: string, correlationId?: string | undefined, delivery?: { readonly operatorInput?: boolean | undefined; readonly ownerTyped?: boolean | undefined }) => boolean | Promise<boolean>) | undefined;
+  readonly steerRunning?: ((sessionId: string, text: string, correlationId?: string | undefined, delivery?: { readonly operatorInput?: boolean | undefined; readonly ownerTyped?: boolean | undefined; readonly preInputChecked?: boolean | undefined }) => boolean | Promise<boolean>) | undefined;
   readonly now: () => number;
   /** Interval read. Default 750ms without a spine `subscribe`; with one, a 5 s retry pass for deliveries and marks that did not land. */
   readonly intervalMs?: number | undefined;
@@ -204,6 +205,7 @@ interface PendingDelivery {
    * request entered, never kept from a caller). Operator input only.
    */
   readonly ownerTyped?: boolean | undefined;
+  readonly preInputChecked?: boolean | undefined;
   readonly attempts: number;
   /** Failed attempts to classify the current failure; bounded like delivery attempts. */
   readonly readingFailures?: number | undefined;
@@ -462,6 +464,7 @@ export class HostedSessionSpineIntake {
           // Its turn already ran; only the consumed mark is outstanding.
           if (this.unconsumed.has(pendingKey(record.id, input.id))) continue;
           const operatorInput = input.surfaceKind !== undefined && OPERATOR_SURFACE_KINDS.has(input.surfaceKind);
+          const preInputChecked = isSurfaceInputPreInputChecked(record.id, input.id);
           const answers = input.metadata?.['answersContractQuestion'];
           const delivery: PendingDelivery = {
             sessionId: record.id,
@@ -469,6 +472,7 @@ export class HostedSessionSpineIntake {
             body: input.body,
             correlationId: input.correlationId,
             ...(operatorInput ? { operatorInput: true } : {}),
+            ...(preInputChecked ? { preInputChecked: true } : {}),
             ...(operatorInput && typeof answers === 'string' && answers.trim() !== '' ? { answersContractQuestion: answers } : {}),
             // The owner's own typed line at their program; or, in a session the owner made in person (`madeByOwner`), a message they
             // sent in person (OWNER_HIMSELF_METADATA_KEY, stamped by the route from their credential): their own turn.
@@ -491,8 +495,14 @@ export class HostedSessionSpineIntake {
           if (input.intent === 'steer' && delivery.answersContractQuestion === undefined && this.options.steerRunning) {
             let steered = false;
             try {
-              steered = await this.options.steerRunning(record.id, delivery.body, delivery.correlationId,
-                operatorInput ? { operatorInput: true, ...(delivery.ownerTyped === true ? { ownerTyped: true } : {}) } : undefined);
+              const steerDelivery = operatorInput || delivery.preInputChecked === true
+                ? {
+                  ...(operatorInput ? { operatorInput: true } : {}),
+                  ...(delivery.ownerTyped === true ? { ownerTyped: true } : {}),
+                  ...(delivery.preInputChecked === true ? { preInputChecked: true } : {}),
+                }
+                : undefined;
+              steered = await this.options.steerRunning(record.id, delivery.body, delivery.correlationId, steerDelivery);
             } catch (error) {
               const known = knownDeliveryFailure(error);
               if (known !== undefined) {
@@ -665,11 +675,15 @@ export class HostedSessionSpineIntake {
       return;
     }
     try {
-      await this.options.deliver(pending.sessionId, pending.body, pending.correlationId,
-        pending.operatorInput === true
-          ? { operatorInput: true, ...(pending.answersContractQuestion !== undefined ? { answersContractQuestion: pending.answersContractQuestion } : {}),
-            ...(pending.ownerTyped === true ? { ownerTyped: true } : {}) }
-          : undefined);
+      const deliveryOptions = pending.operatorInput === true || pending.preInputChecked === true
+        ? {
+          ...(pending.operatorInput === true ? { operatorInput: true } : {}),
+          ...(pending.operatorInput === true && pending.answersContractQuestion !== undefined ? { answersContractQuestion: pending.answersContractQuestion } : {}),
+          ...(pending.operatorInput === true && pending.ownerTyped === true ? { ownerTyped: true } : {}),
+          ...(pending.preInputChecked === true ? { preInputChecked: true } : {}),
+        }
+        : undefined;
+      await this.options.deliver(pending.sessionId, pending.body, pending.correlationId, deliveryOptions);
       this.pending.delete(key);
       // A successfully completed turn stays delivered during shutdown drain.
       try { await spine.markInputDelivered(pending.sessionId, pending.inputId, { consumed: true }); }

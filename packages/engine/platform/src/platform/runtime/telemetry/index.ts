@@ -207,14 +207,17 @@ export function otlpFromEnvironment(env: NodeJS.ProcessEnv = process.env): OtlpC
 
 /**
  * The collector's request headers (its credentials, usually) from
- * `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, else `OTEL_EXPORTER_OTLP_HEADERS`, in
- * the specification's `key=value,key=value` form with URL-encoded values.
+ * `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (or `OTEL_EXPORTER_OTLP_METRICS_HEADERS`
+ * in metrics-only mode), else `OTEL_EXPORTER_OTLP_HEADERS`, in the
+ * specification's `key=value,key=value` form with URL-encoded values.
  */
 function otlpHeadersFromEnvironment(
   env: NodeJS.ProcessEnv = process.env,
   includeTraceHeaders = true,
 ): Record<string, string> | undefined {
-  const specific = includeTraceHeaders ? env['OTEL_EXPORTER_OTLP_TRACES_HEADERS']?.trim() : undefined;
+  const specific = includeTraceHeaders
+    ? env['OTEL_EXPORTER_OTLP_TRACES_HEADERS']?.trim()
+    : env['OTEL_EXPORTER_OTLP_METRICS_HEADERS']?.trim();
   const raw = specific && specific.length > 0 ? specific : env['OTEL_EXPORTER_OTLP_HEADERS']?.trim();
   if (!raw) return undefined;
   const headers: Record<string, string> = {};

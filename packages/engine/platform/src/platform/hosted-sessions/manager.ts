@@ -334,7 +334,7 @@ export class HostedSessionManager {
     sessionId: string,
     text: string,
     correlationId?: string,
-    delivery?: { readonly operatorInput?: boolean | undefined; readonly ownerTyped?: boolean | undefined },
+    delivery?: Pick<HostedSubmitOptions, 'operatorInput' | 'ownerTyped' | 'preInputChecked'>,
   ): Promise<boolean> {
     return await steerRunningSession(this.state, sessionId, text, correlationId, delivery);
   }

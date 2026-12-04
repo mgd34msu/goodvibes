@@ -241,6 +241,32 @@ export function installRemoteConversationRouting(
     },
   }).catch(() => undefined);
 
+  const MAX_SETTLED_STEERS = 64;
+  const pendingHostedSteers = new Map<string, { readonly onAccepted?: (() => void) | undefined; readonly onFailed?: (() => void) | undefined }>();
+  const settledHostedSteers = new Map<string, { readonly ok: boolean; readonly error?: string | undefined }>();
+  const recordSettledSteer = (inputId: string, outcome: { readonly ok: boolean; readonly error?: string | undefined }): void => {
+    settledHostedSteers.delete(inputId);
+    settledHostedSteers.set(inputId, outcome);
+    if (settledHostedSteers.size > MAX_SETTLED_STEERS) {
+      const oldest = settledHostedSteers.keys().next();
+      if (!oldest.done) settledHostedSteers.delete(oldest.value);
+    }
+  };
+  const applyHostedSteerOutcome = (
+    outcome: { readonly ok: boolean; readonly error?: string | undefined },
+    callbacks: { readonly onAccepted?: (() => void) | undefined; readonly onFailed?: (() => void) | undefined },
+  ): void => {
+    if (outcome.ok) {
+      callbacks.onAccepted?.();
+      return;
+    }
+    if (outcome.error) {
+      options.notify(`Could not steer hosted turn: ${outcome.error}; prompt restored to composer.`);
+    }
+    callbacks.onFailed?.();
+    options.render();
+  };
+
   const router = createRemoteConversationRouter({
     verbs: ctx.services.daemonVerbs,
     // The SAME resolution the verb caller uses, so this surface never calls one
@@ -250,6 +276,28 @@ export function installRemoteConversationRouting(
     requestRender: options.render,
     clientId,
     onCancellationNotice: (message) => { options.notify(message); options.render(); },
+    onSessionUpdate: ({ event, payload }) => {
+      if (disposed) return;
+      const inputId = typeof payload['inputId'] === 'string' ? payload['inputId'] : undefined;
+      if (!inputId) return;
+      let outcome: { readonly ok: boolean; readonly error?: string | undefined } | undefined;
+      if (event === 'session-input-completed') {
+        outcome = { ok: true };
+      } else if (event === 'session-input-failed' || event === 'session-input-rejected' || event === 'session-input-cancelled') {
+        const error = typeof payload['error'] === 'string' && payload['error'].trim().length > 0
+          ? payload['error'].trim()
+          : undefined;
+        outcome = { ok: false, ...(error ? { error } : {}) };
+      }
+      if (!outcome) return;
+      const pending = pendingHostedSteers.get(inputId);
+      if (pending) {
+        pendingHostedSteers.delete(inputId);
+        applyHostedSteerOutcome(outcome, pending);
+      } else {
+        recordSettledSteer(inputId, outcome);
+      }
+    },
     onFrame: (frame: HostedSessionFrame) => {
       // Real counts only, and only once the daemon has sent any.
       if (frame.type === 'LLM_RESPONSE_RECEIVED') {
@@ -490,12 +538,43 @@ export function installRemoteConversationRouting(
         body: text,
         surfaceKind: 'agent',
       }).then((result) => {
+        if (disposed) return;
         const record = result && typeof result === 'object'
-          ? (result as { readonly accepted?: unknown; readonly steered?: unknown })
+          ? (result as {
+              readonly accepted?: unknown;
+              readonly steered?: unknown;
+              readonly input?: { readonly id?: unknown; readonly state?: unknown; readonly error?: unknown } | undefined;
+            })
           : undefined;
         if (record?.accepted === false || record?.steered === false) {
           onFailed?.();
           options.render();
+          return;
+        }
+        const inputRecord = record?.input && typeof record.input === 'object' ? record.input : undefined;
+        const inputId = typeof inputRecord?.id === 'string' && inputRecord.id.length > 0 ? inputRecord.id : undefined;
+        const inputState = typeof inputRecord?.state === 'string' ? inputRecord.state : undefined;
+        const inputError = typeof inputRecord?.error === 'string' && inputRecord.error.trim().length > 0
+          ? inputRecord.error.trim()
+          : undefined;
+        if (inputState === 'failed' || inputState === 'rejected' || inputState === 'cancelled') {
+          applyHostedSteerOutcome({ ok: false, ...(inputError ? { error: inputError } : {}) }, { onAccepted, onFailed });
+          return;
+        }
+        if (inputState === 'completed') {
+          onAccepted?.();
+          return;
+        }
+        if (inputId) {
+          const alreadySettled = settledHostedSteers.get(inputId);
+          if (alreadySettled) {
+            settledHostedSteers.delete(inputId);
+            applyHostedSteerOutcome(alreadySettled, { onAccepted, onFailed });
+            return;
+          }
+          // Wait for `session-input-completed` / `session-input-failed` from HostedSessionSpineIntake
+          // so Pre:input:submit denials restore the draft and never leak `!#` memory pins.
+          pendingHostedSteers.set(inputId, { onAccepted, onFailed });
           return;
         }
         onAccepted?.();
@@ -525,6 +604,8 @@ export function installRemoteConversationRouting(
     dispose: () => {
       disposed = true;
       routeSequence += 1;
+      pendingHostedSteers.clear();
+      settledHostedSteers.clear();
       nativePending?.intake.close(); nativePending = undefined;
       activity.dispose();
       unbindExecutionMode();

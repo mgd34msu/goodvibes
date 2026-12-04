@@ -29,11 +29,11 @@ const sshReadCaptures = new WeakMap<object, SshReadCapture>();
 let sshReadProjectionSequence = 0;
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const SSH_PRODUCT_SECRET_PATH_RE = /(?:^|\/)\.goodvibes\/(?:(?:[^/]+\/)*)?(?:(?:[^/]+\.)?secrets(?:\.[^/]+)?|credentials(?:\.[^/]+)?|auth-users\.json|auth-bootstrap\.txt|operator-tokens?(?:\.[^/]+)?|companion-token(?:\.[^/]+)?|device-tokens?(?:\.[^/]+)?)(?:\/|$)/i;
+const SSH_PRODUCT_SECRET_PATH_RE = /(?:^|\/)\.goodvibes\/(?:(?:[^/]+\/)*)?(?:(?:[^/]+\.)?secrets(?:[.-][^/]+)?|credentials(?:[.-][^/]+)?|auth-users\.json|auth-bootstrap\.txt|operator-tokens?(?:\.[^/]+)?|companion-token(?:\.[^/]+)?|device-tokens?(?:\.[^/]+)?|http-listener-token(?:\.[^/]+)?|connected-daemons(?:\.[^/]+)?|[^/]+\.(?:key|pem))(?:\/|$)/i;
 
 function extractSshReadCwd(args: Record<string, unknown>): string | undefined {
   if (args.cwd === undefined) return undefined;
-  if (typeof args.cwd !== 'string' || CONTROL_CHAR_RE.test(args.cwd)) {
+  if (typeof args.cwd !== 'string' || CONTROL_CHAR_RE.test(args.cwd) || args.cwd !== args.cwd.trim()) {
     throw new ToolInputProjectionError('invalid');
   }
   return args.cwd;
@@ -62,7 +62,7 @@ function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
       request.assertCurrent();
       request.signal?.throwIfAborted();
       const rawCwd = extractSshReadCwd(request.args);
-      const effectiveRoot = rawCwd && rawCwd.trim().length > 0 ? posix.resolve(root, rawCwd.trim()) : root;
+      const effectiveRoot = rawCwd && rawCwd.length > 0 ? posix.resolve(root, rawCwd) : root;
       if (SSH_PRODUCT_SECRET_PATH_RE.test(effectiveRoot)) {
         throw new ToolInputProjectionError('held', 'Paths inside GoodVibes credential directories cannot be read via SSH.');
       }

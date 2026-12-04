@@ -980,6 +980,7 @@ export class ConversationManager {
       model,
       ...(thinkingLevel ? { thinkingLevel } : {}),
     });
+    this._messagesRevision++;
   }
 
   public async compact(

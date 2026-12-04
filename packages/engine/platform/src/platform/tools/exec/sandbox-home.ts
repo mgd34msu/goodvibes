@@ -559,89 +559,121 @@ function coverAround(
     if (lst.isDirectory()) {
       coverAround(child, keep, out, options);
     } else if (lst.isSymbolicLink()) {
-      const childInside = keep.filter((path) => within(path, child));
-      if (childInside.length > 0) {
-        if (!childInside.some((path) => path === child)) {
-          try {
-            if (statSync(child).isDirectory()) {
-              const baseVisited = new Set(options.visited);
-              coverAround(child, keep, out, { ...options, visited: new Set(baseVisited) });
-              const real = realpathSync(child);
-              if (
-                real !== child
-                && !isProtectedCoverRoot(real)
-                && !options.protectedAncestors.some((ancestor) => within(ancestor, real))
-              ) {
-                const realKeep = projectKeptAcrossAlias(keep, child, real);
-                const nextRoots = [...(options.enclosingStateRoots ?? []), real];
-                coverAround(real, realKeep, out, {
-                  ...options,
-                  visited: new Set(baseVisited),
-                  enclosingStateRoots: nextRoots,
-                });
-                for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
-                  if (lexicalRoot === canonicalRoot || !within(real, canonicalRoot)) continue;
-                  const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
-                  if (
-                    mapped === child
-                    || mapped === real
-                    || isProtectedCoverRoot(mapped)
-                    || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))
-                  ) continue;
-                  coverAround(mapped, projectKeptAcrossAlias(realKeep, mapped, real), out, {
-                    ...options,
-                    visited: new Set(baseVisited),
-                    enclosingStateRoots: [...nextRoots, mapped],
-                  });
-                }
-              }
+      // Resolve the symlink target FIRST so protected system roots, protected ancestors,
+      // and projected kept worktrees are checked consistently before any recursion.
+      let real: string;
+      let targetSt: ReturnType<typeof statSync>;
+      try {
+        real = realpathSync(child);
+        targetSt = statSync(real);
+      } catch {
+        continue; // broken symlink leaks nothing
+      }
+      if (
+        isProtectedCoverRoot(real)
+        || options.protectedAncestors.some((ancestor) => within(ancestor, real))
+      ) continue;
+      const isAncestorOfStateRoot = (kept: string): boolean =>
+        (options.enclosingStateRoots ?? []).some((rootDir) => within(rootDir, kept));
+      const projectedKeep = projectKeptAcrossAlias(keep, child, real);
+      if (projectedKeep.some((kept) => kept === child || kept === real)) continue;
+      // Never cover a target strictly inside a non-ancestor kept worktree.
+      if (projectedKeep.some((kept) => !isAncestorOfStateRoot(kept) && within(real, kept))) continue;
+
+      const strictlyInsideTarget = projectedKeep.some(
+        (kept) => (kept !== child && within(kept, child)) || (kept !== real && within(kept, real)),
+      );
+      if (strictlyInsideTarget) {
+        if (!targetSt.isDirectory()) continue;
+        const baseVisited = new Set(options.visited);
+        const nextRoots = [...(options.enclosingStateRoots ?? []), child, real];
+        coverAround(child, projectedKeep, out, {
+          ...options,
+          visited: new Set(baseVisited),
+          enclosingStateRoots: nextRoots,
+        });
+        if (real !== child) {
+          coverAround(real, projectedKeep, out, {
+            ...options,
+            visited: new Set(baseVisited),
+            enclosingStateRoots: nextRoots,
+          });
+        }
+        const strictlyNestedKept = projectedKeep.filter(
+          (kept) => (kept !== real && within(kept, real)) || (kept !== child && within(kept, child)),
+        );
+        for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
+          if (lexicalRoot === canonicalRoot) continue;
+          if (within(real, canonicalRoot)) {
+            const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
+            if (
+              mapped === child
+              || mapped === real
+              || isProtectedCoverRoot(mapped)
+              || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))
+            ) continue;
+            coverAround(mapped, projectKeptAcrossAlias(projectedKeep, mapped, real), out, {
+              ...options,
+              visited: new Set(baseVisited),
+              enclosingStateRoots: [...nextRoots, mapped],
+            });
+          } else if (within(canonicalRoot, real)) {
+            if (
+              lexicalRoot === child
+              || lexicalRoot === real
+              || isProtectedCoverRoot(lexicalRoot)
+              || options.protectedAncestors.some((ancestor) => within(ancestor, lexicalRoot))
+              || !canMount(lexicalRoot)
+            ) continue;
+            if (strictlyNestedKept.some((kept) => within(lexicalRoot, kept) || within(canonicalRoot, kept))) continue;
+            let aliasSt: ReturnType<typeof statSync>;
+            try { aliasSt = statSync(canonicalRoot); } catch { continue; }
+            if (!aliasSt.isDirectory()) {
+              out.push({ path: lexicalRoot, kind: 'file' });
+            } else {
+              const aliasKeep = projectKeptAcrossAlias(strictlyNestedKept, lexicalRoot, canonicalRoot);
+              coverAround(lexicalRoot, aliasKeep, out, {
+                ...options,
+                visited: new Set(baseVisited),
+                enclosingStateRoots: [...nextRoots, lexicalRoot, canonicalRoot],
+              });
             }
-          } catch { /* broken symlink */ }
+          }
         }
       } else {
         // Cover the symlink's resolved target instead of mounting on the symlink leaf itself,
         // which causes bubblewrap to abort with "Can't mount on symlink destination".
-        // Never cover system/runtime roots, strictly nested kept paths, or ancestors of kept paths / $HOME.
-        try {
-          const real = realpathSync(child);
-          if (isProtectedCoverRoot(real)) continue;
-          const isAncestorOfStateRoot = (kept: string): boolean =>
-            (options.enclosingStateRoots ?? []).some((rootDir) => within(rootDir, kept));
-          if (keep.some((kept) => within(kept, real) || (!isAncestorOfStateRoot(kept) && within(real, kept)))) continue;
-          if (options.protectedAncestors.some((ancestor) => within(ancestor, real))) continue;
-          const targetSt = statSync(real);
-          const emitTarget = (target: string): void => {
-            if (!canMount(target)) return;
-            if (targetSt.isDirectory()) {
-              coverAround(target, keep, out, {
-                ...options,
-                visited: new Set(options.visited),
-                enclosingStateRoots: [...(options.enclosingStateRoots ?? []), target],
-              });
-            } else {
-              out.push({ path: target, kind: 'file' });
-            }
-          };
-          emitTarget(real);
-          for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
-            if (lexicalRoot === canonicalRoot) continue;
-            if (within(real, canonicalRoot)) {
-              const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
-              if (isProtectedCoverRoot(mapped) || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))) continue;
-              emitTarget(mapped);
-            } else if (targetSt.isDirectory() && within(canonicalRoot, real)) {
-              if (
-                isProtectedCoverRoot(lexicalRoot)
-                || options.protectedAncestors.some((ancestor) => within(ancestor, lexicalRoot))
-                || !canMount(lexicalRoot)
-              ) continue;
-              try {
-                const aliasSt = statSync(canonicalRoot);
-                out.push({ path: lexicalRoot, kind: aliasSt.isDirectory() ? 'dir' : 'file' });
-              } catch { /* broken symlink */ }
-            }
+        const emitTarget = (target: string): void => {
+          if (!canMount(target)) return;
+          if (targetSt.isDirectory()) {
+            coverAround(target, projectedKeep, out, {
+              ...options,
+              visited: new Set(options.visited),
+              enclosingStateRoots: [...(options.enclosingStateRoots ?? []), target],
+            });
+          } else {
+            out.push({ path: target, kind: 'file' });
           }
-        } catch { /* broken symlink leaks nothing */ }
+        };
+        emitTarget(real);
+        for (const [lexicalRoot, canonicalRoot] of options.aliasPairs) {
+          if (lexicalRoot === canonicalRoot) continue;
+          if (within(real, canonicalRoot)) {
+            const mapped = projectSubpath(real, canonicalRoot, lexicalRoot);
+            if (isProtectedCoverRoot(mapped) || options.protectedAncestors.some((ancestor) => within(ancestor, mapped))) continue;
+            emitTarget(mapped);
+          } else if (targetSt.isDirectory() && within(canonicalRoot, real)) {
+            if (
+              isProtectedCoverRoot(lexicalRoot)
+              || options.protectedAncestors.some((ancestor) => within(ancestor, lexicalRoot))
+              || !canMount(lexicalRoot)
+            ) continue;
+            try {
+              const aliasSt = statSync(canonicalRoot);
+              out.push({ path: lexicalRoot, kind: aliasSt.isDirectory() ? 'dir' : 'file' });
+            } catch { /* broken symlink */ }
+          }
+        }
       }
     } else {
       out.push({ path: child, kind: 'file' });

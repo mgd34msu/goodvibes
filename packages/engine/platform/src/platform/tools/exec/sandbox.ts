@@ -609,6 +609,16 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     for (const subpath of rootCarvedWrite) {
       lines.push(`(allow file-write* (subpath "${escapeSbplString(subpath)}"))`);
     }
+    if (input.readOnlyWorkspace === true) {
+      for (const wsPath of workspaceVariants) {
+        if (
+          [...rootCarvedWrite].some((writePath) => isPathInside(wsPath, writePath))
+          && !writableExtraVariants.some((extraPath) => isPathInside(wsPath, extraPath))
+        ) {
+          lines.push(`(deny file-write* (subpath "${escapeSbplString(wsPath)}"))`);
+        }
+      }
+    }
   }
 
   // 5B. LAST (highest precedence in SBPL): emit ALL secret, GoodVibes state-cover, nested

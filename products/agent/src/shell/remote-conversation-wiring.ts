@@ -554,7 +554,6 @@ export function installRemoteConversationRouting(
     if (disposed) return detachedHandle();
     if (!outcome.routed) {
       if (obsSeq === observeSequence) {
-        nativeMirrored.delete(key);
         syncActivity();
         options.notify(outcome.reason); options.render();
       } else {
@@ -564,13 +563,12 @@ export function installRemoteConversationRouting(
     }
     if (obsSeq !== observeSequence || resetEpoch !== sessionResetEpoch || !current()) {
       // A newer observation, detach, reset, or selection change superseded this call;
-      // leave the newer indicator/activity untouched and only clean up `nativeMirrored` when settled.
+      // leave the newer indicator/activity untouched and record settlement if it completes.
       syncActivity();
       if (!mirroredCleanupCompletions.has(outcome.completion)) {
         mirroredCleanupCompletions.add(outcome.completion);
-        void outcome.completion.then((completion) => {
+        void outcome.completion.then(() => {
           settledCompletions.add(outcome.completion);
-          if (completion?.status !== 'abandoned') nativeMirrored.delete(key);
         }, () => {
           settledCompletions.add(outcome.completion);
         });
@@ -596,11 +594,8 @@ export function installRemoteConversationRouting(
     }
     if (!attachedCompletions.has(outcome.completion)) {
       attachedCompletions.add(outcome.completion);
-      const finish = (completion?: HostedTurnCompletion): void => {
+      const finish = (): void => {
         settledCompletions.add(outcome.completion);
-        // An abandoned observation may be recovered, and must not repeat the
-        // user's message; any other ending is final for this input.
-        if (completion?.status !== 'abandoned') nativeMirrored.delete(key);
         if (observedIndicator?.completion === outcome.completion) observedIndicator = undefined;
         syncActivity();
         settlePendingHostedSteers(outcome.hostedSessionId);
@@ -612,7 +607,7 @@ export function installRemoteConversationRouting(
           );
         }
       };
-      void outcome.completion.then(finish, () => finish());
+      void outcome.completion.then(() => finish(), () => finish());
     }
     return { hostedSessionId: outcome.hostedSessionId, completion: outcome.completion };
   };
@@ -773,6 +768,7 @@ export function installRemoteConversationRouting(
       // observation ended or was detached): Stop clears it instead of doing nothing.
       if (activity.isActive()) {
         const clearedSessionId = observedIndicator?.hostedSessionId;
+        routeSequence += 1;
         if (pendingObserveSeq !== undefined) observeSequence += 1;
         pendingObserveSeq = undefined;
         pendingCancellationSeq = undefined;
@@ -860,7 +856,9 @@ export function installRemoteConversationRouting(
       pendingObserveSeq = undefined;
       pendingCancellationSeq = undefined;
       observedIndicator = undefined;
+      const pending = nativePending;
       nativePending = undefined;
+      pending?.intake.close();
       nativeMirrored.clear();
       clearHostedSteerState();
       syncActivity();

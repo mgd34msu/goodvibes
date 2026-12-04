@@ -464,6 +464,7 @@ const CARD_MATERIAL_LEAF_NAMES = new Set([
 const SIBLING_KEY_FIELDS = new Set(['key', 'configkey', 'secretkey', 'name']);
 const SIBLING_VALUE_FIELDS = new Set(['value', 'newvalue', 'oldvalue', 'previousvalue', 'rawvalue']);
 const MAX_PATH_CONTEXTS = 16;
+const MAX_SAFE_TELEMETRY_NODES = 10_000;
 
 function appendPathContexts(
   bases: readonly (readonly string[])[],
@@ -474,7 +475,7 @@ function appendPathContexts(
   const seen = new Set<string>();
   for (const base of bases) {
     const next = [...base, ...extraSegments].slice(-8);
-    const sig = next.join('\0');
+    const sig = JSON.stringify(next);
     if (seen.has(sig)) continue;
     seen.add(sig);
     out.push(next);
@@ -553,6 +554,7 @@ function safeValue(
   withhold?: readonly string[],
   eventType?: string,
   pathContexts: readonly (readonly string[])[] = [[]],
+  budget: { remaining: number } = { remaining: MAX_SAFE_TELEMETRY_NODES },
 ): unknown {
   try {
     if (typeof value === 'string') return safeTelemetryText(value);
@@ -564,7 +566,7 @@ function safeValue(
     }
     const unboxedStr = tryUnboxTelemetryString(value);
     if (unboxedStr.kind === 'fake') return '[REDACTED]';
-    if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold, undefined, pathContexts);
+    if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold, undefined, pathContexts, budget);
     const unboxedPrim = tryUnboxTelemetryPrimitive(value);
     if (unboxedPrim.kind === 'fake') return '[REDACTED]';
     if (unboxedPrim.kind === 'primitive') return unboxedPrim.value;
@@ -592,6 +594,8 @@ function safeValue(
       return safeTelemetryText(`${safeName}: ${safeMessage}`);
     }
     if (seen.has(value)) return '[Circular]';
+    if (budget.remaining <= 0) return '[REDACTED]';
+    budget.remaining -= 1;
     seen.add(value);
     try {
       const descriptors = Object.getOwnPropertyDescriptors(value);
@@ -606,7 +610,7 @@ function safeValue(
           const index = Number(key);
           if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
           Object.defineProperty(items, index, {
-            value: !('value' in descriptor) ? '[REDACTED]' : safeValue(descriptor.value, seen, withhold, undefined, pathContexts),
+            value: !('value' in descriptor) ? '[REDACTED]' : safeValue(descriptor.value, seen, withhold, undefined, pathContexts, budget),
             enumerable: true,
             writable: true,
             configurable: true,
@@ -618,7 +622,8 @@ function safeValue(
       // zero getter invocation, failing closed on accessors/Proxies, unboxing boxed primitives) so structured key/value
       // records redact secret/profile values and preserve all sibling key path contexts when recursing into nested values.
       let siblingValueSensitivity: 'secret' | 'owner_profile' | undefined;
-      const bareSiblingParsed: string[][] = [];
+      const primaryBareSiblingParsed: string[][] = [];
+      const nameBareSiblingParsed: string[][] = [];
       const dottedSiblingParsed: string[][] = [];
       for (const [sibKey, sibDesc] of Object.entries(descriptors)) {
         if (!sibDesc.enumerable) continue;
@@ -664,7 +669,8 @@ function safeValue(
         const parsedSegs = splitTelemetryPathSegments(sibName);
         if (parsedSegs.length > 0) {
           if (sibKey.includes('.')) dottedSiblingParsed.push(parsedSegs);
-          else bareSiblingParsed.push(parsedSegs);
+          else if (normSib === 'name') nameBareSiblingParsed.push(parsedSegs);
+          else primaryBareSiblingParsed.push(parsedSegs);
         }
         if (siblingValueSensitivity !== 'secret') {
           const sibKind = withheldFieldKind(fieldName(sibName));
@@ -676,24 +682,48 @@ function safeValue(
         }
       }
       let siblingKeyContexts: readonly (readonly string[])[] | undefined;
-      if (bareSiblingParsed.length > 0 || dottedSiblingParsed.length > 0) {
+      if (primaryBareSiblingParsed.length > 0 || nameBareSiblingParsed.length > 0 || dottedSiblingParsed.length > 0) {
         const combined: (readonly string[])[] = [];
         const seenCtx = new Set<string>();
-        const pushCtx = (ctx: readonly string[]): void => {
-          if (combined.length >= MAX_PATH_CONTEXTS) return;
-          const sig = ctx.join('\0');
+        const pushCtx = (ctx: readonly string[], limit = MAX_PATH_CONTEXTS): void => {
+          if (combined.length >= limit) return;
+          const sig = JSON.stringify(ctx);
           if (seenCtx.has(sig)) return;
           seenCtx.add(sig);
           combined.push(ctx);
         };
-        for (const parsed of [...bareSiblingParsed, ...dottedSiblingParsed]) {
-          for (const base of pathContexts) {
+        const parentPinLimit = Math.floor(MAX_PATH_CONTEXTS / 2);
+        // Pass 1: pin non-empty parent contexts so structural prefixes (e.g. `surfaces.ntfy`, `card`) cannot be evicted.
+        for (const base of pathContexts) {
+          if (base.length > 0) pushCtx(base, parentPinLimit);
+        }
+        // Pass 2: standalone primary sibling keys (`key`, `configKey`, `secretKey`).
+        for (const parsed of primaryBareSiblingParsed) {
+          pushCtx(parsed.slice(-8));
+        }
+        // Pass 3: breadth-first `base × primaryBare` for relative multi-level paths.
+        for (const base of pathContexts) {
+          if (base.length === 0) continue;
+          for (const parsed of primaryBareSiblingParsed) {
             pushCtx([...base, ...parsed].slice(-8));
           }
           if (combined.length >= MAX_PATH_CONTEXTS) break;
         }
+        // Pass 4: standalone `name` and dotted sibling keys.
+        const secondarySiblingParsed = [...nameBareSiblingParsed, ...dottedSiblingParsed];
+        for (const parsed of secondarySiblingParsed) {
+          pushCtx(parsed.slice(-8));
+        }
+        // Pass 5: remaining non-empty parent contexts and breadth-first `base × secondary`.
         for (const base of pathContexts) {
           if (base.length > 0) pushCtx(base);
+        }
+        for (const base of pathContexts) {
+          if (base.length === 0) continue;
+          for (const parsed of secondarySiblingParsed) {
+            pushCtx([...base, ...parsed].slice(-8));
+          }
+          if (combined.length >= MAX_PATH_CONTEXTS) break;
         }
         if (combined.length > 0) siblingKeyContexts = combined;
       }
@@ -742,9 +772,9 @@ function safeValue(
           } else if (withhold?.includes(key) || declared === 'content' || (declared === undefined && isTelemetryContentField(key))) {
             projected = withheldValue(child);
           } else if (declared !== undefined && declared !== 'shown') {
-            projected = safeValue(child, seen, declared.withhold, undefined, childContexts);
+            projected = safeValue(child, seen, declared.withhold, undefined, childContexts, budget);
           } else {
-            projected = safeValue(child, seen, undefined, undefined, childContexts);
+            projected = safeValue(child, seen, undefined, undefined, childContexts, budget);
           }
         }
         Object.defineProperty(result, outputKey, {

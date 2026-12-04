@@ -433,6 +433,10 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('ESBUILD_BINARY_PATH')).toBe(true);
     expect(isProgramChangingEnvName('CCACHE_PREFIX')).toBe(true);
     expect(isProgramChangingEnvName('CCACHE_PATH')).toBe(true);
+    expect(isProgramChangingEnvName('CCACHE_COMPILERCHECK')).toBe(true);
+    expect(isProgramChangingEnvName('BaseIntermediateOutputPath')).toBe(true);
+    expect(isProgramChangingEnvName('CONTAINERS_STORAGE_CONF')).toBe(true);
+    expect(isProgramChangingEnvName('TARGET_PKG_CONFIG_ALLOW_CROSS')).toBe(false);
     expect(isProgramChangingEnvName('PKG_CONFIG_x86_64_unknown_linux_gnu')).toBe(true);
     expect(isProgramChangingEnvName('TARGET_PKG_CONFIG')).toBe(true);
     expect(isProgramChangingEnvName('LanguageTargets')).toBe(true);
@@ -471,6 +475,15 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
       snakePair: { config_key: 'password', value: 'snake-secret-val' },
       parentKeyPair: { key: 'surfaces.ntfy', value: { topic: 'nested-ntfy-secret' } },
       multiKeyPair: { configKey: 'surfaces.ntfy', 'audit.key': 'req-1', value: { topic: 'multi-key-secret' } },
+      nulKeyPair: { name: 'surfaces\0ntfy', configKey: 'surfaces.ntfy', value: { topic: 'nul-collision-secret' } },
+      deepWrapped: {
+        surfaces: {
+          ntfy: {
+            name: 'w1', key: 'k1',
+            value: { name: 'w2', key: 'k2', value: { name: 'w3', key: 'k3', value: { topic: 'deep-pinned-secret' } } },
+          },
+        },
+      },
       'password ': 'whitespace-key-secret',
       'botToken. ': 'trailing-dot-ws-secret',
       boxedPair: { key: new String('password'), value: 'boxed-secret-val' },
@@ -490,6 +503,13 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect((cardAndConfigProj['snakePair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
     expect(((cardAndConfigProj['parentKeyPair'] as Record<string, Record<string, unknown>>)['value'])?.['topic']).toBe('[REDACTED]');
     expect(((cardAndConfigProj['multiKeyPair'] as Record<string, Record<string, unknown>>)['value'])?.['topic']).toBe('[REDACTED]');
+    expect(((cardAndConfigProj['nulKeyPair'] as Record<string, Record<string, unknown>>)['value'])?.['topic']).toBe('[REDACTED]');
+    const deepInner = (cardAndConfigProj['deepWrapped'] as { surfaces: { ntfy: { value: { value: { value: { topic: unknown } } } } } }).surfaces.ntfy.value.value.value;
+    expect(deepInner.topic).toBe('[REDACTED]');
+    // Shared-reference DAG hits node budget and fails closed without exponential blowup.
+    let dag: Record<string, unknown> = { x: 'ok' };
+    for (let i = 0; i < 18; i++) dag = { a: dag, b: dag };
+    expect(JSON.stringify(projectSafeTelemetryValue(dag))).toContain('[REDACTED]');
     expect(cardAndConfigProj['password ']).toBe('[REDACTED]');
     expect(cardAndConfigProj['botToken. ']).toBe('[REDACTED]');
     expect((cardAndConfigProj['boxedPair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
@@ -609,6 +629,10 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     });
     uiHost.setWidget?.('w-spoof', { placement: 'above-editor', lines: spoofedLines });
     expect(uiHost.getWidgetLines('above-editor')).toEqual(['safe']);
+    const sparseWidgetLines: string[] = [];
+    sparseWidgetLines[10_000_000] = 'sparse-ok';
+    uiHost.setWidget?.('w-sparse', { placement: 'below-editor', lines: sparseWidgetLines });
+    expect(uiHost.getWidgetLines('below-editor')).toEqual(['sparse-ok']);
     await uiHost.input?.('Prompt', { defaultValue: '\x9d52;c;YQ==\x9cdef\r\nline2' });
     expect(capturedInputDefault).toBe('def line2');
     const disposeOld = uiHost.registerPanel?.({ id: '\x1b[31mp1', title: '\x9d0;Spoof\x9cT1', render: () => ['v1'] });

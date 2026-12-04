@@ -101,19 +101,26 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       if (!widget || typeof widget !== 'object') {
         widgets.delete(safeId);
       } else {
-        const maybeLines = widget.lines;
+        const maybeLines = safeProp(widget, 'lines');
         const lines: string[] = [];
         if (Array.isArray(maybeLines)) {
-          const len = maybeLines.length;
-          for (let i = 0; i < len; i++) {
-            if (!(i in maybeLines)) continue;
-            for (const line of coerceText(maybeLines[i]).split(/\r\n|\r|\n/)) {
+          for (const idx of ownArrayIndexKeys(maybeLines)) {
+            let entry: unknown;
+            try {
+              entry = maybeLines[idx];
+            } catch {
+              continue;
+            }
+            for (const line of coerceText(entry).split(/\r\n|\r|\n/)) {
               lines.push(sanitizeTerminalPlainText(line));
             }
           }
         }
-        const placement = widget.placement;
-        const title = widget.title;
+        const rawPlacement = safeProp(widget, 'placement');
+        const placement = rawPlacement === 'above-editor' || rawPlacement === 'below-editor' || rawPlacement === 'footer'
+          ? rawPlacement
+          : undefined;
+        const title = safeProp(widget, 'title');
         widgets.set(safeId, {
           ...(placement !== undefined ? { placement } : {}),
           ...(title != null ? { title: sanitizeInlineLabel(title) } : {}),
@@ -145,11 +152,17 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       const openSelection = interactive.openSelection?.();
       if (!openSelection || !Array.isArray(choices) || choices.length === 0) return Promise.resolve(null);
       const items: SelectionItem[] = [];
-      for (const choice of choices) {
+      for (const idx of ownArrayIndexKeys(choices)) {
+        let choice: unknown;
+        try {
+          choice = choices[idx];
+        } catch {
+          continue;
+        }
         if (!choice || typeof choice !== 'object') continue;
         items.push({
-          id: coerceText(choice.value),
-          label: sanitizeInlineLabel(choice.label),
+          id: coerceText(safeProp(choice, 'value')),
+          label: sanitizeInlineLabel(safeProp(choice, 'label')),
         });
       }
       if (items.length === 0) return Promise.resolve(null);
@@ -234,7 +247,9 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       const lines: string[] = [];
       for (const widget of widgets.values()) {
         if ((widget.placement ?? 'above-editor') !== placement) continue;
-        lines.push(...widget.lines);
+        for (const line of widget.lines) {
+          lines.push(line);
+        }
       }
       return lines;
     },
@@ -250,6 +265,33 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       deps.requestRender();
     },
   };
+}
+
+function safeProp(obj: object, key: string): unknown {
+  try {
+    return (obj as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function ownArrayIndexKeys(arr: readonly unknown[]): number[] {
+  let len: number;
+  let keys: string[];
+  try {
+    len = arr.length;
+    keys = Object.keys(arr);
+  } catch {
+    return [];
+  }
+  const indices: number[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const idx = Number(key);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= len || String(idx) !== key) continue;
+    indices.push(idx);
+  }
+  return indices;
 }
 
 function coerceText(value: unknown): string {
@@ -295,9 +337,31 @@ export function renderPluginPanelLines(
     const safeWidth = Number.isFinite(width) ? Math.max(10, Math.floor(width)) : 10;
     const safeHeight = Number.isFinite(height) ? Math.max(1, Math.floor(height)) : 1;
     const rendered = panel.render(safeWidth, safeHeight);
-    const rawLines = (typeof rendered === 'string' ? [rendered] : [...rendered])
-      .flatMap((entry) => coerceText(entry).split(/\r\n|\r|\n/));
-    return rawLines.map((line) => sanitizeTerminalPlainText(line));
+    const out: string[] = [];
+    if (typeof rendered === 'string') {
+      for (const line of rendered.split(/\r\n|\r|\n/)) {
+        out.push(sanitizeTerminalPlainText(line));
+      }
+    } else if (Array.isArray(rendered)) {
+      for (const idx of ownArrayIndexKeys(rendered)) {
+        let entry: unknown;
+        try {
+          entry = rendered[idx];
+        } catch {
+          continue;
+        }
+        for (const line of coerceText(entry).split(/\r\n|\r|\n/)) {
+          out.push(sanitizeTerminalPlainText(line));
+        }
+      }
+    } else {
+      for (const entry of rendered) {
+        for (const line of coerceText(entry).split(/\r\n|\r|\n/)) {
+          out.push(sanitizeTerminalPlainText(line));
+        }
+      }
+    }
+    return out;
   } catch (error) {
     let errMsg = 'unknown error';
     try {

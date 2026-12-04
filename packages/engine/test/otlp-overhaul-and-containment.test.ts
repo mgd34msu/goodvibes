@@ -42,7 +42,7 @@ import { getSandboxConfigSnapshot } from '../platform/src/platform/runtime/sandb
 import { programReadOnlyPaths, sandboxCommandWrapper, stripDynamicLinkerEnv } from '../platform/src/platform/runtime/sandbox/backend.js';
 import { loadMcpEffectiveConfig, upsertMcpServerConfig } from '../platform/src/platform/mcp/config.js';
 import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
-import { CURSOR_MARKER, InlineViewportRenderer, sanitizeTerminalOutput, sanitizeTerminalPlainText } from '../terminal-shell/src/renderer/inline-renderer.js';
+import { CURSOR_MARKER, extractCursorMarkerPosition, InlineViewportRenderer, sanitizeTerminalOutput, sanitizeTerminalPlainText } from '../terminal-shell/src/renderer/inline-renderer.js';
 import { projectSafeTelemetryEventPayload, projectSafeTelemetryValue } from '../platform/src/platform/runtime/telemetry/event-content.js';
 import { redactStructuredData } from '../platform/src/platform/utils/redaction.js';
 import { isProgramChangingEnvName } from '../platform/src/platform/runtime/remote/host/backends/types.js';
@@ -379,7 +379,18 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('DOTNET_ROOT')).toBe(true);
     expect(isProgramChangingEnvName('COMPLUS_StartupHooks')).toBe(true);
     expect(isProgramChangingEnvName('GCC_EXEC_PREFIX')).toBe(true);
+    expect(isProgramChangingEnvName('PYTHONPLATLIBDIR')).toBe(true);
+    expect(isProgramChangingEnvName('GOAUTH')).toBe(true);
+    expect(isProgramChangingEnvName('TAR_OPTIONS')).toBe(true);
+    expect(isProgramChangingEnvName('RSYNC_RSH')).toBe(true);
+    expect(isProgramChangingEnvName('RIPGREP_CONFIG_PATH')).toBe(true);
+    expect(isProgramChangingEnvName('GRADLE_OPTS')).toBe(true);
+    expect(isProgramChangingEnvName('DENO_CERT')).toBe(true);
     expect(isProgramChangingEnvName('CGO_CFLAGS')).toBe(true);
+    // Error.name + Error.message credential assignment spanning ": " is redacted in telemetry.
+    const crossBoundaryErr = new Error('super-secret-passphrase');
+    crossBoundaryErr.name = 'password';
+    expect(String(projectSafeTelemetryValue(crossBoundaryErr))).not.toContain('super-secret-passphrase');
     expect(isProgramChangingEnvName('NODE_TLS_REJECT_UNAUTHORIZED')).toBe(true);
     // Cyclic Proxy prototype fails closed without hanging or invoking Proxy traps.
     let protoTrapHits = 0;
@@ -433,6 +444,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(sanitizeTerminalOutput(`\x1b]8;${';'.repeat(200)}`)).toBe('');
     expect(sanitizeTerminalOutput('a\x08b\rc\x0ed\x07e\x7f')).toBe('abcde');
     expect(getDisplayWidth('\x9d52;c;YQ==\x9c')).toBe('52;c;YQ=='.length);
+    expect(getDisplayWidth('\ufe00')).toBe(0);
+    expect(extractCursorMarkerPosition([`> 你好${CURSOR_MARKER}世界`]).cursor).toEqual({ x: 6, y: 0 });
+    expect(renderPluginPanelLines({ id: 'p-err', title: 'Err', render: () => { throw Object.create(null); } }, 80, 24)[0]).toContain('render error');
     expect(stringToLine('\x9d52;c;YQ==\x9c', 20).map((cell) => cell.char).join('').trim()).toBe('52;c;YQ==');
     const uiNotices: string[] = [];
     let capturedInputDefault: string | undefined;

@@ -63,8 +63,7 @@ export function getDisplayWidth(text: string): number {
 
     if (
       code === 0x200d ||
-      code === 0xfe0f ||
-      code === 0xfe0e ||
+      (code >= 0xfe00 && code <= 0xfe0f) ||
       (code >= 0x0300 && code <= 0x036f) ||
       (code >= 0x1ab0 && code <= 0x1aff) ||
       (code >= 0x20d0 && code <= 0x20ff) ||
@@ -109,10 +108,8 @@ export function getDisplayWidth(text: string): number {
       (code >= 0x2600 && code <= 0x27bf) ||
       (code >= 0x2300 && code <= 0x23ff) ||
       (code >= 0x2b50 && code <= 0x2b55) ||
-      (code >= 0xfe00 && code <= 0xfe0f) ||
       (code >= 0x1f000 && code <= 0x1f02f) ||
       (code >= 0x1f680 && code <= 0x1f6ff) ||
-      code === 0x200d ||
       (code >= 0xe000 && code <= 0xf8ff) ||
       code === 0x2764 || code === 0x2763 ||
       code === 0x270a || code === 0x270b || code === 0x270c ||

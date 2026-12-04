@@ -97,15 +97,15 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
 
     setWidget(id, widget) {
       const safeId = sanitizeInlineLabel(id);
-      if (widget === null) {
+      if (!widget || typeof widget !== 'object') {
         widgets.delete(safeId);
       } else {
         const rawLines = Array.isArray(widget.lines) ? widget.lines : [];
         widgets.set(safeId, {
           ...widget,
-          ...(widget.title !== undefined ? { title: sanitizeInlineLabel(widget.title) } : {}),
+          ...(widget.title != null ? { title: sanitizeInlineLabel(widget.title) } : {}),
           lines: rawLines
-            .flatMap((entry) => String(entry).split(/\r\n|\r|\n/))
+            .flatMap((entry) => coerceText(entry).split(/\r\n|\r|\n/))
             .map((line) => sanitizeTerminalPlainText(line)),
         });
       }
@@ -113,6 +113,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
     },
 
     registerPanel(panel) {
+      if (!panel || typeof panel !== 'object') return () => {};
       const safeId = sanitizeInlineLabel(panel.id);
       const safeTitle = sanitizeInlineLabel(panel.title);
       const stored: PluginPanelDefinition = { ...panel, id: safeId, title: safeTitle };
@@ -127,7 +128,16 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
 
     select(prompt, choices) {
       const openSelection = interactive.openSelection?.();
-      if (!openSelection || choices.length === 0) return Promise.resolve(null);
+      if (!openSelection || !Array.isArray(choices) || choices.length === 0) return Promise.resolve(null);
+      const items: SelectionItem[] = [];
+      for (const choice of choices) {
+        if (!choice || typeof choice !== 'object') continue;
+        items.push({
+          id: coerceText(choice.value),
+          label: sanitizeInlineLabel(choice.label),
+        });
+      }
+      if (items.length === 0) return Promise.resolve(null);
       return new Promise<string | null>((resolve) => {
         let settled = false;
         const finish = (value: string | null): void => {
@@ -135,10 +145,6 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
           settled = true;
           resolve(value);
         };
-        const items: SelectionItem[] = choices.map((choice) => ({
-          id: choice.value,
-          label: sanitizeInlineLabel(choice.label),
-        }));
         openSelection(sanitizeInlineLabel(prompt), items, { allowSearch: items.length > 6 }, (result) => {
           finish(result ? result.item.id : null);
         });
@@ -176,8 +182,12 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
           resolve(value);
         };
         const safePrompt = sanitizeInlineLabel(prompt);
-        const safePlaceholder = options?.placeholder ? sanitizeInlineLabel(options.placeholder) : undefined;
-        const safeDefaultValue = options?.defaultValue !== undefined ? sanitizeInlineLabel(options.defaultValue) : undefined;
+        const safePlaceholder = options?.placeholder != null && options.placeholder !== ''
+          ? sanitizeInlineLabel(options.placeholder)
+          : undefined;
+        const safeDefaultValue = options?.defaultValue != null
+          ? sanitizeInlineLabel(options.defaultValue)
+          : undefined;
         const label = safePlaceholder ? `${safePrompt} (${safePlaceholder})` : safePrompt;
         deps.notify(label, 'info');
         opener({
@@ -225,8 +235,18 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
   };
 }
 
-function sanitizeInlineLabel(value: string): string {
-  return sanitizeTerminalPlainText(value.replace(/\r\n?/g, '\n')).replace(/[\t\r\n]+/g, ' ');
+function coerceText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  try {
+    return String(value);
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeInlineLabel(value: unknown): string {
+  return sanitizeTerminalPlainText(coerceText(value).replace(/\r\n?/g, '\n')).replace(/[\t\r\n]+/g, ' ');
 }
 
 /**
@@ -241,10 +261,17 @@ export function renderPluginPanelLines(
   try {
     const rendered = panel.render(Math.max(10, width), Math.max(1, height));
     const rawLines = (typeof rendered === 'string' ? [rendered] : [...rendered])
-      .flatMap((entry) => String(entry).split(/\r\n|\r|\n/));
+      .flatMap((entry) => coerceText(entry).split(/\r\n|\r|\n/));
     return rawLines.map((line) => sanitizeTerminalPlainText(line));
   } catch (error) {
-    const msg = `[Panel "${panel.title}" render error: ${error instanceof Error ? error.message : String(error)}]`;
+    let errMsg = 'unknown error';
+    try {
+      errMsg = error instanceof Error ? coerceText(error.message) : coerceText(error);
+    } catch {
+      errMsg = 'unknown error';
+    }
+    const safeTitle = sanitizeInlineLabel(panel?.title);
+    const msg = `[Panel "${safeTitle}" render error: ${errMsg}]`;
     return msg.split(/\r\n|\r|\n/).map((line) => sanitizeTerminalPlainText(line));
   }
 }

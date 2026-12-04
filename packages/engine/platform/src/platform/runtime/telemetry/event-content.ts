@@ -480,7 +480,7 @@ function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly st
       const rawMessage = message ?? '';
       const safeName = withhold?.includes('name') && rawName.length > 0 ? WITHHELD_TEXT : safeTelemetryText(rawName);
       const safeMessage = withhold?.includes('message') && rawMessage.length > 0 ? WITHHELD_TEXT : safeTelemetryText(rawMessage);
-      return `${safeName}: ${safeMessage}`;
+      return safeTelemetryText(`${safeName}: ${safeMessage}`);
     }
     if (seen.has(value)) return '[Circular]';
     seen.add(value);

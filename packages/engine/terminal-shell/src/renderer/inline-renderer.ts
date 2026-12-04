@@ -7,6 +7,7 @@
  * (`--inline`) and linear screen-reader mode (`--accessible`).
  */
 
+import { getDisplayWidth } from '@goodvibes/engine/platform/platform/utils/terminal-width';
 import { allowTerminalWrite } from '../terminal-write.js';
 
 /** Zero-width APC marker placed where an interactive widget wants the hardware IME cursor. */
@@ -200,12 +201,9 @@ export function stripCursorMarker(line: string): string {
   return line.includes(CURSOR_MARKER) ? line.replaceAll(CURSOR_MARKER, '') : line;
 }
 
-/** Visible column width of a terminal string, ignoring ANSI CSI/OSC sequences and cursor markers. */
+/** Visible column width of a terminal string, ignoring ANSI sequences and cursor markers. */
 function visibleColumnWidth(text: string): number {
-  const stripped = stripCursorMarker(text)
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-  return [...stripped].length;
+  return getDisplayWidth(sanitizeTerminalPlainText(text));
 }
 
 /**

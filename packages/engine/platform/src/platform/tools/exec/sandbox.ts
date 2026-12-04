@@ -530,16 +530,19 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   }
 
   const preWorkspaceWriteSubpaths: string[] = [...baseTmpWriteSubpaths];
-  const homeWriteSubpaths: string[] = [];
+  const homeWriteVariantGroups: string[][] = [];
   if (homeView) {
     // Flatten every bind's lexical + canonical variants and sort by each variant's OWN path
     // depth (never canonical depth of another variant) so shallower write allows always precede
     // deeper read-only write-denies even when a read-only bind is a symlink to a shorter path.
     // Seed with `baseTmpWriteSubpaths` so read-only binds under /tmp are write-denied too.
     const variantAccess = new Map<string, 'read' | 'write'>();
+    const bindVariantsList: { readonly variants: string[]; readonly effectiveAccess: 'read' | 'write' }[] = [];
     for (const bind of homeView.binds) {
       const effectiveAccess: 'read' | 'write' = input.readOnlyWorkspace === true ? 'read' : bind.access;
-      for (const variant of sbplPathVariants(bind.path)) {
+      const variants = sbplPathVariants(bind.path);
+      bindVariantsList.push({ variants, effectiveAccess });
+      for (const variant of variants) {
         const existing = variantAccess.get(variant);
         if (existing === undefined || effectiveAccess === 'read') {
           variantAccess.set(variant, effectiveAccess);
@@ -557,10 +560,14 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
         lines.push(`(allow file-write* (subpath "${escapeSbplString(variant)}"))`);
         allowedHomeWriteSubpaths.push(variant);
         preWorkspaceWriteSubpaths.push(variant);
-        homeWriteSubpaths.push(variant);
       } else if (allowedHomeWriteSubpaths.some((writePath) => isPathInside(variant, writePath))) {
         lines.push(`(deny file-write* (subpath "${escapeSbplString(variant)}"))`);
       }
+    }
+    for (const { variants, effectiveAccess } of bindVariantsList) {
+      if (effectiveAccess !== 'write') continue;
+      const writeVariants = variants.filter((v) => variantAccess.get(v) === 'write');
+      if (writeVariants.length > 0) homeWriteVariantGroups.push(writeVariants);
     }
   }
   const readOnlyWriteDenies = new Set<string>();
@@ -568,9 +575,11 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     if (preWorkspaceWriteSubpaths.some((writePath) => isPathInside(roPath, writePath))) {
       readOnlyWriteDenies.add(roPath);
     }
-    for (const homeWrite of homeWriteSubpaths) {
-      if (homeWrite !== roPath && isPathInside(homeWrite, roPath)) {
-        readOnlyWriteDenies.add(homeWrite);
+    for (const group of homeWriteVariantGroups) {
+      if (group.some((homeWrite) => isPathInside(homeWrite, roPath))) {
+        for (const variant of group) {
+          readOnlyWriteDenies.add(variant);
+        }
       }
     }
   }

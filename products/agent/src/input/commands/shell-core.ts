@@ -9,6 +9,7 @@ import { conversationOf, systemSessionOf } from './session-capabilities.ts';
 import { createHelpCommand, helpOf, type HelpSources } from '@goodvibes/engine/terminal-shell/help-command';
 import { shortcutGroups } from '../../renderer/shortcut-groups.ts';
 import { registerModelCommands } from '@goodvibes/engine/terminal-shell/model-command';
+import { provideHelp } from './session-capability-slots.ts';
 import { capabilityBinding } from './capability-binding.ts';
 import { publishNotice } from '../../core/notices.ts';
 import { getSharedNotificationFeed } from '../../core/notifications-feed.ts';
@@ -29,6 +30,8 @@ let helpSources: HelpSources<CommandContext> | undefined;
 export function helpServicesOf(ctx: CommandContext): ((about: string) => Promise<string>) | undefined {
   return helpSources ? helpOf(helpSources, ctx) : undefined;
 }
+
+provideHelp(helpServicesOf);
 
 export function registerShellCoreCommands(registry: CommandRegistry): void {
   const navigation = createShellNavigationCommands<CommandContext>((ctx) => ({ systemSession: systemSessionOf(ctx) }));

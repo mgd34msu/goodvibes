@@ -358,3 +358,20 @@ export {
   type LanguageServerInstallDeps,
 } from './language-server-install.js';
 export { noSandboxStartupLine } from './no-sandbox-notice.js';
+export {
+  admitInstalledDataWriterOrExplain,
+  type InstalledClientDataOptions,
+  type InstalledDataWriter,
+  type InstalledDataWriterAdmission,
+} from './native-data-writer.js';
+export {
+  createSessionCapabilitySlots,
+  type SessionCapabilitySlots,
+} from './session-capability-slots.js';
+export {
+  attachInteractiveSshTools,
+  createInlineImageEmitter,
+  type InteractiveSshAttachOptions,
+  type InlineImageConversationSource,
+  type InlineImageEmitterOptions,
+} from './interactive-session-helpers.js';

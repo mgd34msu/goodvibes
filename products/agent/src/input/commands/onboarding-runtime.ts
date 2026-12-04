@@ -4,7 +4,7 @@ import {
 } from '@goodvibes/engine/terminal-shell/setup-command';
 import { firstRunDecisionModel, whoDecidesOnChecklist } from '@goodvibes/engine/terminal-shell/first-run';
 import { readSetupState } from '@goodvibes/engine/platform/platform/capabilities';
-import { systemSessionOf } from './session-capabilities.ts';
+import { systemSessionOfSlot as systemSessionOf } from './session-capability-slots.ts';
 import { requireSecretsManager } from './runtime-services.ts';
 import { unpairAgentHost } from '../../runtime/agent-host-pairing.ts';
 import { resolveConnectedHost } from '@goodvibes/engine/terminal-shell/agent-turn/connected-host-client';

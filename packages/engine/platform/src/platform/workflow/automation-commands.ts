@@ -30,6 +30,8 @@ import { OwnedScope, mergeCloseReports, NOTHING_RUNNING, type CloseReport } from
 
 export type AutomationCommandKind = 'hook-action' | 'schedule';
 
+export type AutomationCommandSpawn = typeof Bun.spawn;
+
 export interface AutomationCommandRequest {
   readonly kind: AutomationCommandKind;
   /** The hook action id or schedule name; the in-flight limit counts runs of this kind and key. */

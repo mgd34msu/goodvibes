@@ -159,16 +159,8 @@ import { VERSION } from './version.ts';
 import { GOODVIBES_TUI_SURFACE_ROOT } from './config/surface.ts';
 import { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
 import { createPluginPanelsModal } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
-import { detectInlineImageProtocol, emitToolResultImages } from '@goodvibes/engine/terminal-shell/inline-images';
+import { attachInteractiveSshTools, createInlineImageEmitter } from '@goodvibes/engine/terminal-shell';
 import { combinePreInputHookText, firePreInputHook } from '@goodvibes/engine/platform/platform/hooks';
-import { isInvocationAdmitted } from '@goodvibes/engine/platform/platform/gate';
-import { currentToolExecuteOptions } from '@goodvibes/engine/platform/platform/tools';
-import {
-  createSshRemoteToolClient,
-  createSshStdioTransport,
-  installSshToolOverrides,
-  parseSshTarget,
-} from '@goodvibes/engine/platform/platform/runtime/remote';
 import {
   computeComposerHardwareCursor,
   createBugDiagnosticsCollector,
@@ -808,75 +800,22 @@ async function main(prepared: PreparedShellCliRuntime) {
     return true;
   };
   if (cli.flags.ssh) {
-    let sshTransport: ReturnType<typeof createSshStdioTransport> | undefined;
-    try {
-      const sshTarget = parseSshTarget(cli.flags.ssh);
-      sshTransport = createSshStdioTransport(sshTarget);
-      const activeTransport = sshTransport;
-      await activeTransport.ping(AbortSignal.timeout(10_000));
-      unsubs.push(() => activeTransport.close());
-      const sshClient = createSshRemoteToolClient({
-        target: sshTarget,
-        authorize: async (tool, params, signal?: AbortSignal) => {
-          // Avoid double-prompting when the orchestrator's PermissionManager already admitted this exact call.
-          if (isInvocationAdmitted(tool, params)) return { allowed: true };
-          const effectiveSignal = signal ?? currentToolExecuteOptions()?.signal;
-          const allowed = await ctx.permissions.check(
-            tool,
-            params,
-            undefined,
-            effectiveSignal ? { signal: effectiveSignal } : undefined,
-          );
-          return allowed ? { allowed: true } : { allowed: false, reason: `Local permission gate denied remote ${tool} on ${sshTarget.host}.` };
-        },
-        sendFrame: (frame, signal) => activeTransport.sendFrame(frame, signal),
-      });
-      const overridden = installSshToolOverrides(ctx.toolRegistry, sshClient);
-      systemMessageRouter.high(
-        `[SSH] Remote tool shim active for ${sshTarget.user ? `${sshTarget.user}@` : ''}${sshTarget.host} (${overridden.join(', ')}). Credentials and permission gate stay local.`,
-        'info',
-      );
-    } catch (error) {
-      try { sshTransport?.close(); } catch { /* best-effort cleanup */ }
-      throw new Error(
-        `Could not attach --ssh remote tool shim for "${cli.flags.ssh}": ${summarizeError(error)}. Refusing to fall back to local tools.`,
-      );
-    }
+    await attachInteractiveSshTools({
+      spec: cli.flags.ssh,
+      toolRegistry: ctx.toolRegistry,
+      checkPermission: (tool, params, signal) =>
+        ctx.permissions.check(tool, params, undefined, signal ? { signal } : undefined),
+      onCleanup: (cleanup) => unsubs.push(cleanup),
+      notify: (message) => systemMessageRouter.high(message, 'info'),
+    });
   }
-  let renderedInlineImageCount = 0;
-  let lastImageCheckRevision = -1;
-  let lastImageSessionId = runtime.sessionId;
-  let lastImageMessageCount = 0;
-  const emitPendingInlineImages = (inInlineMode: boolean): void => {
-    if (!inInlineMode || cli.flags.accessible) return;
-    if (detectInlineImageProtocol() === 'none') return;
-    const messageCount = conversation.getMessageCount();
-    if (runtime.sessionId !== lastImageSessionId || messageCount < lastImageMessageCount) {
-      renderedInlineImageCount = 0;
-      lastImageCheckRevision = -1;
-      lastImageSessionId = runtime.sessionId;
-    }
-    const currentRevision = conversation.revisionSource.revision();
-    if (currentRevision === lastImageCheckRevision) return;
-    lastImageCheckRevision = currentRevision;
-    lastImageMessageCount = messageCount;
-    const images: { base64: string; mediaType: string }[] = [];
-    for (let i = 0; i < messageCount; i++) {
-      const msg = conversation.getMessageAt(i);
-      if (msg && Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (part.type === 'image') images.push({ base64: part.data, mediaType: part.mediaType });
-        }
-      }
-    }
-    if (images.length < renderedInlineImageCount) {
-      renderedInlineImageCount = images.length;
-    } else if (images.length > renderedInlineImageCount) {
-      inlineFrameController?.clearInline();
-      emitToolResultImages(images.slice(renderedInlineImageCount), stdout, { accessible: cli.flags.accessible });
-      renderedInlineImageCount = images.length;
-    }
-  };
+  const emitPendingInlineImages = createInlineImageEmitter({
+    accessible: Boolean(cli.flags.accessible),
+    getSessionId: () => runtime.sessionId,
+    conversation,
+    clearInline: () => inlineFrameController?.clearInline(),
+    stdout,
+  });
   commandContext.jumpToBookmark = jumpToBookmark;
   commandContext.scrollToLine = scrollToLine;
   commandContext.clearScreen = () => {

@@ -5,7 +5,7 @@ import type { HookActionDefinition } from '../tools/workflow/index.js';
 import { matchesEventPath } from '../hooks/matcher.js';
 import { summarizeError } from '../utils/error-display.js';
 import { toRecord } from '../utils/record-coerce.js';
-import type { AutomationCommandExit, AutomationCommands } from './automation-commands.js';
+import type { AutomationCommandExit, AutomationCommands, AutomationCommandSpawn } from './automation-commands.js';
 
 // ---------------------------------------------------------------------------
 // HookActionExecutor
@@ -43,8 +43,8 @@ export const HOOK_ACTION_MAX_IN_FLIGHT = 4;
 
 /** Test seams and per-call overrides for {@link fireHookActions}. */
 export interface HookActionExecutionOptions {
-  /** Starts the action process. Defaults to Bun.spawn. */
-  readonly spawn?: typeof Bun.spawn | undefined;
+  /** Starts the action process. Defaults to the platform command spawner. */
+  readonly spawn?: AutomationCommandSpawn | undefined;
   /** Arms the kill timer and returns its canceller. Defaults to an unref'd setTimeout. */
   readonly startTimer?: ((callback: () => void, ms: number) => () => void) | undefined;
   readonly timeoutMs?: number | undefined;

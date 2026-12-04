@@ -48,7 +48,7 @@ import { AGENT_PAIRING } from './devices-runtime.ts';
 import { healthServicesOf } from '@goodvibes/engine/terminal-shell/health-command';
 import { healthPolicy } from './health-runtime.ts';
 import { voiceWakeOf } from './experience-runtime.ts';
-import { helpServicesOf } from './shell-core.ts';
+import { helpOfSlot, provideSessionCapabilities } from './session-capability-slots.ts';
 import { setupTopicsOf } from './onboarding-runtime.ts';
 import { writeSetting, type SettingWriteContext } from '@goodvibes/engine/terminal-shell/settings-writes';
 
@@ -218,7 +218,7 @@ export function systemSessionOf(ctx: CommandContext): NonNullable<SessionCapabil
     // Whether the Agent is working, and its help (builtin/system-program.ts). Release readiness, the start review and
     // the links to views are the terminal app's: the Agent has none, and those capabilities are no control here.
     health: healthServicesOf(healthPolicy, ctx),
-    help: helpServicesOf(ctx),
+    help: helpOfSlot(ctx),
     // What a support folder records of the Agent's integration helpers (System, Support and transfer).
     ...(ctx.extensions.integrationHelpers ? {
       integrationHelpers: () => {
@@ -258,3 +258,5 @@ function conversationControlsOf(ctx: CommandContext): Omit<ConversationControlSe
 function ownerInboxOf(shellPaths: NonNullable<CommandContext['workspace']['shellPaths']>, ctx: CommandContext) {
   return agentOwnerInbox({ configManager: ctx.platform.configManager, homeDirectory: () => shellPaths.homeDirectory, shellPaths });
 }
+
+provideSessionCapabilities(sessionCapabilityServices, systemSessionOf);

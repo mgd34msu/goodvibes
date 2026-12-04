@@ -6,7 +6,7 @@ import { extractText } from '@goodvibes/engine/platform/platform/export';
 import { requireShellPaths } from './runtime-services.ts';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils/native-error-summary';
 import { readConversationMessageSnapshots } from '../../core/conversation-message-snapshot.ts';
-import { sessionCapabilityServices } from './session-capabilities.ts';
+import { sessionServicesOf as sessionCapabilityServices } from './session-capability-slots.ts';
 import { createCheckpointCommand, type CheckpointCommandPolicy } from '@goodvibes/engine/terminal-shell/checkpoint-command';
 
 function formatSessionFailure(action: string, error: unknown): string {

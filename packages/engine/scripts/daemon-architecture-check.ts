@@ -142,14 +142,10 @@ export function agentTuiSourceImportProblems(root: string): string[] {
 }
 
 /**
- * The Agent's layer and TUI-source problems. Its runtime import cycles are not
- * reported yet: two cycles inside `src/tools` (the harness and settings
- * admission files) are being taken apart, and this gate fails only on what is
- * already clean.
+ * The Agent's layer, runtime import cycle, and TUI-source problems.
  */
 export function agentArchitectureProblems(root: string): string[] {
-  const layerProblems = runtimeArchitectureProblems(agentArchitecture(root)).filter((problem) => !problem.startsWith('runtime import cycle:'));
-  return [...layerProblems, ...agentTuiSourceImportProblems(root)];
+  return [...runtimeArchitectureProblems(agentArchitecture(root)), ...agentTuiSourceImportProblems(root)];
 }
 
 /**
@@ -222,9 +218,7 @@ export const PRODUCT_PROGRAM_SPAWN_FILES: ReadonlySet<string> = new Set([
   'platform/runtime/eval/headless-executor.ts', // the product binary for an eval task
   'platform/runtime/remote/host/backends/process-runner.ts', // work a remote peer sent
   'platform/tools/shared/process-manager.ts', // a background process the exec tool started
-  'platform/triggers/hosts.ts', // a command a trigger watches
-  'platform/workflow/automation-commands.ts', // an automation command
-  'platform/workflow/hook-action-executor.ts', // a hook's action command
+  'platform/workflow/automation-commands.ts', // an automation command (runs sandboxed when setSandbox is wired)
   // Fixed programs the product chose (git, gh, rg, systemctl, launchctl, tailscale, cloudflared, gcloud, bwrap, a language server it installs, ...).
   'platform/agents/worktree.ts',
   'platform/browser/browser-host-client.ts',
@@ -368,7 +362,7 @@ if (import.meta.main) {
   if (problems.length) { console.error(problems.join('\n')); process.exitCode = 1; }
   else {
     console.log(`Daemon architecture: ${input.files.length} runtime files, four non-vacuous boundaries (the cluster one also checked through the package specifier), no relative runtime cycles.`);
-    console.log(`Agent architecture: ${agentArchitecture(root).files.length} runtime files, four non-vacuous layer boundaries, no TUI source imports.`);
+    console.log(`Agent architecture: ${agentArchitecture(root).files.length} runtime files, four non-vacuous layer boundaries, no runtime cycles, no TUI source imports.`);
     console.log(`TUI architecture: ${tui.files.length} runtime files, ${tui.rules.length} non-vacuous layer boundaries, no runtime cycles (relative or @/ imports).`);
     console.log(`Process spawns: ${PRODUCT_PROGRAM_SPAWN_FILES.size} reviewed platform files; every other program starts through runContained.`);
     console.log(`Daemon routes: ${dispatchedDaemonRoutes(root).length} dispatched; each is a catalog method or declared in route-manifest.ts.`);

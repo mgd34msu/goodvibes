@@ -7,7 +7,7 @@
  * fakes.
  *
  * The on-exit host is deliberately built on ProcessManager rather than a fresh
- * Bun.spawn: ProcessManager already owns the credential-env scrub, the live
+ * raw process spawn: ProcessManager already owns the credential-env scrub, the live
  * output collection, the SIGTERM→SIGKILL watchdog and the terminating-signal
  * capture, every one of which an honest termination payload needs. Building a
  * second, thinner spawn path here would mean an on-exit trigger silently had

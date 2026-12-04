@@ -150,7 +150,7 @@ export function installRemoteConversationRouting(
   type PendingNativeAdmission = { readonly intake: NativeConversationIntakeActions; readonly sequence: number; request?: { readonly requestId: string; readonly inputId: string } };
   let nativePending: PendingNativeAdmission | undefined;
   let pendingObserveSeq: number | undefined;
-  let pendingCancellationSeq: number | undefined;
+  let pendingCancellation: { readonly sequence: number; readonly intake: NativeConversationIntakeActions } | undefined;
   let nativeOwnerUnconfirmed = false;
   // The observed native turn's claim on the shared indicator. Stop can hand that
   // claim forward to its own sequence when it leaves the observation running.
@@ -174,7 +174,7 @@ export function installRemoteConversationRouting(
     const shouldBeActive =
       nativePending !== undefined
       || pendingObserveSeq !== undefined
-      || pendingCancellationSeq !== undefined
+      || pendingCancellation !== undefined
       || observedIndicator !== undefined;
     if (shouldBeActive) {
       if (!activity.isActive()) activity.begin();
@@ -496,6 +496,7 @@ export function installRemoteConversationRouting(
     const hosted = state.hostedTurn && !('kind' in state.hostedTurn) ? state.hostedTurn : undefined;
     if ((state.result && state.result.kind !== 'turn')
       || ((state.status === 'invalid' || state.status === 'unavailable') && !state.request)
+      || (state.status === 'unavailable' && !state.notSent && !state.nextStep && !state.result)
       || hosted?.state === 'completed' || hosted?.state === 'cancelled') nativeOwnerUnconfirmed = false;
   };
   const report = (state: NativeConversationIntakeState | undefined): void => {
@@ -723,14 +724,16 @@ export function installRemoteConversationRouting(
         nativePending = undefined;
         const observed = observedIndicator;
         const deferCancelObserved = !pending.request && observed !== undefined && intake.stop !== undefined;
-        pendingCancellationSeq = sequence;
-        syncActivity();
         const stoppedBeforeSave = !pending.request;
+        pendingCancellation = { sequence, intake };
+        // Detach pending intake BEFORE calling syncActivity() so a synchronous render
+        // callback cannot start a new submit that gets aborted or leave a zombie cancel.
         const cancellation = pending.request
           ? intake.cancel(pending.request)
           : (intake.stop ? intake.stop() : (intake.close(), Promise.resolve(undefined)));
+        syncActivity();
         void cancellation.then(async state => {
-          if (pendingCancellationSeq === sequence) pendingCancellationSeq = undefined;
+          if (pendingCancellation?.sequence === sequence) pendingCancellation = undefined;
           if (disposed || sequence !== routeSequence) { syncActivity(); return; }
           if (!state && stoppedBeforeSave) {
             if (deferCancelObserved && observedIndicator === observed && router.cancelTurn()) {
@@ -748,7 +751,7 @@ export function installRemoteConversationRouting(
           if (state?.hostedTurn) await observeNative(state, intake);
           else syncActivity();
         }, () => {
-          if (pendingCancellationSeq === sequence) pendingCancellationSeq = undefined;
+          if (pendingCancellation?.sequence === sequence) pendingCancellation = undefined;
           if (disposed || sequence !== routeSequence) { syncActivity(); return; }
           syncActivity();
           options.notify('Whether the daemon stopped answering your message is not known. Check it in Work, under Unanswered.');
@@ -756,16 +759,22 @@ export function installRemoteConversationRouting(
         });
         return true;
       }
-      if (router.cancelTurn()) return true;
+      if (pendingCancellation !== undefined) {
+        if (observedIndicator !== undefined || pendingObserveSeq !== undefined) return true;
+      } else if (router.cancelTurn()) {
+        return true;
+      }
       // The indicator outlived any turn the router can still cancel (its
       // observation ended or was detached): Stop clears it instead of doing nothing.
       if (activity.isActive()) {
         const clearedSessionId = observedIndicator?.hostedSessionId;
+        const cancelling = pendingCancellation;
         routeSequence += 1;
         if (pendingObserveSeq !== undefined) observeSequence += 1;
         pendingObserveSeq = undefined;
-        pendingCancellationSeq = undefined;
+        pendingCancellation = undefined;
         observedIndicator = undefined;
+        cancelling?.intake.close();
         activity.end();
         options.render();
         if (clearedSessionId) settlePendingHostedSteers(clearedSessionId);
@@ -847,10 +856,12 @@ export function installRemoteConversationRouting(
       routeSequence += 1;
       sessionResetEpoch += 1;
       pendingObserveSeq = undefined;
-      pendingCancellationSeq = undefined;
+      const cancelling = pendingCancellation;
+      pendingCancellation = undefined;
       observedIndicator = undefined;
       const pending = nativePending;
       nativePending = undefined;
+      cancelling?.intake.close();
       pending?.intake.close();
       nativeMirrored.clear();
       clearHostedSteerState();
@@ -874,10 +885,12 @@ export function installRemoteConversationRouting(
       routeSequence += 1;
       sessionResetEpoch += 1;
       pendingObserveSeq = undefined;
-      pendingCancellationSeq = undefined;
+      const cancelling = pendingCancellation;
+      pendingCancellation = undefined;
       observedIndicator = undefined;
       nativeMirrored.clear();
       clearHostedSteerState();
+      cancelling?.intake.close();
       nativePending?.intake.close(); nativePending = undefined;
       activity.dispose();
       unbindExecutionMode();

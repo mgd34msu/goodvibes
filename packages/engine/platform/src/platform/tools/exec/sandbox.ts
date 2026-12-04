@@ -392,11 +392,24 @@ function canonicalizeSbplPath(rawPath: string): string {
   }
 }
 
-/** Emit both lexical and canonical path forms when they differ (e.g. `/var/...` and `/private/var/...`). */
+/** Emit lexical, parent-canonicalized leaf, and canonical path forms when they differ. */
 function sbplPathVariants(rawPath: string): string[] {
   const lexical = normalizeSbplPath(rawPath);
   const canonical = canonicalizeSbplPath(lexical);
-  return canonical !== lexical ? [lexical, canonical] : [lexical];
+  const variants = [lexical];
+  if (lexical !== '/') {
+    const parent = dirname(lexical);
+    const base = lexical.slice(parent === '/' ? 1 : parent.length + 1);
+    const canonicalParent = canonicalizeSbplPath(parent);
+    const parentCanonical = canonicalParent === '/' ? `/${base}` : `${canonicalParent}/${base}`;
+    if (parentCanonical !== lexical && parentCanonical !== canonical) {
+      variants.push(parentCanonical);
+    }
+  }
+  if (canonical !== lexical) {
+    variants.push(canonical);
+  }
+  return variants;
 }
 
 function isPathInside(candidate: string, ancestor: string): boolean {
@@ -560,7 +573,10 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       // then carve out only the strictly nested workspace/extra/tmp subpaths below.
       for (const target of targetVariants) {
         if (isProtectedCoverRoot(target) || isHomeAncestor(target) || seenStep5aRoots.has(target)) continue;
-        if (eligibleFolderCandidates.some((candidate) => candidate === target)) continue;
+        const canonicalTarget = canonicalizeSbplPath(target);
+        if (eligibleFolderCandidates.some(
+          (candidate) => candidate === target || candidate === canonicalTarget || canonicalizeSbplPath(candidate) === canonicalTarget,
+        )) continue;
         seenStep5aRoots.add(target);
         step5aRoots.push(target);
       }
@@ -668,7 +684,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   if (homeView) {
     for (const hidden of homeView.hidden) {
       for (const variant of sbplPathVariants(hidden.path)) {
-        if (isStateRootVariant(variant) || isProtectedCoverRoot(variant) || isHomeAncestor(variant)) continue;
+        if (stateRootSet.has(variant) || isProtectedCoverRoot(variant) || isHomeAncestor(variant)) continue;
         pushFinalDeny(hidden.kind, variant);
       }
     }
@@ -679,7 +695,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     // outside $HOME. `.goodvibes` roots are handled with strict worktree carve-outs in Step 5A.
     for (const secretPath of buildHomeSecretsList(cleanHome, process.env)) {
       for (const variant of sbplPathVariants(secretPath)) {
-        if (isStateRootVariant(variant) || isProtectedCoverRoot(variant) || isHomeAncestor(variant)) continue;
+        if (stateRootSet.has(variant) || isProtectedCoverRoot(variant) || isHomeAncestor(variant)) continue;
         let kind: 'file' | 'dir' = 'dir';
         try { kind = statSync(variant).isDirectory() ? 'dir' : 'file'; } catch { /* absent: subpath blocks creation */ }
         pushFinalDeny(kind, variant);
@@ -709,7 +725,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
         if (isProtectedCoverRoot(target) || isHomeAncestor(target)) continue;
         // `.goodvibes` roots already blanket-denied in Step 5A (with strict worktree carve-outs)
         // must not be re-denied wholesale here when a valid worktree was carved out.
-        if (isStateRootVariant(target)) continue;
+        if (stateRootSet.has(target)) continue;
         pushFinalDeny('dir', target);
       }
     }

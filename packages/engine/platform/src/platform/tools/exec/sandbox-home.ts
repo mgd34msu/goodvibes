@@ -763,7 +763,11 @@ export function goodVibesStateRoots(
     if (isProtectedCoverRoot(canonical)) continue;
     if (protectedAncestors.some((ancestor) => within(ancestor, canonical))) continue;
     if (options?.includeAbsent !== true && !existsSync(canonical)) continue;
-    for (const variant of lexical === canonical ? [lexical] : [lexical, canonical]) {
+    const parentDir = dirname(lexical);
+    const canonicalParentLeaf = parentDir !== lexical
+      ? join(canonicalizePath(parentDir), basename(lexical))
+      : lexical;
+    for (const variant of new Set([lexical, canonicalParentLeaf, canonical])) {
       if (isProtectedCoverRoot(variant)) continue;
       if (protectedAncestors.some((ancestor) => within(ancestor, variant))) continue;
       if (seen.has(variant)) continue;

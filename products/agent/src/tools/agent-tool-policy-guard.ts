@@ -28,36 +28,35 @@ interface SshReadCapture {
 const sshReadCaptures = new WeakMap<object, SshReadCapture>();
 let sshReadProjectionSequence = 0;
 
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
+
+function normalizeSshPath(input: string): string {
+  return input.replace(/\\/g, '/').replace(/^[a-zA-Z]:\/?/, '/');
+}
 
 /**
- * Block every path inside `.goodvibes/` except strictly nested worktree files under
+ * Block every path inside `.goodvibes/` except strictly nested worktree paths under
  * `.goodvibes/.worktrees/<wt>/...` or `.goodvibes/worktrees/<wt>/...`, matching the
  * local sandbox boundary so no GoodVibes secret, token, pairing, payment key, or
  * cloud credential store can be read via SSH.
  */
-function isSshProtectedGoodVibesPath(normalizedPosixPath: string): boolean {
-  const segments = normalizedPosixPath.split('/').filter(Boolean);
+function isSshProtectedGoodVibesPath(normalizedPosixPath: string, allowWorktreeRoot = false): boolean {
+  const canonical = posix.resolve('/', normalizeSshPath(normalizedPosixPath));
+  const segments = canonical.split('/').filter(Boolean);
   for (let i = 0; i < segments.length; i++) {
     if (segments[i]!.toLowerCase() !== '.goodvibes') continue;
     const next = segments[i + 1]?.toLowerCase();
-    const isWorktreeSubtree = (next === '.worktrees' || next === 'worktrees') && i + 2 < segments.length;
+    const minExtra = allowWorktreeRoot ? 2 : 3;
+    const isWorktreeSubtree = (next === '.worktrees' || next === 'worktrees') && i + minExtra < segments.length;
     if (!isWorktreeSubtree) return true;
   }
   return false;
 }
 
-function extractSshReadCwd(args: Record<string, unknown>): string | undefined {
-  if (args.cwd === undefined) return undefined;
-  if (
-    typeof args.cwd !== 'string'
-    || args.cwd.length === 0
-    || CONTROL_CHAR_RE.test(args.cwd)
-    || args.cwd !== args.cwd.trim()
-  ) {
-    throw new ToolInputProjectionError('invalid');
+function assertNoSshReadCwd(args: Record<string, unknown>, kind: 'invalid' | 'binding-changed'): void {
+  if (args.cwd !== undefined) {
+    throw new ToolInputProjectionError(kind);
   }
-  return args.cwd;
 }
 
 function extractSshReadPaths(args: Record<string, unknown>): readonly string[] {
@@ -77,20 +76,21 @@ function extractSshReadPaths(args: Record<string, unknown>): readonly string[] {
 }
 
 function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
-  const root = remoteRoot && !CONTROL_CHAR_RE.test(remoteRoot) ? posix.resolve('/', remoteRoot) : '/';
+  const root = remoteRoot && !CONTROL_CHAR_RE.test(remoteRoot)
+    ? posix.resolve('/', normalizeSshPath(remoteRoot))
+    : '/';
   return {
     async project(request) {
       request.assertCurrent();
       request.signal?.throwIfAborted();
-      const rawCwd = extractSshReadCwd(request.args);
-      const effectiveRoot = rawCwd && rawCwd.length > 0 ? posix.resolve(root, rawCwd) : root;
-      if (isSshProtectedGoodVibesPath(effectiveRoot)) {
+      assertNoSshReadCwd(request.args, 'invalid');
+      if (isSshProtectedGoodVibesPath(root, true)) {
         throw new ToolInputProjectionError('held', 'Paths inside GoodVibes credential directories cannot be read via SSH.');
       }
       const rawPaths = extractSshReadPaths(request.args);
       const resolvedPaths = rawPaths.map((inputPath) => {
-        const normalized = posix.resolve(effectiveRoot, inputPath);
-        if (isSshProtectedGoodVibesPath(normalized)) {
+        const normalized = posix.resolve(root, normalizeSshPath(inputPath));
+        if (isSshProtectedGoodVibesPath(normalized, false)) {
           throw new ToolInputProjectionError('held', 'Paths inside GoodVibes credential directories cannot be read via SSH.');
         }
         return normalized;
@@ -108,7 +108,7 @@ function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
         executionContext: context,
         admissionEvidence: Object.freeze({
           kind: 'agent-read',
-          root: effectiveRoot,
+          root,
           paths: Object.freeze([...new Set(resolvedPaths)]),
           revision: `ssh-read-projection-${sshReadProjectionSequence}`,
         }),
@@ -116,9 +116,7 @@ function createSshReadInputProjector(remoteRoot: string): ToolInputProjector {
           if (capture.released) throw new ToolInputProjectionError('stale');
         },
         assertRepairedArgs: (repairedArgs) => {
-          if (extractSshReadCwd(repairedArgs) !== rawCwd) {
-            throw new ToolInputProjectionError('binding-changed');
-          }
+          assertNoSshReadCwd(repairedArgs, 'binding-changed');
           const next = extractSshReadPaths(repairedArgs);
           if (next.length !== rawPaths.length || next.some((path, index) => path !== rawPaths[index])) {
             throw new ToolInputProjectionError('binding-changed');

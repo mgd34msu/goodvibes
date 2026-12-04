@@ -31,7 +31,12 @@ function recordPath(homeDirectory: string): string {
 /** How a server starts, as a digest: what decides which program runs and with what. */
 function launchDigest(server: McpServerConfig): string {
   return createHash('sha256').update(JSON.stringify([
-    server.command ?? null, server.args ?? [], server.env ?? {}, server.url ?? null, server.headers ?? {},
+    server.command ?? null,
+    server.args ?? [],
+    server.env ?? {},
+    server.url ?? null,
+    server.headers ?? {},
+    server.sandbox ?? null,
   ])).digest('hex');
 }
 

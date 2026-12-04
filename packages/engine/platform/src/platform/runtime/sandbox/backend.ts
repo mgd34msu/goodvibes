@@ -182,7 +182,10 @@ export function sandboxCommandWrapper(
     ...plan.writableExtras,
     ...(overrides?.extraWritable ?? []).filter((p) => isAbsolute(p)).map((p) => resolve(p)),
   ];
-  const extraReadOnly = (overrides?.extraReadOnly ?? []).filter((p) => isAbsolute(p)).map((p) => resolve(p));
+  const extraReadOnly = [
+    ...(overrides?.extraReadOnly ?? []).filter((p) => isAbsolute(p)).map((p) => resolve(p)),
+    ...programReadOnlyPaths(command, args, plan.workspaceRoot, home),
+  ];
   if (plan.backend === 'seatbelt' && plan.seatbeltPath) {
     return buildSeatbeltArgv({
       seatbeltPath: plan.seatbeltPath,
@@ -195,7 +198,6 @@ export function sandboxCommandWrapper(
   }
   if (plan.backend !== 'bubblewrap' || !plan.bwrapPath) return [];
   const resolverConfigPath = networkEnabled ? runResolverConfigPath() : undefined;
-  const linuxSafeOpt = process.platform === 'linux' && existsSync('/opt') ? ['/opt'] : [];
   return buildBwrapArgv({
     bwrapPath: plan.bwrapPath,
     workspaceDir: plan.workspaceRoot,
@@ -203,11 +205,7 @@ export function sandboxCommandWrapper(
     writableExtras,
     networkEnabled,
     maskHomeDir: home,
-    readOnlyExtras: [
-      ...linuxSafeOpt,
-      ...extraReadOnly,
-      ...programReadOnlyPaths(command, args, plan.workspaceRoot, home),
-    ],
+    readOnlyExtras: extraReadOnly,
     ...(resolverConfigPath ? { resolverConfigPath } : {}),
   });
 }
@@ -234,6 +232,10 @@ export function containedArgv(input: ContainedArgvInput): string[] {
   const home = homedir();
   const cwd = resolve(input.cwd);
   const writable = input.writable.filter((path) => isAbsolute(path)).map((path) => resolve(path));
+  const readOnlyExtras = [
+    ...input.readOnly.filter((path) => isAbsolute(path)).map((path) => resolve(path)),
+    ...programReadOnlyPaths(input.command, input.args, cwd, home),
+  ];
   if (input.backend === 'seatbelt' && input.seatbeltPath) {
     return [
       ...buildSeatbeltArgv({
@@ -241,6 +243,7 @@ export function containedArgv(input: ContainedArgvInput): string[] {
         workspaceDir: cwd,
         readOnlyWorkspace: !writable.includes(cwd),
         writableExtras: writable.filter((path) => path !== cwd),
+        ...(readOnlyExtras.length > 0 ? { readOnlyExtras } : {}),
         networkEnabled: input.network === 'on',
         maskHomeDir: home,
       }),
@@ -258,7 +261,7 @@ export function containedArgv(input: ContainedArgvInput): string[] {
       writableExtras: writable.filter((path) => path !== cwd),
       networkEnabled: input.network === 'on',
       maskHomeDir: home,
-      readOnlyExtras: [...input.readOnly.filter((path) => isAbsolute(path)), ...programReadOnlyPaths(input.command, input.args, cwd, home)],
+      readOnlyExtras,
       ...(resolverConfigPath ? { resolverConfigPath } : {}),
     }),
     input.command,

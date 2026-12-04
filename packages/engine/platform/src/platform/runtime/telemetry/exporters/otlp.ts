@@ -16,6 +16,7 @@ import { logger } from '../../../utils/logger.js';
 import { instrumentedFetch } from '../../../utils/fetch-with-timeout.js';
 import { summarizeError } from '../../../utils/error-display.js';
 import { buildOtlpTraceDocumentFromSpans, sanitizeSpan } from '../api-helpers.js';
+import { deriveOtlpSignalEndpoint } from './otlp-logs.js';
 
 /**
  * The same OTLP/JSON document the telemetry API serves, in the API's safe view
@@ -24,18 +25,15 @@ import { buildOtlpTraceDocumentFromSpans, sanitizeSpan } from '../api-helpers.js
  * and credential-shaped text is masked, exactly as for a read client that did
  * not ask for the raw view. Kinds, parents, ids, statuses and timings are kept.
  */
-function serialiseSpans(spans: ReadableSpan[]): string {
-  return JSON.stringify(buildOtlpTraceDocumentFromSpans(spans.map((span) => sanitizeSpan(span, 'safe'))));
+function serialiseSpans(spans: ReadableSpan[], serviceName: string): string {
+  return JSON.stringify(buildOtlpTraceDocumentFromSpans(spans.map((span) => sanitizeSpan(span, 'safe')), serviceName));
 }
 
 /**
- * Derive an OTLP/HTTP JSON `v1/metrics` endpoint from a traces endpoint or bare collector URL.
+ * Derive an OTLP/HTTP JSON `v1/metrics` endpoint from a traces/logs endpoint or bare collector URL.
  */
 export function deriveOtlpMetricsEndpoint(endpoint: string): string {
-  const trimmed = endpoint.trim().replace(/\/+$/, '');
-  if (/\/v1\/metrics$/i.test(trimmed)) return trimmed;
-  if (/\/v1\/traces$/i.test(trimmed)) return trimmed.replace(/\/v1\/traces$/i, '/v1/metrics');
-  return `${trimmed}/v1/metrics`;
+  return deriveOtlpSignalEndpoint(endpoint, 'metrics');
 }
 
 export interface OtlpMetricDataPoint {
@@ -519,7 +517,7 @@ export class OtlpExporter implements SpanExporter {
       timer.unref?.();
 
       try {
-        const body = serialiseSpans(batch);
+        const body = serialiseSpans(batch, this._config.serviceName);
         const response = await instrumentedFetch(this._config.endpoint, {
           method: 'POST',
           headers: {
@@ -749,7 +747,7 @@ export function buildOtlpMetricsDocumentFromMeter(
     metrics.push({
       name: `${hist.name}.sum`,
       description: `GoodVibes runtime histogram sum for ${hist.name}`,
-      unit: hist.name.endsWith('.ms') ? 'ms' : '1',
+      unit: hist.name.endsWith('.ms') || hist.name.endsWith('_ms') ? 'ms' : '1',
       sum: {
         aggregationTemporality: 2,
         isMonotonic: validPoints.every((pt) => pt.snapshot.min >= 0),
@@ -764,7 +762,7 @@ export function buildOtlpMetricsDocumentFromMeter(
     metrics.push({
       name: `${hist.name}.mean`,
       description: `GoodVibes runtime histogram mean for ${hist.name}`,
-      unit: hist.name.endsWith('.ms') ? 'ms' : '1',
+      unit: hist.name.endsWith('.ms') || hist.name.endsWith('_ms') ? 'ms' : '1',
       gauge: {
         dataPoints: validPoints.map((pt) => ({
           attributes: toAttrs(pt.labels),

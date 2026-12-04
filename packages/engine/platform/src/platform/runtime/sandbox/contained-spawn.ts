@@ -47,6 +47,8 @@ export interface ContainedSpawn {
   readonly env: 'scrubbed' | Readonly<Record<string, string>>;
   readonly stdin?: string | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** Optional per-stream capture ceiling in bytes; exceeding it stops the child cleanly. */
+  readonly maxOutputBytes?: number | undefined;
   readonly origin: ProgramOrigin;
   readonly containment: Containment;
 }
@@ -136,23 +138,43 @@ function plan(spawn: ContainedSpawn): { readonly argv: readonly string[]; readon
 }
 
 /** Read a pipe to its end, or to the moment it is cancelled; text read so far is kept. */
-function readPipe(stream: ReadableStream<Uint8Array>): { readonly text: Promise<string>; cancel(): void } {
+function readPipe(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes?: number,
+  onLimitExceeded?: () => void,
+): { readonly text: Promise<string>; cancel(): void; truncated(): boolean } {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
+  let limitHit = false;
   const text = (async () => {
     let out = '';
+    let bytes = 0;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (maxBytes !== undefined && bytes + value.byteLength > maxBytes) {
+          const remaining = Math.max(0, maxBytes - bytes);
+          if (remaining > 0) out += decoder.decode(value.subarray(0, remaining), { stream: true });
+          limitHit = true;
+          onLimitExceeded?.();
+          break;
+        }
+        bytes += value.byteLength;
         out += decoder.decode(value, { stream: true });
       }
     } catch {
       // A cancelled or broken pipe ends the output; what arrived is kept.
+    } finally {
+      reader.releaseLock();
     }
     return out + decoder.decode();
   })();
-  return { text, cancel: () => { void reader.cancel().catch(() => {}); } };
+  return {
+    text,
+    cancel: () => { void reader.cancel().catch(() => {}); },
+    truncated: () => limitHit,
+  };
 }
 
 /**
@@ -167,7 +189,16 @@ function readPipe(stream: ReadableStream<Uint8Array>): { readonly text: Promise<
  * the run waiting; the result then has a null exit code.
  */
 export async function runContained(spawn: ContainedSpawn): Promise<ContainedResult> {
-  const { argv, applied } = plan(spawn);
+  let planned: { readonly argv: readonly string[]; readonly applied: ContainedResult['applied'] };
+  try {
+    planned = plan(spawn);
+  } catch (error: unknown) {
+    if (error instanceof ContainmentUnavailableError) {
+      sandboxExecutionsTotal.add(1, { sandbox_backend: 'none', outcome: 'refused' });
+    }
+    throw error;
+  }
+  const { argv, applied } = planned;
   spawn.signal?.throwIfAborted();
   const tracer = platformTracer();
   const span = tracer.enabled
@@ -180,30 +211,37 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
       })
     : null;
   const ownGroup = process.platform !== 'win32';
-  const child = Bun.spawn([...argv], {
-    cwd: spawn.cwd,
-    env: spawn.env === 'scrubbed' ? scrubbedEnv() : { ...spawn.env },
-    stdin: spawn.stdin === undefined ? 'ignore' : new TextEncoder().encode(spawn.stdin),
-    stdout: 'pipe',
-    stderr: 'pipe',
-    detached: ownGroup,
-  });
-  const stdout = readPipe(child.stdout);
-  const stderr = readPipe(child.stderr);
-  let stopped = false;
-  const stop = (): void => {
-    stopped = true;
-    if (ownGroup) {
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* the group is already gone */ }
-    }
-    try { child.kill('SIGKILL'); } catch { /* the child is already gone */ }
-    stdout.cancel();
-    stderr.cancel();
-  };
-  spawn.signal?.addEventListener('abort', stop, { once: true });
+  let stop: (() => void) | undefined;
   try {
+    const child = Bun.spawn([...argv], {
+      cwd: spawn.cwd,
+      env: spawn.env === 'scrubbed' ? scrubbedEnv() : { ...spawn.env },
+      stdin: spawn.stdin === undefined ? 'ignore' : new TextEncoder().encode(spawn.stdin),
+      stdout: 'pipe',
+      stderr: 'pipe',
+      detached: ownGroup,
+    });
+    let stopped = false;
+    let stdout!: ReturnType<typeof readPipe>;
+    let stderr!: ReturnType<typeof readPipe>;
+    stop = (): void => {
+      stopped = true;
+      if (ownGroup) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* the group is already gone */ }
+      }
+      try { child.kill('SIGKILL'); } catch { /* the child is already gone */ }
+      stdout?.cancel();
+      stderr?.cancel();
+    };
+    const onLimit = (): void => { stop?.(); };
+    stdout = readPipe(child.stdout, spawn.maxOutputBytes, onLimit);
+    stderr = readPipe(child.stderr, spawn.maxOutputBytes, onLimit);
+    spawn.signal?.addEventListener('abort', stop, { once: true });
     if (spawn.signal?.aborted) stop();
     const [out, err, exitCode] = await Promise.all([stdout.text, stderr.text, child.exited]);
+    if (stdout.truncated() || stderr.truncated()) {
+      throw new Error(`Process output exceeded the ${spawn.maxOutputBytes}-byte per-stream capture limit; command stopped.`);
+    }
     const code = stopped || child.signalCode !== null ? null : exitCode;
     const outcome = code === 0 ? 'ok' : code === null ? 'aborted' : 'nonzero';
     sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome });
@@ -224,7 +262,7 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
     }
     throw error;
   } finally {
-    spawn.signal?.removeEventListener('abort', stop);
+    if (stop) spawn.signal?.removeEventListener('abort', stop);
     span?.end();
   }
 }

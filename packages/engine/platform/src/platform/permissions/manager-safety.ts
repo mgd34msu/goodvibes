@@ -176,6 +176,7 @@ export function noteJevDecision(
       remember = (effect) => saveStandingRule(deps, chosen[effect], tier, toolName, directory);
     }
   }
+  const judgmentDecisionId = receipt.judgmentDecisionIds.at(-1);
   jevDecisionsLedger(deps.gate).record({
     // Jev's reason in words (jevDecisionDetail: what the safety reading found), never the receipt's own summary.
     toolName,
@@ -183,6 +184,7 @@ export function noteJevDecision(
     approved: result.approved,
     reason: result.detail ?? receipt.summary,
     decisionId: receipt.decisionId,
+    ...(judgmentDecisionId !== undefined ? { judgmentDecisionId } : {}),
     // What the call does, in the words its ask would have used ("Change notes.md"): the decision is said in them.
     act: callActWords({ tool: toolName, args, category, workingDirectory: directory ?? undefined }),
     ...(scope !== undefined ? { scope } : {}),

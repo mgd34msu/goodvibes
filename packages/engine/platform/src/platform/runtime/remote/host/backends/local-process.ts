@@ -1,4 +1,6 @@
-import { isAbsolute, resolve } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, resolve, sep } from 'node:path';
 import type { PeerRecord } from '../peer-registry.js';
 import type { LocalProcessBackendConfig } from '../peer-registry.js';
 import {
@@ -66,6 +68,50 @@ export function tokenizeCommand(command: string): string[] {
   return tokens;
 }
 
+const BLOCKED_REMOTE_CWD_ROOTS: ReadonlySet<string> = new Set([
+  '/',
+  '/etc',
+  '/var',
+  '/var/run',
+  '/run',
+  '/dev',
+  '/proc',
+  '/sys',
+  '/root',
+  '/usr',
+  '/bin',
+  '/sbin',
+]);
+
+const REMOTE_PROCESS_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+function isWithinDir(target: string, root: string): boolean {
+  return target === root || target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+}
+
+function canonicalExistingDir(rawPath: string): string | null {
+  try {
+    const canonical = realpathSync(resolve(rawPath));
+    return statSync(canonical).isDirectory() ? canonical : null;
+  } catch {
+    return null;
+  }
+}
+
+function isDangerousRemoteCwd(canonicalPath: string): boolean {
+  if (BLOCKED_REMOTE_CWD_ROOTS.has(canonicalPath)) return true;
+  if (canonicalPath.startsWith('/etc/') || canonicalPath.startsWith('/var/run/') || canonicalPath.startsWith('/run/')) {
+    return true;
+  }
+  const home = canonicalExistingDir(homedir()) ?? resolve(homedir());
+  if (canonicalPath === home) return true;
+  for (const sensitive of ['.goodvibes', '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', 'Documents', 'Desktop', 'Downloads', 'Library/Keychains']) {
+    const blocked = resolve(home, sensitive);
+    if (isWithinDir(canonicalPath, blocked)) return true;
+  }
+  return false;
+}
+
 function resolveExecutable(executable: string, registeredCwd: string | undefined): string | null {
   if (isAbsolute(executable)) return executable;
   if (executable.includes('/')) return resolve(registeredCwd ?? process.cwd(), executable);
@@ -115,11 +161,36 @@ export function createLocalProcessBackend(ctx: BackendContext): Backend {
         if (program === null) {
           throw new BackendDispatchError(`Command '${executable}' was not found on this host.`, 'REMOTE_BACKEND_BAD_COMMAND', 400);
         }
+        const workspaceRoot = canonicalExistingDir(config.cwd ?? process.cwd());
+        if (workspaceRoot === null) {
+          throw new BackendDispatchError('Registered peer working directory does not exist.', 'REMOTE_BACKEND_BAD_COMMAND', 400);
+        }
+        let effectiveCwd = workspaceRoot;
+        let payloadReadOnlyDir: string | undefined;
+        if (payload?.cwd !== undefined) {
+          const candidate = isAbsolute(payload.cwd) ? payload.cwd : resolve(workspaceRoot, payload.cwd);
+          const canonical = canonicalExistingDir(candidate);
+          if (canonical === null) {
+            throw new BackendDispatchError('Payload working directory does not exist.', 'REMOTE_BACKEND_BAD_PAYLOAD', 400);
+          }
+          if (isDangerousRemoteCwd(canonical)) {
+            throw new BackendDispatchError(
+              'Payload working directory targets a protected host path.',
+              'REMOTE_BACKEND_CWD_OUTSIDE_WORKSPACE',
+              403,
+            );
+          }
+          effectiveCwd = canonical;
+          if (!isWithinDir(canonical, workspaceRoot)) {
+            payloadReadOnlyDir = canonical;
+          }
+        }
         const args = [program, ...tokens.slice(1), ...(payload?.args ?? [])];
-        const effectiveCwd = resolve(payload?.cwd ?? config.cwd ?? process.cwd());
-        const readOnlyPaths = config.cwd && resolve(config.cwd) !== effectiveCwd
-          ? [resolve(config.cwd)]
-          : [];
+        const writableDirs = isWithinDir(effectiveCwd, workspaceRoot) ? [effectiveCwd] : [workspaceRoot];
+        const readOnlyPaths = [
+          ...(workspaceRoot !== effectiveCwd ? [workspaceRoot] : []),
+          ...(payloadReadOnlyDir ? [payloadReadOnlyDir] : []),
+        ];
         const env: Record<string, string> = {};
         for (const [k, v] of Object.entries(inheritedEnvWithoutCredentials())) {
           if (v !== undefined) env[k] = v;
@@ -148,11 +219,12 @@ export function createLocalProcessBackend(ctx: BackendContext): Backend {
             env,
             ...(payload?.stdin !== undefined ? { stdin: payload.stdin } : {}),
             signal: runAbort.signal,
+            maxOutputBytes: REMOTE_PROCESS_MAX_OUTPUT_BYTES,
             origin: 'project',
             containment: {
               boundary: 'host-allowed',
               network: 'on',
-              writable: [effectiveCwd],
+              writable: writableDirs,
               ...(readOnlyPaths.length > 0 ? { readOnly: readOnlyPaths } : {}),
               reason: `remote local-process peer "${peer.peerId}" executes inside its workspace boundary`,
             },

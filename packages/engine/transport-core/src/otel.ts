@@ -82,9 +82,25 @@ function probeOtelSync(): OtelApi | null {
   return readCachedOtelApi() ?? null;
 }
 
-function buildTraceparent(ctx: SpanContext): string {
-  const flags = (ctx.traceFlags & 0xff).toString(16).padStart(2, '0');
-  return `00-${ctx.traceId}-${ctx.spanId}-${flags}`;
+const VALID_TRACE_ID_RE = /^[0-9a-f]{32}$/;
+const VALID_SPAN_ID_RE = /^[0-9a-f]{16}$/;
+const ZERO_TRACE_ID = '00000000000000000000000000000000';
+const ZERO_SPAN_ID = '0000000000000000';
+
+function normalizeValidHex(value: string | undefined, pattern: RegExp, zeroValue: string): string | null {
+  if (!value) return null;
+  const lower = value.trim().toLowerCase();
+  return pattern.test(lower) && lower !== zeroValue ? lower : null;
+}
+
+function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string): boolean {
+  const target = name.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === target);
+}
+
+function buildTraceparent(traceId: string, spanId: string, traceFlags: number): string {
+  const flags = (traceFlags & 0xff).toString(16).padStart(2, '0');
+  return `00-${traceId}-${spanId}-${flags}`;
 }
 
 /**
@@ -95,12 +111,16 @@ function buildTraceparent(ctx: SpanContext): string {
  * @param headers - Mutable header record to augment in-place.
  */
 function applySpanContext(headers: Record<string, string>, ctx: SpanContext | undefined): boolean {
-  if (!ctx || !ctx.traceId || !ctx.spanId) return false;
-  if (!headers['traceparent']) {
-    headers['traceparent'] = buildTraceparent(ctx);
-  }
+  if (!ctx) return false;
+  const traceId = normalizeValidHex(ctx.traceId, VALID_TRACE_ID_RE, ZERO_TRACE_ID);
+  const spanId = normalizeValidHex(ctx.spanId, VALID_SPAN_ID_RE, ZERO_SPAN_ID);
+  if (!traceId || !spanId) return false;
+  // Never overwrite an explicit caller traceparent or attach ambient tracestate
+  // belonging to a different trace.
+  if (hasHeaderCaseInsensitive(headers, 'traceparent')) return true;
+  headers['traceparent'] = buildTraceparent(traceId, spanId, ctx.traceFlags);
   const traceState = ctx.traceState?.serialize();
-  if (traceState && !headers['tracestate']) {
+  if (traceState && !hasHeaderCaseInsensitive(headers, 'tracestate')) {
     headers['tracestate'] = traceState;
   }
   return true;
@@ -108,7 +128,11 @@ function applySpanContext(headers: Record<string, string>, ctx: SpanContext | un
 
 export function injectTraceparent(headers: Record<string, string>): void {
   if (readOtelModuleOverride() === undefined) {
-    if (applySpanContext(headers, readNativeTraceContext())) return;
+    try {
+      if (applySpanContext(headers, readNativeTraceContext())) return;
+    } catch {
+      // Never let native trace context errors propagate into transport logic.
+    }
   }
   const api = probeOtelSync();
   if (!api) return;
@@ -130,7 +154,11 @@ export function injectTraceparent(headers: Record<string, string>): void {
  */
 export async function injectTraceparentAsync(headers: Record<string, string>): Promise<void> {
   if (readOtelModuleOverride() === undefined) {
-    if (applySpanContext(headers, readNativeTraceContext())) return;
+    try {
+      if (applySpanContext(headers, readNativeTraceContext())) return;
+    } catch {
+      // Never let native trace context errors propagate into transport logic.
+    }
   }
   const api = await probeOtel();
   if (!api) return;

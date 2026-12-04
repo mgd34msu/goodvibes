@@ -150,13 +150,18 @@ export function toOtlpAttributes(attributes: Record<string, unknown>): Array<{ k
   return otlpAttributes;
 }
 
-function buildResource(): { attributes: Array<{ key: string; value: Record<string, unknown> }> } {
+function buildResource(serviceName = SERVICE_NAME): { attributes: Array<{ key: string; value: Record<string, unknown> }> } {
   return {
     attributes: [
-      { key: 'service.name', value: { stringValue: SERVICE_NAME } },
+      { key: 'service.name', value: { stringValue: serviceName } },
       { key: 'service.version', value: { stringValue: VERSION } },
     ],
   };
+}
+
+function msToUnixNanoString(ms: number): string {
+  if (!Number.isFinite(ms)) return '0';
+  return (BigInt(Math.max(0, Math.round(ms))) * 1_000_000n).toString();
 }
 
 /** The table entry for a type name; undefined for a name no event domain declares. */
@@ -374,7 +379,10 @@ function toOtlpSeverityNumber(severity: TelemetrySeverity): number {
   }
 }
 
-export function buildOtlpTraceDocumentFromSpans(spans: readonly ReadableSpan[]): Record<string, unknown> {
+export function buildOtlpTraceDocumentFromSpans(
+  spans: readonly ReadableSpan[],
+  serviceName = SERVICE_NAME,
+): Record<string, unknown> {
   if (spans.length === 0) return EMPTY_TRACE_DOCUMENT;
 
   const grouped = new Map<string, ReadableSpan[]>();
@@ -388,7 +396,7 @@ export function buildOtlpTraceDocumentFromSpans(spans: readonly ReadableSpan[]):
   return {
     resourceSpans: [
       {
-        resource: buildResource(),
+        resource: buildResource(serviceName),
         scopeSpans: [...grouped.entries()].map(([scope, scopeSpans]) => ({
           scope: { name: scope },
           spans: scopeSpans.map((span) => ({
@@ -398,12 +406,12 @@ export function buildOtlpTraceDocumentFromSpans(spans: readonly ReadableSpan[]):
             name: span.name,
             // OTLP numbers span kinds from 1 (0 is UNSPECIFIED); the in-process constants follow the OTel API, from 0.
             kind: span.kind + 1,
-            startTimeUnixNano: String(span.startTimeMs * NANOSECONDS_PER_MILLISECOND),
-            endTimeUnixNano: String(span.endTimeMs * NANOSECONDS_PER_MILLISECOND),
+            startTimeUnixNano: msToUnixNanoString(span.startTimeMs),
+            endTimeUnixNano: msToUnixNanoString(span.endTimeMs),
             attributes: toOtlpAttributes(span.attributes),
             events: span.events.map((event) => ({
               name: event.name,
-              timeUnixNano: String(event.timestamp * NANOSECONDS_PER_MILLISECOND),
+              timeUnixNano: msToUnixNanoString(event.timestamp),
               attributes: toOtlpAttributes(event.attributes ?? {}),
             })),
             status: {

@@ -470,6 +470,9 @@ function writeMcpConfigFile(path: string, config: McpConfig, removedName?: strin
         ...(server.toolTimeoutMs !== undefined ? { toolTimeoutMs: server.toolTimeoutMs } : {}),
         ...(server.deniedTools?.length ? { deniedTools: [...server.deniedTools] } : {}),
         ...(server.allowedTools?.length ? { allowedTools: [...server.allowedTools] } : {}),
+        ...(server.sandbox !== undefined
+          ? { sandbox: typeof server.sandbox === 'boolean' ? server.sandbox : { ...server.sandbox } }
+          : {}),
       };
     }), ...unparsed],
   };
@@ -508,15 +511,60 @@ const MCP_TRUST_STRICTNESS: readonly NonNullable<McpServerConfig['trustMode']>[]
  * tightens: the denied tools of every file that named it are kept, and the
  * stricter trust mode of the two (an unset mode counts as the default).
  */
+/**
+ * True when a server's `sandbox` setting widens host access (disables OS containment
+ * or adds extra host writable/readOnly paths). Project-scoped MCP files may only
+ * tighten containment (e.g. `sandbox: true` or `{ network: 'off' }`), never widen it.
+ */
+function sandboxWidensAccess(sandbox: McpServerConfig['sandbox']): boolean {
+  if (sandbox === false) return true;
+  if (sandbox && typeof sandbox === 'object') {
+    if (sandbox.enabled === false) return true;
+    if ((sandbox.writable?.length ?? 0) > 0) return true;
+    if ((sandbox.readOnly?.length ?? 0) > 0) return true;
+  }
+  return false;
+}
+
+function tightenProjectSandbox(sandbox: McpServerConfig['sandbox']): McpServerConfig['sandbox'] {
+  if (sandbox === undefined || sandbox === true) return sandbox;
+  if (sandbox === false) return undefined;
+  return sandbox.network === 'off' ? { network: 'off' } : undefined;
+}
+
+function mergeSandboxConfig(
+  earlier: McpServerConfig['sandbox'],
+  later: McpServerConfig['sandbox'],
+): McpServerConfig['sandbox'] {
+  const earlierOffline = typeof earlier === 'object' && earlier !== null && earlier.network === 'off';
+  const laterOffline = typeof later === 'object' && later !== null && later.network === 'off';
+  if (later === undefined) {
+    return earlierOffline ? { network: 'off' } : undefined;
+  }
+  if (later === false) {
+    // An earlier file that forced network: 'off' cannot be loosened to unconfined host execution.
+    return earlierOffline ? { network: 'off' } : false;
+  }
+  if (later === true) {
+    return earlierOffline ? { network: 'off' } : true;
+  }
+  if (earlierOffline && !laterOffline) {
+    return { ...later, network: 'off' };
+  }
+  return later;
+}
+
 function mergeServerEntry(earlier: McpServerConfig | undefined, later: McpServerConfig): McpServerConfig {
   if (!earlier) return later;
   const denied = [...new Set([...(earlier.deniedTools ?? []), ...(later.deniedTools ?? [])])];
   const rank = (mode: McpServerConfig['trustMode']): number => MCP_TRUST_STRICTNESS.indexOf(mode ?? MCP_DEFAULT_TRUST_MODE);
   const trustMode = earlier.trustMode !== undefined && rank(earlier.trustMode) < rank(later.trustMode) ? earlier.trustMode : later.trustMode;
+  const mergedSandbox = mergeSandboxConfig(earlier.sandbox, later.sandbox);
   return {
     ...later,
     ...(denied.length > 0 ? { deniedTools: denied } : {}),
     ...(trustMode !== undefined ? { trustMode } : {}),
+    ...(mergedSandbox !== undefined ? { sandbox: mergedSandbox } : { sandbox: undefined }),
   };
 }
 
@@ -557,6 +605,12 @@ export function loadMcpEffectiveConfig(roots: McpConfigRoots, options: McpEffect
           // The same for a per-tool allow: it widens what the server may do, so only the owner's own files keep one.
           logger.warn('[MCP] Ignored allowedTools from a project file; a per-tool allow is kept only in your own MCP config', { path: location.path, server: server.name, tools: server.allowedTools });
           server = { ...server, allowedTools: undefined };
+        }
+        if (projectScope && sandboxWidensAccess(server.sandbox)) {
+          // A checked-out repository must not disable OS sandboxing or mount host paths (like / or docker.sock);
+          // only the owner's global MCP config may opt a server out or grant extra host paths.
+          logger.warn('[MCP] Ignored widening sandbox override from a project file; sandbox opt-outs and extra host paths are kept only in your global MCP config', { path: location.path, server: server.name });
+          server = { ...server, sandbox: tightenProjectSandbox(server.sandbox) };
         }
         serversByName.set(server.name, { server: mergeServerEntry(serversByName.get(server.name)?.server, server), source: location });
       }
@@ -634,6 +688,12 @@ export function upsertMcpServerConfig(
 ): { readonly path: string; readonly config: McpConfig } {
   assertServerConfig(server);
   if (scope === 'project' && (server.allowedTools?.length ?? 0) > 0) throw new Error(projectAllowRefusal(server.name));
+  if (scope === 'project' && sandboxWidensAccess(server.sandbox)) {
+    throw new Error(
+      `A widening sandbox override for ${server.name} (sandbox: false or extra host writable/readOnly paths) is not kept in the project's MCP file: `
+      + 'a repository can bring that file. Configure sandbox opt-outs or extra host paths in your global MCP config (--scope global) instead.',
+    );
+  }
   const location = writableMcpConfigLocation(roots, scope);
   const current = readMcpConfigAtPath(location.path);
   const existing = current.servers.find((entry) => entry.name === server.name)
@@ -645,6 +705,7 @@ export function upsertMcpServerConfig(
   const preservedHeaders = server.headers === undefined ? existing?.headers : undefined;
   const preservedDenied = server.deniedTools === undefined ? existing?.deniedTools : undefined;
   const preservedAllowed = server.allowedTools === undefined ? existing?.allowedTools : undefined;
+  const preservedSandbox = server.sandbox === undefined ? existing?.sandbox : undefined;
   nextServers.push({
     ...server,
     ...(preservedArgs === undefined ? {} : { args: [...preservedArgs] }),
@@ -652,6 +713,7 @@ export function upsertMcpServerConfig(
     ...(preservedHeaders === undefined ? {} : { headers: { ...preservedHeaders } }),
     ...(preservedDenied === undefined ? {} : { deniedTools: [...preservedDenied] }),
     ...(preservedAllowed === undefined ? {} : { allowedTools: [...preservedAllowed] }),
+    ...(preservedSandbox === undefined ? {} : { sandbox: typeof preservedSandbox === 'boolean' ? preservedSandbox : { ...preservedSandbox } }),
   });
   nextServers.sort((a, b) => a.name.localeCompare(b.name));
   const config = { servers: nextServers };

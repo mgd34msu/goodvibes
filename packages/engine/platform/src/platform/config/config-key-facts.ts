@@ -284,7 +284,8 @@ declareLoosening('behavior.hitlMode', ranked('tell you less', ['operator', 'bala
 // loosens, so a move toward it (secrets only in secure storage, MCP servers contained) is never held back or put to
 // the owner. Declared before the pinned keys below, whose first-rule-wins declaration would count any change.
 declareLoosening('storage.secretPolicy', ranked('let passwords and keys be kept outside secure storage', ['require_secure', 'preferred_secure', 'plaintext_allowed']));
-declareLoosening('sandbox.mcpIsolation', { loosening: 'run MCP servers outside their sandbox', loosens: becomes('disabled') });
+declareLoosening('sandbox.mcpIsolation', ranked('run MCP servers outside their sandbox', ['contained', 'auto', 'disabled']));
+declareLoosening('telemetry.otelMode', { loosening: 'export telemetry to a remote collector', loosens: becomes('remote-export') });
 declareLoosening('conversationGate.mode', ranked('let a chat message start work with less confirmation', ['confirm-all', 'propose', 'off']));
 declareLoosening('fetch.sanitizeMode', ranked('clean fetched pages less', ['strict', 'safe-text', 'none']));
 declareLoosening('permissions.engine', { loosening: 'stop the policy engine deciding', loosens: becomes('baseline') });

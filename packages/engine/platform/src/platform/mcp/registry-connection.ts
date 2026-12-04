@@ -15,7 +15,7 @@ import type { HookEvent } from '../hooks/types.js';
 import { emitMcpConfigured, emitMcpDisconnected } from '../runtime/emitters/mcp.js';
 import { getSandboxConfigSnapshot } from '../runtime/sandbox/manager.js';
 import type { SandboxSessionRegistry } from '../runtime/sandbox/session-registry.js';
-import { sandboxCommandWrapper } from '../runtime/sandbox/backend.js';
+import { probeSandboxBackends, sandboxCommandWrapper } from '../runtime/sandbox/backend.js';
 import {
   SHUTDOWN_SESSION_END_MS,
   compactEnv,
@@ -28,6 +28,11 @@ import {
 import type { McpRegistryState, PendingMcpConnection } from './registry-types.js';
 import { invalidatePolicyLifetime, policyProfile, toolOverridesFor } from './registry-policy.js';
 
+function isServerSandboxOptedOut(config: McpServerConfig): boolean {
+  return config.sandbox === false
+    || (typeof config.sandbox === 'object' && config.sandbox !== null && config.sandbox.enabled === false);
+}
+
 /**
  * Restart every running stdio server started under the other isolation: at
  * once when it has no call in progress, else as soon as its calls end.
@@ -35,16 +40,19 @@ import { invalidatePolicyLifetime, policyProfile, toolOverridesFor } from './reg
 export function applyMcpIsolation(state: McpRegistryState): void {
   const configManager = state.sandboxConfigManager;
   if (!configManager) return;
-  const contained = getSandboxConfigSnapshot(configManager).mcpIsolation !== 'disabled';
+  const mode = getSandboxConfigSnapshot(configManager).mcpIsolation;
+  const hostHasBoundary = probeSandboxBackends().resolvedBackend !== 'host';
   const restarted: string[] = [];
   const afterCall: string[] = [];
   for (const [name, config] of state.serverConfigs) {
     if (!config.command) continue;
+    const optedOut = isServerSandboxOptedOut(config);
+    const wantsContained = !optedOut && (mode === 'contained' || (mode === 'auto' && hostHasBoundary));
     const client = state.clients.get(name);
     const starting = state.pendingConnections.has(name);
-    // A server that could not start inside the boundary is started once the change lets it.
-    const failedForIsolation = !client && !starting && !contained && state.failedForIsolation.has(name);
-    if (!starting && !failedForIsolation && (!client || state.startedIsolated.get(client) === contained)) continue;
+    // A server that previously failed strict containment is restarted once disabled or auto (with host fallback) allows it.
+    const failedForIsolation = !client && !starting && mode !== 'contained' && state.failedForIsolation.has(name);
+    if (!starting && !failedForIsolation && (!client || state.startedIsolated.get(client) === wantsContained)) continue;
     if (!starting && (state.callsInFlight.get(name) ?? 0) > 0) {
       state.restartAfterCall.add(name);
       afterCall.push(name);
@@ -54,7 +62,7 @@ export function applyMcpIsolation(state: McpRegistryState): void {
     restarted.push(name);
     restartUnderIsolation(state, name);
   }
-  state.isolationChange = Object.freeze({ mode: contained ? 'contained' : 'disabled', restarted, afterCall });
+  state.isolationChange = Object.freeze({ mode, restarted, afterCall });
 }
 
 /** Stop one server and start it again from its configuration, so it runs under the isolation in force now. */
@@ -267,12 +275,14 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
     let sandboxSessionId: string | null = null;
     let processSpec: McpProcessSpec | undefined;
     let assertExecutionCurrent: (() => void) | undefined;
-    const serverSandboxOptOut = serverConfig.sandbox === false
-      || (typeof serverConfig.sandbox === 'object' && serverConfig.sandbox !== null && serverConfig.sandbox.enabled === false);
+    const serverSandboxOptOut = isServerSandboxOptedOut(serverConfig);
     const mcpIsolationMode = state.sandboxConfigManager
       ? getSandboxConfigSnapshot(state.sandboxConfigManager).mcpIsolation
       : 'disabled';
-    const isolated = !!serverConfig.command && !serverSandboxOptOut && mcpIsolationMode !== 'disabled';
+    const hostHasBoundary = probeSandboxBackends().resolvedBackend !== 'host';
+    // Only mark as isolated when containment will actually apply (strict 'contained' or 'auto' on a sandbox-capable host).
+    const isolated = !!serverConfig.command && !serverSandboxOptOut
+      && (mcpIsolationMode === 'contained' || (mcpIsolationMode === 'auto' && hostHasBoundary));
     // A server from the person's own files in their home folder (not contained) starts there, in their home context: it is
     // not the workspace's, so the workspace's trust does not decide whether it starts (a daemon serving a restricted
     // folder still starts a server added for all your projects). Its tool calls are gated as every call is.
@@ -304,6 +314,14 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
       }
       sandboxSessionId = resolved?.sessionId ?? null;
       processSpec = resolved?.processSpec ?? processSpec;
+      // If auto mode fell back to host execution (no sandbox session), ensure host CWD is preserved.
+      if (serverConfig.command && sandboxSessionId === null && !processSpec) {
+        const fallbackUserContext = state.userContextServers.has(serverConfig.name) && !!home;
+        const fallbackCwd = fallbackUserContext ? home! : state.startedRoots?.workingDirectory ?? process.cwd();
+        if (fallbackUserContext || fallbackCwd !== process.cwd()) {
+          processSpec = { command: serverConfig.command, args: [...(serverConfig.args ?? [])], cwd: fallbackCwd };
+        }
+      }
       try { assertHostCurrent(); }
       catch (error) {
         if (sandboxSessionId) {
@@ -437,7 +455,7 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
       }
       if (state.serverConfigs.get(name) === serverConfig) {
         // A start inside the boundary that failed is one the next isolation change starts again.
-        if (isolated) state.failedForIsolation.add(name);
+        if (sandboxSessionId !== null) state.failedForIsolation.add(name);
         state.freshness.markFailed(name, summarizeError(err));
         state.connectFailures.set(name, summarizeError(err));
         if (stillWanted()) {

@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, existsSync, statSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { exportToHTML, type ExportMessage } from '@goodvibes/engine/platform/platform/export';
 import { redactSensitiveDataAsync } from '@goodvibes/engine/platform/platform/utils';
@@ -134,7 +135,14 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
       }
       const dir = dirname(resolvedPath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      await writeFile(resolvedPath, fileContent, { encoding: 'utf-8', mode: 0o600 });
+      const tmpPath = `${resolvedPath}.${randomUUID().slice(0, 8)}.tmp`;
+      try {
+        await writeFile(tmpPath, fileContent, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+        await rename(tmpPath, resolvedPath);
+      } catch (writeErr) {
+        await unlink(tmpPath).catch(() => {});
+        throw writeErr;
+      }
       return policy.exported(messages.length, resolvedPath);
     } catch (error) {
       if (readRefusal(error)) throw error;

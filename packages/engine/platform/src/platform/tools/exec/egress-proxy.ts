@@ -360,7 +360,6 @@ async function resolveAllowedTarget(
       return { ok: false, status: 403, reason: `Resolved address for "${hostname}" is blocked by SSRF policy.` };
     }
   }
-  sandboxEgressTotal.add(1, { egress_action: 'allow' });
   const chosen = addresses[0]!;
   return {
     ok: true,
@@ -739,6 +738,7 @@ export async function startSandboxEgressProxy(
       // Never transmit host-injected credentials over cleartext HTTP in production.
       const hasMatchingSecretRule = secretInjections.some((r) => matchesEgressDomain(resolved.target.hostname, [r.domain]));
       if (hasMatchingSecretRule && parsed.scheme !== 'https' && !allowLoopback) {
+        sandboxEgressTotal.add(1, { egress_action: 'deny' });
         if (!res.headersSent) {
           res.writeHead(403, { 'Content-Type': 'text/plain' });
           res.end('Host-side secret injection requires HTTPS via GOODVIBES_EGRESS_GATEWAY (cleartext HTTP refused).\n');
@@ -749,12 +749,15 @@ export async function startSandboxEgressProxy(
       const injected = await buildInjectedHeaders(resolved.target.hostname, secretInjections, options.resolveSecret);
       if (closed || res.destroyed || req.destroyed) return;
       if (!injected.ok) {
+        sandboxEgressTotal.add(1, { egress_action: 'deny' });
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(`${injected.reason}\n`);
         }
         return;
       }
+
+      sandboxEgressTotal.add(1, { egress_action: 'allow' });
 
       const outHeaders = sanitizeOutgoingHeaders(
         req.headers,
@@ -897,6 +900,8 @@ export async function startSandboxEgressProxy(
         );
         return;
       }
+
+      sandboxEgressTotal.add(1, { egress_action: 'allow' });
 
       const up = net.connect({
         host: resolved.target.pinnedAddress,

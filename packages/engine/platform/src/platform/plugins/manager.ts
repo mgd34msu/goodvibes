@@ -460,7 +460,7 @@ export class PluginManager {
    * verify, Inspect a plugin's manifest signature without changing its tier.
    */
   verify(name: string, publicKey: string | undefined = this.currentState().publisherKeys[name]): { ok: boolean } & SignatureValidationResult {
-    const discovered = this.findDiscoveredPlugin(name);
+    const discovered = this.copyOf(name) ?? this.findDiscoveredPlugin(name);
     if (!discovered) {
       return { ok: false, valid: false, reason: this.notFoundError(name) };
     }
@@ -493,15 +493,18 @@ export class PluginManager {
     safe: string[];
     tier: PluginTrustTier;
     blocked: string[];
+    /** True when the manifest carries an ignored top-level legacy `hooks` field. */
+    hasLegacyHooksField?: boolean | undefined;
     /** A tier the owner set that is not applied to this copy, and why (see PluginStatus.unappliedTier). */
     unappliedTier?: PluginUnappliedTier | undefined;
   } | null {
-    const discovered = this.findDiscoveredPlugin(name);
+    const discovered = this.copyOf(name) ?? this.findDiscoveredPlugin(name);
     if (!discovered) {
       return null;
     }
 
     const requested = declaredPluginCapabilities(discovered.manifest) as PluginCapability[];
+    const hasLegacyHooksField = 'hooks' in discovered.manifest && (discovered.manifest as { readonly hooks?: unknown }).hooks !== undefined;
     const trust = this.currentTrust();
     const copy = copyIdentity(discovered);
     const tier = trust.tierFor(name, copy);
@@ -511,7 +514,16 @@ export class PluginManager {
     const blocked = [...grant.declared].filter((capability) => !grant.granted.has(capability));
 
     const unappliedTier = trust.unappliedTier(name, copy);
-    return { ok: true, requested, highRisk, safe, tier, blocked, ...(unappliedTier !== undefined ? { unappliedTier } : {}) };
+    return {
+      ok: true,
+      requested,
+      highRisk,
+      safe,
+      tier,
+      blocked,
+      ...(hasLegacyHooksField ? { hasLegacyHooksField: true } : {}),
+      ...(unappliedTier !== undefined ? { unappliedTier } : {}),
+    };
   }
 
   /**

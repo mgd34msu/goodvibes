@@ -54,7 +54,7 @@ export interface McpReloadServerResult {
 
 /** What a change to `sandbox.mcpIsolation` did to the running stdio servers. */
 export interface McpIsolationChange {
-  readonly mode: 'contained' | 'disabled';
+  readonly mode: 'disabled' | 'auto' | 'contained';
   /** Restarted now under the new isolation. */
   readonly restarted: readonly string[];
   /** In the middle of a call: restarted as soon as that call ends. */
@@ -281,6 +281,7 @@ export function launchIdentity(config: McpServerConfig, source: string | undefin
     config.env ?? {},
     config.url ?? null,
     config.headers ?? {},
+    config.sandbox ?? null,
   ]);
 }
 

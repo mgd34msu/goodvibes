@@ -84,7 +84,7 @@ export const SECURITY_SANDBOX_PRESETS: CapabilityDefinition<SecurityCapabilitySe
     return {
       text: ['Sandbox presets', ...presets.flatMap((preset) => [
         `  ${preset.label} (${preset.id}): ${preset.summary}`,
-        `    MCP servers: ${preset.config.mcpIsolation === 'contained' ? 'inside the sandbox ("Run MCP servers inside the sandbox")' : 'as host processes ("Run MCP servers as host processes")'}`,
+        `    MCP servers: ${preset.config.mcpIsolation === 'contained' ? 'strictly inside the sandbox ("Run MCP servers inside the sandbox")' : preset.config.mcpIsolation === 'auto' ? 'auto-contained on supported OSes ("Auto")' : 'as host processes ("Run MCP servers as host processes")'}`,
         ...preset.notes.map((note) => `    ${note}`),
       ])].join('\n'),
       data: { presets: presets.map((preset) => ({ id: preset.id, label: preset.label, summary: preset.summary, mcpIsolation: preset.config.mcpIsolation, notes: [...preset.notes] })) },

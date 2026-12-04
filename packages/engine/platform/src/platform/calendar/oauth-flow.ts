@@ -250,9 +250,9 @@ export function readPastedAuthorization(pasted: string, expectedState: string, e
   if (issValues.length > 1) {
     throw new OAuthFlowError('token-request-rejected', 'OAuth callback included multiple "iss" parameters (RFC 9207).');
   }
-  if (expectedIssuer && issValues.length === 1) {
+  if (expectedIssuer) {
     const verdict = verifyOAuthCallbackIssuer({
-      callbackIss: issValues[0]!,
+      callbackIss: issValues[0] ?? null,
       expectedIssuer,
       requireIssuer: true,
     });

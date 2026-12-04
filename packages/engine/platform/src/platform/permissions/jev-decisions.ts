@@ -40,8 +40,10 @@ export interface JevDecisionRecord {
   readonly approved: boolean;
   /** Jev's reason, in its words. */
   readonly reason: string;
-  /** The decision log row. */
+  /** The autonomous decision receipt id. */
   readonly decisionId: string;
+  /** The underlying logged Jev judgment decision row id (for post-hoc truth recording). */
+  readonly judgmentDecisionId?: string | undefined;
   readonly decidedAt: number;
   /** What a standing rule made from this call covers, in words; absent when none can be made. */
   readonly scope?: string | undefined;
@@ -101,6 +103,7 @@ function viewOf(entry: Entry): JevDecisionRecord {
   return {
     id: entry.id, toolName: entry.toolName, summary: entry.summary, approved: entry.approved, reason: entry.reason,
     decisionId: entry.decisionId, decidedAt: entry.decidedAt,
+    ...(entry.judgmentDecisionId !== undefined ? { judgmentDecisionId: entry.judgmentDecisionId } : {}),
     ...(entry.act !== undefined ? { act: entry.act } : {}),
     ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
   };
@@ -169,7 +172,7 @@ export function bridgeJevDecisionsToInbox(
     if (!decision) throw new Error('This decision is older than the ones this session keeps; add a standing rule in Permissions and safety, Rules ("add a rule") instead.');
     const recordOwnerChoice = (expected: 'allow' | 'deny' | 'ask'): void => {
       const got = decision.approved ? 'allow' : 'deny';
-      recordDecisionTruth(decision.decisionId, {
+      recordDecisionTruth(decision.judgmentDecisionId ?? decision.decisionId, {
         source: 'owner',
         checks: [{
           fixture: 'live:jev-decision-override',

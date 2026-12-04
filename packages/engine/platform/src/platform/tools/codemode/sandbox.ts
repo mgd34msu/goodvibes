@@ -13,6 +13,7 @@ import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
 import type { ToolExecuteOptions, ToolResult } from '../../types/tools.js';
 import { codemodeDurationMs, codemodeRunsTotal, platformTracer } from '../../runtime/metrics.js';
 import { SpanStatusCode } from '../../runtime/telemetry/types.js';
+import { withActiveSpan } from '../../runtime/telemetry/trace-context.js';
 import {
   describeToolNamespace,
   describeToolSchema,
@@ -121,16 +122,58 @@ function safeDumpQuickJS(ctx: QuickJSContext, handle: QuickJSHandle, maxDepth = 
   }
 }
 
+const MAX_ERROR_CHARS = 16_384;
+const MAX_STORE_KEY_CHARS = 256;
+const MAX_STORE_KEYS = 256;
+const MAX_STORE_VALUE_BYTES = 512 * 1024;
+const MAX_STORE_TOTAL_BYTES = 4 * 1024 * 1024;
+
+function capErrorText(text: string): string {
+  if (text.length <= MAX_ERROR_CHARS) return text;
+  return `${text.slice(0, MAX_ERROR_CHARS)}... [error truncated (${text.length - MAX_ERROR_CHARS} chars omitted)]`;
+}
+
+function safeJsonStringify(value: unknown, space?: number): string {
+  try {
+    const out = JSON.stringify(
+      value,
+      (_key, v: unknown) => {
+        if (typeof v === 'bigint') return `${v.toString()}n`;
+        if (typeof v === 'symbol') return v.toString();
+        return v;
+      },
+      space,
+    );
+    return out === undefined ? String(value) : out;
+  } catch {
+    try { return String(value); } catch { return '[Unserializable]'; }
+  }
+}
+
 /** Convert an arbitrary JSON-compatible host value into a QuickJS handle. */
 function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle {
   if (value === undefined) return ctx.undefined;
   if (value === null) return ctx.null;
   if (typeof value === 'boolean') return value ? ctx.true : ctx.false;
   if (typeof value === 'number') return ctx.newNumber(value);
+  if (typeof value === 'bigint') {
+    const parsedBig = ctx.evalCode(`BigInt(${JSON.stringify(value.toString())})`);
+    if (parsedBig.error) {
+      const errVal = safeDumpQuickJS(ctx, parsedBig.error);
+      if (parsedBig.error.alive) parsedBig.error.dispose();
+      throw new Error(`Failed to marshal BigInt into QuickJS: ${String(errVal)}`);
+    }
+    return parsedBig.value;
+  }
   // Marshal strings via evalCode(JSON.stringify(...)) too so QuickJS OOM sets
   // `parsed.error` and throws cleanly instead of silently returning a JS_EXCEPTION
   // handle from `ctx.newString` (which would resolve a guest promise with an exception).
-  const serialized = JSON.stringify(value);
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(value, (_key, v: unknown) => (typeof v === 'bigint' ? `${v.toString()}n` : v));
+  } catch {
+    serialized = JSON.stringify(safeJsonStringify(value));
+  }
   if (serialized === undefined) return ctx.undefined;
   const parsed = ctx.evalCode(`(${serialized})`);
   if (parsed.error) {
@@ -197,15 +240,15 @@ function normalizeImageInput(raw: string, explicitMime?: string): CodemodeImageO
 }
 
 function formatQuickJSError(dumped: unknown): string {
-  if (typeof dumped === 'string') return dumped;
+  if (typeof dumped === 'string') return capErrorText(dumped);
   if (dumped && typeof dumped === 'object') {
     const rec = dumped as Record<string, unknown>;
     const name = typeof rec['name'] === 'string' ? rec['name'] : 'Error';
-    const message = typeof rec['message'] === 'string' ? rec['message'] : JSON.stringify(dumped);
+    const message = typeof rec['message'] === 'string' ? rec['message'] : safeJsonStringify(dumped);
     const stack = typeof rec['stack'] === 'string' ? `\n${rec['stack']}` : '';
-    return `${name}: ${message}${stack}`;
+    return capErrorText(`${name}: ${message}${stack}`);
   }
-  return String(dumped);
+  return capErrorText(String(dumped));
 }
 
 function applyOutputBudget(
@@ -248,7 +291,9 @@ export async function executeCodemodeScript(
         },
       })
     : null;
-  const finish = (result: CodemodeExecutionResult): CodemodeExecutionResult => {
+  const runInner = (): Promise<CodemodeExecutionResult> => executeCodemodeScriptInner(source, host, options);
+  try {
+    const result = await (span ? withActiveSpan(span, runInner) : runInner());
     const outcome = result.success ? 'success' : 'error';
     const durationMs = Math.max(0, Date.now() - startedAtMs);
     codemodeRunsTotal.add(1, { outcome });
@@ -258,13 +303,22 @@ export async function executeCodemodeScript(
       span.setAttribute('codemode.success', result.success);
       span.setStatus({
         code: result.success ? SpanStatusCode.OK : SpanStatusCode.ERROR,
-        ...(result.error ? { message: result.error } : {}),
+        ...(result.success ? {} : { message: 'codemode_error' }),
       });
-      span.end();
     }
     return result;
-  };
-  return finish(await executeCodemodeScriptInner(source, host, options));
+  } catch (err: unknown) {
+    const durationMs = Math.max(0, Date.now() - startedAtMs);
+    codemodeRunsTotal.add(1, { outcome: 'error' });
+    codemodeDurationMs.record(durationMs, { outcome: 'error' });
+    if (span) {
+      span.setAttribute('codemode.success', false);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: 'codemode_exception' });
+    }
+    throw err;
+  } finally {
+    span?.end();
+  }
 }
 
 async function executeCodemodeScriptInner(
@@ -418,9 +472,13 @@ async function executeCodemodeScriptInner(
     const consoleObj = ctx.newObject();
     for (const level of ['log', 'info', 'warn', 'error'] as const) {
       const fn = ctx.newFunction(level, (...argHandles) => {
+        if (outputCapped || consoleLines.length >= MAX_CONSOLE_LINES) {
+          pushCappedLine(consoleLines, MAX_CONSOLE_LINES, '');
+          return ctx.undefined;
+        }
         const parts = argHandles.map((h) => {
           const val = safeDumpQuickJS(ctx, h);
-          return typeof val === 'string' ? val : JSON.stringify(val);
+          return typeof val === 'string' ? val : safeJsonStringify(val);
         });
         const prefix = level === 'log' || level === 'info' ? '' : `[${level}] `;
         pushCappedLine(consoleLines, MAX_CONSOLE_LINES, `${prefix}${parts.join(' ')}`);
@@ -434,8 +492,12 @@ async function executeCodemodeScriptInner(
 
     // 2. text(value) and image(data, mimeType?)
     const textFn = ctx.newFunction('text', (valHandle) => {
+      if (outputCapped || textOutputs.length >= MAX_TEXT_OUTPUTS) {
+        pushCappedLine(textOutputs, MAX_TEXT_OUTPUTS, '');
+        return ctx.undefined;
+      }
       const val = valHandle ? safeDumpQuickJS(ctx, valHandle) : '';
-      pushCappedLine(textOutputs, MAX_TEXT_OUTPUTS, typeof val === 'string' ? val : JSON.stringify(val, null, 2));
+      pushCappedLine(textOutputs, MAX_TEXT_OUTPUTS, typeof val === 'string' ? val : safeJsonStringify(val, 2));
       return ctx.undefined;
     });
     ctx.setProp(ctx.global, 'text', textFn);
@@ -453,12 +515,43 @@ async function executeCodemodeScriptInner(
     ctx.setProp(ctx.global, 'image', imageFn);
     imageFn.dispose();
 
-    // 3. Branch-scoped store/load/listStoreKeys
+    // 3. Branch-scoped store/load/listStoreKeys (bounded in key length, count, value size, and total bytes)
+    const storeSizes = new Map<string, number>();
+    let storeBytesInitialized = false;
+    let totalStoreBytes = 0;
+    const ensureStoreSizes = (): void => {
+      if (storeBytesInitialized) return;
+      storeBytesInitialized = true;
+      for (const existingKey of host.listStoreKeys()) {
+        const size = Buffer.byteLength(safeJsonStringify(host.loadValue(existingKey)), 'utf8');
+        storeSizes.set(existingKey, size);
+        totalStoreBytes += size;
+      }
+    };
     const storeFn = ctx.newFunction('store', (keyHandle, valHandle) => {
       const key = keyHandle ? String(safeDumpQuickJS(ctx, keyHandle) ?? '') : '';
       if (!key) throw new Error('store(key, value) requires a non-empty key');
+      if (key.length > MAX_STORE_KEY_CHARS) {
+        throw new Error(`store(key, value) key exceeds ${MAX_STORE_KEY_CHARS} characters`);
+      }
+      ensureStoreSizes();
+      const isNewKey = !storeSizes.has(key);
+      if (isNewKey && storeSizes.size >= MAX_STORE_KEYS) {
+        throw new Error(`store(key, value) limit of ${MAX_STORE_KEYS} keys reached`);
+      }
       const val = valHandle ? safeDumpQuickJS(ctx, valHandle) : undefined;
+      const valBytes = Buffer.byteLength(safeJsonStringify(val), 'utf8');
+      if (valBytes > MAX_STORE_VALUE_BYTES) {
+        throw new Error(`store(key, value) value exceeds ${MAX_STORE_VALUE_BYTES} bytes`);
+      }
+      const prevBytes = storeSizes.get(key) ?? 0;
+      const nextTotal = totalStoreBytes - prevBytes + valBytes;
+      if (nextTotal > MAX_STORE_TOTAL_BYTES) {
+        throw new Error(`store(key, value) total storage limit of ${MAX_STORE_TOTAL_BYTES} bytes reached`);
+      }
       host.storeValue(key, val);
+      storeSizes.set(key, valBytes);
+      totalStoreBytes = nextTotal;
       return ctx.undefined;
     });
     ctx.setProp(ctx.global, 'store', storeFn);
@@ -739,7 +832,7 @@ async function executeCodemodeScriptInner(
       return {
         success: false,
         output: budgeted.text,
-        error,
+        error: capErrorText(error),
         images,
         toolCallsInvoked,
         ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
@@ -814,7 +907,12 @@ async function executeCodemodeScriptInner(
     if (consoleLines.length > 0) sections.push(consoleLines.join('\n'));
     if (textOutputs.length > 0) sections.push(textOutputs.join('\n'));
     if (returnVal !== undefined) {
-      sections.push(typeof returnVal === 'string' ? returnVal : JSON.stringify(returnVal, null, 2));
+      const serializedReturn = typeof returnVal === 'string' ? returnVal : safeJsonStringify(returnVal, 2);
+      sections.push(
+        serializedReturn.length > MAX_BUFFERED_OUTPUT_CHARS
+          ? `${serializedReturn.slice(0, MAX_BUFFERED_OUTPUT_CHARS)}\n[codemode return value truncated]`
+          : serializedReturn,
+      );
     }
 
     const rawOutput = sections.join('\n\n').trim() || '(codemode script completed with no output)';
@@ -827,7 +925,7 @@ async function executeCodemodeScriptInner(
       ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
     };
   } catch (err) {
-    const message = interruptedReason ?? (err instanceof Error ? err.message : String(err));
+    const message = capErrorText(interruptedReason ?? (err instanceof Error ? err.message : String(err)));
     const rawPartial = [...consoleLines, ...textOutputs].join('\n');
     const budgeted = rawPartial.length > 0 ? applyOutputBudget(rawPartial, options.maxOutputTokens) : { text: '' };
     return {

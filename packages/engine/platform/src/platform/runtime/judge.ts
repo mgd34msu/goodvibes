@@ -19,6 +19,7 @@ import { DecisionModelsDisabledError, JudgmentPortMissingError, judgmentPort } f
 import { isClassicOperation } from './decision-policy.js';
 import { jevDecisionDurationMs, jevDecisionsTotal, jevTruthNotesTotal, platformTracer } from './metrics.js';
 import { SpanStatusCode } from './telemetry/types.js';
+import { withActiveSpan } from './telemetry/trace-context.js';
 
 export {
   createJudgeCache,
@@ -69,7 +70,7 @@ async function observeJudgeCall<R>(
     ? tracer.startSpan('jev.judge', { attributes: { 'jev.site': site } })
     : null;
   try {
-    const outcome = await run();
+    const outcome = await (span ? withActiveSpan(span, run) : run());
     const durationMs = Math.max(0, Date.now() - startMs);
     const labelOutcome = outcome.source;
     jevDecisionsTotal.add(1, { decision_site: site, outcome: labelOutcome });

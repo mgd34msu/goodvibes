@@ -147,7 +147,12 @@ function onOff(on: boolean): CapabilityDefinition<PluginsCapabilityServices> {
       changed();
       if (!result.ok && now?.enabled !== on) throw new CapabilityRefusal(result.error ?? `Plugin ${name} was not switched ${on ? 'on' : 'off'}.`, 'The Plugins list shows each plugin and its state.', 'NOT_DONE');
       const capInfo = on ? project.manager.capabilities(name) : null;
-      const disclosure = capInfo ? inspectPluginCapabilityDisclosure(capInfo.requested) : null;
+      const disclosure = capInfo
+        ? inspectPluginCapabilityDisclosure({
+            capabilities: capInfo.requested,
+            ...(capInfo.hasLegacyHooksField ? { hooks: true } : {}),
+          })
+        : null;
       const notices = disclosure && disclosure.warnings.length > 0
         ? `\nSecurity & hook notices:\n${disclosure.warnings.map((w) => `  - ${w}`).join('\n')}`
         : '';
@@ -180,11 +185,29 @@ export const PLUGIN_TRUST: CapabilityDefinition<PluginsCapabilityServices> = {
     statusOf(project, name);
     const tier = values.tier as TierName;
     let note = values.note || undefined;
+    const capInfo = project.manager.capabilities(name);
+    const disclosure = capInfo
+      ? inspectPluginCapabilityDisclosure({
+          capabilities: capInfo.requested,
+          ...(capInfo.hasLegacyHooksField ? { hooks: true } : {}),
+        })
+      : null;
+    const noticeLines = tier !== 'untrusted' && disclosure && disclosure.warnings.length > 0
+      ? `\nSecurity & hook notices:\n${disclosure.warnings.map((w) => `  - ${w}`).join('\n')}`
+      : '';
     if (tier === 'trusted') {
       const signed = project.manager.trustSigned(name);
       if (signed.ok) {
         changed();
-        return { text: `Plugin ${name} is trusted by its signed manifest${signed.fingerprint ? ` (fingerprint: ${signed.fingerprint})` : ''}: ${PLUGIN_TIER_WORDS.trusted}. Every program applies it the next time it starts the plugin.`, data: { plugin: name, tier, signed: true } };
+        return {
+          text: `Plugin ${name} is trusted by its signed manifest${signed.fingerprint ? ` (fingerprint: ${signed.fingerprint})` : ''}: ${PLUGIN_TIER_WORDS.trusted}. Every program applies it the next time it starts the plugin.${noticeLines}`,
+          data: {
+            plugin: name,
+            tier,
+            signed: true,
+            ...(disclosure && disclosure.warnings.length > 0 ? { disclosureWarnings: [...disclosure.warnings] } : {}),
+          },
+        };
       }
       // The owner's own choice covers a signature that does not verify; a closed manager or an unsaved record does not.
       if (signed.signatureRejected !== true) throw new CapabilityRefusal(signed.error ?? `The trust tier of '${name}' was not saved.`, 'Nothing changed; fix the reason and try again.');
@@ -194,8 +217,13 @@ export const PLUGIN_TRUST: CapabilityDefinition<PluginsCapabilityServices> = {
     if (!result.ok) throw new CapabilityRefusal(result.error ?? `The trust tier of '${name}' was not saved.`, 'Nothing changed; fix the reason and try again.');
     changed();
     return {
-      text: `Plugin ${name} trust tier set to '${tier}'${note && tier === 'trusted' ? ' (signature not verified; recorded in the trust note)' : ''}: ${PLUGIN_TIER_WORDS[tier]}. Every program applies it the next time it starts the plugin.`,
-      data: { plugin: name, tier, signed: false },
+      text: `Plugin ${name} trust tier set to '${tier}'${note && tier === 'trusted' ? ' (signature not verified; recorded in the trust note)' : ''}: ${PLUGIN_TIER_WORDS[tier]}. Every program applies it the next time it starts the plugin.${noticeLines}`,
+      data: {
+        plugin: name,
+        tier,
+        signed: false,
+        ...(tier !== 'untrusted' && disclosure && disclosure.warnings.length > 0 ? { disclosureWarnings: [...disclosure.warnings] } : {}),
+      },
     };
   },
 };
@@ -279,7 +307,10 @@ export const PLUGIN_CAPABILITIES: CapabilityDefinition<PluginsCapabilityServices
         lines.push(`  ${cap.padEnd(32)} ${tag}`);
       }
     }
-    const disclosure = inspectPluginCapabilityDisclosure(info.requested);
+    const disclosure = inspectPluginCapabilityDisclosure({
+      capabilities: info.requested,
+      ...(info.hasLegacyHooksField ? { hooks: true } : {}),
+    });
     if (disclosure.warnings.length > 0) {
       lines.push('', 'Security & hook notices:');
       for (const warning of disclosure.warnings) lines.push(`  - ${warning}`);
@@ -311,6 +342,12 @@ export const PLUGIN_INSPECT: CapabilityDefinition<PluginsCapabilityServices> = {
     const name = values.plugin!;
     const status = statusOf(project, name);
     const capabilities = project.manager.capabilities(name);
+    const disclosure = capabilities
+      ? inspectPluginCapabilityDisclosure({
+          capabilities: capabilities.requested,
+          ...(capabilities.hasLegacyHooksField ? { hooks: true } : {}),
+        })
+      : null;
     const trust = project.manager.getTrustRecord(name);
     const quarantine = project.manager.getQuarantineRecord(name);
     return {
@@ -321,10 +358,16 @@ export const PLUGIN_INSPECT: CapabilityDefinition<PluginsCapabilityServices> = {
         `May do: ${status.trustTier}`,
         `Asks to do: ${capabilities?.requested.length ? capabilities.requested.join(', ') : 'nothing beyond panels, commands and reading files'}`,
         ...(capabilities?.highRisk.length ? [`High-risk among them: ${capabilities.highRisk.join(', ')}`] : []),
+        ...(disclosure && disclosure.warnings.length > 0 ? ['Security & hook notices:', ...disclosure.warnings.map((w) => `  - ${w}`)] : []),
         `Held back by what it may do: ${capabilities?.blocked.join(', ') || 'nothing'}`,
         `Signature: ${trust?.signatureFingerprint ? `signed, fingerprint ${trust.signatureFingerprint}` : 'not signed'}`,
       ].join('\n'),
-      data: { ...pluginFacts(status), fingerprint: trust?.signatureFingerprint ?? null, quarantineReason: quarantine?.reason ?? null },
+      data: {
+        ...pluginFacts(status),
+        fingerprint: trust?.signatureFingerprint ?? null,
+        quarantineReason: quarantine?.reason ?? null,
+        ...(disclosure && disclosure.warnings.length > 0 ? { disclosureWarnings: [...disclosure.warnings] } : {}),
+      },
     };
   },
 };

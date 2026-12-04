@@ -6,12 +6,16 @@
  * configured by the user, correlated with active W3C `traceId` / `spanId` when
  * emitted inside an active span.
  *
- * Non-blocking and non-recursive: exporter diagnostics and outbound OTLP HTTP
- * log records are never re-exported.
+ * Non-blocking, bounded, and non-recursive: uses AsyncLocalStorage re-entrancy
+ * scoping (so concurrent process logs are never dropped while a POST is in flight),
+ * keeps pending logs inside a bounded buffer while draining one batch at a time,
+ * redacts credentials, card shapes, OS username/home paths, and content fields,
+ * and enforces a bounded shutdown drain timeout.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { VERSION } from '../../../version.js';
 import { redactCardShapes } from '../../../security/card-shapes.js';
-import { redactDiagnosticText, redactActivityLogValue } from '../../../utils/redaction.js';
+import { redactDiagnosticText, redactStructuredData } from '../../../utils/redaction.js';
 import type { StructuredLogRecord } from '../../../utils/logger.js';
 import { getActiveTraceContext } from '../trace-context.js';
 import { toOtlpAttributes } from '../api-helpers.js';
@@ -47,23 +51,50 @@ export interface OtlpLogExporterOptions {
   readonly batchSize?: number | undefined;
   readonly flushIntervalMs?: number | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly drainTimeoutMs?: number | undefined;
   readonly maxBuffered?: number | undefined;
+  /** Optional sanitized collector URL prefixes to skip if echoed in OUTBOUND_HTTP logs. */
+  readonly collectorUrlPrefixes?: readonly string[] | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
 
 const DEFAULT_LOG_BATCH_SIZE = 64;
 const DEFAULT_LOG_FLUSH_INTERVAL_MS = 3_000;
 const DEFAULT_LOG_TIMEOUT_MS = 8_000;
+const DEFAULT_LOG_DRAIN_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_BUFFERED_LOGS = 512;
+
+const exportReentrancyScope = new AsyncLocalStorage<boolean>();
+
+/**
+ * Derive an OTLP/HTTP JSON signal endpoint (`/v1/traces`, `/v1/metrics`, `/v1/logs`)
+ * from a base collector URL or another signal URL while preserving query strings and
+ * fragments. Returns `''` for empty/whitespace input.
+ */
+export function deriveOtlpSignalEndpoint(
+  endpoint: string,
+  signal: 'traces' | 'metrics' | 'logs',
+): string {
+  const trimmed = endpoint.trim();
+  if (trimmed.length === 0) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const cleanedPath = parsed.pathname
+      .replace(/\/+$/, '')
+      .replace(/\/v1\/(?:traces|metrics|logs)$/i, '');
+    parsed.pathname = `${cleanedPath}/v1/${signal}`;
+    return parsed.toString();
+  } catch {
+    const cleaned = trimmed
+      .replace(/\/+$/, '')
+      .replace(/\/v1\/(?:traces|metrics|logs)$/i, '');
+    return `${cleaned}/v1/${signal}`;
+  }
+}
 
 /** Derive an OTLP/HTTP JSON `v1/logs` endpoint from a base collector URL or traces/metrics URL. */
 export function deriveOtlpLogsEndpoint(endpoint: string): string {
-  const trimmed = endpoint.trim().replace(/\/+$/, '');
-  if (/\/v1\/logs$/i.test(trimmed)) return trimmed;
-  if (/\/v1\/(?:traces|metrics)$/i.test(trimmed)) {
-    return trimmed.replace(/\/v1\/(?:traces|metrics)$/i, '/v1/logs');
-  }
-  return `${trimmed}/v1/logs`;
+  return deriveOtlpSignalEndpoint(endpoint, 'logs');
 }
 
 function severityNumberOf(level: StructuredLogRecord['level']): number {
@@ -80,15 +111,45 @@ function msToUnixNano(ms: number): string {
   return (BigInt(Math.max(0, Math.round(ms))) * 1_000_000n).toString();
 }
 
-/** Build an OTLP/HTTP JSON `v1/logs` document from redacted structured log records. */
+function scrubCardShapesRecursive(value: unknown, depth = 0): unknown {
+  if (depth > 8) return value;
+  if (typeof value === 'string') return redactCardShapes(value);
+  if (Array.isArray(value)) return value.map((item) => scrubCardShapesRecursive(item, depth + 1));
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[redactCardShapes(k)] = scrubCardShapesRecursive(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function normalizedOriginPath(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build an OTLP/HTTP JSON `v1/logs` document from redacted structured log records.
+ * Applies strict outbound redaction: masks credentials, card shapes, OS username/home
+ * paths (`anonymize: true`), and raw content fields (`prompt`, `response`, `stdout`,
+ * `stderr`, `body`, `arguments`, `output`, `text`, etc.).
+ */
 export function buildOtlpLogsDocument(
   records: readonly (StructuredLogRecord & { readonly traceId?: string | undefined; readonly spanId?: string | undefined })[],
   serviceName = 'goodvibes',
 ): OtlpLogsDocument {
   const logRecords: OtlpLogRecordEntry[] = records.map((rec) => {
     const timeUnixNano = msToUnixNano(rec.timestampMs);
-    const safeBody = redactDiagnosticText(redactCardShapes(rec.message), { anonymize: false });
-    const safeData = rec.data ? (redactActivityLogValue(rec.data) as Record<string, unknown>) : {};
+    const safeBody = redactDiagnosticText(redactCardShapes(rec.message));
+    const safeData = rec.data
+      ? (scrubCardShapesRecursive(redactStructuredData(rec.data)) as Record<string, unknown>)
+      : {};
     return {
       timeUnixNano,
       observedTimeUnixNano: timeUnixNano,
@@ -121,10 +182,15 @@ export function buildOtlpLogsDocument(
   };
 }
 
+type BufferedLogRecord = StructuredLogRecord & {
+  readonly traceId?: string | undefined;
+  readonly spanId?: string | undefined;
+};
+
 /**
- * Non-blocking, batched, redacted OTLP/HTTP JSON `v1/logs` exporter.
- * Uses direct `fetch` (never `instrumentedFetch` or `logger`) so it can never
- * recurse on its own transport activity or failures.
+ * Non-blocking, bounded, redacted OTLP/HTTP JSON `v1/logs` exporter.
+ * Uses direct `fetch` inside an `AsyncLocalStorage` re-entrancy scope so
+ * unrelated concurrent logs are never dropped while an export POST is in flight.
  */
 export class OtlpLogExporter {
   readonly endpoint: string;
@@ -133,13 +199,15 @@ export class OtlpLogExporter {
   private readonly batchSize: number;
   private readonly flushIntervalMs: number;
   private readonly timeoutMs: number;
+  private readonly drainTimeoutMs: number;
   private readonly maxBuffered: number;
+  private readonly collectorPrefixes: readonly string[];
   private readonly fetchImpl: typeof fetch;
-  private readonly pending: Array<StructuredLogRecord & { readonly traceId?: string | undefined; readonly spanId?: string | undefined }> = [];
+  private readonly pending: BufferedLogRecord[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
-  private inFlight: Promise<void> = Promise.resolve();
+  private drainPromise: Promise<void> | null = null;
+  private activeController: AbortController | null = null;
   private closed = false;
-  private exportingNow = false;
 
   constructor(options: OtlpLogExporterOptions) {
     this.endpoint = deriveOtlpLogsEndpoint(options.endpoint);
@@ -148,18 +216,38 @@ export class OtlpLogExporter {
     this.batchSize = Math.max(1, options.batchSize ?? DEFAULT_LOG_BATCH_SIZE);
     this.flushIntervalMs = Math.max(100, options.flushIntervalMs ?? DEFAULT_LOG_FLUSH_INTERVAL_MS);
     this.timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_LOG_TIMEOUT_MS);
+    this.drainTimeoutMs = Math.max(250, options.drainTimeoutMs ?? DEFAULT_LOG_DRAIN_TIMEOUT_MS);
     this.maxBuffered = Math.max(this.batchSize, options.maxBuffered ?? DEFAULT_MAX_BUFFERED_LOGS);
+    const prefixes = new Set<string>();
+    const ownPrefix = normalizedOriginPath(this.endpoint);
+    if (ownPrefix) prefixes.add(ownPrefix);
+    for (const extra of options.collectorUrlPrefixes ?? []) {
+      const normalized = normalizedOriginPath(extra);
+      if (normalized) prefixes.add(normalized);
+    }
+    this.collectorPrefixes = [...prefixes];
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
   /** Accept one redacted structured log record from `ActivityLogger.addSink`. */
   record(entry: StructuredLogRecord): void {
-    if (this.closed || this.exportingNow) return;
-    // Skip OTLP exporter self-diagnostics and OUTBOUND_HTTP records targeting the collector.
-    if (entry.message.startsWith('[Otlp') || entry.message.startsWith('[telemetry]')) return;
+    if (this.closed || exportReentrancyScope.getStore() === true) return;
+    // Skip OTLP/ExportQueue self-diagnostics and OUTBOUND_HTTP records targeting the collector.
+    if (
+      entry.message.startsWith('[Otlp')
+      || entry.message.startsWith('[telemetry]')
+      || entry.message.startsWith('[ExportQueue]')
+    ) {
+      return;
+    }
     if (entry.message === 'OUTBOUND_HTTP' && typeof entry.data?.['url'] === 'string') {
-      const targetUrl = entry.data['url'];
-      if (targetUrl.includes('/v1/traces') || targetUrl.includes('/v1/metrics') || targetUrl.includes('/v1/logs')) {
+      const lowerUrl = entry.data['url'].toLowerCase();
+      if (
+        lowerUrl.includes('/v1/traces')
+        || lowerUrl.includes('/v1/metrics')
+        || lowerUrl.includes('/v1/logs')
+        || this.collectorPrefixes.some((prefix) => lowerUrl.startsWith(prefix))
+      ) {
         return;
       }
     }
@@ -172,7 +260,7 @@ export class OtlpLogExporter {
       this.pending.splice(0, this.pending.length - this.maxBuffered);
     }
     if (this.pending.length >= this.batchSize) {
-      void this.flush();
+      void this.ensureDraining();
     } else {
       this.scheduleFlush();
     }
@@ -182,9 +270,27 @@ export class OtlpLogExporter {
     if (this.flushTimer !== undefined || this.closed || this.pending.length === 0) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined;
-      void this.flush();
+      void this.ensureDraining();
     }, this.flushIntervalMs);
     this.flushTimer.unref?.();
+  }
+
+  private ensureDraining(): Promise<void> {
+    if (this.drainPromise !== null) return this.drainPromise;
+    this.drainPromise = (async () => {
+      try {
+        while (this.pending.length > 0) {
+          const batch = this.pending.splice(0, this.batchSize);
+          await this.postBatch(batch);
+        }
+      } finally {
+        this.drainPromise = null;
+        if (!this.closed && this.pending.length > 0) {
+          this.scheduleFlush();
+        }
+      }
+    })();
+    return this.drainPromise;
   }
 
   async flush(): Promise<void> {
@@ -192,47 +298,61 @@ export class OtlpLogExporter {
       clearTimeout(this.flushTimer);
       this.flushTimer = undefined;
     }
-    if (this.pending.length === 0) {
-      await this.inFlight;
-      return;
-    }
-    const batch = this.pending.splice(0, this.pending.length);
-    const send = this.inFlight.then(() => this.postBatch(batch));
-    this.inFlight = send.catch(() => {});
-    await send;
+    if (this.pending.length === 0 && this.drainPromise === null) return;
+    await this.ensureDraining();
   }
 
   async shutdown(): Promise<void> {
     this.closed = true;
-    await this.flush();
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (this.pending.length === 0 && this.drainPromise === null) return;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const drain = this.ensureDraining();
+    const timeout = new Promise<void>((resolve) => {
+      deadlineTimer = setTimeout(() => {
+        // Bound shutdown: drop remaining unsent logs and abort any hung in-flight POST.
+        this.pending.length = 0;
+        this.activeController?.abort();
+        resolve();
+      }, this.drainTimeoutMs);
+      deadlineTimer.unref?.();
+    });
+    try {
+      await Promise.race([drain, timeout]);
+    } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+    }
   }
 
-  private async postBatch(
-    batch: readonly (StructuredLogRecord & { readonly traceId?: string | undefined; readonly spanId?: string | undefined })[],
-  ): Promise<void> {
+  private async postBatch(batch: readonly BufferedLogRecord[]): Promise<void> {
     if (batch.length === 0 || this.endpoint.length === 0) return;
     const doc = buildOtlpLogsDocument(batch, this.serviceName);
     const controller = new AbortController();
+    this.activeController = controller;
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
-    this.exportingNow = true;
     try {
-      const res = await this.fetchImpl(this.endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...this.headers,
-        },
-        body: JSON.stringify(doc),
-        signal: controller.signal,
-      });
+      const res = await exportReentrancyScope.run(true, () =>
+        this.fetchImpl(this.endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...this.headers,
+          },
+          body: JSON.stringify(doc),
+          signal: controller.signal,
+        }),
+      );
       if (res.body !== null) {
         try { await res.body.cancel(); } catch { /* ignore body cancel errors */ }
       }
     } catch {
       // Never throw or log back into ActivityLogger (prevents infinite recursion).
     } finally {
-      this.exportingNow = false;
+      if (this.activeController === controller) this.activeController = null;
       clearTimeout(timer);
     }
   }

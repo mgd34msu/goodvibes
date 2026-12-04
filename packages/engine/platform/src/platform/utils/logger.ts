@@ -99,6 +99,20 @@ function installExitHook(): void {
   process.on('exit', flushAllLoggers);
 }
 
+function scrubCardShapesDeep(value: unknown, depth = 0): unknown {
+  if (depth > 8) return value;
+  if (typeof value === 'string') return redactCardShapes(value);
+  if (Array.isArray(value)) return value.map((item) => scrubCardShapesDeep(item, depth + 1));
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[redactCardShapes(k)] = scrubCardShapesDeep(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
 function errorCode(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' ? code : '';
@@ -386,7 +400,9 @@ export class ActivityLogger {
     const nowMs = Date.now();
     const timestamp = new Date(nowMs).toISOString();
     const redactedMessage = redactDiagnosticText(redactCardShapes(message), { anonymize: false });
-    const redactedData = data ? (redactActivityLogValue(data) as Record<string, unknown>) : undefined;
+    const redactedData = data
+      ? (scrubCardShapesDeep(redactActivityLogValue(data)) as Record<string, unknown>)
+      : undefined;
     if (this.sinks.size > 0) {
       const record: StructuredLogRecord = {
         timestampMs: nowMs,

@@ -214,10 +214,12 @@ export class RuntimeTracer {
   startSpan(
     name: string,
     opts?: {
-      /** Existing trace ID to join. If omitted, a new trace is started. */
+      /** Existing trace ID to join. If omitted, inherits ambient context or starts a new trace. */
       traceId?: string | undefined;
       /** Parent span ID. Makes this span a child of the parent. */
       parentSpanId?: string | undefined;
+      /** When true, ignore any ambient AsyncLocalStorage trace context and start a fresh root span. */
+      root?: boolean | undefined;
       /** Span kind (defaults to INTERNAL). */
       kind?: SpanKind | undefined;
       /** Override start time in epoch ms (defaults to Date.now()). */
@@ -230,15 +232,18 @@ export class RuntimeTracer {
       return new NoopSpan();
     }
 
-    // Inherit ambient W3C / AsyncLocalStorage trace context when the caller did not specify one.
-    const ambient = opts?.traceId === undefined ? getActiveTraceContext() : undefined;
     // An empty id (an envelope with no trace) is absent, not a valid trace id.
-    const traceId = opts?.traceId
-      ? otlpTraceId(opts.traceId)
+    const explicitTraceId = opts?.traceId?.trim() || undefined;
+    // Inherit ambient W3C / AsyncLocalStorage trace context unless caller forces a root span.
+    const ambient = opts?.root ? undefined : getActiveTraceContext();
+    const traceId = explicitTraceId
+      ? otlpTraceId(explicitTraceId)
       : ambient?.traceId
         ? otlpTraceId(ambient.traceId)
         : generateTraceId();
-    const parentSpanId = opts?.parentSpanId ?? (opts?.traceId === undefined ? ambient?.spanId : undefined);
+    const sameAmbientTrace = ambient?.traceId !== undefined && otlpTraceId(ambient.traceId) === traceId;
+    const parentSpanId = opts?.parentSpanId
+      ?? (explicitTraceId === undefined || sameAmbientTrace ? ambient?.spanId : undefined);
     const span = new SpanImpl({
       name,
       kind: opts?.kind ?? SpanKind.INTERNAL,

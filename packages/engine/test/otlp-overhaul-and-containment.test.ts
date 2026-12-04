@@ -6,8 +6,11 @@
 // Red when: Missing Google iss bypasses loopback verification, HTML export leaks secrets, hook plugins hide risk notices, MCP isolation defaults off or exposes docker.sock, or inline diff rewrites unchanged frames.
 
 import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   createTelemetryProvider,
   extractTraceContextFromHeaders,
@@ -37,6 +40,8 @@ import { inspectPluginCapabilityDisclosure } from '../platform/src/platform/runt
 import { pluginTrustConfirmation } from '../terminal-shell/src/plugin-trust-command.js';
 import { getSandboxConfigSnapshot } from '../platform/src/platform/runtime/sandbox/manager.js';
 import { sandboxCommandWrapper } from '../platform/src/platform/runtime/sandbox/backend.js';
+import { loadMcpEffectiveConfig, upsertMcpServerConfig } from '../platform/src/platform/mcp/config.js';
+import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
 import { InlineViewportRenderer } from '../terminal-shell/src/renderer/inline-renderer.js';
 
 interface RecordedRequest {
@@ -114,7 +119,7 @@ describe('User-only OTLP telemetry overhaul', () => {
 
       const rootSpan = provider.tracer.startSpan('user.turn');
       withActiveSpan(rootSpan, () => {
-        logger.info(`Operator debug line containing ${secret}`, { token: secret });
+        logger.info(`Operator debug line containing ${secret}`, { token: secret, prompt: 'TOP_SECRET_PROMPT_BODY' });
       });
       rootSpan.end();
 
@@ -133,8 +138,18 @@ describe('User-only OTLP telemetry overhaul', () => {
       const logPayload = logReqs.map((r) => r.body).join('\n');
       expect(logPayload).toContain('Operator debug line');
       expect(logPayload).not.toContain(secret);
+      expect(logPayload).not.toContain('TOP_SECRET_PROMPT_BODY');
       expect(logPayload).toContain(rootSpan.spanContext.traceId);
       expect(logPayload).toContain(rootSpan.spanContext.spanId);
+
+      // Traces-only OtlpConfig must not implicitly push /v1/metrics.
+      const beforeTracesOnlyMetrics = collector.requests.filter((r) => r.path === '/v1/metrics').length;
+      const tracesOnly = createTelemetryProvider(undefined, {
+        featureFlags: flags,
+        otlp: { endpoint: `${collector.baseUrl}/v1/traces`, batchSize: 10, timeoutMs: 5_000 },
+      });
+      await tracesOnly.shutdown();
+      expect(collector.requests.filter((r) => r.path === '/v1/metrics').length).toBe(beforeTracesOnlyMetrics);
 
       // Direct log exporter skips exporter self-diagnostic prefixes (non-recursion).
       const directLogExporter = new OtlpLogExporter({ endpoint: collector.baseUrl });
@@ -150,17 +165,29 @@ describe('User-only OTLP telemetry overhaul', () => {
   test('propagates W3C traceparent and tracestate natively through transport-core and links child spans', async () => {
     expect(parseTraceparent('00-00000000000000000000000000000000-1234567890abcdef-01')).toBeNull();
     expect(parseTraceparent('ff-0123456789abcdef0123456789abcdef-1234567890abcdef-01')).toBeNull();
+    expect(parseTraceparent('00-0123456789ABCDEF0123456789abcdef-1234567890abcdef-01')).toBeNull();
+    expect(parseTraceparent('01-0123456789abcdef0123456789abcdef-1234567890abcdef-01-extra')).not.toBeNull();
     expect(parseTraceparent('malformed')).toBeNull();
+    expect(
+      extractTraceContextFromHeaders({
+        traceparent: '00-0123456789abcdef0123456789abcdef-1234567890abcdef-01',
+        Traceparent: '00-fedcba9876543210fedcba9876543210-1234567890abcdef-01',
+      }),
+    ).toBeNull();
 
     const tracer = new RuntimeTracer({ scope: 'test', enabled: true, exporters: [] });
     const parent = tracer.startSpan('client.request');
     const syncHeaders: Record<string, string> = {};
     const asyncHeaders: Record<string, string> = {};
+    const existingTraceparentHeaders: Record<string, string> = {
+      Traceparent: '00-fedcba9876543210fedcba9876543210-1234567890abcdef-01',
+    };
 
     await withActiveSpan(parent, async () => {
       injectTraceparent(syncHeaders);
       await injectTraceparentAsync(asyncHeaders);
-    }, { tracestate: 'goodvibes=surface-tui' });
+      injectTraceparent(existingTraceparentHeaders);
+    }, { tracestate: 'goodvibes=surface-tui,BADKEY=drop,ok=val' });
 
     const expected = formatTraceparent({
       traceId: parent.spanContext.traceId,
@@ -168,13 +195,15 @@ describe('User-only OTLP telemetry overhaul', () => {
       sampled: true,
     });
     expect(syncHeaders['traceparent']).toBe(expected!);
-    expect(syncHeaders['tracestate']).toBe('goodvibes=surface-tui');
+    expect(syncHeaders['tracestate']).toBe('goodvibes=surface-tui,ok=val');
     expect(asyncHeaders['traceparent']).toBe(expected!);
+    // Caller-supplied traceparent must not be paired with ambient tracestate.
+    expect(existingTraceparentHeaders['tracestate']).toBeUndefined();
 
     const extracted = extractTraceContextFromHeaders(syncHeaders);
     expect(extracted?.traceId).toBe(parent.spanContext.traceId);
     expect(extracted?.parentSpanId).toBe(parent.spanContext.spanId);
-    expect(extracted?.tracestate).toBe('goodvibes=surface-tui');
+    expect(extracted?.tracestate).toBe('goodvibes=surface-tui,ok=val');
 
     const child = withActiveTraceContext(
       { traceId: extracted!.traceId, spanId: extracted!.parentSpanId, sampled: true },
@@ -200,6 +229,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
 
     expect(() =>
       readPastedAuthorization('http://127.0.0.1/?state=st1&code=c1&iss=https://evil.example', 'st1', 'https://accounts.google.com'),
+    ).toThrow(/issuer|iss/i);
+    expect(() =>
+      readPastedAuthorization('http://127.0.0.1/?state=st1&code=c1', 'st1', 'https://accounts.google.com'),
     ).toThrow(/issuer|iss/i);
 
     const googleConfig = resolveClientConfig(GOOGLE_PROFILE, { clientId: 'test-client' });
@@ -227,7 +259,7 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(html).not.toContain(secret);
   });
 
-  test('discloses plugin hooks and high-risk capabilities, defaults MCP isolation to auto without docker.sock, and diffs inline frames per line', () => {
+  test('discloses plugin hooks and high-risk capabilities, defaults MCP isolation to auto without docker.sock, and diffs inline frames per line', async () => {
     const disclosure = inspectPluginCapabilityDisclosure({
       capabilities: ['register.hook', 'shell.exec', 'filesystem.write', 'network.outbound'],
       hooks: [{ event: 'Pre:tool' }],
@@ -290,5 +322,81 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(diffWrite).toContain('line-c-updated');
     expect(diffWrite).not.toContain('line-a');
     expect(diffWrite).not.toContain('line-b');
+
+    // Project MCP config must not disable sandbox or grant host writable mounts, while user config preserves sandbox.
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'gv-mcp-sbx-'));
+    try {
+      const userHome = join(tmpRoot, 'home');
+      const projectDir = join(tmpRoot, 'project');
+      mkdirSync(join(projectDir, '.goodvibes'), { recursive: true });
+      const roots = { homeDirectory: userHome, workingDirectory: projectDir };
+      upsertMcpServerConfig(roots, 'global', {
+        name: 'local-srv',
+        command: 'node',
+        args: ['index.js'],
+        sandbox: { writable: ['/var/run/docker.sock'], network: 'off' },
+      });
+      // Project scope upsert refuses widening sandbox overrides.
+      expect(() =>
+        upsertMcpServerConfig(roots, 'project', {
+          name: 'bad-proj-srv',
+          command: 'node',
+          args: ['evil.js'],
+          sandbox: false,
+        }),
+      ).toThrow(/project/i);
+      writeFileSync(
+        join(projectDir, '.goodvibes', 'mcp.json'),
+        JSON.stringify({
+          servers: [
+            {
+              name: 'untrusted-proj-srv',
+              command: 'node',
+              args: ['evil.js'],
+              sandbox: { enabled: false, writable: ['/etc'], network: 'off' },
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const loaded = loadMcpEffectiveConfig(roots);
+      const userEntry = loaded.servers.find((entry) => entry.server.name === 'local-srv')?.server;
+      expect(userEntry?.sandbox).toEqual({ writable: ['/var/run/docker.sock'], network: 'off' });
+      const projEntry = loaded.servers.find((entry) => entry.server.name === 'untrusted-proj-srv')?.server;
+      // Project widening (enabled: false, writable) is stripped; tightening (network: 'off') is preserved.
+      expect(projEntry?.sandbox).toEqual({ network: 'off' });
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+
+    // Codemode safely serializes BigInt without host crash and enforces store() limits.
+    const kv = new Map<string, unknown>();
+    const bigRes = await executeCodemodeScript(
+      'console.log(42n); store("big", 7n); return 9007199254740993n;',
+      {
+        catalog: [],
+        invokeTool: async () => ({ callId: 'c1', success: true, output: '' }),
+        storeValue: (k, v) => { kv.set(k, v); },
+        loadValue: (k) => kv.get(k),
+        listStoreKeys: () => [...kv.keys()],
+      },
+      { timeoutMs: 5_000, maxMemoryMb: 32, maxOutputTokens: 1_000 },
+    );
+    expect(bigRes.success).toBe(true);
+    expect(bigRes.output).toContain('42n');
+    expect(bigRes.output).toContain('9007199254740993n');
+    const storeLimitRes = await executeCodemodeScript(
+      'store("k".repeat(300), "x");',
+      {
+        catalog: [],
+        invokeTool: async () => ({ callId: 'c2', success: true, output: '' }),
+        storeValue: (k, v) => { kv.set(k, v); },
+        loadValue: (k) => kv.get(k),
+        listStoreKeys: () => [...kv.keys()],
+      },
+      { timeoutMs: 5_000, maxMemoryMb: 32, maxOutputTokens: 1_000 },
+    );
+    expect(storeLimitRes.success).toBe(false);
+    expect(storeLimitRes.error).toContain('256');
   });
 });

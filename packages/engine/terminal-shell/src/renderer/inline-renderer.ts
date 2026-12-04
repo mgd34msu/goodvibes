@@ -117,6 +117,17 @@ export interface InlineRendererOptions {
  * native terminal scrollback while supporting flicker-free footer/composer
  * updates and hardware IME cursor placement.
  */
+function normalizeCursorPosition(
+  cursor: HardwareCursorPosition | null | undefined,
+  lineCount: number,
+): HardwareCursorPosition | null {
+  if (!cursor) return null;
+  if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return null;
+  const x = Math.max(0, Math.floor(cursor.x));
+  const y = lineCount > 0 ? Math.max(0, Math.min(lineCount - 1, Math.floor(cursor.y))) : 0;
+  return { x, y };
+}
+
 export class InlineViewportRenderer {
   private readonly accessible: boolean;
   private readonly synchronizedOutput: boolean;
@@ -173,7 +184,7 @@ export class InlineViewportRenderer {
     const sanitizedRaw = rawLines.map((line) => sanitizeTerminalOutput(line, { preserveCursorMarker: true }));
     const extracted = extractCursorMarkerPosition(sanitizedRaw);
     const lines = extracted.lines;
-    const cursor = explicitCursor ?? extracted.cursor;
+    const cursor = normalizeCursorPosition(explicitCursor ?? extracted.cursor, lines.length);
 
     if (this.accessible) {
       // Linear, append-only output for screen readers when content actually changes.
@@ -244,7 +255,7 @@ export class InlineViewportRenderer {
     }
     this.previousLines = lines;
     this.previousCursorUpRows = nextCursorUpRows;
-    this.previousCursor = cursor;
+    this.previousCursor = cursor ? { x: cursor.x, y: cursor.y } : null;
     return cursor;
   }
 

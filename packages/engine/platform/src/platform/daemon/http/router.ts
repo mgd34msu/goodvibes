@@ -58,7 +58,7 @@ import type { CloudflareTunnelConnector } from '../../cloudflare/tunnel-connecto
 import { createAuthFailureAudit, type AuthFailureAudit } from '../auth-failure-audit.js';
 import { emitCompanionPairRequested, emitCompanionPairVerified } from '../../runtime/emitters/security.js';
 import { clientAddressOf, resolveClientAddress } from '../client-address.js';
-import { extractTraceContextFromHeaders, withActiveTraceContext } from '../../runtime/telemetry/trace-context.js';
+import { extractTraceContextFromHeaders, getActiveTraceContext, withActiveSpan, withActiveTraceContext } from '../../runtime/telemetry/trace-context.js';
 import { SpanKind, SpanStatusCode } from '../../runtime/telemetry/types.js';
 import { httpMethodLabel, mcpHttpRequestsTotal, platformTracer } from '../../runtime/metrics.js';
 import { handleOperatorLogin, handleOperatorLogout, SIGN_IN_ATTEMPTS_PER_MINUTE } from '../operator-login.js';
@@ -444,20 +444,37 @@ export class DaemonHttpRouter {
     return typeof getter === 'function' ? getter.call(this.context.configManager, key) : undefined;
   }
 
+  private static sanitizeRequestId(raw: string | null): string {
+    return raw && /^[\x21-\x7e]{1,128}$/.test(raw) ? raw : crypto.randomUUID();
+  }
+
+  private resolveNormalizedHttpRoute(method: string, pathname: string): string {
+    const descriptor = this.context.gatewayMethods.findByHttpBinding(method, catalogPathname(pathname));
+    if (descriptor?.http?.path) return descriptor.http.path;
+    if (pathname === '/mcp') return '/mcp';
+    if (pathname.startsWith('/api/mcp')) return '/api/mcp';
+    if (pathname.startsWith('/api/')) return '/api';
+    return 'unmatched';
+  }
+
   async handleRequest(req: Request): Promise<Response> {
-    const requestId = req.headers.get('x-request-id') ?? crypto.randomUUID();
+    const requestId = DaemonHttpRouter.sanitizeRequestId(req.headers.get('x-request-id'));
     const inboundTrace = extractTraceContextFromHeaders(req.headers);
     const tracer = platformTracer();
     const method = httpMethodLabel(req.method);
     let pathname = '/';
     try { pathname = new URL(req.url).pathname; } catch { /* fallback to root */ }
-    const serverSpan = tracer.enabled
+    const shouldStartServerSpan = tracer.enabled
+      && inboundTrace?.sampled !== false
+      && req.method !== 'OPTIONS'
+      && this.principalOf(req) !== null;
+    const serverSpan = shouldStartServerSpan
       ? tracer.startSpan('http.server', {
           kind: SpanKind.SERVER,
           ...(inboundTrace ? { traceId: inboundTrace.traceId, parentSpanId: inboundTrace.parentSpanId } : {}),
           attributes: {
             'http.method': method,
-            'http.target': pathname,
+            'http.route': this.resolveNormalizedHttpRoute(req.method, pathname),
             'http.request_id': requestId,
           },
         })
@@ -517,7 +534,7 @@ export class DaemonHttpRouter {
           {
             traceId: serverSpan.spanContext.traceId,
             spanId: serverSpan.spanContext.spanId,
-            sampled: true,
+            sampled: inboundTrace ? inboundTrace.sampled : true,
             ...(inboundTrace?.tracestate ? { tracestate: inboundTrace.tracestate } : {}),
           },
           runRequest,
@@ -1190,14 +1207,16 @@ export class DaemonHttpRouter {
             return res.body;
           },
         });
-        const mcpSpan = platformTracer().enabled
+        const activeTrace = getActiveTraceContext();
+        const mcpSpan = platformTracer().enabled && activeTrace?.sampled !== false
           ? platformTracer().startSpan('mcp.http.server', {
               kind: SpanKind.SERVER,
               attributes: { 'http.method': httpMethodLabel(req.method) },
             })
           : null;
         try {
-          const mcpResponse = await createStreamableHttpMcpHandler(server, { allowedOrigins })(req);
+          const runMcp = () => createStreamableHttpMcpHandler(server, { allowedOrigins })(req);
+          const mcpResponse = await (mcpSpan ? withActiveSpan(mcpSpan, runMcp) : runMcp());
           const statusClass = `${Math.floor(mcpResponse.status / 100)}xx`;
           mcpHttpRequestsTotal.add(1, { mcp_method: httpMethodLabel(req.method), status_class: statusClass });
           mcpSpan?.setAttribute('http.status_code', mcpResponse.status);

@@ -42,7 +42,12 @@ export function pluginTrustConfirmation(manager: PluginTrustControls | undefined
   const name = args[1];
   const targetTier = args[2];
   const capInfo = manager?.capabilities(name);
-  const disclosure = capInfo ? inspectPluginCapabilityDisclosure(capInfo.requested) : undefined;
+  const disclosure = capInfo
+    ? inspectPluginCapabilityDisclosure({
+        capabilities: capInfo.requested,
+        ...(capInfo.hasLegacyHooksField ? { hooks: true } : {}),
+      })
+    : undefined;
   const noticeSuffix = disclosure && disclosure.warnings.length > 0
     ? ` ${disclosure.warnings.join(' ')}`
     : '';
@@ -52,18 +57,15 @@ export function pluginTrustConfirmation(manager: PluginTrustControls | undefined
     if (!verification.valid) {
       return {
         title: `Mark plugin ${name} trusted although its signature does not verify?`,
-        detail: `The manifest signature check failed: ${verification.reason ?? 'unknown reason'}.${noticeSuffix} The override and that reason are kept in the plugin's trust note. Setting it to untrusted takes it back.`,
+        detail: `The manifest signature check failed: ${verification.reason ?? 'unknown reason'}. Trusted plugins run in-process outside the QuickJS-WASM sandbox.${noticeSuffix} The override and that reason are kept in the plugin's trust note. Setting it to untrusted takes it back.`,
         confirmLabel: 'Trust',
       };
     }
-    if (disclosure && disclosure.warnings.length > 0) {
-      return {
-        title: `Grant trusted access to plugin ${name}?`,
-        detail: `${disclosure.warnings.join(' ')} Setting it to untrusted takes it back.`,
-        confirmLabel: 'Trust',
-      };
-    }
-    return undefined;
+    return {
+      title: `Grant trusted access to plugin ${name}?`,
+      detail: `Trusted plugins run in-process outside the QuickJS-WASM sandbox with full access to everything their manifest declares.${noticeSuffix} Setting it to untrusted takes it back.`,
+      confirmLabel: 'Trust',
+    };
   }
   if (targetTier === 'limited' && disclosure?.hasHooks) {
     return {
@@ -159,7 +161,10 @@ export function pluginCapabilitiesText(manager: PluginTrustControls, name: strin
       lines.push(`  ${cap.padEnd(32)} ${tag}`);
     }
   }
-  const disclosure = inspectPluginCapabilityDisclosure(info.requested);
+  const disclosure = inspectPluginCapabilityDisclosure({
+    capabilities: info.requested,
+    ...(info.hasLegacyHooksField ? { hooks: true } : {}),
+  });
   if (disclosure.warnings.length > 0) {
     lines.push('', 'Security & hook notices:');
     for (const warning of disclosure.warnings) {

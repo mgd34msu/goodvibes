@@ -446,13 +446,14 @@ export function describeDaemonOffCarry(carry: DaemonOffCarry): string {
 /** The one line the owner is told when the programs held different values of a protection. */
 export function describeStricterCarry(carry: StricterCarry): string {
   if (carry.key === 'sandbox.mcpIsolation') {
-    const inside = (value: unknown): boolean => STRICTER_KEPT_KEYS['sandbox.mcpIsolation']!(value) > 0;
     const where = (program: string): string => (program === 'tui' ? 'the terminal app' : program === 'agent' ? 'the Agent' : program);
-    const holders = Object.entries(carry.held);
-    const contained = holders.filter(([, value]) => inside(value)).map(([program]) => where(program));
-    const host = holders.filter(([, value]) => !inside(value)).map(([program]) => where(program));
-    return `Before this version ${contained.join(' and ')} ran MCP servers inside the sandbox and ${host.join(' and ')} ran them as host processes. `
-      + 'The daemon now keeps one setting for every program, and it kept the stricter one: MCP servers run inside the sandbox in every program. '
+    const labelOf = (value: unknown): string => value === 'disabled' ? 'as host processes' : value === 'auto' ? 'auto-contained' : 'strictly inside the sandbox';
+    const summary = Object.entries(carry.held)
+      .map(([program, value]) => `${where(program)} ran MCP servers ${labelOf(value)}`)
+      .join(' and ');
+    const keptLabel = labelOf(carry.kept);
+    return `Before this version ${summary}. `
+      + `The daemon now keeps one setting for every program, and it kept the stricter one: MCP servers run ${keptLabel} in every program. `
       + '"Run MCP servers as host processes" in Permissions and safety, Sandbox setting, changes it.';
   }
   if (carry.key === 'sandbox.enabled') {

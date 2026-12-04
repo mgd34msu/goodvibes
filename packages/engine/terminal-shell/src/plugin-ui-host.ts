@@ -225,11 +225,11 @@ export function renderPluginPanelLines(
   try {
     const rendered = panel.render(Math.max(10, width), Math.max(1, height));
     const rawLines = (typeof rendered === 'string' ? [rendered] : [...rendered])
-      .flatMap((entry) => String(entry).split(/\r?\n/));
+      .flatMap((entry) => String(entry).split(/\r\n|\r|\n/));
     return rawLines.map((line) => sanitizeTerminalPlainText(line));
   } catch (error) {
     const msg = `[Panel "${panel.title}" render error: ${error instanceof Error ? error.message : String(error)}]`;
-    return msg.split(/\r?\n/).map((line) => sanitizeTerminalPlainText(line));
+    return msg.split(/\r\n|\r|\n/).map((line) => sanitizeTerminalPlainText(line));
   }
 }
 

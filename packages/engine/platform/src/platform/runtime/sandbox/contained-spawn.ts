@@ -15,7 +15,9 @@
  * Cost: one bubblewrap start per program (a few milliseconds); the host probe
  * is the exec sandbox's, made once per process.
  */
-import { homedir } from 'node:os';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { hostSandboxAvailability } from '../../tools/exec/sandbox.js';
 import { hiddenHomePathHint, sandboxHomeView } from '../../tools/exec/sandbox-home.js';
 import { containedArgv, stripDynamicLinkerEnv } from './backend.js';
@@ -95,7 +97,10 @@ function scrubbedEnv(): Record<string, string> {
 const INSTALL_BUBBLEWRAP = 'Install bubblewrap (the bwrap program) so the program can run inside a boundary.';
 
 /** Where the program runs: the argv to start, and what will apply. Throws when the containment cannot be met. */
-function plan(spawn: ContainedSpawn): { readonly argv: readonly string[]; readonly applied: ContainedResult['applied'] } {
+function plan(
+  spawn: ContainedSpawn,
+  privateTmpDir?: string | undefined,
+): { readonly argv: readonly string[]; readonly applied: ContainedResult['applied'] } {
   const [command, ...args] = spawn.argv;
   if (command === undefined) throw new Error('runContained needs a program to run');
   const availability = hostSandboxAvailability();
@@ -109,6 +114,7 @@ function plan(spawn: ContainedSpawn): { readonly argv: readonly string[]; readon
         args,
         ...(spawn.workspaceDir ? { workspaceDir: spawn.workspaceDir } : {}),
         cwd: spawn.cwd,
+        ...(privateTmpDir ? { privateTmpDir } : {}),
         writable: containment.writable,
         readOnly: containment.readOnly ?? [],
         network: containment.network,
@@ -198,17 +204,29 @@ function readPipe(
  * the run waiting; the result then has a null exit code.
  */
 export async function runContained(spawn: ContainedSpawn): Promise<ContainedResult> {
+  const availability = hostSandboxAvailability();
+  const seatbeltTmpDir = availability.available && availability.backend === 'seatbelt' && availability.seatbeltPath
+    ? mkdtempSync(join(tmpdir(), 'goodvibes-contained-tmp-'))
+    : undefined;
   let planned: { readonly argv: readonly string[]; readonly applied: ContainedResult['applied'] };
   try {
-    planned = plan(spawn);
+    planned = plan(spawn, seatbeltTmpDir);
   } catch (error: unknown) {
+    if (seatbeltTmpDir) {
+      try { rmSync(seatbeltTmpDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    }
     if (error instanceof ContainmentUnavailableError) {
       sandboxExecutionsTotal.add(1, { sandbox_backend: 'none', outcome: 'refused' });
     }
     throw error;
   }
   const { argv, applied } = planned;
-  spawn.signal?.throwIfAborted();
+  if (spawn.signal?.aborted) {
+    if (seatbeltTmpDir) {
+      try { rmSync(seatbeltTmpDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    }
+    spawn.signal.throwIfAborted();
+  }
   const tracer = platformTracer();
   const span = tracer.enabled
     ? tracer.startSpan('sandbox.run_contained', {
@@ -224,9 +242,12 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
   let metricRecorded = false;
   try {
     const rawEnv = spawn.env === 'scrubbed' ? scrubbedEnv() : { ...spawn.env };
-    const spawnEnv = applied.backend === 'bubblewrap' || applied.backend === 'seatbelt'
-      ? stripDynamicLinkerEnv(rawEnv)
+    const envWithTmp = seatbeltTmpDir
+      ? { ...rawEnv, TMPDIR: seatbeltTmpDir, TEMP: seatbeltTmpDir, TMP: seatbeltTmpDir }
       : rawEnv;
+    const spawnEnv = applied.backend === 'bubblewrap' || applied.backend === 'seatbelt'
+      ? stripDynamicLinkerEnv(envWithTmp)
+      : envWithTmp;
     const child = Bun.spawn([...argv], {
       cwd: spawn.cwd,
       env: spawnEnv,
@@ -285,6 +306,9 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
     throw error;
   } finally {
     if (stop) spawn.signal?.removeEventListener('abort', stop);
+    if (seatbeltTmpDir) {
+      try { rmSync(seatbeltTmpDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    }
     span?.end();
   }
 }

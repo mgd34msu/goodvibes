@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
 import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 import { buildBwrapArgv, buildSeatbeltArgv, hostSandboxAvailability, runResolverConfigPath } from '../../tools/exec/sandbox.js';
+import { goodVibesStateRoots } from '../../tools/exec/sandbox-home.js';
 import { ContainmentUnavailableError } from './contained-spawn.js';
 import type {
   SandboxBackendProbe,
@@ -165,40 +166,53 @@ const MAX_SPECIAL_NODE_SCAN_DEPTH = 4;
 const MAX_SPECIAL_NODE_SCAN_ENTRIES = 1024;
 const INSTALL_ROOT_RUNTIME_SUBDIRS = ['run', 'var', 'tmp', 'sockets'];
 const INSTALL_ROOT_SAFE_TOOLCHAIN_SUBDIRS = ['bin', 'lib', 'lib64', 'libexec', 'share', 'include'];
+const INSTALL_ROOT_STRICT_SUBDIRS = new Set(['bin', 'libexec']);
 
+/**
+ * Breadth-first scan for Unix sockets, FIFOs, and device nodes so shallow
+ * (depth-0) sockets are always inspected completely before any deep sibling
+ * directory can exhaust the entry budget.
+ */
 function scanDirectorySpecialNodes(dir: string, maxDepth = MAX_SPECIAL_NODE_SCAN_DEPTH): 'clean' | 'found' | 'limit' {
   let visited = 0;
   let hitLimit = false;
-  const walk = (current: string, depth: number): 'clean' | 'found' | 'limit' => {
+  const queue: Array<{ readonly path: string; readonly depth: number }> = [{ path: dir, depth: 0 }];
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head]!;
     let entries;
     try {
-      entries = readdirSync(current, { withFileTypes: true });
+      entries = readdirSync(current.path, { withFileTypes: true });
     } catch {
-      // Fail closed if the directory cannot be inspected.
+      // Fail closed if any directory cannot be inspected.
       return 'found';
     }
     for (const entry of entries) {
       visited += 1;
-      if (visited > MAX_SPECIAL_NODE_SCAN_ENTRIES) {
-        hitLimit = true;
-        return 'limit';
-      }
       if (entry.isSocket() || entry.isFIFO() || entry.isCharacterDevice() || entry.isBlockDevice()) {
         return 'found';
       }
+      // Always finish checking all depth-0 entries before applying the entry budget to deeper levels.
+      if (current.depth > 0 && visited > MAX_SPECIAL_NODE_SCAN_ENTRIES) {
+        hitLimit = true;
+        break;
+      }
       if (entry.isDirectory() && !entry.isSymbolicLink()) {
-        if (depth >= maxDepth) {
+        if (current.depth >= maxDepth) {
           hitLimit = true;
           continue;
         }
-        const sub = walk(resolve(current, entry.name), depth + 1);
-        if (sub === 'found') return 'found';
-        if (sub === 'limit') hitLimit = true;
+        if (visited > MAX_SPECIAL_NODE_SCAN_ENTRIES) {
+          hitLimit = true;
+          continue;
+        }
+        queue.push({ path: resolve(current.path, entry.name), depth: current.depth + 1 });
       }
     }
-    return hitLimit ? 'limit' : 'clean';
-  };
-  return walk(dir, 0);
+    if (hitLimit && current.depth > 0 && visited > MAX_SPECIAL_NODE_SCAN_ENTRIES) {
+      break;
+    }
+  }
+  return hitLimit ? 'limit' : 'clean';
 }
 
 /**
@@ -289,6 +303,12 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
         // Non-existent sensitive dir; nothing to block.
       }
     }
+    // Reject relocated GOODVIBES_HOME / GOODVIBES_DAEMON_HOME state roots and their ancestors/subdirectories.
+    for (const stateRoot of goodVibesStateRoots(process.env, homeBase, { includeAbsent: true })) {
+      let resolvedState = resolve(stateRoot);
+      try { resolvedState = realpathSync(resolvedState); } catch { /* absent root */ }
+      if (within(candidate, resolvedState) || within(resolvedState, candidate)) return true;
+    }
     // Reject symlinked targets of personal user folders when outside the workspace.
     if (!inWorkspace) {
       for (const userFolder of ['Documents', 'Desktop', 'Downloads']) {
@@ -350,12 +370,16 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
       const candidateSub = resolve(canonical, safeSub);
       if (!existsSync(candidateSub)) continue;
       const safeCanonical = normalizeSafeCandidate(candidateSub);
-      if (safeCanonical && scanDirectorySpecialNodes(safeCanonical, 2) !== 'found') {
+      if (!safeCanonical) continue;
+      const subScan = scanDirectorySpecialNodes(safeCanonical, 2);
+      const allowed = INSTALL_ROOT_STRICT_SUBDIRS.has(safeSub) ? subScan === 'clean' : subScan !== 'found';
+      if (allowed) {
         paths.add(safeCanonical);
         addedAny = true;
       }
     }
-    if (!addedAny && canonicalExecDir && scanDirectorySpecialNodes(canonicalExecDir, 1) !== 'found') {
+    // Fail closed on non-toolchain directories when the scan hits its depth/entry limit.
+    if (!addedAny && canonicalExecDir && scanDirectorySpecialNodes(canonicalExecDir, 1) === 'clean') {
       paths.add(canonicalExecDir);
     }
   };
@@ -449,6 +473,8 @@ export interface ContainedArgvInput {
   readonly workspaceDir?: string | undefined;
   /** Absolute working directory; bound read-write only when it is in `writable`. */
   readonly cwd: string;
+  /** Optional per-invocation private temp dir for macOS Seatbelt so host `/tmp` is not writable. */
+  readonly privateTmpDir?: string | undefined;
   readonly writable: readonly string[];
   readonly readOnly: readonly string[];
   readonly network: 'off' | 'on';
@@ -476,6 +502,7 @@ export function containedArgv(input: ContainedArgvInput): string[] {
         readOnlyWorkspace: !writable.includes(workspaceDir),
         writableExtras: writable.filter((path) => path !== workspaceDir),
         ...(readOnlyExtras.length > 0 ? { readOnlyExtras } : {}),
+        ...(input.privateTmpDir ? { privateTmpDir: input.privateTmpDir } : {}),
         networkEnabled: input.network === 'on',
         maskHomeDir: home,
       }),

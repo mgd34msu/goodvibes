@@ -43,7 +43,8 @@ import { programReadOnlyPaths, sandboxCommandWrapper, stripDynamicLinkerEnv } fr
 import { loadMcpEffectiveConfig, upsertMcpServerConfig } from '../platform/src/platform/mcp/config.js';
 import { executeCodemodeScript } from '../platform/src/platform/tools/codemode/sandbox.js';
 import { CURSOR_MARKER, InlineViewportRenderer, sanitizeTerminalOutput, sanitizeTerminalPlainText } from '../terminal-shell/src/renderer/inline-renderer.js';
-import { projectSafeTelemetryValue } from '../platform/src/platform/runtime/telemetry/event-content.js';
+import { projectSafeTelemetryEventPayload, projectSafeTelemetryValue } from '../platform/src/platform/runtime/telemetry/event-content.js';
+import { renderPluginPanelLines } from '../terminal-shell/src/plugin-ui-host.js';
 
 interface RecordedRequest {
   readonly path: string;
@@ -351,6 +352,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(String(safeProj['tag'])).not.toContain(boxedSecret);
     expect(safeProj['at']).toBe('2026-01-01T00:00:00.000Z');
     expect(JSON.stringify(safeProj)).not.toContain(boxedSecret);
+    // Revoked Proxy fails closed to '[REDACTED]' and withheld Error message in problems is masked.
+    const revocable = Proxy.revocable({ a: 1 }, {});
+    revocable.revoke();
+    expect(projectSafeTelemetryValue(revocable.proxy)).toBe('[REDACTED]');
+    const problemProj = projectSafeTelemetryEventPayload('TEST_EVENT', { problems: [new Error('TOP_SECRET_PROBLEM_MSG')] }) as Record<string, unknown>;
+    expect(JSON.stringify(problemProj)).not.toContain('TOP_SECRET_PROBLEM_MSG');
     // stripDynamicLinkerEnv strips LD_PRELOAD / DYLD_INSERT_LIBRARIES / GLIBC_TUNABLES while preserving normal vars.
     const cleanedEnv = stripDynamicLinkerEnv({ LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib', GLIBC_TUNABLES: 'glibc.malloc.check=1', SAFE_VAR: '1' });
     expect(cleanedEnv['LD_PRELOAD']).toBeUndefined();
@@ -387,6 +394,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(sanitizeTerminalPlainText('\x1b]5\x1b[0m2;c;YWJj\x07ok')).toBe('ok');
     expect(sanitizeTerminalPlainText('\x1b]8;;https://example.com\x07link\x1b]8;;\x07')).toBe('link');
     expect(sanitizeTerminalPlainText('\x1b[2\x7fJ\x1b[6nok')).toBe('ok');
+    expect(sanitizeTerminalOutput('\x1b\u00dd52;c;YQ==\x07')).not.toContain('\x1b');
+    expect(sanitizeTerminalOutput('\x1b \x1b[31mhi\x1b[0m')).toBe('\x1b[31mhi\x1b[0m');
+    expect(renderPluginPanelLines({ id: 'p', title: 'T', render: () => ['line1\rline2'] }, 80, 24)).toEqual(['line1', 'line2']);
 
     const writes: string[] = [];
     const renderer = new InlineViewportRenderer(

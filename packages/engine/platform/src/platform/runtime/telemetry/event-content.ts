@@ -336,6 +336,29 @@ function withheldValue(child: unknown): unknown {
     : WITHHELD_TEXT;
 }
 
+const TELEMETRY_ARRAY_BUFFER_BYTE_LENGTH_GET = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+const TELEMETRY_SHARED_ARRAY_BUFFER_BYTE_LENGTH_GET = typeof SharedArrayBuffer === 'function'
+  ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+  : undefined;
+
+function isAnyTelemetryBinaryBuffer(value: object): boolean {
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return true;
+  if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) return true;
+  if (TELEMETRY_ARRAY_BUFFER_BYTE_LENGTH_GET) {
+    try { TELEMETRY_ARRAY_BUFFER_BYTE_LENGTH_GET.call(value); return true; } catch { /* not an ArrayBuffer */ }
+  }
+  if (TELEMETRY_SHARED_ARRAY_BUFFER_BYTE_LENGTH_GET) {
+    try { TELEMETRY_SHARED_ARRAY_BUFFER_BYTE_LENGTH_GET.call(value); return true; } catch { /* not a SharedArrayBuffer */ }
+  }
+  return false;
+}
+
+function isAnyTelemetryError(value: object): boolean {
+  if (value instanceof Error) return true;
+  const isErrorFn = (Error as unknown as { readonly isError?: (v: unknown) => boolean }).isError;
+  return typeof isErrorFn === 'function' && isErrorFn(value);
+}
+
 function tryUnboxTelemetryString(
   value: object,
 ): { readonly kind: 'string'; readonly value: string } | { readonly kind: 'fake' } | { readonly kind: 'none' } {
@@ -353,6 +376,31 @@ function tryUnboxTelemetryString(
   return { kind: 'none' };
 }
 
+function tryUnboxTelemetryPrimitive(
+  value: object,
+): { readonly kind: 'primitive'; readonly value: number | boolean | string | undefined } | { readonly kind: 'fake' } | { readonly kind: 'none' } {
+  try { return { kind: 'primitive', value: Number.prototype.valueOf.call(value) }; }
+  catch { if (value instanceof Number) return { kind: 'fake' }; }
+  try { return { kind: 'primitive', value: Boolean.prototype.valueOf.call(value) }; }
+  catch { if (value instanceof Boolean) return { kind: 'fake' }; }
+  try { return { kind: 'primitive', value: BigInt.prototype.valueOf.call(value).toString() }; }
+  catch { if (typeof BigInt === 'function' && value instanceof BigInt) return { kind: 'fake' }; }
+  try { Symbol.prototype.valueOf.call(value); return { kind: 'primitive', value: undefined }; }
+  catch { if (typeof Symbol === 'function' && value instanceof Symbol) return { kind: 'fake' }; }
+  return { kind: 'none' };
+}
+
+function tryUnboxTelemetryDate(
+  value: object,
+): { readonly kind: 'date'; readonly value: string } | { readonly kind: 'fake' } | { readonly kind: 'none' } {
+  try {
+    const time = Date.prototype.getTime.call(value);
+    return { kind: 'date', value: Number.isNaN(time) ? 'Invalid Date' : Date.prototype.toISOString.call(value) };
+  } catch {
+    return value instanceof Date ? { kind: 'fake' } : { kind: 'none' };
+  }
+}
+
 function readOwnOrInheritedStringData(obj: object, prop: string): string | null | undefined {
   let cur: object | null = obj;
   for (let depth = 0; cur !== null && depth < 16; depth++) {
@@ -363,7 +411,7 @@ function readOwnOrInheritedStringData(obj: object, prop: string): string | null 
     }
     cur = Object.getPrototypeOf(cur) as object | null;
   }
-  return undefined;
+  return cur !== null ? null : undefined;
 }
 
 /**
@@ -372,104 +420,108 @@ function readOwnOrInheritedStringData(obj: object, prop: string): string | null 
  * top level of a runtime event payload.
  */
 function safeValue(value: unknown, seen: WeakSet<object>, withhold?: readonly string[], eventType?: string): unknown {
-  if (typeof value === 'string') return safeTelemetryText(value);
-  if (typeof value === 'bigint') return value.toString();
-  if (value === null || typeof value !== 'object') return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)) {
-    return '[REDACTED]';
-  }
-  const unboxedStr = tryUnboxTelemetryString(value);
-  if (unboxedStr.kind === 'fake') return '[REDACTED]';
-  if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold);
-  if (value instanceof Number) {
-    try { return Number.prototype.valueOf.call(value); } catch { return '[REDACTED]'; }
-  }
-  if (value instanceof Boolean) {
-    try { return Boolean.prototype.valueOf.call(value); } catch { return '[REDACTED]'; }
-  }
-  if (value instanceof Date) {
-    try {
-      const time = Date.prototype.getTime.call(value);
-      return Number.isNaN(time) ? 'Invalid Date' : Date.prototype.toISOString.call(value);
-    } catch {
+  try {
+    if (typeof value === 'string') return safeTelemetryText(value);
+    if (typeof value === 'bigint') return value.toString();
+    if (value === null || typeof value !== 'object') return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
+    if (isAnyTelemetryBinaryBuffer(value)) {
       return '[REDACTED]';
     }
-  }
-  if (value instanceof Error) {
-    const name = readOwnOrInheritedStringData(value, 'name');
-    const message = readOwnOrInheritedStringData(value, 'message');
-    if (name === null || message === null) return '[REDACTED]';
-    return safeTelemetryText(`${name ?? 'Error'}: ${message ?? ''}`);
-  }
-  if (seen.has(value)) return '[Circular]';
-  seen.add(value);
-  try {
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    if (Array.isArray(value)) {
-      const items: unknown[] = [];
-      for (let index = 0; index < value.length; index++) {
-        const descriptor = descriptors[String(index)];
-        items.push(
-          descriptor === undefined
-            ? undefined
-            : !('value' in descriptor)
-              ? '[REDACTED]'
-              : safeValue(descriptor.value, seen, withhold),
-        );
-      }
-      return items;
+    const unboxedStr = tryUnboxTelemetryString(value);
+    if (unboxedStr.kind === 'fake') return '[REDACTED]';
+    if (unboxedStr.kind === 'string') return safeValue(unboxedStr.value, seen, withhold);
+    const unboxedPrim = tryUnboxTelemetryPrimitive(value);
+    if (unboxedPrim.kind === 'fake') return '[REDACTED]';
+    if (unboxedPrim.kind === 'primitive') return unboxedPrim.value;
+    const unboxedDate = tryUnboxTelemetryDate(value);
+    if (unboxedDate.kind === 'fake') return '[REDACTED]';
+    if (unboxedDate.kind === 'date') return unboxedDate.value;
+    if (isAnyTelemetryError(value)) {
+      const name = readOwnOrInheritedStringData(value, 'name');
+      const message = readOwnOrInheritedStringData(value, 'message');
+      if (name === null || message === null) return '[REDACTED]';
+      const rawName = name ?? 'Error';
+      const rawMessage = message ?? '';
+      const safeName = withhold?.includes('name') && rawName.length > 0 ? WITHHELD_TEXT : safeTelemetryText(rawName);
+      const safeMessage = withhold?.includes('message') && rawMessage.length > 0 ? WITHHELD_TEXT : safeTelemetryText(rawMessage);
+      return `${safeName}: ${safeMessage}`;
     }
-    const result: Record<string, unknown> = {};
-    for (const [key, descriptor] of Object.entries(descriptors)) {
-      if (!descriptor.enumerable) continue;
-      const safeKey = safeTelemetryText(key);
-      let outputKey = safeKey;
-      let suffix = 1;
-      while (Object.hasOwn(result, outputKey)) outputKey = `${safeKey} [${suffix++}]`;
-      let projected: unknown;
-      if (safeKey !== key || !('value' in descriptor)) {
-        projected = '[REDACTED]';
-      } else {
-        const rawChild: unknown = descriptor.value;
-        let child: unknown = rawChild;
-        if (rawChild !== null && typeof rawChild === 'object') {
-          const childUnboxed = tryUnboxTelemetryString(rawChild);
-          if (childUnboxed.kind === 'fake') child = '[REDACTED]';
-          else if (childUnboxed.kind === 'string') child = childUnboxed.value;
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    try {
+      const descriptors = Object.getOwnPropertyDescriptors(value);
+      if (Array.isArray(value)) {
+        const items: unknown[] = [];
+        for (let index = 0; index < value.length; index++) {
+          const descriptor = descriptors[String(index)];
+          items.push(
+            descriptor === undefined
+              ? undefined
+              : !('value' in descriptor)
+                ? '[REDACTED]'
+                : safeValue(descriptor.value, seen, withhold),
+          );
         }
-        const withheld = withheldFieldKind(fieldName(key));
-        const declared = eventType !== undefined ? eventFieldClass(eventType, key) : undefined;
-        if (withheld === 'secret') {
-          projected = child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : '[REDACTED]';
-        } else if (withheld === 'owner_profile') {
-          projected = '[REDACTED_PROFILE]';
-        } else if (withhold?.includes(key) || declared === 'content' || (declared === undefined && isTelemetryContentField(key))) {
-          projected = withheldValue(child);
-        } else if (declared !== undefined && declared !== 'shown') {
-          projected = safeValue(child, seen, declared.withhold);
+        return items;
+      }
+      const result: Record<string, unknown> = {};
+      for (const [key, descriptor] of Object.entries(descriptors)) {
+        if (!descriptor.enumerable) continue;
+        const safeKey = safeTelemetryText(key);
+        let outputKey = safeKey;
+        let suffix = 1;
+        while (Object.hasOwn(result, outputKey)) outputKey = `${safeKey} [${suffix++}]`;
+        let projected: unknown;
+        if (safeKey !== key || !('value' in descriptor)) {
+          projected = '[REDACTED]';
         } else {
-          projected = safeValue(child, seen);
+          const rawChild: unknown = descriptor.value;
+          let child: unknown = rawChild;
+          if (rawChild !== null && typeof rawChild === 'object') {
+            try {
+              const childUnboxed = tryUnboxTelemetryString(rawChild);
+              if (childUnboxed.kind === 'fake') child = '[REDACTED]';
+              else if (childUnboxed.kind === 'string') child = childUnboxed.value;
+            } catch {
+              child = '[REDACTED]';
+            }
+          }
+          const withheld = withheldFieldKind(fieldName(key));
+          const declared = eventType !== undefined ? eventFieldClass(eventType, key) : undefined;
+          if (withheld === 'secret') {
+            projected = child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : '[REDACTED]';
+          } else if (withheld === 'owner_profile') {
+            projected = '[REDACTED_PROFILE]';
+          } else if (withhold?.includes(key) || declared === 'content' || (declared === undefined && isTelemetryContentField(key))) {
+            projected = withheldValue(child);
+          } else if (declared !== undefined && declared !== 'shown') {
+            projected = safeValue(child, seen, declared.withhold);
+          } else {
+            projected = safeValue(child, seen);
+          }
         }
+        Object.defineProperty(result, outputKey, {
+          value: projected,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
-      Object.defineProperty(result, outputKey, {
-        value: projected,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+      return result;
+    } finally {
+      seen.delete(value);
     }
-    return result;
-  } finally {
-    seen.delete(value);
+  } catch {
+    return '[REDACTED]';
   }
 }
 
 /** The safe view of a span's attributes or a payload that is not a runtime event. */
 export function projectSafeTelemetryValue(value: unknown): unknown {
-  return safeValue(value, new WeakSet());
+  try { return safeValue(value, new WeakSet()); } catch { return '[REDACTED]'; }
 }
 
 /** The safe view of a runtime event payload, read with its event type's field classes. */
 export function projectSafeTelemetryEventPayload(eventType: string, payload: unknown): unknown {
-  return safeValue(payload, new WeakSet(), undefined, eventType);
+  try { return safeValue(payload, new WeakSet(), undefined, eventType); } catch { return '[REDACTED]'; }
 }

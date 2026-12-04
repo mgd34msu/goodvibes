@@ -749,6 +749,29 @@ const STRICT_CONTENT_CONTAINER_KEYS: ReadonlySet<string> = new Set([
   'servers', 'endpoints', 'baseurl', 'modelsurl',
 ]);
 
+const ARRAY_BUFFER_BYTE_LENGTH_GET = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+const SHARED_ARRAY_BUFFER_BYTE_LENGTH_GET = typeof SharedArrayBuffer === 'function'
+  ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+  : undefined;
+
+function isAnyBinaryBuffer(value: object): boolean {
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return true;
+  if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) return true;
+  if (ARRAY_BUFFER_BYTE_LENGTH_GET) {
+    try { ARRAY_BUFFER_BYTE_LENGTH_GET.call(value); return true; } catch { /* not an ArrayBuffer */ }
+  }
+  if (SHARED_ARRAY_BUFFER_BYTE_LENGTH_GET) {
+    try { SHARED_ARRAY_BUFFER_BYTE_LENGTH_GET.call(value); return true; } catch { /* not a SharedArrayBuffer */ }
+  }
+  return false;
+}
+
+function isAnyError(value: object): boolean {
+  if (value instanceof Error) return true;
+  const isErrorFn = (Error as unknown as { readonly isError?: (v: unknown) => boolean }).isError;
+  return typeof isErrorFn === 'function' && isErrorFn(value);
+}
+
 /** Zero-getter-invocation cross-realm boxed `String` unboxer. */
 function tryUnboxString(
   value: object,
@@ -767,6 +790,31 @@ function tryUnboxString(
   return { kind: 'none' };
 }
 
+function tryUnboxPrimitiveObject(
+  value: object,
+): { readonly kind: 'primitive'; readonly value: number | boolean | string | undefined } | { readonly kind: 'fake' } | { readonly kind: 'none' } {
+  try { return { kind: 'primitive', value: Number.prototype.valueOf.call(value) }; }
+  catch { if (value instanceof Number) return { kind: 'fake' }; }
+  try { return { kind: 'primitive', value: Boolean.prototype.valueOf.call(value) }; }
+  catch { if (value instanceof Boolean) return { kind: 'fake' }; }
+  try { return { kind: 'primitive', value: BigInt.prototype.valueOf.call(value).toString() }; }
+  catch { if (typeof BigInt === 'function' && value instanceof BigInt) return { kind: 'fake' }; }
+  try { Symbol.prototype.valueOf.call(value); return { kind: 'primitive', value: undefined }; }
+  catch { if (typeof Symbol === 'function' && value instanceof Symbol) return { kind: 'fake' }; }
+  return { kind: 'none' };
+}
+
+function tryUnboxDate(
+  value: object,
+): { readonly kind: 'date'; readonly value: string } | { readonly kind: 'fake' } | { readonly kind: 'none' } {
+  try {
+    const time = Date.prototype.getTime.call(value);
+    return { kind: 'date', value: Number.isNaN(time) ? 'Invalid Date' : Date.prototype.toISOString.call(value) };
+  } catch {
+    return value instanceof Date ? { kind: 'fake' } : { kind: 'none' };
+  }
+}
+
 /** Read a string data property along the prototype chain without ever invoking accessors. */
 function readOwnOrInheritedStringData(obj: object, prop: string): string | null | undefined {
   let cur: object | null = obj;
@@ -778,12 +826,15 @@ function readOwnOrInheritedStringData(obj: object, prop: string): string | null 
     }
     cur = Object.getPrototypeOf(cur) as object | null;
   }
-  return undefined;
+  return cur !== null ? null : undefined;
 }
 
 function maskStructuredValue(value: unknown, secrets: readonly string[], anonymize: boolean, strictNames = false, unknownText = false): unknown {
   const seen = new WeakSet<object>();
-  const text = (entry: string) => entry.length === 0 ? entry : redactClassicText(entry, secrets, anonymize);
+  const text = (entry: string): string => {
+    if (entry.length === 0) return entry;
+    try { return redactClassicText(entry, secrets, anonymize); } catch { return '[REDACTED]'; }
+  };
   const field = (key: string, descriptor: PropertyDescriptor): unknown => {
     if (!('value' in descriptor)) return '[REDACTED]';
     const rawChild: unknown = descriptor.value;
@@ -823,30 +874,22 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     if (seen.has(entry)) return '[Circular]';
     seen.add(entry);
     try {
-      if (entry instanceof Error) {
+      if (isAnyBinaryBuffer(entry)) return '[REDACTED]';
+      const unboxedStr = tryUnboxString(entry);
+      if (unboxedStr.kind === 'fake') return '[REDACTED]';
+      if (unboxedStr.kind === 'string') return visit(unboxedStr.value, withholdText);
+      const unboxedPrim = tryUnboxPrimitiveObject(entry);
+      if (unboxedPrim.kind === 'fake') return '[REDACTED]';
+      if (unboxedPrim.kind === 'primitive') return unboxedPrim.value;
+      const unboxedDate = tryUnboxDate(entry);
+      if (unboxedDate.kind === 'fake') return '[REDACTED]';
+      if (unboxedDate.kind === 'date') return unboxedDate.value;
+      if (isAnyError(entry)) {
         if (withholdText) return '[REDACTED]';
         const name = readOwnOrInheritedStringData(entry, 'name');
         const message = readOwnOrInheritedStringData(entry, 'message');
         if (name === null || message === null) return '[REDACTED]';
         return text(`${name ?? 'Error'}: ${message ?? ''}`);
-      }
-      if (entry instanceof Date) {
-        try {
-          const time = Date.prototype.getTime.call(entry);
-          return Number.isNaN(time) ? 'Invalid Date' : Date.prototype.toISOString.call(entry);
-        } catch {
-          return '[REDACTED]';
-        }
-      }
-      if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && entry instanceof SharedArrayBuffer)) return '[REDACTED]';
-      const unboxedStr = tryUnboxString(entry);
-      if (unboxedStr.kind === 'fake') return '[REDACTED]';
-      if (unboxedStr.kind === 'string') return visit(unboxedStr.value, withholdText);
-      if (entry instanceof Number) {
-        try { return Number.prototype.valueOf.call(entry); } catch { return '[REDACTED]'; }
-      }
-      if (entry instanceof Boolean) {
-        try { return Boolean.prototype.valueOf.call(entry); } catch { return '[REDACTED]'; }
       }
       const descriptors = Object.getOwnPropertyDescriptors(entry);
       if (Array.isArray(entry)) {
@@ -894,7 +937,12 @@ export function redactActivityLogValue(value: unknown): unknown {
 
 function redactClassicStructure(value: unknown, options: StructuredRedactionOptions): unknown {
   options.signal?.throwIfAborted();
-  const result = maskStructuredValue(captureOwnedJson(value), options.secretValues ?? [], true);
+  let result: unknown;
+  try {
+    result = maskStructuredValue(captureOwnedJson(value), options.secretValues ?? [], true);
+  } catch {
+    result = '[REDACTED]';
+  }
   options.assertCurrent?.();
   return result;
 }

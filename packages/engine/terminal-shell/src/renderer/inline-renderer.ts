@@ -62,14 +62,13 @@ const BLOCKED_CTRL_STRING_RE = new RegExp(
 // 1. Control strings (DCS/SOS/PM/APC, 7-bit or C1)
 // 2. OSC (7-bit or C1, terminated or unterminated)
 // 3. CSI (7-bit or C1, terminated or unterminated, with VT500 C0/DEL tolerance)
-// 4. nF / 2-byte / dangling ESC (including stray ESC before another ESC)
+// 4. nF / 2-byte / dangling ESC (optional final byte [0-~]? catches every remaining \x1b in O(n))
 // 5. Bare C1 controls (0x80-0x9f)
 const UNIFIED_TERMINAL_ESCAPE_RE = new RegExp(
   `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
   + `|(?:\\x1b${VT500_ESC_IGN}\\]|\\x9d)(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
   + `|(?:\\x1b${VT500_ESC_IGN}\\[|\\x9b)${VT500_CSI_BODY}(?:[@-~]|$)`
-  + `|\\x1b${VT500_ESC_IGN}(?=\\x1b)`
-  + `|\\x1b${VT500_NF_BODY}(?:[0-~]|$)`
+  + `|\\x1b${VT500_NF_BODY}[0-~]?`
   + `|[\\x80-\\x9f]`,
   'g',
 );
@@ -112,27 +111,26 @@ function stripRegexWithOffsets(
   }
   const nextText = removedSpans.length === 0 ? text : out + text.slice(lastIndex);
   if (nextOffsets.length > 0 && (removedSpans.length > 0 || preservedSpans.length > 0)) {
+    // Two-pointer monotonic sweep in O(|offsets| + |spans|).
     const updated: number[] = [];
+    let pIdx = 0;
+    let rIdx = 0;
+    let removedShift = 0;
     for (const pos of nextOffsets) {
-      let dropped = false;
-      for (const span of preservedSpans) {
-        if (pos > span.start && pos < span.end) {
-          dropped = true;
-          break;
-        }
+      while (pIdx < preservedSpans.length && preservedSpans[pIdx]!.end <= pos) {
+        pIdx += 1;
       }
-      if (dropped) continue;
-      let shift = 0;
-      for (const span of removedSpans) {
-        if (pos > span.start && pos < span.end) {
-          dropped = true;
-          break;
-        }
-        if (pos >= span.end) {
-          shift += span.end - span.start;
-        }
+      if (pIdx < preservedSpans.length && pos > preservedSpans[pIdx]!.start && pos < preservedSpans[pIdx]!.end) {
+        continue;
       }
-      if (!dropped) updated.push(pos - shift);
+      while (rIdx < removedSpans.length && removedSpans[rIdx]!.end <= pos) {
+        removedShift += removedSpans[rIdx]!.end - removedSpans[rIdx]!.start;
+        rIdx += 1;
+      }
+      if (rIdx < removedSpans.length && pos > removedSpans[rIdx]!.start && pos < removedSpans[rIdx]!.end) {
+        continue;
+      }
+      updated.push(pos - removedShift);
     }
     nextOffsets = updated;
   }
@@ -182,12 +180,15 @@ export function sanitizeTerminalOutput(input: string, options: { readonly preser
     }
     const sanitized = sanitizeTerminalSegment(parts.join(''), offsets);
     if (sanitized.offsets.length === 0) return sanitized.text;
-    let rebuilt = sanitized.text;
-    for (let i = sanitized.offsets.length - 1; i >= 0; i--) {
-      const pos = sanitized.offsets[i]!;
-      rebuilt = `${rebuilt.slice(0, pos)}${CURSOR_MARKER}${rebuilt.slice(pos)}`;
+    // Assemble rebuilt string in one O(|text| + |offsets|) forward pass.
+    const chunks: string[] = [];
+    let prev = 0;
+    for (const pos of sanitized.offsets) {
+      chunks.push(sanitized.text.slice(prev, pos), CURSOR_MARKER);
+      prev = pos;
     }
-    return rebuilt;
+    chunks.push(sanitized.text.slice(prev));
+    return chunks.join('');
   }
   return sanitizeTerminalSegment(input).text;
 }

@@ -528,6 +528,11 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
       }
     }
   }
+  for (const roPath of readOnlyExtraVariants) {
+    if ([...baseTmpWriteSubpaths].some((tmpPath) => isPathInside(roPath, tmpPath))) {
+      lines.push(`(deny file-write* (subpath "${escapeSbplString(roPath)}"))`);
+    }
+  }
 
   if (homeView) {
     // Flatten every bind's lexical + canonical variants and sort by each variant's OWN path

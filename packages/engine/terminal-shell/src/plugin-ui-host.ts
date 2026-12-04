@@ -101,11 +101,13 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       if (!widget || typeof widget !== 'object') {
         widgets.delete(safeId);
       } else {
-        const rawLines = Array.isArray(widget.lines) ? widget.lines : [];
+        const maybeLines = widget.lines;
+        const rawLines = Array.isArray(maybeLines) ? maybeLines : [];
+        const placement = widget.placement;
+        const title = widget.title;
         widgets.set(safeId, {
-          ...widget,
-          ...(widget.placement !== undefined ? { placement: widget.placement } : {}),
-          ...(widget.title != null ? { title: sanitizeInlineLabel(widget.title) } : {}),
+          ...(placement !== undefined ? { placement } : {}),
+          ...(title != null ? { title: sanitizeInlineLabel(title) } : {}),
           lines: rawLines
             .flatMap((entry) => coerceText(entry).split(/\r\n|\r|\n/))
             .map((line) => sanitizeTerminalPlainText(line)),
@@ -188,11 +190,13 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
           resolve(value);
         };
         const safePrompt = sanitizeInlineLabel(prompt);
-        const safePlaceholder = options?.placeholder != null && options.placeholder !== ''
-          ? sanitizeInlineLabel(options.placeholder)
+        const rawPlaceholder = options?.placeholder;
+        const safePlaceholder = rawPlaceholder != null && rawPlaceholder !== ''
+          ? sanitizeInlineLabel(rawPlaceholder)
           : undefined;
-        const safeDefaultValue = options?.defaultValue != null
-          ? sanitizeInlineLabel(options.defaultValue)
+        const rawDefaultValue = options?.defaultValue;
+        const safeDefaultValue = rawDefaultValue != null
+          ? sanitizeInlineLabel(rawDefaultValue)
           : undefined;
         const label = safePlaceholder ? `${safePrompt} (${safePlaceholder})` : safePrompt;
         deps.notify(label, 'info');

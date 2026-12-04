@@ -424,6 +424,16 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('COMPOSER_DISABLE_TLS')).toBe(true);
     expect(isProgramChangingEnvName('ANSIBLE_CONFIG')).toBe(true);
     expect(isProgramChangingEnvName('NIX_CONFIG')).toBe(true);
+    expect(isProgramChangingEnvName('NIX_CONF_DIR')).toBe(true);
+    expect(isProgramChangingEnvName('PreBuildEvent')).toBe(true);
+    expect(isProgramChangingEnvName('ANSIBLE_HOME')).toBe(true);
+    expect(isProgramChangingEnvName('CC_armv7_unknown_linux_gnueabihf')).toBe(true);
+    expect(isProgramChangingEnvName('RANLIB')).toBe(true);
+    expect(isProgramChangingEnvName('MARIADB_HOME')).toBe(true);
+    expect(isProgramChangingEnvName('ESBUILD_BINARY_PATH')).toBe(true);
+    expect(isProgramChangingEnvName('CCACHE_PREFIX')).toBe(true);
+    expect(isProgramChangingEnvName('TARGET_ARCH')).toBe(false);
+    expect(isProgramChangingEnvName('HOST_ARCH')).toBe(false);
     expect(isProgramChangingEnvName('CGO_CFLAGS')).toBe(true);
     // Error.name + Error.message credential/profile assignments (including quotes/prefixes/=/;/\n), dotted/variant card & config keys, and { key, value } / CONFIG_KEY_CHANGED sibling values are redacted.
     const crossBoundaryErr = new Error('dG9wc2VjcmV0=\nsecond-secret');
@@ -435,20 +445,31 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     const prefixedCvvErr = new Error('123\n456');
     prefixedCvvErr.name = 'Error; cvv';
     expect(String(projectSafeTelemetryValue(prefixedCvvErr))).toBe('Error; cvv: [REDACTED]');
+    const backtickErr = new Error('my-plain-secret-val');
+    backtickErr.name = '`password`';
+    expect(String(projectSafeTelemetryValue(backtickErr))).toBe('`password`: [REDACTED]');
+    const parenErr = new Error('my-plain-secret-val');
+    parenErr.name = 'Error (password)';
+    expect(String(projectSafeTelemetryValue(parenErr))).toBe('Error (password): [REDACTED]');
     const cardAndConfigProj = projectSafeTelemetryValue({
       cardholderName: 'Alice Smith',
       cardholder_name: 'Alice Smith',
+      'botToken.': 'trailing-dot-secret',
       'app.surfaces.ntfy.topic': 'secret-ntfy-topic',
       'card.expiry': '07/29',
       payment_card: { number: '1234-5678', expiry: '07/29' },
       cards: [{ number: '1234-5678', expiry: '07/29' }],
       surfaces: { ntfy: { topic: 'secret-ntfy-topic' } },
       pair: { key: 'password', value: 'my-secret-pair-val', previousValue: 'old-secret-pair-val' },
+      snakePair: { config_key: 'password', value: 'snake-secret-val' },
+      parentKeyPair: { key: 'surfaces.ntfy', value: { topic: 'nested-ntfy-secret' } },
       boxedPair: { key: new String('password'), value: 'boxed-secret-val' },
       nestedCardPair: { card: { key: 'number', value: 'card-num-fixture' } },
+      nestedCardErr: { card: Object.assign(new Error('07/29'), { name: 'expiry' }) },
     }) as Record<string, unknown>;
     expect(cardAndConfigProj['cardholderName']).toBe('[REDACTED]');
     expect(cardAndConfigProj['cardholder_name']).toBe('[REDACTED]');
+    expect(cardAndConfigProj['botToken.']).toBe('[REDACTED]');
     expect(cardAndConfigProj['app.surfaces.ntfy.topic']).toBe('[REDACTED]');
     expect(cardAndConfigProj['card.expiry']).toBe('[REDACTED]');
     expect((cardAndConfigProj['payment_card'] as Record<string, unknown>)['number']).toBe('[REDACTED]');
@@ -456,8 +477,11 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect((cardAndConfigProj['surfaces'] as Record<string, Record<string, unknown>>)['ntfy']?.['topic']).toBe('[REDACTED]');
     expect((cardAndConfigProj['pair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
     expect((cardAndConfigProj['pair'] as Record<string, unknown>)['previousValue']).toBe('[REDACTED]');
+    expect((cardAndConfigProj['snakePair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
+    expect(((cardAndConfigProj['parentKeyPair'] as Record<string, Record<string, unknown>>)['value'])?.['topic']).toBe('[REDACTED]');
     expect((cardAndConfigProj['boxedPair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
     expect(((cardAndConfigProj['nestedCardPair'] as Record<string, Record<string, unknown>>)['card'])?.['value']).toBe('[REDACTED]');
+    expect((cardAndConfigProj['nestedCardErr'] as Record<string, unknown>)['card']).toBe('expiry: [REDACTED]');
     const cfgChangedProj = projectSafeTelemetryEventPayload('CONFIG_KEY_CHANGED', {
       type: 'CONFIG_KEY_CHANGED',
       key: 'surfaces.ntfy.topic',
@@ -523,6 +547,7 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(getDisplayWidth('\ufe00')).toBe(0);
     expect(truncateDisplay('\x1b]8;;https://example.com\x07Click here for details\x1b]8;;\x07', 10)).toBe('\x1b]8;;https://example.com\x07Click her\x1b]8;;\x07…\x1b[0m');
     expect(truncateDisplay('1234\x1b]8;;https://evil.example\x07Click\x1b]8;;\x07', 5)).toBe('1234…');
+    expect(truncateDisplay('ab\x1b]8;;https://evil.com\x07\u200dcd\x1b]8;;\x07', 3)).toBe('ab…');
     expect(extractCursorMarkerPosition([`> 你好${CURSOR_MARKER}世界`]).cursor).toEqual({ x: 6, y: 0 });
     expect(renderPluginPanelLines({ id: 'p-err', title: 'Err', render: () => { throw Object.create(null); } }, 80, 24)[0]).toContain('render error');
     const throwingTitlePanel = {

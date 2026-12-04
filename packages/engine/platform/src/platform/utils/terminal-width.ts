@@ -154,34 +154,35 @@ export function truncateDisplay(text: string, width: number, ellipsis = '…'): 
   if (ellipsisWidth >= width) return truncateDisplay(ellipsis, width, '');
 
   let result = '';
-  let pendingEscapes: string[] = [];
+  let pending: Array<{ readonly text: string; readonly isEscape: boolean }> = [];
   let currentWidth = 0;
   let keptEscape = false;
   let openOsc8Terminator: '\x07' | '\x1b\\' | null = null;
   let i = 0;
-  const flushEscapes = (): void => {
-    if (pendingEscapes.length === 0) return;
-    for (const seq of pendingEscapes) {
-      result += seq;
+  const flushPending = (): void => {
+    if (pending.length === 0) return;
+    for (const item of pending) {
+      result += item.text;
+      if (!item.isEscape) continue;
       keptEscape = true;
-      if (seq.startsWith('\x1b]8;')) {
-        const term = seq.endsWith('\x07') ? '\x07' : seq.endsWith('\x1b\\') ? '\x1b\\' : null;
+      if (item.text.startsWith('\x1b]8;')) {
+        const term = item.text.endsWith('\x07') ? '\x07' : item.text.endsWith('\x1b\\') ? '\x1b\\' : null;
         if (term) {
-          const body = seq.slice(4, seq.length - term.length);
+          const body = item.text.slice(4, item.text.length - term.length);
           const sepIdx = body.indexOf(';');
           const uri = sepIdx >= 0 ? body.slice(sepIdx + 1) : '';
           openOsc8Terminator = uri.length > 0 ? term : null;
         }
       }
     }
-    pendingEscapes = [];
+    pending = [];
   };
   while (i < text.length) {
     if (text[i] === '\x1b') {
-      // Buffer escapes until the next visible character actually fits so opening
-      // styles/hyperlinks for dropped text are not emitted at the cut boundary.
+      // Buffer escapes (and trailing zero-width chars) until a positive-width visible
+      // character fits so opening styles/hyperlinks for dropped text are never emitted.
       const end = escapeSequenceEnd(text, i);
-      pendingEscapes.push(text.slice(i, end));
+      pending.push({ text: text.slice(i, end), isEscape: true });
       i = end;
       continue;
     }
@@ -189,7 +190,12 @@ export function truncateDisplay(text: string, width: number, ellipsis = '…'): 
     const char = String.fromCodePoint(code);
     const charWidth = getDisplayWidth(char);
     if (currentWidth + charWidth + ellipsisWidth > width) break;
-    flushEscapes();
+    if (charWidth === 0 && pending.length > 0) {
+      pending.push({ text: char, isEscape: false });
+      i += char.length;
+      continue;
+    }
+    flushPending();
     result += char;
     currentWidth += charWidth;
     i += char.length;

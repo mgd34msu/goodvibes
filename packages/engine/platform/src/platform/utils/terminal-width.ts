@@ -190,7 +190,8 @@ export function truncateDisplay(text: string, width: number, ellipsis = '…'): 
     const char = String.fromCodePoint(code);
     const charWidth = getDisplayWidth(char);
     if (currentWidth + charWidth + ellipsisWidth > width) break;
-    if (charWidth === 0 && pending.length > 0) {
+    const isControlOrJoiner = code < 32 || (code >= 0x7f && code <= 0x9f) || code === 0x200d;
+    if (charWidth === 0 && (pending.length > 0 || currentWidth === 0 || isControlOrJoiner)) {
       pending.push({ text: char, isEscape: false });
       i += char.length;
       continue;

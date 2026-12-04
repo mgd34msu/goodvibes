@@ -432,6 +432,13 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('MARIADB_HOME')).toBe(true);
     expect(isProgramChangingEnvName('ESBUILD_BINARY_PATH')).toBe(true);
     expect(isProgramChangingEnvName('CCACHE_PREFIX')).toBe(true);
+    expect(isProgramChangingEnvName('CCACHE_PATH')).toBe(true);
+    expect(isProgramChangingEnvName('PKG_CONFIG_x86_64_unknown_linux_gnu')).toBe(true);
+    expect(isProgramChangingEnvName('TARGET_PKG_CONFIG')).toBe(true);
+    expect(isProgramChangingEnvName('LanguageTargets')).toBe(true);
+    expect(isProgramChangingEnvName('VSTestConsolePath')).toBe(true);
+    expect(isProgramChangingEnvName('BROWSER')).toBe(true);
+    expect(isProgramChangingEnvName('RAKEOPT')).toBe(true);
     expect(isProgramChangingEnvName('TARGET_ARCH')).toBe(false);
     expect(isProgramChangingEnvName('HOST_ARCH')).toBe(false);
     expect(isProgramChangingEnvName('CGO_CFLAGS')).toBe(true);
@@ -463,6 +470,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
       pair: { key: 'password', value: 'my-secret-pair-val', previousValue: 'old-secret-pair-val' },
       snakePair: { config_key: 'password', value: 'snake-secret-val' },
       parentKeyPair: { key: 'surfaces.ntfy', value: { topic: 'nested-ntfy-secret' } },
+      multiKeyPair: { configKey: 'surfaces.ntfy', 'audit.key': 'req-1', value: { topic: 'multi-key-secret' } },
+      'password ': 'whitespace-key-secret',
+      'botToken. ': 'trailing-dot-ws-secret',
       boxedPair: { key: new String('password'), value: 'boxed-secret-val' },
       nestedCardPair: { card: { key: 'number', value: 'card-num-fixture' } },
       nestedCardErr: { card: Object.assign(new Error('07/29'), { name: 'expiry' }) },
@@ -479,6 +489,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect((cardAndConfigProj['pair'] as Record<string, unknown>)['previousValue']).toBe('[REDACTED]');
     expect((cardAndConfigProj['snakePair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
     expect(((cardAndConfigProj['parentKeyPair'] as Record<string, Record<string, unknown>>)['value'])?.['topic']).toBe('[REDACTED]');
+    expect(((cardAndConfigProj['multiKeyPair'] as Record<string, Record<string, unknown>>)['value'])?.['topic']).toBe('[REDACTED]');
+    expect(cardAndConfigProj['password ']).toBe('[REDACTED]');
+    expect(cardAndConfigProj['botToken. ']).toBe('[REDACTED]');
     expect((cardAndConfigProj['boxedPair'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
     expect(((cardAndConfigProj['nestedCardPair'] as Record<string, Record<string, unknown>>)['card'])?.['value']).toBe('[REDACTED]');
     expect((cardAndConfigProj['nestedCardErr'] as Record<string, unknown>)['card']).toBe('expiry: [REDACTED]');
@@ -548,6 +561,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(truncateDisplay('\x1b]8;;https://example.com\x07Click here for details\x1b]8;;\x07', 10)).toBe('\x1b]8;;https://example.com\x07Click her\x1b]8;;\x07…\x1b[0m');
     expect(truncateDisplay('1234\x1b]8;;https://evil.example\x07Click\x1b]8;;\x07', 5)).toBe('1234…');
     expect(truncateDisplay('ab\x1b]8;;https://evil.com\x07\u200dcd\x1b]8;;\x07', 3)).toBe('ab…');
+    expect(truncateDisplay('ab\x9dcd', 3)).toBe('ab…');
+    expect(truncateDisplay('ab\u200d\ufe0fcd', 3)).toBe('ab…');
+    expect(truncateDisplay('\u0301中a', 2)).toBe('…');
     expect(extractCursorMarkerPosition([`> 你好${CURSOR_MARKER}世界`]).cursor).toEqual({ x: 6, y: 0 });
     expect(renderPluginPanelLines({ id: 'p-err', title: 'Err', render: () => { throw Object.create(null); } }, 80, 24)[0]).toContain('render error');
     const throwingTitlePanel = {
@@ -587,6 +603,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     disposeProto?.();
     uiHost.setWidget?.('w', { placement: 'footer', lines: ['\x9d52;c;ZGF0YQ==\x9cf1\rf2'] });
     expect(uiHost.getWidgetLines('footer')).toEqual(['f1', 'f2']);
+    const spoofedLines: string[] = ['\x1b]52;c;YQ==\x07safe'];
+    Object.defineProperty(spoofedLines, 'flatMap', {
+      value: () => ({ map: () => ['\x1b]52;c;c2VjcmV0\x07'] }),
+    });
+    uiHost.setWidget?.('w-spoof', { placement: 'above-editor', lines: spoofedLines });
+    expect(uiHost.getWidgetLines('above-editor')).toEqual(['safe']);
     await uiHost.input?.('Prompt', { defaultValue: '\x9d52;c;YQ==\x9cdef\r\nline2' });
     expect(capturedInputDefault).toBe('def line2');
     const disposeOld = uiHost.registerPanel?.({ id: '\x1b[31mp1', title: '\x9d0;Spoof\x9cT1', render: () => ['v1'] });

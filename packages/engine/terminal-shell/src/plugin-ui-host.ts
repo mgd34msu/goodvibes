@@ -102,15 +102,22 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
         widgets.delete(safeId);
       } else {
         const maybeLines = widget.lines;
-        const rawLines = Array.isArray(maybeLines) ? maybeLines : [];
+        const lines: string[] = [];
+        if (Array.isArray(maybeLines)) {
+          const len = maybeLines.length;
+          for (let i = 0; i < len; i++) {
+            if (!(i in maybeLines)) continue;
+            for (const line of coerceText(maybeLines[i]).split(/\r\n|\r|\n/)) {
+              lines.push(sanitizeTerminalPlainText(line));
+            }
+          }
+        }
         const placement = widget.placement;
         const title = widget.title;
         widgets.set(safeId, {
           ...(placement !== undefined ? { placement } : {}),
           ...(title != null ? { title: sanitizeInlineLabel(title) } : {}),
-          lines: rawLines
-            .flatMap((entry) => coerceText(entry).split(/\r\n|\r|\n/))
-            .map((line) => sanitizeTerminalPlainText(line)),
+          lines,
         });
       }
       deps.requestRender();

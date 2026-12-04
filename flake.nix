@@ -30,8 +30,6 @@
             pkgs.bubblewrap
           ];
 
-          # Pin offline catalog usage in reproducible builds/shells by default
-          GOODVIBES_OFFLINE_CATALOG = "1";
           shellHook = ''
             echo "GoodVibes v3.8.0 dev shell (${system}) — Bun $(bun --version)"
           '';

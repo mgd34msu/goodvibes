@@ -18,10 +18,12 @@ function parseJsonObjectBody(rawBody: string): Record<string, unknown> | Respons
 /** Binding fields a caller may describe itself with; anything else it sends is not copied onto the shared binding. */
 const BINDING_PROFILE_FIELDS = ['userId', 'displayName', 'workspaceId', 'groupId', 'conversationKind'] as const;
 
-/** Keys under `goodvibes.` are the platform's own markers (such as work authorization); a caller never supplies them. */
+/** Keys under `goodvibes.` or `__goodvibes` are the platform's own markers (work authorization, pre-input check); a caller never supplies them. */
 function withoutReservedMetadata(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {};
-  return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !key.startsWith('goodvibes.')));
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>).filter(([key]) => !key.startsWith('goodvibes.') && !key.startsWith('__goodvibes')),
+  );
 }
 
 export async function handleGenericWebhookSurface(req: Request, context: GenericWebhookAdapterContext): Promise<Response> {

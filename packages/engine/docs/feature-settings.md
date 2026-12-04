@@ -24,7 +24,7 @@ configurable capability, never unreachable machinery.
   OpenTelemetry pair rides `telemetry.otelMode`
   (`off`/`in-process`/`remote-export`).
 - Restart-gated features (the permissions engine and simulation, unified task
-  tracking, plugin/MCP lifecycles, the OTel foundation, policy signing, the
+  tracking, the OTel foundation and remote export, policy signing, the
   overflow spill backend) accept
   live settings changes but honestly report pending-restart instead of faking a
   live apply. The daemon's `flags.status` read lists each such feature with the
@@ -54,11 +54,10 @@ configurable capability, never unreachable machinery.
 | Tool budget enforcement | `runtime.toolBudget.enforced` | `true` | off | no | Hard wall-clock/token/cost limits via `runtime.toolBudget.maxMs`/`maxTokens`/`maxCostUsd`. |
 | Overflow spill backend | `tools.overflowSpillBackend` | `ledger`/`diagnostics` | `file` | yes | The backend is chosen when the runtime starts; `file` is the stock behavior. |
 | Output schema fingerprints | `tools.outputSchemaFingerprints` | `true` | off | no | `_meta` fingerprints on find/analyze/inspect results. |
-| OpenTelemetry foundation | `telemetry.otelMode` | `in-process`/`remote-export` | `off` | yes (from off) | platform init; spans for LLM calls, turns, tool calls, agents, tasks, plugins, MCP servers, transport, permission checks, sessions, compaction and health cascades. A turn's model requests (`llm.request`) and tool calls sit under the turn span, and a permission check under its tool call; the provider client's own `llm.call` span (retries included) stands alone. The daemon's telemetry traces API lists these spans (the same ones a collector receives). |
+| OpenTelemetry foundation | `telemetry.otelMode` | `in-process`/`remote-export` | `off` | yes | platform init; spans for LLM calls, turns, tool calls, agents, tasks, plugins, MCP servers, transport, permission checks, sessions, compaction and health cascades. A turn's model requests (`llm.request`) and tool calls sit under the turn span, and a permission check under its tool call; the provider client's own `llm.call` span (retries included) stands alone. The daemon's telemetry traces API lists these spans (the same ones a collector receives). |
 | OTel remote export | `telemetry.otelMode` | `remote-export` | off | yes | OTLP export of spans (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`) and derived `v1/metrics` (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`), with per-signal headers from `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_METRICS_HEADERS` (falling back to `OTEL_EXPORTER_OTLP_HEADERS`); decision-log export tunes via `telemetry.decisionOtlp*`. |
 | Local provider context ingestion | `provider.localContextIngestion` | `true` | on | no | Provider-reported context windows for local models. |
 | Provider optimizer | `provider.optimizerMode` | `manual`/`auto`/`pinned` | `off` | no | Capability-contract routing; pin via `provider.optimizerPinnedModel`. |
-| Adaptive execution planner | `planner.adaptive` | `true` | off | no | Reserved for a per-turn execution strategy; no turn reads one yet, so it changes nothing today. The planner's mode, override, explanation and status work without it and steer the planner that writing a piece of work's plan consults. |
 | Fetch sanitization | `fetch.sanitizeMode` | always active | `safe-text` | no | Content modes `none`/`safe-text`/`strict`; metadata blocking is absolute; private-network hosts a call writes are reachable when listed in `fetch.allowedPrivateHosts`; localhost asks once (`fetch.allowLocalhost`). |
 | Token scope/rotation audit | `security.tokenAudit.enabled` | `true` | on (advisory) | no | Blocking requires `security.tokenAudit.managed` too. |
 | Adaptive notification suppression | `notifications.adaptiveSuppression` | `true` | on | no | Repeats of one notification (same domain, level and title) past `notifications.burstThreshold` in one collapse window go to the history without a toast; the window follows the print level. |

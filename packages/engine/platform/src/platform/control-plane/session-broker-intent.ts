@@ -26,6 +26,11 @@ import { isSystemClosedSession, SURFACE_ROUTE_FRESHNESS_MS, shouldRouteInputToSu
 import { decideContinuationEscalation } from '../agents/conversation-continuation.js';
 import type { ConversationGateConfigReader } from '../agents/conversation-gate.js';
 import { isDelegatedSessionInput } from './session-intents.js';
+import {
+  consumeSurfacePreInputToken,
+  markSurfaceInputPreInputChecked,
+  stripPreInputCheckToken,
+} from './pre-input-check-registry.js';
 import { logger } from '../utils/logger.js';
 import type { Fence } from '../utils/owner-fence.js';
 
@@ -323,6 +328,13 @@ export async function handleSharedSessionIntent(
   if (!session && !binding && input.sessionId) {
     throw Object.assign(new Error(`Unknown shared session ${JSON.stringify(input.sessionId)}. Nothing was recorded or started; list the sessions and send to one that exists, or leave sessionId out to start a new session.`), { code: 'SESSION_NOT_FOUND', status: 404 });
   }
+  const rawInputMetadata = input.metadata;
+  const cleanInputMetadata = stripPreInputCheckToken(rawInputMetadata);
+  const sanitizedInput: SubmitSharedSessionMessageInput = (() => {
+    if (cleanInputMetadata === rawInputMetadata) return input;
+    const { metadata: _stripped, ...restInput } = input;
+    return cleanInputMetadata !== undefined ? { ...restInput, metadata: cleanInputMetadata } : restInput;
+  })();
   if (!session) {
     const participant: SharedSessionParticipant = {
       surfaceKind: input.surfaceKind,
@@ -338,8 +350,8 @@ export async function handleSharedSessionIntent(
       // No resurrection: the successor is a NEW record that only NAMES the one
       // it replaced, so the closed session's messages stay its own history.
       metadata: rolledOverFrom === undefined
-        ? input.metadata
-        : { ...(input.metadata ?? {}), rolledOverFromSessionId: rolledOverFrom },
+        ? cleanInputMetadata
+        : { ...(cleanInputMetadata ?? {}), rolledOverFromSessionId: rolledOverFrom },
       routeBinding: binding ?? undefined,
       participant,
     });
@@ -354,7 +366,7 @@ export async function handleSharedSessionIntent(
   // Taken with the closed check: a close that lands while the participant is attached below moves its epoch, and
   // the message and its input are then refused instead of recorded in a closed session.
   const fence = deps.sessionFence(session.id);
-  const updatedSession = await deps.attachParticipantAndRoute(session, input, binding ?? undefined);
+  const updatedSession = await deps.attachParticipantAndRoute(session, sanitizedInput, binding ?? undefined);
   const messageInput: Omit<AppendSharedSessionMessageInput, 'sessionId'> = {
     role: 'user',
     body: input.body,
@@ -364,11 +376,11 @@ export async function handleSharedSessionIntent(
     userId: input.userId,
     displayName: input.displayName,
     metadata: {
-      ...(input.metadata ?? {}),
+      ...(cleanInputMetadata ?? {}),
       sessionIntent: intent,
     },
   };
-  const delegated = isDelegatedSessionInput(input);
+  const delegated = isDelegatedSessionInput(sanitizedInput);
   // A retry of a message whose start failed answers the user message already
   // stored, so a redelivery never puts it in the transcript twice.
   const reused = retry && retry.sessionId === updatedSession.id ? retry : undefined;
@@ -379,11 +391,19 @@ export async function handleSharedSessionIntent(
   const queuedInput = reused?.input ?? recordSharedSessionInput(deps.sessionInputStore(), {
     sessionId: updatedSession.id,
     intent,
-    message: providerKey ? { ...input, metadata: { ...(input.metadata ?? {}), [PROVIDER_MESSAGE_KEY_FIELD]: providerKey } } : input,
+    message: providerKey
+      ? { ...sanitizedInput, metadata: { ...(cleanInputMetadata ?? {}), [PROVIDER_MESSAGE_KEY_FIELD]: providerKey } }
+      : sanitizedInput,
     routeId: binding?.id,
     causationId: userMessage.id,
     maxPersistedInputs: MAX_PERSISTED_INPUTS,
   });
+  // Consume any server-minted surface pre-input check token synchronously BEFORE
+  // persist()/notifyChanged() can wake HostedSessionSpineIntake, without ever
+  // storing or broadcasting the token.
+  if (consumeSurfacePreInputToken(rawInputMetadata, input.body)) {
+    markSurfaceInputPreInputChecked(updatedSession.id, queuedInput.id);
+  }
   if (providerKey) deps.noteProviderMessage?.(providerKey, updatedSession.id, queuedInput.id);
   if (!delegated && !reused) {
     // The one write the message took before (appendMessage's), now covering the message and its input together.

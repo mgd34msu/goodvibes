@@ -60,13 +60,36 @@ type ScopedSend = (event: string, payload: unknown, id?: string) => void;
  */
 export function frameSessionId(payload: unknown): string | undefined {
   if (!payload || typeof payload !== 'object') return undefined;
-  const record = payload as { sessionId?: unknown; approval?: unknown; metadata?: unknown; payload?: unknown };
+  const record = payload as {
+    event?: unknown;
+    sessionId?: unknown;
+    approval?: unknown;
+    metadata?: unknown;
+    payload?: unknown;
+    session?: unknown;
+  };
   if (typeof record.sessionId === 'string') return record.sessionId;
   for (const nested of [record.approval, record.metadata, record.payload]) {
     if (nested && typeof nested === 'object') {
       const id = (nested as { sessionId?: unknown }).sessionId;
       if (typeof id === 'string') return id;
     }
+  }
+  // hosted-session-update carries `{ event, session: HostedSessionRecord, createdAt }`.
+  if (record.session && typeof record.session === 'object') {
+    const id = (record.session as { id?: unknown }).id;
+    if (typeof id === 'string') return id;
+  }
+  // session-update broadcasts whose payload IS the SharedSessionRecord
+  // (session-created, session-closed, session-reopened, session-agent-bound) carry `payload.id`.
+  if (
+    typeof record.event === 'string'
+    && record.event.startsWith('session-')
+    && record.payload
+    && typeof record.payload === 'object'
+  ) {
+    const id = (record.payload as { id?: unknown }).id;
+    if (typeof id === 'string') return id;
   }
   return undefined;
 }

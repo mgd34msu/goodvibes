@@ -74,11 +74,11 @@ export interface TelemetryConfig {
   decisionOtlpSignal: 'span' | 'log' | 'both';
   /**
    * OpenTelemetry instrumentation mode: off (no OTel platform init), in-process
-   * (spans created and exported in-process only), or remote-export (spans
-   * additionally exported as OTLP/HTTP JSON to the collector named by the
-   * OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / OTEL_EXPORTER_OTLP_ENDPOINT
-   * environment variables).
-   * Switching away from off requires a restart. Default off.
+   * (spans created and exported in-process only), or remote-export (spans and
+   * derived v1/metrics exported as OTLP/HTTP JSON to the collector named by
+   * OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+   * or OTEL_EXPORTER_OTLP_ENDPOINT).
+   * Changes require a restart. Default off.
    */
   otelMode: 'off' | 'in-process' | 'remote-export';
 }

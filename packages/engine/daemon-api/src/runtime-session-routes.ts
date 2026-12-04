@@ -455,7 +455,11 @@ async function handlePostTask(context: DaemonRuntimeRouteContext, req: Request):
       displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
       title: typeof body.title === 'string' ? body.title : undefined,
       body: input.task,
-      metadata: typeof body.metadata === 'object' && body.metadata !== null ? body.metadata as Record<string, unknown> : {},
+      metadata: stripCallerInternalMetadata(
+        typeof body.metadata === 'object' && body.metadata !== null && !Array.isArray(body.metadata)
+          ? body.metadata as Record<string, unknown>
+          : {},
+      ),
       ...(input.routing ? { routing: input.routing } : {}),
     }));
     if (submission instanceof Response) return submission;
@@ -936,6 +940,15 @@ export const OWNER_TYPED_METADATA_KEY = 'ownerTypedAtProgram';
  * removed. A hosted session the owner made in person runs such a message as their own turn (hosted-sessions/spine-intake.ts).
  */
 export const OWNER_HIMSELF_METADATA_KEY = 'ownerHimselfSent';
+const PRE_INPUT_CHECK_TOKEN_METADATA_KEY = '__goodvibesPreInputCheckToken';
+
+function stripCallerInternalMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const cleaned = { ...metadata };
+  delete cleaned[OWNER_TYPED_METADATA_KEY];
+  delete cleaned[OWNER_HIMSELF_METADATA_KEY];
+  delete cleaned[PRE_INPUT_CHECK_TOKEN_METADATA_KEY];
+  return cleaned;
+}
 
 interface MessageSender { readonly ownerTyped: boolean; readonly ownerHimself: boolean }
 function senderOf(context: { readonly ownerTypedAtProgram?: ((req: Request) => boolean) | undefined; readonly ownerHimself?: ((req: Request) => boolean) | undefined }, req: Request): MessageSender {
@@ -944,9 +957,8 @@ function senderOf(context: { readonly ownerTypedAtProgram?: ((req: Request) => b
 
 function callerMetadataOf(body: JsonRecord, sender: MessageSender): Record<string, unknown> | undefined {
   const given = typeof body.metadata === 'object' && body.metadata !== null && !Array.isArray(body.metadata)
-    ? { ...(body.metadata as Record<string, unknown>) }
+    ? stripCallerInternalMetadata(body.metadata as Record<string, unknown>)
     : undefined;
-  if (given) { delete given[OWNER_TYPED_METADATA_KEY]; delete given[OWNER_HIMSELF_METADATA_KEY]; }
   if (!sender.ownerTyped && !sender.ownerHimself) return given;
   return { ...(given ?? {}), ...(sender.ownerTyped ? { [OWNER_TYPED_METADATA_KEY]: true } : {}), ...(sender.ownerHimself ? { [OWNER_HIMSELF_METADATA_KEY]: true } : {}) };
 }

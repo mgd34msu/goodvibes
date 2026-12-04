@@ -386,7 +386,10 @@ export function createRemoteConversationRouter(
           const updateRecord = payload as { readonly event?: unknown; readonly payload?: unknown };
           if (typeof updateRecord.event === 'string' && updateRecord.payload && typeof updateRecord.payload === 'object') {
             const inner = updateRecord.payload as Readonly<Record<string, unknown>>;
-            if (typeof inner['sessionId'] === 'string' && inner['sessionId'] !== sessionId) return;
+            const updateSessionId = typeof inner['sessionId'] === 'string'
+              ? inner['sessionId']
+              : (updateRecord.event.startsWith('session-') && typeof inner['id'] === 'string' ? inner['id'] : undefined);
+            if (updateSessionId !== undefined && updateSessionId !== sessionId) return;
             try {
               options.onSessionUpdate?.({
                 event: updateRecord.event,

@@ -413,8 +413,15 @@ export const AGENT_CLI_CATALOG: CliCatalog<GoodVibesCliCommand, FlagField, GoodV
     if (command !== 'run' && (flags.continueLast || flags.session !== undefined)) {
       errors.push(`${flags.continueLast ? '--continue' : '--session'} is only supported with run in goodvibes-agent. Use --resume to reopen a session in the interactive shell.`);
     }
-    if (command !== 'tui' && flags.ssh !== undefined) {
-      errors.push('--ssh is only supported in interactive sessions, not non-interactive commands.');
+    const isInteractiveSshCommand = command === 'tui'
+      || (command === 'sessions' && result.commandArgs[0] === 'resume')
+      || (command === 'onboarding' && result.commandArgs[0] !== 'status' && result.commandArgs[0] !== 'pair' && result.commandArgs[0] !== 'unpair');
+    if (flags.ssh !== undefined) {
+      if (flags.ssh.trim().length === 0) {
+        errors.push('--ssh requires a target.');
+      } else if (!isInteractiveSshCommand) {
+        errors.push('--ssh is only supported in interactive sessions, not non-interactive commands.');
+      }
     }
     // One session selector per run: --session names one exactly as --resume <id> does.
     const selectors = [flags.continueLast ? '--continue' : '', flags.resume !== undefined ? '--resume' : '', flags.session !== undefined ? '--session' : ''].filter(Boolean);

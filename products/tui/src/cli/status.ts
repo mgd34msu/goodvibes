@@ -243,11 +243,12 @@ export function readPersistedJudgmentDriftStatus(
     candidates.add(join(daemonHome, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
     candidates.add(join(daemonHome, 'control-plane', 'judgment-drift-state.json'));
   } else {
-    candidates.add(join(daemonHome, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
+    // When GOODVIBES_HOME is set (even alongside GOODVIBES_DAEMON_HOME), the daemon writes
+    // exclusively under GOODVIBES_HOME (homeDirectory/configDir); never read stale files
+    // from an unrelated GOODVIBES_DAEMON_HOME.
     const configDir = configManager.getControlPlaneConfigDir?.();
     if (configDir) candidates.add(join(configDir, 'control-plane', 'judgment-drift-state.json'));
     candidates.add(join(homeDirectory, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
-    candidates.add(join(daemonHome, 'control-plane', 'judgment-drift-state.json'));
     candidates.add(join(homeDirectory, '.goodvibes', 'daemon', 'control-plane', 'judgment-drift-state.json'));
     candidates.add(join(homeDirectory, '.goodvibes', 'control-plane', 'judgment-drift-state.json'));
   }

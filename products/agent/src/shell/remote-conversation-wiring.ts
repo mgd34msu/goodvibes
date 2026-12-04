@@ -242,8 +242,19 @@ export function installRemoteConversationRouting(
   }).catch(() => undefined);
 
   const MAX_SETTLED_STEERS = 64;
+  const MAX_STEER_RECONCILE_ATTEMPTS = 12;
+  const STEER_RECONCILE_RETRY_MS = 500;
+  let steerSessionEpoch = 0;
   const pendingHostedSteers = new Map<string, { readonly sessionId: string; readonly onAccepted?: (() => void) | undefined; readonly onFailed?: (() => void) | undefined }>();
   const settledHostedSteers = new Map<string, { readonly ok: boolean; readonly error?: string | undefined }>();
+  const steerReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const clearHostedSteerState = (): void => {
+    steerSessionEpoch += 1;
+    for (const timer of steerReconcileTimers.values()) clearTimeout(timer);
+    steerReconcileTimers.clear();
+    pendingHostedSteers.clear();
+    settledHostedSteers.clear();
+  };
   const recordSettledSteer = (inputId: string, outcome: { readonly ok: boolean; readonly error?: string | undefined }): void => {
     settledHostedSteers.delete(inputId);
     settledHostedSteers.set(inputId, outcome);
@@ -266,21 +277,32 @@ export function installRemoteConversationRouting(
     callbacks.onFailed?.();
     options.render();
   };
-  const settlePendingHostedSteers = (hostedSessionId: string): void => {
-    if (disposed || pendingHostedSteers.size === 0) return;
+  const scheduleSteerReconcileRetry = (hostedSessionId: string, nextAttempt: number, epoch: number): void => {
+    if (disposed || epoch !== steerSessionEpoch) return;
+    if (steerReconcileTimers.has(hostedSessionId)) return;
+    const timer = setTimeout(() => {
+      steerReconcileTimers.delete(hostedSessionId);
+      settlePendingHostedSteers(hostedSessionId, nextAttempt, epoch);
+    }, STEER_RECONCILE_RETRY_MS);
+    (timer as { unref?: () => void }).unref?.();
+    steerReconcileTimers.set(hostedSessionId, timer);
+  };
+  const settlePendingHostedSteers = (hostedSessionId: string, attempt = 0, epoch = steerSessionEpoch): void => {
+    if (disposed || epoch !== steerSessionEpoch || pendingHostedSteers.size === 0) return;
     const targetIds = [...pendingHostedSteers.entries()]
       .filter(([, entry]) => entry.sessionId === hostedSessionId)
       .map(([id]) => id);
     if (targetIds.length === 0) return;
     // Once the SSE watch stream closes (turn end/abandon) or a steer reply arrives after
-    // stream closure, reconcile any remaining pending steers against the daemon's session
-    // input state so neither onAccepted nor onFailed is silently dropped.
-    void ctx.services.daemonVerbs.invoke<unknown>('sessions.get', { sessionId: hostedSessionId }).then((raw) => {
-      if (disposed) return;
+    // stream closure, reconcile any remaining pending steers against `sessions.inputs.list`
+    // with bounded retries while an input is still queued/delivered or the daemon reconnects.
+    void ctx.services.daemonVerbs.invoke<unknown>('sessions.inputs.list', { sessionId: hostedSessionId }).then((raw) => {
+      if (disposed || epoch !== steerSessionEpoch) return;
       const record = raw && typeof raw === 'object'
         ? (raw as { readonly inputs?: ReadonlyArray<{ readonly id?: unknown; readonly state?: unknown; readonly error?: unknown }> | undefined })
         : undefined;
       const inputs = Array.isArray(record?.inputs) ? record.inputs : [];
+      let stillPending = false;
       for (const inputId of targetIds) {
         const pending = pendingHostedSteers.get(inputId);
         if (!pending) continue;
@@ -293,12 +315,22 @@ export function installRemoteConversationRouting(
         } else if (state === 'failed' || state === 'rejected' || state === 'cancelled') {
           pendingHostedSteers.delete(inputId);
           applyHostedSteerOutcome({ ok: false, ...(error ? { error } : {}) }, pending);
+        } else if (attempt < MAX_STEER_RECONCILE_ATTEMPTS) {
+          stillPending = true;
         } else {
-          // Drop stale entries once no active stream can deliver updates for them.
+          // Bounded reconciliation exhausted; stop waiting without triggering unverified pins.
           pendingHostedSteers.delete(inputId);
         }
       }
+      if (stillPending) {
+        scheduleSteerReconcileRetry(hostedSessionId, attempt + 1, epoch);
+      }
     }).catch(() => {
+      if (disposed || epoch !== steerSessionEpoch) return;
+      if (attempt < MAX_STEER_RECONCILE_ATTEMPTS) {
+        scheduleSteerReconcileRetry(hostedSessionId, attempt + 1, epoch);
+        return;
+      }
       for (const inputId of targetIds) pendingHostedSteers.delete(inputId);
     });
   };
@@ -570,12 +602,13 @@ export function installRemoteConversationRouting(
     steerHostedTurn: (text: string, onFailed?: () => void, onAccepted?: () => void) => {
       const hostedSessionId = router.hostedSessionId();
       if (!hostedSessionId || !activity.isActive()) return false;
+      const epoch = steerSessionEpoch;
       void ctx.services.daemonVerbs.invoke<unknown>('sessions.steer', {
         sessionId: hostedSessionId,
         body: text,
         surfaceKind: 'agent',
       }).then((result) => {
-        if (disposed) return;
+        if (disposed || epoch !== steerSessionEpoch) return;
         const record = result && typeof result === 'object'
           ? (result as {
               readonly accepted?: unknown;
@@ -613,12 +646,13 @@ export function installRemoteConversationRouting(
           // so Pre:input:submit denials restore the draft and never leak `!#` memory pins.
           pendingHostedSteers.set(inputId, { sessionId: hostedSessionId, onAccepted, onFailed });
           if (!activity.isActive()) {
-            settlePendingHostedSteers(hostedSessionId);
+            settlePendingHostedSteers(hostedSessionId, 0, epoch);
           }
           return;
         }
         onAccepted?.();
       }).catch((error: unknown) => {
+        if (disposed || epoch !== steerSessionEpoch) return;
         logger.debug('[remote-conversation] steering hosted turn failed', { hostedSessionId, error: String(error) });
         options.notify(`Could not steer hosted turn: ${error instanceof Error ? error.message : String(error)}; prompt restored to composer.`);
         onFailed?.();
@@ -627,8 +661,8 @@ export function installRemoteConversationRouting(
       return true;
     },
     hostedToolPreview: () => activity.toolPreview(),
-    detachHostedSession: () => { pendingHostedSteers.clear(); settledHostedSteers.clear(); return router.detach(); },
-    resetHostedSession: () => { pendingHostedSteers.clear(); settledHostedSteers.clear(); return router.reset(); },
+    detachHostedSession: () => { clearHostedSteerState(); return router.detach(); },
+    resetHostedSession: () => { clearHostedSteerState(); return router.reset(); },
     observeIntake: (intake) => {
       const settle = (state: NativeConversationIntakeState | undefined): NativeConversationIntakeState | undefined => { settleOwnerLatch(state); return state; };
       return {
@@ -644,8 +678,7 @@ export function installRemoteConversationRouting(
     dispose: () => {
       disposed = true;
       routeSequence += 1;
-      pendingHostedSteers.clear();
-      settledHostedSteers.clear();
+      clearHostedSteerState();
       nativePending?.intake.close(); nativePending = undefined;
       activity.dispose();
       unbindExecutionMode();

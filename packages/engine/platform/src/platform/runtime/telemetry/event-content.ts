@@ -599,13 +599,19 @@ function safeValue(
     seen.add(value);
     try {
       const descriptors = Object.getOwnPropertyDescriptors(value);
+      const entries = Object.entries(descriptors);
+      if (entries.length > budget.remaining) {
+        budget.remaining = 0;
+        return '[REDACTED]';
+      }
+      budget.remaining -= entries.length;
       if (Array.isArray(value)) {
         const lenDesc = Object.hasOwn(descriptors, 'length') ? descriptors['length'] : undefined;
         const length = lenDesc && 'value' in lenDesc && typeof lenDesc.value === 'number' && Number.isInteger(lenDesc.value) && lenDesc.value >= 0 && lenDesc.value <= 0xffffffff
           ? lenDesc.value
           : 0;
         const items: unknown[] = new Array<unknown>(length);
-        for (const [key, descriptor] of Object.entries(descriptors)) {
+        for (const [key, descriptor] of entries) {
           if (key === 'length') continue;
           const index = Number(key);
           if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
@@ -625,7 +631,7 @@ function safeValue(
       const primaryBareSiblingParsed: string[][] = [];
       const nameBareSiblingParsed: string[][] = [];
       const dottedSiblingParsed: string[][] = [];
-      for (const [sibKey, sibDesc] of Object.entries(descriptors)) {
+      for (const [sibKey, sibDesc] of entries) {
         if (!sibDesc.enumerable) continue;
         const normSib = fieldName(sibKey);
         if (normSib === 'secret') {
@@ -693,42 +699,45 @@ function safeValue(
           combined.push(ctx);
         };
         const parentPinLimit = Math.floor(MAX_PATH_CONTEXTS / 2);
-        // Pass 1: pin non-empty parent contexts so structural prefixes (e.g. `surfaces.ntfy`, `card`) cannot be evicted.
+        // Pass 1: pin top non-empty parent contexts so structural prefixes (e.g. `surfaces.ntfy`, `card`) cannot be evicted.
         for (const base of pathContexts) {
           if (base.length > 0) pushCtx(base, parentPinLimit);
         }
-        // Pass 2: standalone primary sibling keys (`key`, `configKey`, `secretKey`).
+        // Pass 2: standalone bare sibling keys (`key`/`configKey`/`secretKey` first, then `name`).
         for (const parsed of primaryBareSiblingParsed) {
           pushCtx(parsed.slice(-8));
         }
-        // Pass 3: breadth-first `base × primaryBare` for relative multi-level paths.
-        for (const base of pathContexts) {
-          if (base.length === 0) continue;
-          for (const parsed of primaryBareSiblingParsed) {
-            pushCtx([...base, ...parsed].slice(-8));
-          }
-          if (combined.length >= MAX_PATH_CONTEXTS) break;
-        }
-        // Pass 4: standalone `name` and dotted sibling keys.
-        const secondarySiblingParsed = [...nameBareSiblingParsed, ...dottedSiblingParsed];
-        for (const parsed of secondarySiblingParsed) {
+        for (const parsed of nameBareSiblingParsed) {
           pushCtx(parsed.slice(-8));
         }
-        // Pass 5: remaining non-empty parent contexts and breadth-first `base × secondary`.
-        for (const base of pathContexts) {
-          if (base.length > 0) pushCtx(base);
-        }
+        // Pass 3: breadth-first `base × bare` (primary bare keys, then bare `name`) for relative multi-level paths.
+        const bareSiblingParsed = [...primaryBareSiblingParsed, ...nameBareSiblingParsed];
         for (const base of pathContexts) {
           if (base.length === 0) continue;
-          for (const parsed of secondarySiblingParsed) {
+          for (const parsed of bareSiblingParsed) {
             pushCtx([...base, ...parsed].slice(-8));
           }
           if (combined.length >= MAX_PATH_CONTEXTS) break;
+        }
+        // Pass 4: standalone dotted sibling keys and breadth-first `base × dotted`.
+        for (const parsed of dottedSiblingParsed) {
+          pushCtx(parsed.slice(-8));
+        }
+        for (const base of pathContexts) {
+          if (base.length === 0) continue;
+          for (const parsed of dottedSiblingParsed) {
+            pushCtx([...base, ...parsed].slice(-8));
+          }
+          if (combined.length >= MAX_PATH_CONTEXTS) break;
+        }
+        // Pass 5: fill any remaining capacity with unpinned parent contexts.
+        for (const base of pathContexts) {
+          if (base.length > 0) pushCtx(base);
         }
         if (combined.length > 0) siblingKeyContexts = combined;
       }
       const result: Record<string, unknown> = {};
-      for (const [key, descriptor] of Object.entries(descriptors)) {
+      for (const [key, descriptor] of entries) {
         if (!descriptor.enumerable) continue;
         const safeKey = safeTelemetryText(key);
         let outputKey = safeKey;

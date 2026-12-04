@@ -103,7 +103,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
       } else {
         const maybeLines = safeProp(widget, 'lines');
         const lines: string[] = [];
-        if (Array.isArray(maybeLines)) {
+        if (safeIsArray(maybeLines)) {
           for (const idx of ownArrayIndexKeys(maybeLines)) {
             let entry: unknown;
             try {
@@ -132,8 +132,8 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
 
     registerPanel(panel) {
       if (!panel || typeof panel !== 'object') return () => {};
-      const safeId = sanitizeInlineLabel(panel.id);
-      const safeTitle = sanitizeInlineLabel(panel.title);
+      const safeId = sanitizeInlineLabel(safeProp(panel, 'id'));
+      const safeTitle = sanitizeInlineLabel(safeProp(panel, 'title'));
       const stored: PluginPanelDefinition = {
         id: safeId,
         title: safeTitle,
@@ -150,7 +150,7 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
 
     select(prompt, choices) {
       const openSelection = interactive.openSelection?.();
-      if (!openSelection || !Array.isArray(choices) || choices.length === 0) return Promise.resolve(null);
+      if (!openSelection || !safeIsArray(choices)) return Promise.resolve(null);
       const items: SelectionItem[] = [];
       for (const idx of ownArrayIndexKeys(choices)) {
         let choice: unknown;
@@ -200,7 +200,10 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
     },
 
     input(prompt, options) {
-      const opener = options?.secret ? interactive.beginConcealedInput?.() : interactive.beginPlainInput?.();
+      const opts = options && typeof options === 'object' ? options : undefined;
+      const opener = opts && safeProp(opts, 'secret')
+        ? interactive.beginConcealedInput?.()
+        : interactive.beginPlainInput?.();
       if (!opener) return Promise.resolve(null);
       return new Promise<string | null>((resolve) => {
         let settled = false;
@@ -210,11 +213,11 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
           resolve(value);
         };
         const safePrompt = sanitizeInlineLabel(prompt);
-        const rawPlaceholder = options?.placeholder;
+        const rawPlaceholder = opts ? safeProp(opts, 'placeholder') : undefined;
         const safePlaceholder = rawPlaceholder != null && rawPlaceholder !== ''
           ? sanitizeInlineLabel(rawPlaceholder)
           : undefined;
-        const rawDefaultValue = options?.defaultValue;
+        const rawDefaultValue = opts ? safeProp(opts, 'defaultValue') : undefined;
         const safeDefaultValue = rawDefaultValue != null
           ? sanitizeInlineLabel(rawDefaultValue)
           : undefined;
@@ -267,6 +270,16 @@ export function createTerminalPluginUIHost(deps: TerminalPluginUIHostDeps): Term
   };
 }
 
+const MAX_PANEL_LINES = 4096;
+
+function safeIsArray(value: unknown): value is readonly unknown[] {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
 function safeProp(obj: object, key: string): unknown {
   try {
     return (obj as Record<string, unknown>)[key];
@@ -276,14 +289,16 @@ function safeProp(obj: object, key: string): unknown {
 }
 
 function ownArrayIndexKeys(arr: readonly unknown[]): number[] {
-  let len: number;
+  let rawLen: unknown;
   let keys: string[];
   try {
-    len = arr.length;
+    rawLen = arr.length;
+    if (typeof rawLen !== 'number' || !Number.isFinite(rawLen) || rawLen <= 0) return [];
     keys = Object.keys(arr);
   } catch {
     return [];
   }
+  const len = rawLen;
   const indices: number[] = [];
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i]!;
@@ -291,7 +306,16 @@ function ownArrayIndexKeys(arr: readonly unknown[]): number[] {
     if (!Number.isInteger(idx) || idx < 0 || idx >= len || String(idx) !== key) continue;
     indices.push(idx);
   }
+  indices.sort((a, b) => a - b);
   return indices;
+}
+
+function pushSanitizedLines(out: string[], text: string): boolean {
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    if (out.length >= MAX_PANEL_LINES) return false;
+    out.push(sanitizeTerminalPlainText(line));
+  }
+  return out.length < MAX_PANEL_LINES;
 }
 
 function coerceText(value: unknown): string {
@@ -339,10 +363,8 @@ export function renderPluginPanelLines(
     const rendered = panel.render(safeWidth, safeHeight);
     const out: string[] = [];
     if (typeof rendered === 'string') {
-      for (const line of rendered.split(/\r\n|\r|\n/)) {
-        out.push(sanitizeTerminalPlainText(line));
-      }
-    } else if (Array.isArray(rendered)) {
+      pushSanitizedLines(out, rendered);
+    } else if (safeIsArray(rendered)) {
       for (const idx of ownArrayIndexKeys(rendered)) {
         let entry: unknown;
         try {
@@ -350,14 +372,29 @@ export function renderPluginPanelLines(
         } catch {
           continue;
         }
-        for (const line of coerceText(entry).split(/\r\n|\r|\n/)) {
-          out.push(sanitizeTerminalPlainText(line));
-        }
+        if (!pushSanitizedLines(out, coerceText(entry))) break;
       }
     } else {
-      for (const entry of rendered) {
-        for (const line of coerceText(entry).split(/\r\n|\r|\n/)) {
-          out.push(sanitizeTerminalPlainText(line));
+      const iterFn = rendered != null && (typeof rendered === 'object' || typeof rendered === 'function')
+        ? (rendered as Iterable<unknown>)[Symbol.iterator]
+        : undefined;
+      if (typeof iterFn !== 'function') {
+        throw new TypeError('Panel render result is not iterable');
+      }
+      const iter = iterFn.call(rendered);
+      try {
+        while (out.length < MAX_PANEL_LINES) {
+          const step = iter.next();
+          if (!step || typeof step !== 'object' || step.done) break;
+          if (!pushSanitizedLines(out, coerceText(step.value))) break;
+        }
+      } finally {
+        if (out.length >= MAX_PANEL_LINES) {
+          try {
+            if (typeof iter.return === 'function') iter.return();
+          } catch {
+            // Ignore cleanup errors on truncated iterators
+          }
         }
       }
     }

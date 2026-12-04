@@ -436,6 +436,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(isProgramChangingEnvName('CCACHE_COMPILERCHECK')).toBe(true);
     expect(isProgramChangingEnvName('BaseIntermediateOutputPath')).toBe(true);
     expect(isProgramChangingEnvName('CONTAINERS_STORAGE_CONF')).toBe(true);
+    expect(isProgramChangingEnvName('STORAGE_OPTS')).toBe(true);
+    expect(isProgramChangingEnvName('BUNDLER_SETUP')).toBe(true);
+    expect(isProgramChangingEnvName('GEM_VENDOR')).toBe(true);
+    expect(isProgramChangingEnvName('BeforeMicrosoftNETSdkTargets')).toBe(true);
+    expect(isProgramChangingEnvName('NuGetProps')).toBe(true);
+    expect(isProgramChangingEnvName('PKG_CONFIG_PRELOADED_FILES')).toBe(true);
     expect(isProgramChangingEnvName('TARGET_PKG_CONFIG_ALLOW_CROSS')).toBe(false);
     expect(isProgramChangingEnvName('PKG_CONFIG_x86_64_unknown_linux_gnu')).toBe(true);
     expect(isProgramChangingEnvName('TARGET_PKG_CONFIG')).toBe(true);
@@ -484,6 +490,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
           },
         },
       },
+      deepNameWrapped: {
+        surfaces: {
+          name: 'w1', key: 'k1',
+          value: { name: 'w2', key: 'k2', value: { name: 'ntfy', value: { topic: 'deep-name-secret' } } },
+        },
+      },
       'password ': 'whitespace-key-secret',
       'botToken. ': 'trailing-dot-ws-secret',
       boxedPair: { key: new String('password'), value: 'boxed-secret-val' },
@@ -506,9 +518,13 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     expect(((cardAndConfigProj['nulKeyPair'] as Record<string, Record<string, unknown>>)['value'])?.['topic']).toBe('[REDACTED]');
     const deepInner = (cardAndConfigProj['deepWrapped'] as { surfaces: { ntfy: { value: { value: { value: { topic: unknown } } } } } }).surfaces.ntfy.value.value.value;
     expect(deepInner.topic).toBe('[REDACTED]');
-    // Shared-reference DAG hits node budget and fails closed without exponential blowup.
-    let dag: Record<string, unknown> = { x: 'ok' };
-    for (let i = 0; i < 18; i++) dag = { a: dag, b: dag };
+    const deepNameInner = (cardAndConfigProj['deepNameWrapped'] as { surfaces: { value: { value: { value: { topic: unknown } } } } }).surfaces.value.value.value;
+    expect(deepNameInner.topic).toBe('[REDACTED]');
+    // Wide-leaf shared-reference DAG hits property budget immediately without hanging.
+    const wideLeaf: Record<string, string> = {};
+    for (let i = 0; i < 300; i++) wideLeaf[`k${i}`] = 'ok';
+    let dag: Record<string, unknown> = wideLeaf;
+    for (let i = 0; i < 10; i++) dag = { a: dag, b: dag };
     expect(JSON.stringify(projectSafeTelemetryValue(dag))).toContain('[REDACTED]');
     expect(cardAndConfigProj['password ']).toBe('[REDACTED]');
     expect(cardAndConfigProj['botToken. ']).toBe('[REDACTED]');
@@ -592,6 +608,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
       render: () => { throw new Error('render boom'); },
     };
     expect(renderPluginPanelLines(throwingTitlePanel, 80, 24)[0]).toContain('render error');
+    const infGenPanel = {
+      id: 'p-inf',
+      title: 'Inf',
+      render: () => (function* () { while (true) yield 'x'; })() as unknown as readonly string[],
+    };
+    expect(renderPluginPanelLines(infGenPanel, 80, 24).length).toBe(4096);
     expect(stringToLine('\x9d52;c;YQ==\x9c', 20).map((cell) => cell.char).join('').trim()).toBe('52;c;YQ==');
     const uiNotices: string[] = [];
     let capturedInputDefault: string | undefined;

@@ -284,12 +284,14 @@ export function buildBwrapArgv(input: BwrapArgvInput): string[] {
   }
   // … and cover the secrets inside any shown home folder or bound workspace/extra again, last, so no bind above exposes them.
   const overlayPaths = [...(input.readOnlyExtras ?? []), input.workspaceDir, ...input.writableExtras];
-  if (homeView) argv.push(...sandboxHomeCoverArgs(homeView, overlayPaths));
+  const maskedDirs: string[] = [];
+  if (homeView) argv.push(...sandboxHomeCoverArgs(homeView, overlayPaths, maskedDirs));
   if (input.maskHomeDir) {
     argv.push(...homeSecretsUnderBindsCoverArgs(
       input.maskHomeDir,
       overlayPaths,
       process.env,
+      maskedDirs,
     ));
   }
   // … and the GoodVibes state and the daemon's home wherever they are (outside $HOME, inside the workspace or a bound
@@ -299,6 +301,7 @@ export function buildBwrapArgv(input: BwrapArgvInput): string[] {
     process.env,
     input.maskHomeDir,
     input.readOnlyExtras ?? [],
+    maskedDirs,
   ));
   if (!input.networkEnabled) {
     argv.push('--unshare-net');
@@ -538,10 +541,6 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   const stateRootSet = new Set(stateRootVariants);
   const workspaceOrExtraVariants = [...workspaceVariants, ...writableExtraVariants];
   const eligibleFolderCandidates = [...workspaceOrExtraVariants, ...privateTmpVariants];
-  const allowedAncestors = [
-    ...eligibleFolderCandidates,
-    ...(homeView ? homeView.binds.flatMap((bind) => sbplPathVariants(bind.path)) : []),
-  ];
   const step5aRoots: string[] = [...stateRootVariants];
   const seenStep5aRoots = new Set<string>(step5aRoots);
   if (homeVariants.length > 0) {
@@ -551,11 +550,12 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
         targetVariants.some((target) => isPathInside(candidate, target)),
       );
       if (!insideEligibleFolder) continue;
+      // Blanket-deny Documents/Desktop/Downloads whenever a strictly nested candidate lies inside
+      // it (so neither external symlinks nor homeView.binds nor $HOME ancestors expose sibling files),
+      // then carve out only the strictly nested workspace/extra/tmp subpaths below.
       for (const target of targetVariants) {
         if (isProtectedCoverRoot(target) || seenStep5aRoots.has(target)) continue;
         if (eligibleFolderCandidates.some((candidate) => candidate === target)) continue;
-        const ancestorAllowed = allowedAncestors.some((candidate) => candidate !== target && isPathInside(target, candidate));
-        if (!ancestorAllowed && homeVariants.some((hv) => isPathInside(target, hv))) continue;
         seenStep5aRoots.add(target);
         step5aRoots.push(target);
       }
@@ -639,6 +639,7 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
   if (homeView) {
     for (const hidden of homeView.hidden) {
       for (const variant of sbplPathVariants(hidden.path)) {
+        if (stateRootSet.has(variant) || isProtectedCoverRoot(variant)) continue;
         pushFinalDeny(hidden.kind, variant);
       }
     }

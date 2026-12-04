@@ -1052,7 +1052,7 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
       expect(lastAllowWriteIdx).toBeGreaterThan(-1);
       expect(sshDenyWriteIdx).toBeGreaterThan(lastAllowWriteIdx);
 
-      // 2. Workspace inside ~/Documents/project remains readable without a later Documents deny overriding it, while ~/.ssh and ~/Desktop stay denied
+      // 2. Workspace inside ~/Documents/project is carved out AFTER the blanket ~/Documents deny (last-match-wins), while sibling ~/Documents entries, ~/.ssh, and ~/Desktop stay denied
       const docsProfile = buildSeatbeltProfile({
         workspaceDir: docsWorkspace,
         maskHomeDir: home,
@@ -1060,12 +1060,20 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
         privateTmpDir: realTmp,
         writableExtras: [],
       });
-      expect(docsProfile).toContain(`(allow file-read* (subpath "${canonicalDocsWs}"))`);
-      expect(docsProfile).not.toContain(`(deny file-read* (subpath "${join(canonicalHome, 'Documents')}"))`);
+      const docsLines = docsProfile.split('\n');
+      const canonicalDocs = join(canonicalHome, 'Documents');
+      const denyDocsReadIdx = docsLines.lastIndexOf(`(deny file-read* (subpath "${canonicalDocs}"))`);
+      const denyDocsWriteIdx = docsLines.lastIndexOf(`(deny file-write* (subpath "${canonicalDocs}"))`);
+      const allowDocsWsReadIdx = docsLines.lastIndexOf(`(allow file-read* (subpath "${canonicalDocsWs}"))`);
+      const allowDocsWsWriteIdx = docsLines.lastIndexOf(`(allow file-write* (subpath "${canonicalDocsWs}"))`);
+      expect(denyDocsReadIdx).toBeGreaterThan(-1);
+      expect(denyDocsWriteIdx).toBeGreaterThan(-1);
+      expect(allowDocsWsReadIdx).toBeGreaterThan(denyDocsReadIdx);
+      expect(allowDocsWsWriteIdx).toBeGreaterThan(denyDocsWriteIdx);
       expect(docsProfile).toContain(`(deny file-read* (subpath "${join(canonicalHome, '.ssh')}"))`);
       expect(docsProfile).toContain(`(deny file-read* (subpath "${join(canonicalHome, 'Desktop')}"))`);
 
-      // 2b. Documents writableExtras carve-out: writableExtra under ~/Documents stays writable with no blanket Documents deny
+      // 2b. Documents writableExtras carve-out: writableExtra under ~/Documents stays readable/writable AFTER the blanket Documents deny
       const docsExtra = join(home, 'Documents', 'shared-extra');
       mkdirSync(docsExtra, { recursive: true });
       const canonicalDocsExtra = realpathSync(docsExtra);
@@ -1076,9 +1084,15 @@ describe('Wave C security, portability, judgment, MCP, and late-2026 features', 
         privateTmpDir: realTmp,
         writableExtras: [docsExtra],
       });
-      expect(docsExtraProfile).toContain(`(allow file-write* (subpath "${canonicalDocsExtra}"))`);
-      expect(docsExtraProfile).not.toContain(`(deny file-read* (subpath "${join(canonicalHome, 'Documents')}"))`);
-      expect(docsExtraProfile).not.toContain(`(deny file-write* (subpath "${join(canonicalHome, 'Documents')}"))`);
+      const docsExtraLines = docsExtraProfile.split('\n');
+      const denyDocsExtraReadIdx = docsExtraLines.lastIndexOf(`(deny file-read* (subpath "${canonicalDocs}"))`);
+      const denyDocsExtraWriteIdx = docsExtraLines.lastIndexOf(`(deny file-write* (subpath "${canonicalDocs}"))`);
+      const allowDocsExtraReadIdx = docsExtraLines.lastIndexOf(`(allow file-read* (subpath "${canonicalDocsExtra}"))`);
+      const allowDocsExtraWriteIdx = docsExtraLines.lastIndexOf(`(allow file-write* (subpath "${canonicalDocsExtra}"))`);
+      expect(denyDocsExtraReadIdx).toBeGreaterThan(-1);
+      expect(denyDocsExtraWriteIdx).toBeGreaterThan(-1);
+      expect(allowDocsExtraReadIdx).toBeGreaterThan(denyDocsExtraReadIdx);
+      expect(allowDocsExtraWriteIdx).toBeGreaterThan(denyDocsExtraWriteIdx);
 
       // 2c. .goodvibes worktree carve-out: no blanket ~/.goodvibes deny clobbering coverAround, while sibling secrets stay denied
       const gvDir = join(home, '.goodvibes');

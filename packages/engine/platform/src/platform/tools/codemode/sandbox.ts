@@ -54,14 +54,16 @@ export interface CodemodeExecutionResult {
   readonly spilledToFile?: string | undefined;
 }
 
-let cachedModulePromise: Promise<QuickJSWASMModule> | null = null;
-
+/**
+ * Instantiate a fresh QuickJS WASM module per script execution so every
+ * untrusted execution gets isolated linear memory (preventing cross-execution
+ * memory corruption or secret leakage if a guest triggers QuickJS OOM).
+ */
 function loadQuickJSModule(): Promise<QuickJSWASMModule> {
   const variant = ('default' in (RELEASE_SYNC as object)
     ? (RELEASE_SYNC as unknown as { default: QuickJSSyncVariant }).default
     : (RELEASE_SYNC as unknown as QuickJSSyncVariant));
-  cachedModulePromise ??= newQuickJSWASMModuleFromVariant(variant);
-  return cachedModulePromise;
+  return newQuickJSWASMModuleFromVariant(variant);
 }
 
 /**
@@ -100,10 +102,15 @@ function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle 
 }
 
 /**
- * Construct a QuickJS Error handle safely without risking ctx.newError embedding
- * a JS_EXCEPTION sentinel into Error.message under QuickJS OOM.
+ * Construct a QuickJS Error handle safely using the pre-captured intrinsic
+ * `%Error%` constructor (untamperable by guest mutations to `globalThis.Error`)
+ * and without risking `ctx.newError` embedding `JS_EXCEPTION` under QuickJS OOM.
  */
-function newSafeQuickJSError(ctx: QuickJSContext, message: string): QuickJSHandle {
+function newSafeQuickJSError(
+  ctx: QuickJSContext,
+  makeErrorFn: QuickJSHandle | undefined,
+  message: string,
+): QuickJSHandle {
   const candidates = [
     message,
     message.length > 512 ? `${message.slice(0, 512)}…` : undefined,
@@ -111,9 +118,24 @@ function newSafeQuickJSError(ctx: QuickJSContext, message: string): QuickJSHandl
   ];
   for (const candidate of candidates) {
     if (candidate === undefined) continue;
-    const res = ctx.evalCode(`new Error(${JSON.stringify(candidate)})`);
-    if (!res.error) return res.value;
-    if (res.error.alive) res.error.dispose();
+    const strRes = ctx.evalCode(`(${JSON.stringify(candidate)})`);
+    if (strRes.error) {
+      if (strRes.error.alive) strRes.error.dispose();
+      continue;
+    }
+    try {
+      if (makeErrorFn && makeErrorFn.alive) {
+        const callRes = ctx.callFunction(makeErrorFn, ctx.undefined, strRes.value);
+        if (!callRes.error) return callRes.value;
+        if (callRes.error.alive) callRes.error.dispose();
+      } else {
+        const res = ctx.evalCode(`new Error(${JSON.stringify(candidate)})`);
+        if (!res.error) return res.value;
+        if (res.error.alive) res.error.dispose();
+      }
+    } finally {
+      if (strRes.value.alive) strRes.value.dispose();
+    }
   }
   throw new Error('QuickJS OOM while allocating Error handle.');
 }
@@ -293,7 +315,9 @@ export async function executeCodemodeScript(
   // Prevent unhandledRejection if the script fails/returns early or signal aborts before Promise.race.
   abortPromise.catch(() => {});
 
-  let unconsumedSettled: Awaited<ReturnType<typeof ctx.resolvePromise>> | undefined;
+  let unconsumedSettled: { readonly value?: QuickJSHandle; readonly error?: QuickJSHandle } | undefined;
+  let intrinsicMakeError: QuickJSHandle | undefined;
+  let intrinsicAwaitValue: QuickJSHandle | undefined;
   try {
     // 1. console.{log,info,warn,error}
     const consoleObj = ctx.newObject();
@@ -398,7 +422,7 @@ export async function executeCodemodeScript(
       const msg = reason instanceof Error ? reason.message : String(reason);
       let settled = false;
       try {
-        const errHandle = newSafeQuickJSError(ctx, msg);
+        const errHandle = newSafeQuickJSError(ctx, intrinsicMakeError, msg);
         try { deferred.reject(errHandle); settled = true; } finally { if (errHandle.alive) errHandle.dispose(); }
       } catch {
         // Under severe QuickJS OOM even a short Error allocation can fail; still reject the promise
@@ -524,10 +548,15 @@ export async function executeCodemodeScript(
     ctx.setProp(ctx.global, 'models', modelsObj);
     modelsObj.dispose();
 
-    // 7. Build ergonomic `tools` object with flat calls + nested namespace proxies
+    // 7. Capture untamperable %Error% and %Promise% intrinsics before guest code runs,
+    //    and build ergonomic `tools` object with flat calls + nested namespace proxies.
     const toolNamesJson = JSON.stringify(host.catalog.map((c) => c.name));
     const bootstrapResult = ctx.evalCode(`
       (() => {
+        const IntrinsicError = Error;
+        const IntrinsicPromise = Promise;
+        const intrinsicPromiseResolve = IntrinsicPromise.resolve.bind(IntrinsicPromise);
+        const intrinsicPromiseThen = IntrinsicPromise.prototype.then;
         const names = ${toolNamesJson};
         const nameSet = new Set(names);
         const invoke = (name, args) => __invokeTool(name, args === undefined ? {} : args);
@@ -549,9 +578,20 @@ export async function executeCodemodeScript(
             if (typeof prop !== 'string') return undefined;
             if (prop in target) return target[prop];
             if (nameSet.has(prop)) return (args) => invoke(prop, args);
-            throw new Error('Unknown tool "' + prop + '". Use searchTools() or ALL_TOOLS to discover available tools.');
+            throw new IntrinsicError('Unknown tool "' + prop + '". Use searchTools() or ALL_TOOLS to discover available tools.');
           }
         });
+        return {
+          makeError: (msg) => new IntrinsicError(msg),
+          awaitValue: (val, onOk, onErr) => {
+            let done = false;
+            intrinsicPromiseThen.call(
+              intrinsicPromiseResolve(val),
+              (v) => { if (!done) { done = true; onOk(v); } },
+              (e) => { if (!done) { done = true; onErr(e); } },
+            );
+          },
+        };
       })();
     `);
     if (bootstrapResult.error) {
@@ -559,9 +599,14 @@ export async function executeCodemodeScript(
       if (bootstrapResult.error.alive) bootstrapResult.error.dispose();
       throw new Error(`Codemode bootstrap failed: ${errText}`);
     }
-    bootstrapResult.value.dispose();
+    try {
+      intrinsicMakeError = ctx.getProp(bootstrapResult.value, 'makeError');
+      intrinsicAwaitValue = ctx.getProp(bootstrapResult.value, 'awaitValue');
+    } finally {
+      if (bootstrapResult.value.alive) bootstrapResult.value.dispose();
+    }
 
-    // 8. Evaluate transpiled script and await top-level promise
+    // 8. Evaluate transpiled script and await top-level promise via captured %Promise% intrinsics
     if (signal?.aborted) {
       return {
         success: false,
@@ -584,16 +629,41 @@ export async function executeCodemodeScript(
       };
     }
 
-    let promiseState: ReturnType<QuickJSContext['resolvePromise']>;
+    type SettledQuickJS = { readonly value?: QuickJSHandle; readonly error?: QuickJSHandle };
+    let resolveTopPromise!: (res: SettledQuickJS) => void;
+    let hostSettled = false;
+    const promiseState = new Promise<SettledQuickJS>((resolve) => {
+      resolveTopPromise = resolve;
+    });
+    const onOkHandle = ctx.newFunction('__gvAwaitOk', (valHandle) => {
+      if (hostSettled || disposed) return;
+      hostSettled = true;
+      const dup = (valHandle ?? ctx.undefined).dup();
+      const settledResult: SettledQuickJS = { value: dup };
+      unconsumedSettled = settledResult;
+      resolveTopPromise(settledResult);
+    });
+    const onErrHandle = ctx.newFunction('__gvAwaitErr', (errHandle) => {
+      if (hostSettled || disposed) return;
+      hostSettled = true;
+      const dup = (errHandle ?? ctx.undefined).dup();
+      const settledResult: SettledQuickJS = { error: dup };
+      unconsumedSettled = settledResult;
+      resolveTopPromise(settledResult);
+    });
     try {
-      promiseState = ctx.resolvePromise(evalResult.value);
+      const attachRes = ctx.callFunction(intrinsicAwaitValue, ctx.undefined, evalResult.value, onOkHandle, onErrHandle);
+      if (attachRes.error) {
+        const errText = formatQuickJSError(ctx.dump(attachRes.error));
+        if (attachRes.error.alive) attachRes.error.dispose();
+        throw new Error(errText);
+      }
+      if (attachRes.value.alive) attachRes.value.dispose();
     } finally {
+      if (onOkHandle.alive) onOkHandle.dispose();
+      if (onErrHandle.alive) onErrHandle.dispose();
       if (evalResult.value.alive) evalResult.value.dispose();
     }
-    void promiseState.then((res) => {
-      if (disposed) return;
-      unconsumedSettled = res;
-    }).catch(() => {});
     drainPendingJobs();
 
     const settled = await Promise.race([promiseState, abortPromise]);
@@ -611,8 +681,8 @@ export async function executeCodemodeScript(
       };
     }
 
-    const returnVal = ctx.dump(settled.value);
-    if (settled.value.alive) settled.value.dispose();
+    const returnVal = settled.value ? ctx.dump(settled.value) : undefined;
+    if (settled.value?.alive) settled.value.dispose();
 
     const sections: string[] = [];
     if (consoleLines.length > 0) sections.push(consoleLines.join('\n'));
@@ -649,12 +719,20 @@ export async function executeCodemodeScript(
     disposed = true;
     if (unconsumedSettled) {
       try {
-        if (unconsumedSettled.error) unconsumedSettled.error.dispose();
-        else unconsumedSettled.value.dispose();
+        if (unconsumedSettled.error?.alive) unconsumedSettled.error.dispose();
+        if (unconsumedSettled.value?.alive) unconsumedSettled.value.dispose();
       } catch {
         // ignore settled handle cleanup errors
       }
       unconsumedSettled = undefined;
+    }
+    if (intrinsicMakeError) {
+      try { if (intrinsicMakeError.alive) intrinsicMakeError.dispose(); } catch { /* ignore */ }
+      intrinsicMakeError = undefined;
+    }
+    if (intrinsicAwaitValue) {
+      try { if (intrinsicAwaitValue.alive) intrinsicAwaitValue.dispose(); } catch { /* ignore */ }
+      intrinsicAwaitValue = undefined;
     }
     for (const deferred of pendingDeferreds) {
       try {
@@ -667,13 +745,12 @@ export async function executeCodemodeScript(
     try {
       ctx.dispose();
     } catch {
-      // A QuickJS WASM abort invalidates the shared module instance; drop cache so next call recovers cleanly.
-      cachedModulePromise = null;
+      // ignore teardown errors after interrupt
     }
     try {
       runtime.dispose();
     } catch {
-      cachedModulePromise = null;
+      // ignore teardown errors after interrupt
     }
   }
 }

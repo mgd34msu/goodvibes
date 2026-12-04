@@ -288,7 +288,7 @@ function promptFirstInvocation(command: string): string | undefined {
  */
 export function shouldRerunUnderPty(interaction: ExecInteractionRuntime | null, cmdInput: ExecCommandInput, result: ExecCommandResult, command: string): boolean {
   if (!interaction?.availability.available || cmdInput.interactive === false) return false;
-  if (cmdInput.background || cmdInput.until || result.success || result.pty || result.denied || result.cancelled) return false;
+  if (cmdInput.background || cmdInput.until || result.success || result.pty || result.denied || result.cancelled || result.timed_out) return false;
   if (terminalRequiredNote(result.stderr) === undefined || result.stdout.trim().length > 0) return false;
   const program = promptFirstInvocation(command);
   if (program === undefined) return false;

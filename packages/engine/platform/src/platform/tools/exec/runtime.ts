@@ -90,10 +90,14 @@ function appendCapped(sink: CaptureSink, chunk: string): void {
  * tool-registration path supplies a defaultWorkingDirectory.
  */
 function requireWorkingDirectory(input: ExecInput, defaultWorkingDirectory?: string): string {
+  const defaultDir = defaultWorkingDirectory?.trim();
   const explicit = input.working_dir?.trim();
-  if (explicit) return explicit;
-  if (defaultWorkingDirectory && defaultWorkingDirectory.trim().length > 0) {
-    return defaultWorkingDirectory;
+  if (explicit) {
+    if (isAbsolute(explicit)) return explicit;
+    return defaultDir ? resolve(defaultDir, explicit) : resolve(explicit);
+  }
+  if (defaultDir) {
+    return isAbsolute(defaultDir) ? defaultDir : resolve(defaultDir);
   }
   throw new Error('exec requires an explicit working_dir');
 }
@@ -418,7 +422,8 @@ async function runCommand(
     // all `beforeSpawn` holds without one). The rerun gets what is left of the command's timeout.
     if (policy.capturedInput || admission || !shouldRerunUnderPty(policy.interaction, cmdInput, result, cmdStr)) return result;
     const budget = cmdInput.timeout_ms ?? globalTimeout;
-    const remaining = budget > 0 ? Math.max(1, budget - (Date.now() - started)) : 0;
+    const remaining = budget > 0 ? budget - (Date.now() - started) : 0;
+    if (budget > 0 && remaining <= 0) return result;
     const rerun = await runAdmittedCommand(processManager, overflowHandler, featureFlags, cmdStr, { ...cmdInput, interactive: true, timeout_ms: remaining }, workingDirectory, globalTimeout, scrub, policy, plan, assertCurrent, executionSignal, assertCurrent, deferPrivateTmpCleanup);
     return { ...rerun, warnings: [...(rerun.warnings ?? []), 'The piped run failed because the command needed a terminal, so it was run again under one.'] };
   } finally {
@@ -528,10 +533,23 @@ async function runAdmittedCommand(
   // wraps the PTY allocation). Detected prompts ride the approval machinery
   // via the interaction seam; the runner + detection live in interactive.ts.
   if (shouldRunInteractive(interaction, cmdInput)) {
-    return attachWithheld(await runInteractiveCommand({
+    const rawPty = await runInteractiveCommand({
       cmdStr, cwd, env: mergedEnv, timeoutMs, startTime, sandboxArgv,
       interaction: interaction!, signal, beforeSpawn,
-    }));
+    });
+    const stdoutResult = await truncate(overflowHandler, rawPty.stdout, 'stdout');
+    const stderrResult = await truncate(overflowHandler, rawPty.stderr, 'stderr');
+    const boundedPty: ExecCommandResult = {
+      ...rawPty,
+      stdout: stdoutResult.text,
+      stderr: stderrResult.text,
+      ...(stdoutResult.truncated ? { stdout_truncated: true } : {}),
+      ...(stderrResult.truncated ? { stderr_truncated: true } : {}),
+    };
+    const checkedPty = boundedPty.timed_out || boundedPty.cancelled || boundedPty.denied || boundedPty.prompt_declined
+      ? boundedPty
+      : applyExpectations(boundedPty, cmdInput.expect, boundedPty.exit_code);
+    return attachWithheld(checkedPty);
   }
 
   // The reading, isolated matcher and child share this invocation's lifetime.
@@ -558,6 +576,7 @@ async function runAdmittedCommand(
   const stopSentinel = new Promise<void>((res) => { stopResolve = res; });
 
   if (timeoutMs > 0) killTimer = setTimeout(async () => {
+    if (cancelled) return;
     timedOut = true;
     try {
       await stopForeground(proc);
@@ -572,6 +591,7 @@ async function runAdmittedCommand(
   const onAbort = (): void => {
     if (timedOut || cancelled) return;
     cancelled = true;
+    clearTimeout(killTimer);
     void (async () => {
       try {
         await stopForeground(proc);
@@ -687,6 +707,7 @@ async function runCommandWithProgress(
   const stopSentinel = new Promise<void>((res) => { stopResolve = res; });
 
   if (timeoutMs > 0) killTimer = setTimeout(async () => {
+    if (cancelled) return;
     timedOut = true;
     try {
       await stopForeground(proc);
@@ -700,6 +721,7 @@ async function runCommandWithProgress(
   const onAbort = (): void => {
     if (timedOut || cancelled) return;
     cancelled = true;
+    clearTimeout(killTimer);
     void (async () => {
       try {
         await stopForeground(proc);
@@ -1081,7 +1103,7 @@ async function decideRetry(
   signal: AbortSignal | undefined,
 ): Promise<RetryDecision> {
   signal?.throwIfAborted();
-  if (result.timed_out || result.cancelled) return { retry: false };
+  if (result.timed_out || result.cancelled || result.denied || result.prompt_declined) return { retry: false };
   const retryOn = allowed ?? DEFAULT_RETRY_ON;
   const known = knownFailure(result);
   if (known !== undefined) return { retry: known !== 'lasting' && retryOn.includes(known) };

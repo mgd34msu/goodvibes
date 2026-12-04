@@ -417,7 +417,8 @@ async function runCommand(
     // that approval covered one run (so the rerun's spawn guard is the invocation check alone, which is
     // all `beforeSpawn` holds without one). The rerun gets what is left of the command's timeout.
     if (policy.capturedInput || admission || !shouldRerunUnderPty(policy.interaction, cmdInput, result, cmdStr)) return result;
-    const remaining = Math.max(1, (cmdInput.timeout_ms ?? globalTimeout) - (Date.now() - started));
+    const budget = cmdInput.timeout_ms ?? globalTimeout;
+    const remaining = budget > 0 ? Math.max(1, budget - (Date.now() - started)) : 0;
     const rerun = await runAdmittedCommand(processManager, overflowHandler, featureFlags, cmdStr, { ...cmdInput, interactive: true, timeout_ms: remaining }, workingDirectory, globalTimeout, scrub, policy, plan, assertCurrent, executionSignal, assertCurrent, deferPrivateTmpCleanup);
     return { ...rerun, warnings: [...(rerun.warnings ?? []), 'The piped run failed because the command needed a terminal, so it was run again under one.'] };
   } finally {

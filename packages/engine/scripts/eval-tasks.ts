@@ -45,7 +45,8 @@ for (let i = 0; i < args.length; i++) {
     continue;
   }
   if (token === '-h' || token === '--help') {
-    failUsage('Help requested.');
+    console.log(USAGE);
+    process.exit(0);
   }
   if (token.startsWith('-')) {
     const eq = token.indexOf('=');
@@ -61,7 +62,14 @@ for (let i = 0; i < args.length; i++) {
       val = token.slice(eq + 1);
     } else {
       const next = args[i + 1];
-      if (next === undefined || KNOWN_VALUE_FLAGS.has(next) || next === '--' || next === '--help' || next === '-h') {
+      const nextFlag = next !== undefined && next.includes('=') ? next.slice(0, next.indexOf('=')) : next;
+      if (
+        next === undefined
+        || (nextFlag !== undefined && KNOWN_VALUE_FLAGS.has(nextFlag))
+        || next === '--'
+        || next === '--help'
+        || next === '-h'
+      ) {
         failUsage(`Missing value for option: ${flag}`);
       }
       val = next;

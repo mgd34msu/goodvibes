@@ -65,10 +65,12 @@ if [ ! -f "$READY_FILE" ]; then
   TMP_DIR=""
   cleanup() {
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
-      rm -rf "$TMP_DIR"
+      chmod -R u+w "$TMP_DIR" 2>/dev/null || true
+      rm -rf "$TMP_DIR" 2>/dev/null || true
     fi
     if [ "$LOCKED" -eq 1 ]; then
       rmdir "$LOCK_DIR" 2>/dev/null || true
+      LOCKED=0
     fi
   }
   trap cleanup EXIT
@@ -90,11 +92,12 @@ if [ ! -f "$READY_FILE" ]; then
     fi
     # Clean any partial directory from an interrupted previous run before initializing.
     if [ -e "$CACHE_ROOT" ]; then
+      chmod -R u+w "$CACHE_ROOT" 2>/dev/null || true
       rm -rf "$CACHE_ROOT"
     fi
     # Create TMP_DIR inside CACHE_PARENT (same filesystem) so mv is an atomic rename(2).
     TMP_DIR="$(mktemp -d "$CACHE_PARENT/.init-3.8.0.XXXXXX")"
-    cp -a "$SRC_ROOT/." "$TMP_DIR/"
+    cp -R --no-preserve=mode "$SRC_ROOT/." "$TMP_DIR/"
     chmod -R u+w "$TMP_DIR"
     (cd "$TMP_DIR" && "@BUN@/bin/bun" install --frozen-lockfile --ignore-scripts >/dev/null 2>&1 || "@BUN@/bin/bun" install --frozen-lockfile)
     touch "$TMP_DIR/.ready"

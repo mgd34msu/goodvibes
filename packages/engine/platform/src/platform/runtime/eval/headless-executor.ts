@@ -64,40 +64,65 @@ export interface HeadlessRunExecutorOptions {
 
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 
-/** The last JSON object the run printed, even if trailing non-JSON text followed it. */
+/**
+ * The last JSON object the run printed, even if leading logs or trailing
+ * non-JSON text surround it. Runs in O(N) time with a single forward pass.
+ */
 function lastJson(stdout: string): Record<string, unknown> | undefined {
   const text = stdout.trim();
-  for (let end = text.lastIndexOf('}'); end >= 0; end = end > 0 ? text.lastIndexOf('}', end - 1) : -1) {
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    for (let i = end; i >= 0; i--) {
-      const ch = text[i]!;
-      // Fast balanced-brace backward scan is approximate for escaped quotes, so also fall back
-      // to trying each candidate '{' before `end` when needed.
-      if (ch === '}' && !inString) depth++;
-      else if (ch === '{' && !inString) {
-        depth--;
-        if (depth === 0) {
-          try {
-            const value: unknown = JSON.parse(text.slice(i, end + 1));
-            if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
-          } catch {
-            // Try scanning remaining '{' candidates before `end`.
-          }
-        }
+  if (!text) return undefined;
+  // Fast path: stdout is a single JSON object.
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const whole: unknown = JSON.parse(text);
+      if (whole !== null && typeof whole === 'object' && !Array.isArray(whole)) {
+        return whole as Record<string, unknown>;
       }
-      if (ch === '"' && !escaped) inString = !inString;
-      escaped = false;
+    } catch {
+      // Fall through to span scanner (e.g. two adjacent JSON objects or trailing braces).
     }
-    // Fallback for strings containing braces or escaped quotes: try each '{' before `end`.
-    for (let start = text.lastIndexOf('{', end); start >= 0; start = start > 0 ? text.lastIndexOf('{', start - 1) : -1) {
-      try {
-        const value: unknown = JSON.parse(text.slice(start, end + 1));
-        if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
-      } catch {
-        // Not the matching object start; continue searching earlier '{'.
+  }
+  const spans: Array<[number, number]> = [];
+  const openStack: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (ch === '\n' || ch === '\r') {
+        // Valid JSON strings cannot contain raw unescaped line breaks; recover from stray quotes in logs.
+        inString = false;
+        escaped = false;
+      } else if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
       }
+      continue;
+    }
+    if (ch === '"') {
+      if (openStack.length > 0) inString = true;
+    } else if (ch === '{') {
+      openStack.push(i);
+    } else if (ch === '}') {
+      const start = openStack.pop();
+      if (start !== undefined) {
+        spans.push([start, i + 1]);
+      }
+    }
+  }
+  // Parse balanced `{...}` spans from last to first (outer object always closes after its nested objects).
+  for (let idx = spans.length - 1; idx >= 0 && spans.length - idx <= 32; idx--) {
+    const [start, end] = spans[idx]!;
+    try {
+      const value: unknown = JSON.parse(text.slice(start, end));
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+        return value as Record<string, unknown>;
+      }
+    } catch {
+      // Non-JSON braced block (e.g. JS/log snippet); check earlier candidate.
     }
   }
   return undefined;

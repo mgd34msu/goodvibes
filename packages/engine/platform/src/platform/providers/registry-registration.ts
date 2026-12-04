@@ -364,6 +364,9 @@ export class RegistryRegistrationController {
     // the provider's own list is seeded too when it declares a model source.
     this.deps.admit(provider, { nativeModels: true });
     this.runtimeProviderNames.add(provider.name);
+    if (this.discoveredProviderNames.delete(provider.name)) {
+      this.discoveredModels = this.discoveredModels.filter((model) => model.provider !== provider.name);
+    }
     const incoming = models.map((model) => withRegistryKey({
       ...model,
       provider: provider.name,
@@ -423,8 +426,9 @@ export class RegistryRegistrationController {
     this.discoveredRegistrations += 1;
     this.discoveredServers = [...servers];
     for (const borrower of this.discoveryBorrowers) borrower.registerDiscoveredProviders([...servers]);
-    // Unregister previously discovered providers
+    // Unregister previously discovered providers (never clobbering a runtime provider that replaced one)
     for (const name of this.discoveredProviderNames) {
+      if (this.runtimeProviderNames.has(name)) continue;
       this.deps.providers.delete(name);
       recordProviderAdapterKind({ name });
     }

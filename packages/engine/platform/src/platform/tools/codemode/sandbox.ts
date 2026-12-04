@@ -93,10 +93,29 @@ function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle 
   const parsed = ctx.evalCode(`(${serialized})`);
   if (parsed.error) {
     const errVal = ctx.dump(parsed.error);
-    parsed.error.dispose();
+    if (parsed.error.alive) parsed.error.dispose();
     throw new Error(`Failed to marshal value into QuickJS: ${String(errVal)}`);
   }
   return parsed.value;
+}
+
+/**
+ * Construct a QuickJS Error handle safely without risking ctx.newError embedding
+ * a JS_EXCEPTION sentinel into Error.message under QuickJS OOM.
+ */
+function newSafeQuickJSError(ctx: QuickJSContext, message: string): QuickJSHandle {
+  const candidates = [
+    message,
+    message.length > 512 ? `${message.slice(0, 512)}…` : undefined,
+    'Host operation failed (sandbox memory limit).',
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined) continue;
+    const res = ctx.evalCode(`new Error(${JSON.stringify(candidate)})`);
+    if (!res.error) return res.value;
+    if (res.error.alive) res.error.dispose();
+  }
+  throw new Error('QuickJS OOM while allocating Error handle.');
 }
 
 function normalizeImageInput(raw: string, explicitMime?: string): CodemodeImageOutput | null {
@@ -379,11 +398,11 @@ export async function executeCodemodeScript(
       const msg = reason instanceof Error ? reason.message : String(reason);
       let settled = false;
       try {
-        const errHandle = ctx.newError(msg);
-        try { deferred.reject(errHandle); settled = true; } finally { errHandle.dispose(); }
+        const errHandle = newSafeQuickJSError(ctx, msg);
+        try { deferred.reject(errHandle); settled = true; } finally { if (errHandle.alive) errHandle.dispose(); }
       } catch {
-        // Under QuickJS OOM even ctx.newError can fail; still reject the promise so
-        // awaited guest code settles immediately instead of hanging until timeout.
+        // Under severe QuickJS OOM even a short Error allocation can fail; still reject the promise
+        // so awaited guest code settles immediately instead of hanging until timeout.
         try { deferred.reject(ctx.undefined); settled = true; } catch { /* leave in pendingDeferreds for finally teardown */ }
       }
       if (settled) {
@@ -408,19 +427,18 @@ export async function executeCodemodeScript(
           if (disposed || aborted) return;
           try {
             if (!toolResult.success) {
-              const errHandle = ctx.newError(toolResult.error ?? `Tool "${toolName}" failed.`);
-              try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
-            } else {
-              let payload: unknown = toolResult.output ?? '';
-              if (typeof payload === 'string') {
-                const trimmed = payload.trim();
-                if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-                  try { payload = JSON.parse(trimmed); } catch { /* Keep raw string */ }
-                }
-              }
-              const valHandle = hostValueToQuickJS(ctx, payload);
-              try { deferred.resolve(valHandle); } finally { valHandle.dispose(); }
+              rejectDeferredSafely(deferred, toolResult.error ?? `Tool "${toolName}" failed.`);
+              return;
             }
+            let payload: unknown = toolResult.output ?? '';
+            if (typeof payload === 'string') {
+              const trimmed = payload.trim();
+              if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+                try { payload = JSON.parse(trimmed); } catch { /* Keep raw string */ }
+              }
+            }
+            const valHandle = hostValueToQuickJS(ctx, payload);
+            try { deferred.resolve(valHandle); } finally { if (valHandle.alive) valHandle.dispose(); }
             pendingDeferreds.delete(deferred);
             drainPendingJobs();
           } catch (marshalErr) {
@@ -538,7 +556,7 @@ export async function executeCodemodeScript(
     `);
     if (bootstrapResult.error) {
       const errText = formatQuickJSError(ctx.dump(bootstrapResult.error));
-      bootstrapResult.error.dispose();
+      if (bootstrapResult.error.alive) bootstrapResult.error.dispose();
       throw new Error(`Codemode bootstrap failed: ${errText}`);
     }
     bootstrapResult.value.dispose();
@@ -556,7 +574,7 @@ export async function executeCodemodeScript(
     const evalResult = ctx.evalCode(jsCode, 'codemode.ts');
     if (evalResult.error) {
       const errText = formatQuickJSError(ctx.dump(evalResult.error));
-      evalResult.error.dispose();
+      if (evalResult.error.alive) evalResult.error.dispose();
       return {
         success: false,
         output: [...consoleLines, ...textOutputs].join('\n'),
@@ -570,7 +588,7 @@ export async function executeCodemodeScript(
     try {
       promiseState = ctx.resolvePromise(evalResult.value);
     } finally {
-      evalResult.value.dispose();
+      if (evalResult.value.alive) evalResult.value.dispose();
     }
     void promiseState.then((res) => {
       if (disposed) return;
@@ -583,7 +601,7 @@ export async function executeCodemodeScript(
 
     if (settled.error) {
       const errText = formatQuickJSError(ctx.dump(settled.error));
-      settled.error.dispose();
+      if (settled.error.alive) settled.error.dispose();
       return {
         success: false,
         output: [...consoleLines, ...textOutputs].join('\n'),
@@ -594,7 +612,7 @@ export async function executeCodemodeScript(
     }
 
     const returnVal = ctx.dump(settled.value);
-    settled.value.dispose();
+    if (settled.value.alive) settled.value.dispose();
 
     const sections: string[] = [];
     if (consoleLines.length > 0) sections.push(consoleLines.join('\n'));

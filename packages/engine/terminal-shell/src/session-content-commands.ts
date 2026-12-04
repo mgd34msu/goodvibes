@@ -65,49 +65,52 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
         const exportMessages = policy.markdown(messages);
         if (policy.redact) {
           const customRedact = policy.redact;
+          let redactedAny = false;
+          const redactText = async (text: string): Promise<string> => {
+            redactedAny = true;
+            return customRedact(text, ctx);
+          };
           const redactLeafStrings = async (value: unknown): Promise<unknown> => {
-            if (typeof value === 'string') return customRedact(value, ctx);
+            if (typeof value === 'string') return redactText(value);
             if (Array.isArray(value)) return Promise.all(value.map((item) => redactLeafStrings(item)));
             if (value !== null && typeof value === 'object') {
               const out: Record<string, unknown> = {};
               for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-                out[k] = await redactLeafStrings(v);
+                const redKey = await redactText(k);
+                out[redKey] = await redactLeafStrings(v);
               }
               return out;
             }
             return value;
           };
-          // Always invoke custom policy.redact BEFORE HTML escaping (and even for empty transcripts
-          // so any cancellation/source-lifetime guard bound to policy.redact runs), never on rendered HTML tags.
-          if (exportMessages.length === 0 && !metadata.title) {
-            await customRedact('', ctx);
-          }
           const redactedMetadata = {
-            ...metadata,
-            ...(metadata.title !== undefined ? { title: await customRedact(metadata.title, ctx) } : {}),
+            ...(metadata.model !== undefined ? { model: await redactText(metadata.model) } : {}),
+            ...(metadata.provider !== undefined ? { provider: await redactText(metadata.provider) } : {}),
+            ...(metadata.sessionId !== undefined ? { sessionId: await redactText(metadata.sessionId) } : {}),
+            ...(metadata.title !== undefined ? { title: await redactText(metadata.title) } : {}),
           };
           const preRedacted = await Promise.all(
             exportMessages.map(async (m) => ({
               ...m,
               content: typeof m.content === 'string'
-                ? await customRedact(m.content, ctx)
+                ? await redactText(m.content)
                 : await Promise.all(
                     m.content.map(async (part) => (
                       part.type === 'text'
-                        ? { ...part, text: await customRedact(part.text, ctx) }
+                        ? { ...part, text: await redactText(part.text) }
                         : part
                     )),
                   ),
-              ...(m.reasoningSummary !== undefined ? { reasoningSummary: await customRedact(m.reasoningSummary, ctx) } : {}),
-              ...(m.reasoningContent !== undefined ? { reasoningContent: await customRedact(m.reasoningContent, ctx) } : {}),
-              ...(m.toolName !== undefined ? { toolName: await customRedact(m.toolName, ctx) } : {}),
-              ...(m.callId !== undefined ? { callId: await customRedact(m.callId, ctx) } : {}),
+              ...(m.reasoningSummary !== undefined ? { reasoningSummary: await redactText(m.reasoningSummary) } : {}),
+              ...(m.reasoningContent !== undefined ? { reasoningContent: await redactText(m.reasoningContent) } : {}),
+              ...(m.toolName !== undefined ? { toolName: await redactText(m.toolName) } : {}),
+              ...(m.callId !== undefined ? { callId: await redactText(m.callId) } : {}),
               ...(m.toolCalls !== undefined
                 ? {
                     toolCalls: await Promise.all(
                       m.toolCalls.map(async (tc) => ({
                         ...tc,
-                        name: await customRedact(tc.name, ctx),
+                        name: await redactText(tc.name),
                         arguments: (await redactLeafStrings(tc.arguments)) as Record<string, unknown>,
                       })),
                     ),
@@ -115,6 +118,11 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
                 : {}),
             })),
           );
+          // Guarantee custom policy.redact runs at least once (e.g. for empty or image-only transcripts
+          // with no metadata) so any cancellation/source-lifetime guard bound to policy.redact always executes.
+          if (!redactedAny) {
+            await redactText('');
+          }
           fileContent = await exportToHTML(preRedacted, redactedMetadata, { redact: true });
         } else {
           // Built-in exportToHTML redaction strips binary attachments and runs structured + text redaction before HTML escaping.

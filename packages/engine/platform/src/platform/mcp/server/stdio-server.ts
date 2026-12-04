@@ -410,13 +410,12 @@ export interface ChunkSink {
   write(chunk: string): unknown;
 }
 
-const textDecoder = new TextDecoder();
-
 /** Turn a byte/string chunk stream into an async iterable of newline-delimited lines. */
 export async function* readLines(source: ChunkSource): AsyncIterable<string> {
+  const decoder = new TextDecoder();
   let buffer = '';
   for await (const chunk of source) {
-    buffer += typeof chunk === 'string' ? chunk : textDecoder.decode(chunk, { stream: true });
+    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
     let newlineIndex = buffer.indexOf('\n');
     while (newlineIndex !== -1) {
       yield buffer.slice(0, newlineIndex);
@@ -424,6 +423,7 @@ export async function* readLines(source: ChunkSource): AsyncIterable<string> {
       newlineIndex = buffer.indexOf('\n');
     }
   }
+  buffer += decoder.decode();
   if (buffer.trim().length > 0) yield buffer;
 }
 

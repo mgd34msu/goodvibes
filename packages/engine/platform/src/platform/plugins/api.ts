@@ -236,6 +236,8 @@ export interface PluginAPIContext {
   hookDispatcher?: HookDispatcher | undefined;
   /** Optional declarative UI host for plugins declaring `register.panel`. */
   uiHost?: PluginUIHost | undefined;
+  /** Optional resolver for branch-scoped virtual-model routing state on the active conversation. */
+  resolveConversation?: (() => { getRouteState(routerId: string): unknown; recordRouteState(routerId: string, state: unknown): void } | undefined) | undefined;
   /** Plugin-specific config key-value pairs from plugins.json state. */
   pluginConfig: Record<string, unknown>;
   /** Collect cleanup callbacks so the manager can teardown on disable/reload. */
@@ -666,7 +668,22 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
           ...definition,
           route: (routeCtx) => track(() => definition.route(routeCtx)),
         };
-        const unregister = ctx.providerRegistry.registerVirtualModel(wrapped);
+        const unregister = ctx.providerRegistry.registerVirtualModel(
+          wrapped,
+          ctx.resolveConversation
+            ? {
+                readRouteState: () => {
+                  const val = ctx.resolveConversation?.()?.getRouteState(definition.id);
+                  return val && typeof val === 'object' && !Array.isArray(val)
+                    ? (val as Record<string, unknown>)
+                    : {};
+                },
+                writeRouteState: (virtualModelId, state) => {
+                  ctx.resolveConversation?.()?.recordRouteState(virtualModelId, state);
+                },
+              }
+            : undefined,
+        );
         ctx.cleanup.push(unregister);
         logger.info(`[plugin:${ctx.pluginName}] Registered virtual model '${definition.id}'`);
         return unregister;

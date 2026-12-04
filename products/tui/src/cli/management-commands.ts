@@ -311,7 +311,10 @@ export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' |
     const pools = services.remoteRunnerRegistry.listPools?.() ?? [];
     const contracts = services.remoteRunnerRegistry.listContracts();
     const artifacts = services.remoteRunnerRegistry.listArtifacts();
-    const discoveredNodes = discoverRemoteNodes();
+    const tailscaleStatusJson = readLocalTailscaleStatusJson();
+    const discoveredNodes = discoverRemoteNodes({
+      ...(tailscaleStatusJson ? { tailscaleStatusJson } : {}),
+    });
     const value = {
       pools: pools.length,
       contracts: contracts.length,

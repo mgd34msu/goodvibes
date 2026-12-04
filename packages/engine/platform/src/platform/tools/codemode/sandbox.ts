@@ -190,11 +190,13 @@ export async function executeCodemodeScript(
     };
   }
   const runtime = module.newRuntime();
-  const memoryBytes = Math.max(16, Math.min(1024, Math.floor(options.maxMemoryMb))) * 1024 * 1024;
+  const safeMaxMemoryMb = Number.isFinite(options.maxMemoryMb) ? options.maxMemoryMb : 64;
+  const memoryBytes = Math.max(16, Math.min(1024, Math.floor(safeMaxMemoryMb))) * 1024 * 1024;
   runtime.setMemoryLimit(memoryBytes);
   runtime.setMaxStackSize(1024 * 1024);
 
-  const deadline = Date.now() + Math.max(1000, options.timeoutMs);
+  const effectiveTimeoutMs = Math.max(50, Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000);
+  const deadline = Date.now() + effectiveTimeoutMs;
   let interruptedReason: string | null = null;
   let disposed = false;
 
@@ -211,6 +213,7 @@ export async function executeCodemodeScript(
   });
 
   const ctx = runtime.newContext();
+  const pendingDeferreds = new Set<ReturnType<typeof ctx.newPromise>>();
   const textOutputs: string[] = [];
   const consoleLines: string[] = [];
   const images: CodemodeImageOutput[] = [];
@@ -228,12 +231,19 @@ export async function executeCodemodeScript(
     }
   };
 
-  // Timer that rejects if async host promises hang past deadline or signal aborts.
+  // Child AbortController linked to outer signal AND local timeoutMs so hung host
+  // tool/classify/image calls are cancelled immediately on codemode timeout or exit.
+  const localAbort = new AbortController();
+  const localSignal = localAbort.signal;
+  const localExecuteOptions = options.executeOptions
+    ? { ...options.executeOptions, signal: localSignal }
+    : { signal: localSignal };
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   const abortPromise = new Promise<never>((_, reject) => {
     onAbort = () => {
       interruptedReason = 'Codemode execution aborted.';
+      if (!localAbort.signal.aborted) localAbort.abort(new Error(interruptedReason));
       reject(new Error(interruptedReason));
     };
     if (signal) {
@@ -245,8 +255,9 @@ export async function executeCodemodeScript(
     }
     timeoutTimer = setTimeout(() => {
       interruptedReason = `Codemode execution exceeded timeout of ${options.timeoutMs}ms.`;
+      if (!localAbort.signal.aborted) localAbort.abort(new Error(interruptedReason));
       reject(new Error(interruptedReason));
-    }, Math.max(1000, options.timeoutMs));
+    }, effectiveTimeoutMs);
     if (typeof (timeoutTimer as { unref?: () => void }).unref === 'function') {
       (timeoutTimer as { unref: () => void }).unref();
     }
@@ -358,11 +369,13 @@ export async function executeCodemodeScript(
           ? (dumpedArgs as Record<string, unknown>)
           : {};
       const deferred = ctx.newPromise();
+      pendingDeferreds.add(deferred);
       toolCallsInvoked++;
       void host
-        .invokeTool(toolName, args, options.executeOptions)
+        .invokeTool(toolName, args, localExecuteOptions)
         .then((toolResult) => {
           if (disposed) return;
+          pendingDeferreds.delete(deferred);
           if (!toolResult.success) {
             const errHandle = ctx.newError(toolResult.error ?? `Tool "${toolName}" failed.`);
             deferred.reject(errHandle);
@@ -389,6 +402,7 @@ export async function executeCodemodeScript(
         })
         .catch((err) => {
           if (disposed) return;
+          pendingDeferreds.delete(deferred);
           const msg = err instanceof Error ? err.message : String(err);
           const errHandle = ctx.newError(msg);
           deferred.reject(errHandle);
@@ -413,10 +427,12 @@ export async function executeCodemodeScript(
         err.dispose();
         return deferred.handle;
       }
+      pendingDeferreds.add(deferred);
       void host
-        .classify(prompt, labels, signal)
+        .classify(prompt, labels, localSignal)
         .then((res) => {
           if (disposed) return;
+          pendingDeferreds.delete(deferred);
           const h = hostValueToQuickJS(ctx, res);
           deferred.resolve(h);
           h.dispose();
@@ -424,6 +440,7 @@ export async function executeCodemodeScript(
         })
         .catch((err) => {
           if (disposed) return;
+          pendingDeferreds.delete(deferred);
           const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
           deferred.reject(errHandle);
           errHandle.dispose();
@@ -448,10 +465,12 @@ export async function executeCodemodeScript(
         err.dispose();
         return deferred.handle;
       }
+      pendingDeferreds.add(deferred);
       void host
-        .generateImages(prompt, optsObj, signal)
+        .generateImages(prompt, optsObj, localSignal)
         .then((res) => {
           if (disposed) return;
+          pendingDeferreds.delete(deferred);
           const h = hostValueToQuickJS(ctx, res);
           deferred.resolve(h);
           h.dispose();
@@ -459,6 +478,7 @@ export async function executeCodemodeScript(
         })
         .catch((err) => {
           if (disposed) return;
+          pendingDeferreds.delete(deferred);
           const errHandle = ctx.newError(err instanceof Error ? err.message : String(err));
           deferred.reject(errHandle);
           errHandle.dispose();
@@ -582,7 +602,16 @@ export async function executeCodemodeScript(
     if (signal && onAbort) {
       signal.removeEventListener('abort', onAbort);
     }
+    if (!localAbort.signal.aborted) localAbort.abort(new Error('Codemode execution finished.'));
     disposed = true;
+    for (const deferred of pendingDeferreds) {
+      try {
+        deferred.dispose();
+      } catch {
+        // ignore deferred cleanup errors
+      }
+    }
+    pendingDeferreds.clear();
     try {
       ctx.dispose();
     } catch {

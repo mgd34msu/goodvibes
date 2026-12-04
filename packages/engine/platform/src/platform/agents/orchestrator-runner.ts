@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChatRequest } from '../providers/interface.js';
 import { memoryProjectOf } from '../state/memory-project.js';
 import { buildProviderUserContent } from '../companion/companion-chat-attachments.js';
@@ -488,6 +489,13 @@ export function lazyCurrentModel(providerRegistry: { getCurrentModel(): { readon
     get provider() { return resolve().provider; },
     get registryKey() { return resolve().registryKey; },
   };
+}
+
+const subagentConversationStorage = new AsyncLocalStorage<ConversationManager>();
+
+/** Returns the active sub-agent's own ConversationManager during its tool execution batch. */
+export function currentSubagentConversation(): ConversationManager | undefined {
+  return subagentConversationStorage.getStore();
 }
 
 export async function runAgentTask(
@@ -1224,8 +1232,11 @@ async function runAgentTaskWithPolicy(context: AgentOrchestratorRunContext, reco
             batch?.assertCurrent();
             activeConversation.addAssistantMessage(raw.content, { toolCalls: calls, usage: raw.usage, reasoningBlocks: raw.reasoningBlocks });
             assistantPublished = true;
-            const executeBatch = () => executeToolCalls(calls, toolRegistry, runSession, round, record, context,
-              result => { settledResults.push(result); });
+            const executeBatch = () => subagentConversationStorage.run(
+              activeConversation,
+              () => executeToolCalls(calls, toolRegistry, runSession, round, record, context,
+                result => { settledResults.push(result); }),
+            );
             // The context_accounting tool answers for this worker, not for whichever run bound the shared holder last.
             const accounting = context.contextAccountingHolder;
             const lastInput = raw.usage.inputTokens + (raw.usage.cacheReadTokens ?? 0) + (raw.usage.cacheWriteTokens ?? 0);

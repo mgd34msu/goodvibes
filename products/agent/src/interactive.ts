@@ -979,6 +979,7 @@ async function main(prepared: PreparedShellCliRuntime) {
       const sshTarget = parseSshTarget(cli.flags.ssh);
       sshTransport = createSshStdioTransport(sshTarget);
       const activeTransport = sshTransport;
+      await activeTransport.ping(AbortSignal.timeout(10_000));
       unsubs.push(() => activeTransport.close());
       const sshClient = createSshRemoteToolClient({
         target: sshTarget,

@@ -54,7 +54,7 @@ import { findModelDefinition, findModelDefinitionForProvider } from '../provider
 import { CATALOG_PROVIDER_NAME_ALIASES, sameProviderCatalog } from '../providers/provider-aliases.js';
 import { resolveModelReference } from '../providers/model-id-resolution.js';
 import { readFallbackOrder } from '../providers/failover.js';
-import { runAgentTask, type AgentOrchestratorRunContext } from './orchestrator-runner.js';
+import { currentSubagentConversation, runAgentTask, type AgentOrchestratorRunContext } from './orchestrator-runner.js';
 import { forgetProjectFramework } from './orchestrator-observations.js';
 import { decideInProject } from '../permissions/call-project.js';
 import { currentUntrustedContentScope, getProcessUntrustedContentLedger, withUntrustedContentScope } from '../security/untrusted-content.js';
@@ -263,6 +263,13 @@ type AgentOrchestratorToolDeps = {
    */
   readonly toolExecutionObserver?:
     | ((toolName: string, args: Record<string, unknown>, success: boolean, turn: { readonly project?: string | undefined }) => void)
+    | undefined;
+  readonly resolveConversation?: (() => import('../core/conversation.js').ConversationManager | undefined) | undefined;
+  readonly generateImage?:
+    | ((
+        request: import('../media/index.js').MediaGenerationRequest,
+        lifetime?: { readonly signal?: AbortSignal | undefined },
+      ) => Promise<import('../media/index.js').MediaGenerationResult>)
     | undefined;
   /** The contract runner's agent-loop seams (`runner.hooks()`), passed into every run context; see AgentOrchestratorRunContext.contractHooks. Absent where no contracts run. */
   readonly contractHooks?: import('../contract/agent-hooks.js').ContractAgentHooks | undefined;
@@ -919,6 +926,7 @@ export class AgentOrchestrator {
         ...(surface?.settingsAdmissionPolicy !== undefined ? { settingsAdmissionPolicy: surface.settingsAdmissionPolicy } : {}),
       }, ...(project ? { project } : {}), host: {
         ...this.toolDeps,
+        resolveConversation: () => currentSubagentConversation() ?? this.toolDeps?.resolveConversation?.(),
         ...(authority && capturedProcessManager ? { processManager: capturedProcessManager } : {}),
         contractRunner: this.toolDeps.contractRunner,
         // A run in another project works for that project, never the host's folder: its agent and workflow

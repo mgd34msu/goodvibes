@@ -217,6 +217,8 @@ export interface PluginLoaderDeps {
   hookDispatcher?: import('../hooks/dispatcher.js').HookDispatcher | undefined;
   /** Optional declarative UI host for plugins declaring `register.panel`. */
   uiHost?: import('./api.js').PluginUIHost | undefined;
+  /** Optional resolver for branch-scoped virtual-model routing state on the active conversation. */
+  resolveConversation?: import('./api.js').PluginAPIContext['resolveConversation'];
   /** Returns plugin-specific config given a plugin name. */
   getPluginConfig(name: string): Record<string, unknown>;
   /** Returns whether a plugin is enabled in persistent state. */
@@ -417,6 +419,7 @@ export async function loadPlugin(
       webSearchProviderRegistry: deps.webSearchProviderRegistry,
       ...(deps.hookDispatcher ? { hookDispatcher: deps.hookDispatcher } : {}),
       ...(deps.uiHost ? { uiHost: deps.uiHost } : {}),
+      ...(deps.resolveConversation ? { resolveConversation: deps.resolveConversation } : {}),
       pluginConfig: deps.getPluginConfig(manifest.name),
       cleanup: loaded.cleanup,
       inFlight: deps.inFlight,

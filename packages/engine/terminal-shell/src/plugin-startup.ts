@@ -26,7 +26,7 @@ export function createPluginStartupTask(
 }
 type PluginStartupContext = Omit<Parameters<PluginManager['init']>[0], 'getPluginConfig' | 'isEnabled'>;
 export function buildPluginStartupContext(
-  base: Pick<PluginStartupContext, 'runtimeBus' | 'commandRegistry' | 'providerRegistry' | 'toolRegistry' | 'uiHost'>,
+  base: Pick<PluginStartupContext, 'runtimeBus' | 'commandRegistry' | 'providerRegistry' | 'toolRegistry' | 'uiHost' | 'resolveConversation'>,
   services: {
     readonly gatewayMethods: PluginStartupContext['gatewayMethods'];
     readonly channelPlugins: PluginStartupContext['channelRegistry'];

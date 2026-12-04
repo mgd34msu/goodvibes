@@ -313,17 +313,77 @@ export class HostedSessionStore {
   }
 
   /**
-   * Apply the per-session message bound to a `ConversationManager.toJSON()`
-   * payload. Unknown shapes pass through untouched, the bound is a cap on a
-   * known field, not a rewrite of a payload this store does not understand.
+   * Apply the per-session message and session-tree bounds to a `ConversationManager.toJSON()`
+   * payload. Unknown shapes pass through untouched; tree pruning preserves the active leaf's
+   * ancestry chain (reparenting the oldest retained ancestor to `null` when truncated).
    */
   boundConversation(conversation: unknown): unknown {
     if (!isRecordObject(conversation)) return conversation;
     const messages = conversation['messages'];
-    if (!Array.isArray(messages)) return conversation;
-    const kept = boundMessages(messages, this.limits.maxMessagesPerSession);
-    if (kept.length === messages.length) return conversation;
-    return { ...conversation, messages: kept };
+    const rawTree = conversation['tree'];
+    let changed = false;
+    let nextMessages = messages;
+    if (Array.isArray(messages)) {
+      const kept = boundMessages(messages, this.limits.maxMessagesPerSession);
+      if (kept.length !== messages.length) {
+        nextMessages = kept;
+        changed = true;
+      }
+    }
+    let nextTree = rawTree;
+    if (isRecordObject(rawTree) && Array.isArray(rawTree['entries'])) {
+      const maxTreeEntries = Math.max(this.limits.maxMessagesPerSession * 2, 64);
+      const entries = rawTree['entries'] as ReadonlyArray<Record<string, unknown>>;
+      if (entries.length > maxTreeEntries) {
+        const byId = new Map<string, Record<string, unknown>>();
+        for (const entry of entries) {
+          if (isRecordObject(entry) && typeof entry['id'] === 'string') {
+            byId.set(entry['id'], entry);
+          }
+        }
+        const activeLeafId = typeof rawTree['activeLeafId'] === 'string' ? rawTree['activeLeafId'] : null;
+        const retainedIds = new Set<string>();
+        const activeChain: string[] = [];
+        let cursor = activeLeafId;
+        const visited = new Set<string>();
+        while (cursor && !visited.has(cursor) && activeChain.length < maxTreeEntries) {
+          visited.add(cursor);
+          const node = byId.get(cursor);
+          if (!node) break;
+          activeChain.push(cursor);
+          retainedIds.add(cursor);
+          cursor = typeof node['parentId'] === 'string' ? node['parentId'] : null;
+        }
+        // Fill any remaining budget with the most recent other entries.
+        for (let i = entries.length - 1; i >= 0 && retainedIds.size < maxTreeEntries; i--) {
+          const entry = entries[i];
+          if (isRecordObject(entry) && typeof entry['id'] === 'string') {
+            retainedIds.add(entry['id']);
+          }
+        }
+        const pruned = entries
+          .filter((entry) => isRecordObject(entry) && typeof entry['id'] === 'string' && retainedIds.has(entry['id']))
+          .map((entry) => {
+            const parentId = typeof entry['parentId'] === 'string' ? entry['parentId'] : null;
+            return parentId !== null && !retainedIds.has(parentId)
+              ? { ...entry, parentId: null }
+              : entry;
+          });
+        const nextActiveLeaf = activeLeafId && retainedIds.has(activeLeafId)
+          ? activeLeafId
+          : (pruned.length > 0 && typeof pruned[pruned.length - 1]?.['id'] === 'string'
+              ? String(pruned[pruned.length - 1]!['id'])
+              : null);
+        nextTree = { ...rawTree, activeLeafId: nextActiveLeaf, entries: pruned };
+        changed = true;
+      }
+    }
+    if (!changed) return conversation;
+    return {
+      ...conversation,
+      ...(nextMessages !== messages ? { messages: nextMessages } : {}),
+      ...(nextTree !== rawTree ? { tree: nextTree } : {}),
+    };
   }
 
   /**

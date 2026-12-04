@@ -1,7 +1,7 @@
 import { mkdirSync, existsSync, statSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { ExportMessage } from '@goodvibes/engine/platform/platform/export';
+import { exportToHTML, type ExportMessage } from '@goodvibes/engine/platform/platform/export';
 import { redactSensitiveDataAsync } from '@goodvibes/engine/platform/platform/utils';
 import type { ShellPathService } from '@goodvibes/engine/platform/platform/runtime/shell';
 import type { CommandActionContext } from './command-actions/types.js';
@@ -54,12 +54,15 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
     if (!shellPaths.isWithinWorkingDirectory(resolvedPath)) throw commandRefusal(policy.invalidPath);
     try {
       const messages = policy.capture(ctx);
-      let fileContent = formatTranscript(messages, format, policy, {
+      const metadata = {
         model: ctx.session.runtime.model,
         provider: ctx.session.runtime.provider,
         sessionId: ctx.session.runtime.sessionId,
         title: ctx.session.conversationManager.title || undefined,
-      });
+      };
+      let fileContent = format === 'html'
+        ? await exportToHTML(policy.markdown(messages), metadata, { redact: false })
+        : formatTranscript(messages, format, policy, metadata);
       fileContent = await (policy.redact ? policy.redact(fileContent, ctx) : redactSensitiveDataAsync(fileContent, { purpose: 'export' }));
       const dir = dirname(resolvedPath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });

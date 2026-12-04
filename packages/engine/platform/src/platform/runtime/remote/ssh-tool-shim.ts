@@ -476,14 +476,22 @@ const REMOTE_SHIM_PYTHON = [
   ' if not isinstance(x,str) or not x.strip(): raise ValueError("Missing file path")',
   ' if "\\x00" in x: raise ValueError("Path must not contain NUL byte")',
   ' return os.path.normpath(x if os.path.isabs(x) else os.path.join(base,x))',
-  'def is_prot_gv(p):',
+  'def is_prot_gv(p,allow_wt_root=False):',
   ' norm=os.path.normpath(p.replace("\\\\","/"))',
   ' segs=[s.lower() for s in norm.split("/") if s]',
+  ' min_extra=2 if allow_wt_root else 3',
   ' for i,s in enumerate(segs):',
   '  if s!=".goodvibes": continue',
   '  nxt=segs[i+1] if i+1<len(segs) else ""',
-  '  if not (nxt in (".worktrees","worktrees") and i+3<len(segs)): return True',
+  '  if not (nxt in (".worktrees","worktrees") and i+min_extra<len(segs)): return True',
   ' return False',
+  'def check_gv_path(full,allow_wt_root=False,check_parent=False):',
+  ' if is_prot_gv(full,allow_wt_root) or is_prot_gv(os.path.realpath(full),allow_wt_root):',
+  '  raise PermissionError("Paths inside GoodVibes credential directories cannot be accessed via SSH.")',
+  ' if check_parent:',
+  '  par=os.path.dirname(full) or "."',
+  '  if is_prot_gv(os.path.realpath(par),True):',
+  '   raise PermissionError("Paths inside GoodVibes credential directories cannot be accessed via SSH.")',
   'def dec_field(obj,keys,b64_key,required=True):',
   ' if b64_key in obj and obj[b64_key] is not None:',
   '  return base64.b64decode(str(obj[b64_key])).decode("utf-8")',
@@ -611,14 +619,23 @@ const REMOTE_SHIM_PYTHON = [
   'def walk_files(root,include_hidden=False,follow_links=False,excludes=None):',
   ' ex=excludes or []',
   ' if os.path.isfile(root):',
+  '  if is_prot_gv(root) or is_prot_gv(os.path.realpath(root)): return []',
   '  rel=os.path.basename(root)',
   '  return [] if any(match_glob(rel,ep) for ep in ex) else [(rel,root)]',
   ' out_files=[]',
   ' for dirpath,dirnames,filenames in os.walk(root,followlinks=follow_links):',
-  '  dirnames[:]=[d for d in sorted(dirnames) if d not in (".git","node_modules") and (include_hidden or not d.startswith("."))]',
+  '  kept_dirs=[]',
+  '  for d in sorted(dirnames):',
+  '   if d in (".git","node_modules"): continue',
+  '   if not include_hidden and d.startswith("."): continue',
+  '   sub=os.path.join(dirpath,d)',
+  '   if d.lower()!=".goodvibes" and (is_prot_gv(sub,True) or is_prot_gv(os.path.realpath(sub),True)): continue',
+  '   kept_dirs.append(d)',
+  '  dirnames[:]=kept_dirs',
   '  for fn in sorted(filenames):',
   '   if not include_hidden and fn.startswith("."): continue',
   '   full=os.path.join(dirpath,fn)',
+  '   if is_prot_gv(full) or is_prot_gv(os.path.realpath(full)): continue',
   '   rel=os.path.relpath(full,root).replace(os.sep,"/")',
   '   if any(match_glob(rel,ep) for ep in ex): continue',
   '   out_files.append((rel,full))',
@@ -688,7 +705,7 @@ const REMOTE_SHIM_PYTHON = [
   '     it_d=it if isinstance(it,dict) else {}',
   '     pt=str(it_d.get("path") or it_d.get("file_path") or "")',
   '     try:',
-  '      full=rp(pt,cwd); mode=str(it_d.get("mode") or "fail_if_exists")',
+  '      full=rp(pt,cwd); check_gv_path(full,False,True); mode=str(it_d.get("mode") or "fail_if_exists")',
   '      if mode=="restore": raise ValueError("Remote SSH shim does not support backup restore mode")',
   '      if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
   '      if mode=="fail_if_exists" and os.path.exists(full): raise FileExistsError(f"File already exists: {pt}")',
@@ -712,7 +729,7 @@ const REMOTE_SHIM_PYTHON = [
   '     if failed>0: out["exitCode"]=1',
   '   else:',
   '    pt=str(p.get("path") or p.get("file_path") or "")',
-  '    full=rp(pt,cwd)',
+  '    full=rp(pt,cwd); check_gv_path(full,False,True)',
   '    if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
   '    bts=write_bytes_of(p)',
   '    if not dry:',
@@ -728,7 +745,7 @@ const REMOTE_SHIM_PYTHON = [
   '     it_d=it if isinstance(it,dict) else {}',
   '     pt=str(it_d.get("path") or it_d.get("file_path") or "")',
   '     try:',
-  '      full=rp(pt,cwd)',
+  '      full=rp(pt,cwd); check_gv_path(full,False,True)',
   '      if full not in staged:',
   '       staged[full]=read_utf8_edit(full,pt)',
   '      old=dec_field(it_d,("find","oldText","old_string"),"find_base64",True)',
@@ -749,7 +766,7 @@ const REMOTE_SHIM_PYTHON = [
   '     if failed>0: out["exitCode"]=1',
   '   else:',
   '    pt=str(p.get("path") or p.get("file_path") or "")',
-  '    full=rp(pt,cwd)',
+  '    full=rp(pt,cwd); check_gv_path(full,False,True)',
   '    data=read_utf8_edit(full,pt)',
   '    old=dec_field(p,("find","oldText","old_string"),"find_base64",True)',
   '    new=dec_field(p,("replace","newText","new_string"),"replace_base64",True)',
@@ -768,6 +785,7 @@ const REMOTE_SHIM_PYTHON = [
   '     qd=q if isinstance(q,dict) else {}',
   '     qid=str(qd.get("id") or "q"); qmode=str(qd.get("mode") or "files")',
   '     qroot=rp(str(qd["path"]),cwd) if qd.get("path") else cwd',
+  '     check_gv_path(qroot,True,False)',
   '     inc_h=bool(qd.get("include_hidden")); fl=bool(qd.get("follow_symlinks"))',
   '     ex=qd.get("exclude") if isinstance(qd.get("exclude"),list) else []',
   '     all_f=walk_files(qroot,inc_h,fl,ex)',
@@ -808,11 +826,12 @@ const REMOTE_SHIM_PYTHON = [
   '    out={"output":json.dumps({"results":qres})}',
   '   else:',
   '    base=rp(str(p["path"]),cwd) if p.get("path") else cwd',
+  '    check_gv_path(base,True,False)',
   '    pat=str(p.get("pattern") or p.get("glob") or "*")',
   '    if os.path.isfile(base):',
-  '     matches=[base] if match_glob(os.path.basename(base),pat) else []',
+  '     matches=[base] if (not is_prot_gv(base) and not is_prot_gv(os.path.realpath(base)) and match_glob(os.path.basename(base),pat)) else []',
   '    else:',
-  '     matches=sorted(glob.glob(os.path.join(base,pat),recursive=True))[:500]',
+  '     matches=[m for m in sorted(glob.glob(os.path.join(base,pat),recursive=True)) if not is_prot_gv(m) and not is_prot_gv(os.path.realpath(m))][:500]',
   '    out={"output":"\\n".join(matches)}',
   '  elif m=="exec":',
   '   if isinstance(p.get("commands"),list):',
@@ -840,6 +859,8 @@ const REMOTE_SHIM_PYTHON = [
   '    combined=(r["stdout"] or "")+(r["stderr"] or "")',
   '    if r.get("timed_out"): combined=(combined+"\\n" if combined else "")+"Command timed out"',
   '    out={"output":combined,"exitCode":r["exit_code"]}',
+  '  elif m=="ping":',
+  '   out={"output":"pong"}',
   '  else: raise ValueError(f"Unsupported tool: {m}")',
   '  sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":out})+"\\n"); sys.stdout.flush()',
   ' except Exception as e:',
@@ -857,6 +878,7 @@ export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
 
 export interface SshStdioTransport {
   sendFrame(frame: string, signal?: AbortSignal): Promise<string>;
+  ping(signal?: AbortSignal): Promise<void>;
   close(): void;
 }
 
@@ -982,55 +1004,70 @@ export function createSshStdioTransport(
     }
   })();
 
-  return {
-    sendFrame(frame: string, signal?: AbortSignal): Promise<string> {
-      if (closed) {
-        return Promise.reject(new Error(withStderrContext(`SSH remote tool shim on ${destination} is closed.`)));
+  const sendFrame = (frame: string, signal?: AbortSignal): Promise<string> => {
+    if (closed) {
+      return Promise.reject(new Error(withStderrContext(`SSH remote tool shim on ${destination} is closed.`)));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error ? signal.reason : new Error('SSH remote tool call aborted.'),
+      );
+    }
+    let parsed: { readonly id?: unknown };
+    try {
+      parsed = JSON.parse(frame) as { readonly id?: unknown };
+    } catch (error) {
+      return Promise.reject(
+        new Error(`Malformed SSH tool shim request frame: ${error instanceof Error ? error.message : String(error)}`),
+      );
+    }
+    const id = typeof parsed.id === 'string' ? parsed.id : '';
+    if (!id) {
+      return Promise.reject(new Error('SSH tool shim frame is missing request id.'));
+    }
+    return new Promise<string>((resolve, reject) => {
+      const onAbort = (): void => {
+        pending.delete(id);
+        reject(new Error(`SSH remote tool call ${id} aborted.`));
+      };
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
       }
-      if (signal?.aborted) {
-        return Promise.reject(
-          signal.reason instanceof Error ? signal.reason : new Error('SSH remote tool call aborted.'),
-        );
-      }
-      let parsed: { readonly id?: unknown };
-      try {
-        parsed = JSON.parse(frame) as { readonly id?: unknown };
-      } catch (error) {
-        return Promise.reject(
-          new Error(`Malformed SSH tool shim request frame: ${error instanceof Error ? error.message : String(error)}`),
-        );
-      }
-      const id = typeof parsed.id === 'string' ? parsed.id : '';
-      if (!id) {
-        return Promise.reject(new Error('SSH tool shim frame is missing request id.'));
-      }
-      return new Promise<string>((resolve, reject) => {
-        const onAbort = (): void => {
-          pending.delete(id);
-          reject(new Error(`SSH remote tool call ${id} aborted.`));
-        };
-        if (signal) {
-          signal.addEventListener('abort', onAbort, { once: true });
-        }
-        pending.set(id, {
-          resolve: (line) => {
-            if (signal) signal.removeEventListener('abort', onAbort);
-            resolve(line);
-          },
-          reject: (err) => {
-            if (signal) signal.removeEventListener('abort', onAbort);
-            reject(err);
-          },
-        });
-        try {
-          proc.stdin.write(frame);
-          void proc.stdin.flush();
-        } catch (error) {
-          pending.delete(id);
+      pending.set(id, {
+        resolve: (line) => {
           if (signal) signal.removeEventListener('abort', onAbort);
-          reject(error instanceof Error ? error : new Error(String(error)));
-        }
+          resolve(line);
+        },
+        reject: (err) => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
       });
+      try {
+        proc.stdin.write(frame);
+        void proc.stdin.flush();
+      } catch (error) {
+        pending.delete(id);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  };
+
+  return {
+    sendFrame,
+    async ping(signal?: AbortSignal): Promise<void> {
+      const raw = await sendFrame(
+        `${JSON.stringify({ jsonrpc: '2.0', id: 'ssh_ping', method: 'ping', params: {} })}\n`,
+        signal,
+      );
+      const reply = decodeShimFrame(raw);
+      if (reply.error) {
+        throw new Error(reply.error.message);
+      }
+      if (reply.result?.output !== 'pong') {
+        throw new Error('Unexpected response from SSH remote tool shim health check.');
+      }
     },
     close(): void {
       if (closed) return;

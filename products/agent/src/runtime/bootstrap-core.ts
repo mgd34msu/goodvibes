@@ -27,6 +27,7 @@ import { getSharedNotificationFeed } from '../core/notifications-feed.ts';
 import { registerSessionConversation, unregisterSessionConversation } from './conversation-rewind-port.ts';
 import { noSandboxStartupLine, SelectionManager } from '@goodvibes/engine/terminal-shell';
 import { logger } from '@goodvibes/engine/platform/platform/utils';
+import { createCodemodeImageGenerator } from '@goodvibes/engine/platform/platform/tools';
 import { repositoryTrustNotice } from '@goodvibes/engine/platform/platform/runtime/operations';
 import { HooksFileAwaitingTrustError } from '@goodvibes/engine/platform/platform/hooks';
 import { existingGoogleConnectionOwner } from '@goodvibes/engine/platform/platform/google';
@@ -278,6 +279,7 @@ export async function initializeBootstrapCore(
     services.agentOrchestrator,
     {
       ...projectAgentToolDependencies({ services, fileCache, projectIndex, configManager }),
+      generateImage: createCodemodeImageGenerator(services.mediaProviders),
       // The Agent runs no contracts (its work runs on the daemon): its agents have no contract hooks.
       ...(services.contractRunner ? { contractHooks: services.contractRunner.hooks() } : {}),
       secretsManager: services.secretsManager,

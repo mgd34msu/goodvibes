@@ -220,6 +220,7 @@ export class OperatorMcpServer {
     const id = request.id ?? null;
     switch (request.method) {
       case 'initialize':
+      case 'server/discover':
         return isNotification ? null : { jsonrpc: '2.0', id, result: this.initializeResult(request.params) };
       case 'notifications/initialized':
         return null;
@@ -271,6 +272,13 @@ export class OperatorMcpServer {
         }
         const resources = await this.resources.listResources();
         return { jsonrpc: '2.0', id, result: { resources } };
+      }
+      case 'resources/templates/list': {
+        if (isNotification) return null;
+        if (!this.resources) {
+          return { jsonrpc: '2.0', id, error: { code: JSON_RPC_METHOD_NOT_FOUND, message: 'resources not supported' } };
+        }
+        return { jsonrpc: '2.0', id, result: { resourceTemplates: [] } };
       }
       case 'resources/read': {
         if (isNotification) return null;

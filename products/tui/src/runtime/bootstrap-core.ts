@@ -27,7 +27,7 @@ import { logger, summarizeError } from '@goodvibes/engine/platform/platform/util
 import { getConfiguredSystemPrompt } from '@goodvibes/engine/platform/platform/config';
 import { installCloudflareAccessFetch } from '@goodvibes/engine/platform/platform/cloudflare';
 import { getProviderIdFromModel } from '@goodvibes/engine/platform/platform/providers/provider-model';
-import { ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
+import { createCodemodeImageGenerator, ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
 import { registerAllTools } from '@goodvibes/engine/platform/platform/tools';
 import { createSandboxContainmentNotice } from './daemon-attach-notices.ts';
 import type { PermissionManager } from '@goodvibes/engine/platform/platform/permissions';
@@ -245,6 +245,7 @@ export async function initializeBootstrapCore(
   registerClientPhoneTool(toolRegistry, services.devices, { sessionId: () => runtimeSessionIdRef.value }); // the `phone` tool follows the LOOP, so it is registered here; the posture runtime it used to call is the daemon's now and this tool reaches it over the devices.* verbs (see the platform's client/phone-tool.ts)
   services.agentOrchestrator.setDependencies({
     ...projectAgentToolDependencies({ services, fileCache, projectIndex, configManager }),
+    generateImage: createCodemodeImageGenerator(services.mediaProviders),
     // This program runs no contracts (its work runs on the daemon): its agents have no contract hooks.
     ...(services.contractRunner ? { contractHooks: services.contractRunner.hooks() } : {}),
     surfaceRoot: services.surface.surfaceRoot,

@@ -677,7 +677,14 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
   deferredStartup.schedule(
     createPluginStartupTask(
       pluginManager,
-      () => buildPluginStartupContext({ runtimeBus, commandRegistry: pluginCommandRegistry, providerRegistry, toolRegistry, uiHost: pluginUiHost }, services),
+      () => buildPluginStartupContext({
+        runtimeBus,
+        commandRegistry: pluginCommandRegistry,
+        providerRegistry,
+        toolRegistry,
+        uiHost: pluginUiHost,
+        resolveConversation: () => conversation,
+      }, services),
       requestRender,
       (message) => systemMessageRouter.high(message),
     ),

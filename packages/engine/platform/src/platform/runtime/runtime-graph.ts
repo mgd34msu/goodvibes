@@ -8,6 +8,7 @@
  * product adds what only it has over the finished graph, in its own scope.
  */
 import { dirname, join } from 'node:path';
+import { createCodemodeImageGenerator } from '../tools/codemode/index.js';
 import { carrySubfolderRecords, projectRecordsFolder } from './project-folder-records.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
@@ -1180,6 +1181,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     overflowHandler,
     sandboxSessionRegistry,
     workflowServices: workflow,
+    generateImage: createCodemodeImageGenerator(mediaProviders),
     // Workers can leave a watcher behind them ("tell me when this build exits") on this process's supervisor.
     ...(triggerManager ? { triggers: triggerManager } : {}),
   };

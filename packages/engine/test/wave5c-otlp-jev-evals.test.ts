@@ -1526,6 +1526,10 @@ describe('Wave 5C #15: Eval telemetry preservation, fail-closed shell verifier &
       }
       const res = await runTaskSuite(workSubset, {
         sourceDir: sourceSubset,
+        // The fail-closed containment check is proven in the preceding test; this
+        // test validates the 12 checked-in reference solutions even on CI runners
+        // without bubblewrap installed.
+        allowUnsafeHostVerifier: true,
         executor: async (ctx) => {
           const files = NEW_SWE_TASK_SOLUTIONS[ctx.taskId];
           if (!files) return { completed: false, summary: 'no solution' };

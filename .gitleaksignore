@@ -84,3 +84,8 @@ b4f19364ddd894f25d5be6ec19bb3ef41231e7f9:packages/engine/test/narrowed-constrain
 # full-history scan would report the same two findings on every run.
 9bc4aab22382dc33b3558dda0e96fc283f5e8ac2:products/agent/src/test/tools/agent-accounts-authority.test.ts:generic-api-key:116
 cedfc9d374af0e463458c6a5228688388d93e215:packages/engine/platform/src/platform/gate/batteries/side-effect.ts:telegram-bot-api-token:107
+
+# Public GitHub Copilot OAuth App client ID for RFC 8628 device flow (not secret
+# key material). Inline-allowed in the current file; this exempts only the one
+# pre-comment published commit in history.
+b829896fceda7e9d1154d46df6421ab65cd4c331:packages/engine/platform/src/platform/providers/github-copilot-device-auth.ts:generic-api-key:5

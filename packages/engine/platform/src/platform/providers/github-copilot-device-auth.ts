@@ -5,8 +5,8 @@ import { resolveCheckedAddresses } from '../tools/fetch/pinned-request.js';
 import { pinnedFetch, type ResolvedAddress } from '../runtime/network/destination.js';
 import { ProviderError } from '../types/errors.js';
 
-/** Standard GitHub Copilot OAuth App client ID (public device-flow client). */
-export const DEFAULT_COPILOT_OAUTH_CLIENT_ID = 'Iv1.b507a08c87ecfe98';
+/** Standard GitHub Copilot OAuth App client ID (public device-flow client, not a secret). */
+export const DEFAULT_COPILOT_OAUTH_CLIENT_ID = 'Iv1.b507a08c87ecfe98'; // gitleaks:allow
 
 export interface CopilotDeviceFlowStartOptions {
   /** GitHub host domain; defaults to 'github.com'. Set e.g. 'company.ghe.com' for GitHub Enterprise. */

@@ -12,12 +12,15 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, extname, resolve, sep } from 'node:path';
 import {
-  getQuickJS,
+  newQuickJSWASMModuleFromVariant,
   type QuickJSContext,
   type QuickJSDeferredPromise,
   type QuickJSHandle,
   type QuickJSRuntime,
-} from 'quickjs-emscripten';
+  type QuickJSSyncVariant,
+  type QuickJSWASMModule,
+} from 'quickjs-emscripten-core';
+import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
 import { PluginTierRefusalError, type PluginAPI, type PluginPanelDefinition } from './api.js';
 import type { HookDefinition, HookEvent, HookResult } from '../hooks/types.js';
 import type { PluginEntryPoint } from './loader.js';
@@ -54,11 +57,15 @@ interface CachedPluginSource {
 
 const TIER_REFUSAL_TOKEN_RE = /\[gv-tier-refusal:\d+\]/;
 
-let cachedQuickJs: Awaited<ReturnType<typeof getQuickJS>> | undefined;
-
-async function loadQuickJsModule(): Promise<Awaited<ReturnType<typeof getQuickJS>>> {
-  cachedQuickJs ??= await getQuickJS();
-  return cachedQuickJs;
+/**
+ * Instantiate a fresh QuickJS WASM module per plugin so each untrusted plugin
+ * gets isolated linear memory, using the workspace's declared core + wasmfile deps.
+ */
+function loadQuickJsModule(): Promise<QuickJSWASMModule> {
+  const variant = ('default' in (RELEASE_SYNC as object)
+    ? (RELEASE_SYNC as unknown as { default: QuickJSSyncVariant }).default
+    : (RELEASE_SYNC as unknown as QuickJSSyncVariant));
+  return newQuickJSWASMModuleFromVariant(variant);
 }
 
 function isWithinRoot(candidatePath: string, rootDir: string): boolean {

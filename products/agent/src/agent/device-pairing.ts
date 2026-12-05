@@ -23,6 +23,7 @@ import {
   type OriginPosture,
   type PairingHandoffOfferKind,
 } from '@goodvibes/engine/platform/platform/pairing';
+import { buildLanHttpsGuidanceLines } from '@goodvibes/engine/terminal-shell/guided-https';
 import type { DaemonVerbCaller } from '@goodvibes/engine/platform/platform/runtime/client';
 
 /** What `pairing.handoff.create` answers. */
@@ -197,6 +198,30 @@ export async function mintAgentDevicePairing(
   if (capabilities.length > 0) lines.push('', 'This device will get:', ...capabilities);
   const notice = pairingPostureNotice(result.posture);
   if (notice) lines.push('', notice);
+  if (result.posture && result.posture.scheme === 'http' && !result.posture.secureContext) {
+    let ts: { readonly available: boolean; readonly loggedIn?: boolean | undefined; readonly magicDnsName?: string | undefined; readonly httpsUrl?: string | undefined; readonly detail: string } | undefined;
+    try {
+      ts = await verbs.invoke('tailscale.get', {});
+    } catch {
+      ts = undefined;
+    }
+    lines.push(
+      '',
+      ...buildLanHttpsGuidanceLines({
+        origin: result.posture.origin,
+        indent: '',
+        ...(ts ? {
+          tailscaleState: {
+            available: ts.available,
+            loggedIn: ts.loggedIn ?? Boolean(ts.httpsUrl),
+            ...(ts.magicDnsName ? { magicDnsName: ts.magicDnsName } : {}),
+            ...(ts.httpsUrl ? { httpsUrl: ts.httpsUrl } : {}),
+            detail: ts.detail,
+          },
+        } : { probeTailscale: false }),
+      }),
+    );
+  }
   return {
     ok: true, tokenName: result.token.name, tokenId: result.token.id, link, forThisMachine: thisMachine !== undefined, qrShown, text: lines.join('\n'),
     ...(qrShown && options.qrApart === true ? { qr: renderQrToString(generateQrMatrix(link)) } : {}),

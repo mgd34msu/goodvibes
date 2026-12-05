@@ -48,7 +48,7 @@ export interface FeatureSettingMeta {
 export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   {
     "key": "display.stream",
-    "label": "Show answers as they are written",
+    "label": "Stream responses",
     "appliesWhen": "next-answer",
     "type": "boolean",
     "default": true,
@@ -56,7 +56,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "display.lineNumbers",
-    "label": "Line numbers in answers",
+    "label": "Code line numbers",
     "appliesWhen": "now",
     "type": "enum",
     "default": "off",
@@ -69,7 +69,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "display.collapseThreshold",
-    "label": "Fold tool output longer than this many lines",
+    "label": "Output fold lines",
     "appliesWhen": "now",
     "type": "number",
     "default": 30,
@@ -100,7 +100,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "display.themeMode",
-    "label": "Light or dark appearance",
+    "label": "Color mode",
     "type": "enum",
     "default": "auto",
     "description": "Light or dark appearance: auto asks the terminal for its background colour once at start and picks light or dark; dark and light always use that one, whatever the terminal's background. Independent of display.theme, which picks the color palette.",
@@ -112,7 +112,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "display.treeGlyphs",
-    "label": "Line style for the work tree",
+    "label": "Tree line style",
     "appliesWhen": "now",
     "type": "enum",
     "default": "rounded",
@@ -125,7 +125,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "display.showThinking",
-    "label": "Show the model's thinking",
+    "label": "Show thinking",
     "appliesWhen": "now",
     "type": "boolean",
     "default": false,
@@ -141,7 +141,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "display.showTokenSpeed",
-    "label": "Show how fast the answer is arriving",
+    "label": "Token speed",
     "appliesWhen": "now",
     "type": "boolean",
     "default": false,
@@ -149,7 +149,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "display.showToolPreview",
-    "label": "Show tool calls while the model writes them",
+    "label": "Live tool preview",
     "appliesWhen": "now",
     "type": "boolean",
     "default": false,
@@ -165,7 +165,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "display.mouseCapture",
-    "label": "Use the mouse in the terminal programs",
+    "label": "Terminal mouse",
     "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
@@ -173,7 +173,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.decisionRouter",
-    "label": "Which model answers each kind of decision",
+    "label": "Decision router",
     "type": "object",
     "default": {
       "categories": {
@@ -235,7 +235,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.reasoningEffort",
-    "label": "How hard the model thinks",
+    "label": "Thinking effort",
     "appliesWhen": "next-answer",
     "type": "string",
     "default": "medium",
@@ -244,21 +244,21 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.model",
-    "label": "Model for new conversations",
+    "label": "Default model",
     "type": "string",
     "default": "openrouter:openrouter/free",
     "description": "The model new conversations use, written as provider:model"
   },
   {
     "key": "provider.embeddingProvider",
-    "label": "Service that indexes memory for search",
+    "label": "Embedding provider",
     "type": "string",
     "default": "hashed-local",
     "description": "The provider that turns memories into a form GoodVibes can search"
   },
   {
     "key": "provider.systemPromptFile",
-    "label": "File with your own system prompt",
+    "label": "System prompt file",
     "appliesWhen": "next-session",
     "type": "string",
     "default": "",
@@ -266,7 +266,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.optimizerMode",
-    "label": "Pick the provider for each request",
+    "label": "Provider optimizer",
     "appliesWhen": "now",
     "type": "enum",
     "default": "off",
@@ -280,7 +280,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.optimizerPinnedModel",
-    "label": "Model every request goes to when pinned",
+    "label": "Pinned model",
     "appliesWhen": "now",
     "type": "string",
     "default": "",
@@ -288,7 +288,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.visionFallbackModel",
-    "label": "Model that reads images the current model can't",
+    "label": "Vision fallback model",
     "appliesWhen": "next-answer",
     "type": "string",
     "default": "",
@@ -296,7 +296,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.refreshListsAtStart",
-    "label": "Read model lists again at every start",
+    "label": "Refresh models on start",
     "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
@@ -330,7 +330,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.autoCompactThreshold",
-    "label": "Shorten the conversation when context is this full (%)",
+    "label": "Auto-compact threshold",
     "type": "number",
     "default": 80,
     "description": "Compact conversation when context usage exceeds this percentage",
@@ -338,7 +338,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.compactionStrategy",
-    "label": "How long conversations are shortened",
+    "label": "Compaction strategy",
     "appliesWhen": "now",
     "type": "enum",
     "default": "structured",
@@ -351,7 +351,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.staleContextWarnings",
-    "label": "Warn before the context fills up",
+    "label": "Context fill warnings",
     "appliesWhen": "next-answer",
     "type": "boolean",
     "default": true,
@@ -359,7 +359,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.saveHistory",
-    "label": "Save conversations to disk",
+    "label": "Save history",
     "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
@@ -367,7 +367,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.notifyOnComplete",
-    "label": "Ring and notify when a long answer finishes",
+    "label": "Completion alerts",
     "appliesWhen": "next-answer",
     "type": "boolean",
     "default": true,
@@ -375,7 +375,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.returnContextMode",
-    "label": "Summary shown when you come back to a session",
+    "label": "Return summary",
     "type": "enum",
     "default": "off",
     "description": "Resume summary mode: off, local deterministic summary, or helper-assisted summary",
@@ -387,7 +387,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.guidanceMode",
-    "label": "How much guidance GoodVibes offers",
+    "label": "Guidance level",
     "type": "enum",
     "default": "minimal",
     "description": "Operational guidance mode: off, minimal, or guided",
@@ -399,7 +399,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.budgetAlertUsd",
-    "label": "Warn when a conversation costs more than (USD, 0 for off)",
+    "label": "Session cost alert",
     "appliesWhen": "next-answer",
     "type": "number",
     "default": 0,
@@ -408,7 +408,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "storage.secretPolicy",
-    "label": "Where passwords and keys may be stored",
+    "label": "Secret storage policy",
     "type": "enum",
     "default": "preferred_secure",
     "description": "Secret persistence policy: plaintext allowed, preferred secure, or require secure",
@@ -420,7 +420,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "storage.codeIndexEnabled",
-    "label": "Keep the code index up to date",
+    "label": "Code index",
     "appliesWhen": "next-answer",
     "type": "boolean",
     "default": false,
@@ -428,7 +428,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "storage.automaticProjectsFolder",
-    "label": "Folder for automatic projects",
+    "label": "Auto projects folder",
     "appliesWhen": "now",
     "type": "string",
     "default": "",
@@ -437,7 +437,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "storage.artifacts.maxBytes",
-    "label": "Largest file you can upload (bytes)",
+    "label": "Max upload size",
     "appliesWhen": "now",
     "type": "number",
     "default": 536870912,
@@ -502,7 +502,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.mode",
-    "label": "When GoodVibes asks",
+    "label": "Approval mode",
     "appliesWhen": "now",
     "type": "enum",
     "default": "jev-decides",
@@ -517,7 +517,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.divergenceThreshold",
-    "label": "Most disagreement allowed before strict rules take over",
+    "label": "Divergence threshold",
     "type": "number",
     "default": 0.05,
     "description": "While new permission rules are tried out beside the rules in force, how often they may disagree (0 to 1) before switching to them is refused. Default 0.05 = 5%. A per-simulator divergenceThreshold override still wins.",
@@ -525,7 +525,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.maxDivergenceRecords",
-    "label": "Disagreements kept for the comparison report",
+    "label": "Max divergence records",
     "type": "number",
     "default": 500,
     "description": "How many of those disagreements are kept for the comparison report. A per-simulator maxDivergenceRecords override still wins.",
@@ -533,7 +533,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "diagnostics.postEdit",
-    "label": "Check a file for syntax errors after each edit",
+    "label": "Post-edit diagnostics",
     "type": "enum",
     "default": "on",
     "description": "Post-edit diagnostics: after a successful file write/edit, append cheap, in-process syntax diagnostics (errors only) for the touched file to the tool result so the model sees a broken edit immediately. on (default): run the tree-sitter syntax provider when a TS/JS project context is detectable (no process spawn, no type checking). off: never append diagnostics.",
@@ -544,7 +544,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.read",
-    "label": "Permission to read files",
+    "label": "File read permission",
     "type": "enum",
     "default": "allow",
     "description": "Whether GoodVibes may read files; finding and analysing files have their own settings below. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -556,7 +556,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.write",
-    "label": "Permission to write files and change settings",
+    "label": "File write permission",
     "type": "enum",
     "default": "prompt",
     "description": "Whether GoodVibes may write files, and change settings for you. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -568,7 +568,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.edit",
-    "label": "Permission to edit files",
+    "label": "File edit permission",
     "type": "enum",
     "default": "prompt",
     "description": "Whether GoodVibes may edit files. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -580,7 +580,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.exec",
-    "label": "Permission to run commands",
+    "label": "Command exec permission",
     "type": "enum",
     "default": "prompt",
     "description": "Whether GoodVibes may run commands. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -592,7 +592,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.find",
-    "label": "Permission to search for files",
+    "label": "File search permission",
     "type": "enum",
     "default": "allow",
     "description": "Whether GoodVibes may search for files and folders. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -604,7 +604,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.fetch",
-    "label": "Permission to fetch from the internet",
+    "label": "Web fetch permission",
     "type": "enum",
     "default": "prompt",
     "description": "Whether GoodVibes may fetch things from the network. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -616,7 +616,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.analyze",
-    "label": "Permission to analyse code",
+    "label": "Code analysis permission",
     "type": "enum",
     "default": "allow",
     "description": "Permission for code/project analysis operations. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -628,7 +628,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.inspect",
-    "label": "Permission to inspect what is running",
+    "label": "Process inspect permission",
     "type": "enum",
     "default": "allow",
     "description": "Permission for inspecting runtime state and objects. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -640,7 +640,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.agent",
-    "label": "Permission to start helper agents",
+    "label": "Subagent permission",
     "type": "enum",
     "default": "prompt",
     "description": "Permission for spawning subagents or delegating tasks. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -652,7 +652,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.state",
-    "label": "Permission to read session state",
+    "label": "Session state permission",
     "type": "enum",
     "default": "allow",
     "description": "Permission for reading runtime/session state. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -664,7 +664,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.workflow",
-    "label": "Permission to run workflows",
+    "label": "Workflow permission",
     "type": "enum",
     "default": "prompt",
     "description": "Permission for executing multi-step workflow automation. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -676,7 +676,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.registry",
-    "label": "Permission to look up tools and skills",
+    "label": "Registry lookup permission",
     "type": "enum",
     "default": "allow",
     "description": "Permission for querying the tool/skill registry. Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -688,7 +688,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.mcp",
-    "label": "Permission to use tools from MCP servers",
+    "label": "MCP tool permission",
     "type": "enum",
     "default": "prompt",
     "description": "Permission for MCP tool calls (external server tools). Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -700,7 +700,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.tools.delegate",
-    "label": "Permission to use tools GoodVibes doesn't know",
+    "label": "Unknown tool permission",
     "type": "enum",
     "default": "prompt",
     "description": "Permission for unknown or unregistered tools (safe default: prompt). Deny refuses it in every mode but YOLO. Prompt sets no rule of its own: the permission mode decides each time, and Ask me allows a read, or a change to files inside the folder that can be undone, without asking. Allow also lets it run without asking when no decision model works, except for a decision only the owner makes.",
@@ -712,14 +712,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "orchestration.recursionEnabled",
-    "label": "Let agents start agents of their own",
+    "label": "Agent recursion",
     "type": "boolean",
     "default": false,
     "description": "Allow recursive agent orchestration under bounded policy controls"
   },
   {
     "key": "orchestration.maxDepth",
-    "label": "How deep agents may start agents (0 for no limit)",
+    "label": "Max nesting depth",
     "type": "number",
     "default": 0,
     "description": "Optional recursive orchestration depth limit; 0 is unlimited. recursionEnabled controls whether recursion is allowed.",
@@ -727,7 +727,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "planner.decomposition",
-    "label": "How the plan of a piece of work is written",
+    "label": "Plan decomposition",
     "type": "enum",
     "default": "agent",
     "description": "How the plan of a piece of work is written before its steps run: 'agent' has a planning agent that only reads split what you asked for into steps (if it fails, the work is kept as one step); 'heuristic' always keeps the work as one step and starts no planning agent",
@@ -738,7 +738,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "planner.maxTurns",
-    "label": "Most turns writing a plan may take (0 for no limit)",
+    "label": "Plan max turns",
     "type": "number",
     "default": 0,
     "description": "The most turns the planning agent may take to write the plan of a piece of work; 0 lets it go on until the plan is written or you stop it.",
@@ -746,7 +746,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "planner.tokenCeiling",
-    "label": "Most tokens writing a plan may use (0 for no limit)",
+    "label": "Plan token ceiling",
     "type": "number",
     "default": 0,
     "description": "The most tokens the planning agent may use to write the plan of a piece of work; 0 sets no limit.",
@@ -754,7 +754,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "sandbox.enabled",
-    "label": "Run commands in a sandbox",
+    "label": "Command sandbox",
     "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
@@ -762,7 +762,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "sandbox.judgment",
-    "label": "Let Jev weigh in when a command wants out of the sandbox",
+    "label": "Sandbox Jev review",
     "appliesWhen": "now",
     "type": "enum",
     "default": "annotate",
@@ -775,7 +775,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "sandbox.mcpIsolation",
-    "label": "Run MCP servers in a sandbox",
+    "label": "MCP sandbox",
     "type": "enum",
     "default": "auto",
     "description": "How stdio MCP servers start: auto (default) automatically runs each stdio server inside an OS sandbox boundary (bubblewrap on Linux, Seatbelt on macOS) with workspace writable, safe OS toolchain/cache paths, hidden home secrets, and host network shared (falling back to host processes where no OS sandbox exists); contained requires a sandbox and refuses to start without one; disabled runs all MCP servers as host processes. Individual servers can override via their `sandbox` field in mcp.json.",
@@ -787,14 +787,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "ui.voiceEnabled",
-    "label": "Control GoodVibes by voice",
+    "label": "Voice control",
     "type": "boolean",
     "default": false,
     "description": "Enable the optional local-first voice control surface"
   },
   {
     "key": "ui.systemMessages",
-    "label": "Where system messages appear",
+    "label": "System messages",
     "type": "enum",
     "default": "panel",
     "description": "Where operational system messages render by default: panel, conversation, or both",
@@ -842,7 +842,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "ui.operationalMessages",
-    "label": "Where activity messages appear",
+    "label": "Activity messages",
     "type": "enum",
     "default": "panel",
     "description": "Where tool, agent, MCP, plugin, and other operational activity messages render by default: panel, conversation, or both",
@@ -854,7 +854,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "ui.contractMessages",
-    "label": "Where contract updates appear",
+    "label": "Contract updates",
     "type": "enum",
     "default": "both",
     "description": "Where contract lifecycle updates (status, checks, corrections, owner questions, the outcome) render by default: panel, conversation, or both",
@@ -928,14 +928,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "checkin.cadence",
-    "label": "How often to check in",
+    "label": "Check-in cadence",
     "type": "string",
     "default": "0 */4 * * *",
     "description": "Proactive check-in cadence as a cron expression (default: every 4 hours)"
   },
   {
     "key": "checkin.deliveryChannel",
-    "label": "Where check-ins are sent",
+    "label": "Check-in channel",
     "type": "string",
     "default": "",
     "description": "Where a proactive check-in message is delivered: \"surfaceKind\" or \"surfaceKind:address\" (e.g. \"slack:C123\"). Empty falls back to the owner profile field contactMe.channel."
@@ -964,7 +964,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "controlPlane.hostMode",
-    "label": "Who the daemon listens to",
+    "label": "Daemon listeners",
     "type": "enum",
     "default": "local",
     "description": "Network binding mode for the control-plane listener: local (127.0.0.1, default port), network (0.0.0.0, default port), custom (the host and port below). This and host decide what the listener binds; whether another machine is then served is controlPlane.enabled.",
@@ -1101,7 +1101,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "httpListener.hostMode",
-    "label": "Who the webhook receiver listens to",
+    "label": "Webhook listeners",
     "type": "enum",
     "default": "local",
     "description": "Network binding mode: local (127.0.0.1, default port), network (0.0.0.0, default port), custom (editable host and port)",
@@ -1176,7 +1176,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "web.hostMode",
-    "label": "Who the web UI's development server listens to",
+    "label": "Web UI listeners",
     "type": "enum",
     "default": "local",
     "description": "Where the web UI's development server listens (local, network or custom), with web.host and web.port; the development server reads it through goodvibes-daemon webui status --json. It is never the web UI's address: the bundle the daemon serves, and every link to it, follow controlPlane.hostMode.",
@@ -1269,7 +1269,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "conversationGate.mode",
-    "label": "How messages from chat apps are handled",
+    "label": "Chat intake mode",
     "type": "enum",
     "default": "propose",
     "description": "How inbound channel messages are treated. propose (default): a message gets a conversational reply, and anything that reads as a work request is proposed and waits for your agreement over the same channel. confirm-all: every inbound message is confirmed before any agent runs. off: an inbound message starts work immediately (pre-1.14 behavior). Never applies to goodvibes-tui, and never to already-authorized work such as schedules, triggers, and on-exit chains.",
@@ -1281,7 +1281,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "conversationGate.proposalTtlMs",
-    "label": "How long a proposed task waits for your answer (ms)",
+    "label": "Proposal timeout",
     "type": "number",
     "default": 1800000,
     "description": "How long an unanswered work proposal stays answerable, in milliseconds. After this it expires and a late reply is reported as expired rather than starting stale work. Between 1 minute and 24 hours.",
@@ -1297,7 +1297,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "hostedSessions.detachPolicy",
-    "label": "What happens to a daemon session when its last window closes",
+    "label": "Detach behavior",
     "type": "enum",
     "default": "kill",
     "description": "What happens to a daemon-hosted session when its last client detaches. kill (default): the session ends, which is what closing a client has always done. survive: the session stays alive and reattachable, so work continues while nothing is watching and you can pick it up again from any surface. A single session can override this when it is created.",
@@ -1332,7 +1332,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "hostedSessions.attachmentTtlMs",
-    "label": "How long a silent window stays attached (ms)",
+    "label": "Attachment timeout",
     "type": "number",
     "default": 600000,
     "description": "How long a client stays attached to a daemon-hosted session without renewing, in milliseconds. Attaching again renews it, and a client whose control-plane connection is still open renews automatically. A client that crashed or closed its tab never detaches, so without this its attachment stands forever and a kill-policy session waits for a departure that never comes. When the last attachment lapses the session is treated as detached, and hostedSessions.detachPolicy decides what happens next. Between 30 seconds and a day.",
@@ -1354,14 +1354,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "atRest.redactionEnabled",
-    "label": "Hide keys and tokens in saved transcripts",
+    "label": "Transcript redaction",
     "type": "boolean",
     "default": true,
     "description": "When true (default), credential patterns (API keys, bearer tokens, GitHub/GitLab/Slack/AWS credentials) are redacted at WRITE time from the on-disk transcript journal (per-agent <agentId>.jsonl), reusing the same pattern set as the telemetry egress. Home paths are NOT redacted. The local execution ledger gets the same treatment only when the application embedding the platform wires the policy in. Crash reports are always redacted, whatever this setting says. A redacted value shows a [REDACTED_*] marker, a record never pretends the content was absent. Set false ONLY for local debugging where plaintext secrets in the transcript journal are acceptable."
   },
   {
     "key": "atRest.retentionMaxAgeDays",
-    "label": "Delete logs and transcripts older than (days)",
+    "label": "Log retention days",
     "type": "number",
     "default": 30,
     "description": "Age cap (days) for the append-only files: per-agent transcript journals, the execution ledger, the activity log, crash logs and crash-recovery snapshots. Files older than this are pruned at start and every six hours (the journal also prunes on each new agent session; the ledger on each export). The decision log keeps readings for the same number of days, removing older ones shortly after start and once a day (a reading carrying an owner correction or outcome is kept). Saved conversations are never pruned by it. Generous by default; bounded so the files cannot grow without limit.",
@@ -1369,7 +1369,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "atRest.retentionMaxTotalMb",
-    "label": "Most space logs and transcripts may use (MB)",
+    "label": "Log retention limit",
     "type": "number",
     "default": 512,
     "description": "Total-size cap (MB) for each of the append-only file sets named under atRest.retentionMaxAgeDays (transcript journals, execution ledger, activity log, crash logs, crash-recovery snapshots). When exceeded, the oldest are deleted first (rotated backups before freshly-written active files) until under budget. Saved conversations are never deleted by it.",
@@ -1648,7 +1648,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "learning.consolidation.intervalMs",
-    "label": "How often memory is tidied (ms)",
+    "label": "Consolidation interval",
     "type": "number",
     "default": 21600000,
     "description": "The least time between two tidy-ups. Doubles as the schedule cadence (default: 6 hours).",
@@ -1781,7 +1781,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "memory.tripwire.sustainSec",
-    "label": "How long growth must last to count as a leak (seconds)",
+    "label": "Leak sustain window",
     "type": "number",
     "default": 60,
     "description": "How long, in seconds, that growth must last before the daemon records why and restarts itself cleanly. Applies after the daemon restarts.",
@@ -1847,7 +1847,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "profile.reloadThrottleMs",
-    "label": "How often to check for edits to your profile (ms)",
+    "label": "Profile reload interval",
     "type": "number",
     "default": 2000,
     "description": "How often to look for your own edits to the profile file, on a computer that cannot report file changes. Used only on that fallback path and never on a read, so it costs nothing in the common case. 2000 sits under human edit-then-check latency: you save the file, look at the assistant, and it already knows. Applies when the daemon starts.",
@@ -1898,7 +1898,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "occasions.nudgeChannel",
-    "label": "Where date reminders are sent",
+    "label": "Reminder channel",
     "type": "string",
     "default": "telegram",
     "description": "Where a nudge is delivered: a comma-separated list of channel destinations, each a surface or surface:address, \"telegram\", \"agent\", \"telegram,agent\", \"telegram:12345,agent\". Telegram by default, because an occasion nudge that waits to be asked for has already missed the date it existed to protect, the owner ruled that these push out of the box, to Telegram and to the agent. Naming \"agent\" puts the reminder in the Agent's conversation: the host tells a connected Agent to read it at once (when no turn is running; otherwise when the turn ends), and an Agent that was not connected reads it at its next turn or idle check, because the reminder stays outstanding until you answer it. Naming both means both get it, and a broken credential on one cannot silence the other. Set it to empty to make the feature pull-only instead: nothing is pushed or announced, and a surface picks up what is outstanding at the end of a turn. The TUI is refused as a destination whatever is set here: it is a get-work-done interface, and life admin does not belong in it."
@@ -1950,7 +1950,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "occasions.sweepIntervalMinutes",
-    "label": "How often to look for upcoming dates (minutes)",
+    "label": "Date sweep interval",
     "type": "number",
     "default": 60,
     "description": "How often the daemon looks for dates entering their lead window, in minutes. Hourly by default, which is frequent enough that a nudge lands within an hour of the window opening and cheap enough to be invisible, the pass reads memory and touches one small file. It cannot over-nudge whatever this is set to: each occasion carries its own next-due date, so a shorter interval makes the FIRST nudge land sooner and changes nothing about the rhythm after it. Housekeeping runs on every pass, including the ones that are inside quiet hours or that raise nothing.",
@@ -2026,7 +2026,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.threshold",
-    "label": "How sure it must be that it heard the wake word (0 to 1)",
+    "label": "Wake-word sensitivity",
     "type": "number",
     "default": 0.9,
     "description": "How sure, from 0 to 1, the listener must be before the wake phrase counts as heard. DELIBERATELY 0.9, NOT openWakeWord's upstream default of 0.5 and not the 0.5 originally accepted for this row: measurement on the shipped hey_goodvibes model showed 0.5 fires on 34.5% of never-trained minimal-pair phrases (\"hey good vibe check\", \"hey goodbye vibes\", ordinary English a user will actually say) at 99.2% recall, while 0.9 cuts that to 24.7% for 96.8% recall. Trading 2.4 points of recall to remove roughly a third of the wrong wakes is the better default for a microphone that is always on. Lower it toward 0.5 if the detector misses you; raise it above 0.9 if it fires when you did not speak to it. Recall figures here are synthetic-only, no human has recorded the phrase.",
@@ -2034,7 +2034,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.patienceFrames",
-    "label": "How long the wake word must be heard (80 ms steps)",
+    "label": "Wake-word patience",
     "type": "number",
     "default": 2,
     "description": "Consecutive 80 ms frames that must all score above voice.wake.threshold before the wake fires. Two frames is about 160 ms of agreement, which removes most single-frame false accepts for one extra frame of latency. Set to 1 for the fastest possible trigger at the cost of more spurious wakes.",
@@ -2042,7 +2042,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.cooldownMs",
-    "label": "Ignore the wake word right after it is heard (ms)",
+    "label": "Wake-word cooldown",
     "type": "number",
     "default": 2000,
     "description": "Milliseconds after a confirmed wake during which further detections are ignored, so one spoken phrase cannot fire twice as it passes through the detector's rolling window. Applied after patience confirms a hit. 0 disables the cooldown and lets every confirmed frame fire.",
@@ -2050,7 +2050,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.vadThreshold",
-    "label": "How sure it must be that someone is speaking (0 to 1)",
+    "label": "Speech detection threshold",
     "type": "number",
     "default": 0,
     "description": "Speech-probability floor, 0 to 1, from the speech gate run ahead of the wake classifier; frames below it are withheld from scoring instead of being classified. The gate is our own speech/non-speech head over the SAME embedding the wake classifier consumes, so it costs one extra inference of 0.025 ms per 80 ms frame, beside the detector's own 3.46 ms, and no extra front end. It provisions with the wake models. Measured on 106,390 held-out frames: at 0.3 it passes 96.0% of speech frames and withholds 95.7% of non-speech ones, which is the recommended value; lower passes more speech and screens less, higher screens more and starts costing wakes. 0 is the shipped default and turns the stage off entirely, it is the configuration that has been exercised longest, and a gate can only ever cost you a detection. A surface that has not loaded the gate REFUSES TO START with any value above 0, rather than running unscreened frames through a stage you have configured.",
@@ -2119,7 +2119,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.activationSound",
-    "label": "Sound when the wake word is heard",
+    "label": "Activation sound",
     "type": "enum",
     "default": "chime",
     "description": "Sound played the moment a wake is confirmed. \"chime\" by default because audible confirmation is how a user knows the microphone acted, a silent wake is the behaviour people distrust. \"custom\" plays voice.wake.activationSoundPath; \"none\" is silent and leaves voice.wake.indicator as the only feedback.",
@@ -2131,14 +2131,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.activationSoundPath",
-    "label": "Your own wake sound file",
+    "label": "Custom wake sound",
     "type": "string",
     "default": "",
     "description": "Absolute path to the audio file played on wake. Read only when voice.wake.activationSound is \"custom\"; ignored otherwise. A host surface plays the file through the same player local voice output uses. A browser tab cannot read a path on your machine, so it plays the built-in chime instead and reports that this row is not in force there, a wake stays audible either way."
   },
   {
     "key": "voice.wake.indicator",
-    "label": "Show when the microphone is listening",
+    "label": "Listening indicator",
     "type": "enum",
     "default": "statusline",
     "description": "How the surface shows that the microphone is live. \"statusline\" keeps a persistent listening marker for as long as the detector runs, not only at the moment of a wake, so an always-on microphone is never invisible: a footer row in the terminal, a status-strip chip in the web UI. \"banner\" is more prominent; \"off\" removes the marker entirely and is not the default for that reason.",
@@ -2150,7 +2150,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.preRollMs",
-    "label": "Audio kept from just before the wake word (ms)",
+    "label": "Wake pre-roll",
     "type": "number",
     "default": 500,
     "description": "Milliseconds of audio kept from BEFORE the wake fired and prepended to the speech-to-text request, so a phrase run straight into the command (\"hey goodvibes, what's—\") is not clipped at the front. 500 ms covers the detector's own confirmation latency plus a fast speaker. 0 starts capture at the moment of detection.",
@@ -2158,7 +2158,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.captureMaxSeconds",
-    "label": "Longest a spoken request may last (seconds)",
+    "label": "Max capture length",
     "type": "number",
     "default": 10,
     "description": "Hard ceiling on how long capture runs before it stops on its own. Bounds memory and guarantees a stuck or silent stream cannot hold the microphone open indefinitely. Applies to post-wake capture AND to push-to-talk, where a key-release event that never arrives would otherwise leave the device open. 0 REMOVES THE CEILING: speech-to-text imposes no length limit of its own, so the ceiling is policy rather than a technical bound, and a long dictated thought is a real thing to want. It still defaults to 10 because the ceiling is the backstop for the OTHER stop condition failing. Post-wake capture normally ends about voice.wake.silenceStopMs after you stop talking, which depends on frames reading as silence, with the ceiling off, a stream that goes stuck or a room the silence floor cannot resolve holds the microphone open with nothing left to close it. Turn it off alongside a silence-stop you have seen work in your room; voice.wake.silenceFloorRms is the row that makes that reliable.",
@@ -2166,7 +2166,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.silenceStopMs",
-    "label": "Silence that ends a spoken request (ms)",
+    "label": "Silence stop delay",
     "type": "number",
     "default": 1200,
     "description": "Milliseconds of silence that end post-wake capture, so the request is sent when the user stops talking rather than at the voice.wake.captureMaxSeconds ceiling. Raise it if capture cuts off mid-sentence during natural pauses. Post-wake only: push-to-talk ends when the key is released, because someone holding it through a pause has not finished talking.",
@@ -2174,7 +2174,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.silenceFloorRms",
-    "label": "Sound level that counts as silence",
+    "label": "Silence floor RMS",
     "type": "number",
     "default": 0,
     "description": "The audio level at or below which a frame counts as silence, on the int16 magnitude scale the capture path uses (full scale 32768, so 180 is about -45 dBFS). 0, the default, MEASURES IT PER UTTERANCE from the audio captured just before the wake fired, and places the floor 12 dB above the room's own noise. That measurement is what makes voice.wake.silenceStopMs work at all in a room that is not quiet: with a fixed floor, steady background noise above it means no frame is ever silent, silence never accumulates, and every capture runs to the voice.wake.captureMaxSeconds ceiling however long ago you stopped talking. The floor then FOLLOWS the room for the rest of the capture, tracking the quiet moments in the last second and a half, because a headset with automatic gain control raises the input once you stop talking and the room comes back louder than the number measured before it. It is never raised over a third of the speech being heard at the same time, so it cannot end up above your own voice. Set a number to pin the floor instead, which is worth doing if the measurement guesses wrong in your room: raise it if capture keeps running after you stop, lower it if capture cuts off while you are still speaking. A number you set here is used exactly as given AND frozen, it stays where you put it for the whole capture, with no following. The first measured value is never allowed below 180 or above 1440; the following that comes after it may reach 5760.",
@@ -2182,7 +2182,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.speechRetriggerMs",
-    "label": "Sound that counts as talking again (ms)",
+    "label": "Speech retrigger delay",
     "type": "number",
     "default": 150,
     "description": "How long a run of sound above the silence floor has to last before it counts as you talking again. Shorter runs are counted as part of the silence they interrupted rather than starting the voice.wake.silenceStopMs wait over. This is what a close-worn or in-ear microphone needs: a breath, a lip tick or a chair creak is loud and lasts one or two frames, and treating each one as speech means the wait never completes and capture runs to the voice.wake.captureMaxSeconds ceiling every time however long ago you stopped. 150 ms sits under the shortest syllable anyone ends a sentence on and over the longest of those noises. Raise it if capture still will not end in a room full of short noises; lower it if the first word of a resumed sentence gets clipped. 0 turns it off, so every loud frame resets the wait, the behaviour before this row existed.",
@@ -2190,7 +2190,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.autoSubmit",
-    "label": "Send a spoken request without review",
+    "label": "Auto-submit speech",
     "type": "boolean",
     "default": false,
     "description": "Submit the transcribed text as a turn automatically instead of placing it in the input for review. Applies to the utterance captured after a WAKE; push-to-talk always places its transcript in the composer, because a person who pressed a key is already looking at the screen. Off by default, matching the never-auto-send posture of the existing voice input: a misheard transcript must not become a submitted turn without a human seeing it first."
@@ -2208,14 +2208,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.customModelDir",
-    "label": "Folder of your own wake word models",
+    "label": "Custom wake models",
     "type": "string",
     "default": "",
     "description": "Directory searched for wake models whose ids are not the pinned default. Empty uses the managed wake model directory under the surface storage root. Set it to keep your own models outside the managed tree; files there are loaded as-is and are not checksum-pinned, unlike the managed download."
   },
   {
     "key": "voice.wake.maxRestarts",
-    "label": "Restarts after the listener crashes",
+    "label": "Listener max restarts",
     "type": "number",
     "default": 3,
     "description": "How many times the supervisor restarts a crashed detector process inside voice.wake.crashWindowSeconds before it stops trying and reports the failure. Matches the restart ceiling used for MCP clients. 0 disables restarts, so any crash is terminal and immediately visible.",
@@ -2223,7 +2223,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.restartBackoffMs",
-    "label": "Wait before restarting the listener (ms)",
+    "label": "Listener restart backoff",
     "type": "number",
     "default": 2000,
     "description": "Base delay before restarting a crashed detector, multiplied by the attempt number for linear backoff (2 s, 4 s, 6 s). Stops a process that fails instantly from becoming a restart storm.",
@@ -2231,7 +2231,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.crashWindowSeconds",
-    "label": "Window in which listener crashes are counted (seconds)",
+    "label": "Crash count window",
     "type": "number",
     "default": 60,
     "description": "Rolling window in which repeated crashes count toward voice.wake.maxRestarts. Exceeding the ceiling inside this window latches the supervisor off so a detector that cannot stay up stops consuming the device; a clean run past the window resets the count.",
@@ -2239,7 +2239,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "voice.wake.browserBackend",
-    "label": "How the browser runs the wake word listener",
+    "label": "Browser wake backend",
     "type": "enum",
     "default": "wasm",
     "description": "Execution backend for the detector inside a browser tab. \"wasm\" is the default and the measured configuration: the per-frame cost already beats real time by a wide margin, and WebGPU cannot run the front end without splitting the graph across devices, which costs more in transfers than it saves. \"webgpu\" is available for hosts that measure otherwise. Read by the browser tab when it creates its inference sessions; a host surface always runs WASM and ignores this row. BOTH VALUES LOAD THE SAME ENGINE BINARY, the WebGPU-capable build carries the CPU engine too, so switching costs no extra download, and a tab set to \"webgpu\" on a browser without navigator.gpu falls back to the CPU provider inside the binary it already has.",
@@ -2250,7 +2250,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "device.capabilities.mode",
-    "label": "How a paired phone's camera, location and more are used",
+    "label": "Phone capability mode",
     "appliesWhen": "now",
     "type": "enum",
     "default": "honor-grants",
@@ -2263,7 +2263,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "device.capabilities.allowAlwaysOffer",
-    "label": "Which phone features may be allowed for good",
+    "label": "Standing phone permissions",
     "type": "enum",
     "default": "every-capability",
     "description": "Which capabilities may offer a durable \"always allow\" on their confirmation prompt. every-capability (stock): all of them, front camera, screen capture, precise location, and clipboard included. standard-only: the elevated ones (front camera, screen capture, precise location, clipboard read) still ask every time and never offer a grant, while everyday ones can be granted. never: no durable grant is ever offered anywhere; existing grants stop being honoured.",
@@ -2275,7 +2275,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "device.capabilities.requestTimeoutSeconds",
-    "label": "How long to wait for the phone to answer (seconds)",
+    "label": "Phone request timeout",
     "type": "number",
     "default": 60,
     "description": "How long the agent waits for a phone to answer one capability request before giving up. A phone that is asleep or off the network usually answers within a few seconds of waking; a long timeout keeps a slow wake from failing, a short one keeps the agent from stalling.",
@@ -2283,7 +2283,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "device.location.precision",
-    "label": "How exact the phone's location may be",
+    "label": "Location precision",
     "type": "enum",
     "default": "precise-grantable",
     "description": "How exact a location the phone will report. precise-grantable (stock): both approximate and street-level fixes are available, and either may be granted durably. ask-precise: street-level fixes are available but always ask, permissions.mode yolo included, and neither offer nor honour \"always allow\". coarse-only: street-level fixes are refused entirely; only city-scale approximate location is served.",
@@ -2323,7 +2323,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "device.capture.sweepIntervalMinutes",
-    "label": "How often old phone captures are cleared (minutes)",
+    "label": "Capture cleanup interval",
     "type": "number",
     "default": 30,
     "description": "How often housekeeping runs over stored captures and grants while the runtime is up. A sweep also runs at every start; this interval is what keeps a long-running daemon from going days without one. Each sweep writes what it removed and why.",
@@ -2396,14 +2396,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cluster.enabled",
-    "label": "Share chat-app work with your other machines",
+    "label": "Cluster sharing",
     "type": "boolean",
     "default": false,
     "description": "Let this machine share inbound channel work with your OTHER goodvibes machines on this network, so exactly one of them reads each inbox (Telegram polling, ntfy subscriptions, inbox pollers) instead of all of them answering the same message. For a homelab where you run goodvibes on several machines that are all yours and configured with the same surfaces: switch it on everywhere and they sort it out between themselves, including taking over at once when one is shut down normally, and within about 20 seconds when one crashes (cluster.masterTimeoutSeconds, 15 by default, plus a short election). Off by default because switching it on asserts that every goodvibes node on this network belongs to you, on a shared network (an office, a shared house) a stranger's node would join the same coordination and one of you would stop receiving messages with nothing to indicate why. Outbound sends, sessions and the control plane are unaffected either way."
   },
   {
     "key": "cluster.heartbeatSeconds",
-    "label": "How often the lead machine says it is alive (seconds)",
+    "label": "Leader heartbeat",
     "type": "number",
     "default": 5,
     "description": "How often the responsible node tells the others it is still alive, in seconds. Lower means slightly faster notice that a node is alive and more network chatter; it does not by itself shorten a crash takeover, which waits for cluster.masterTimeoutSeconds. Applies after the daemon restarts.",
@@ -2411,7 +2411,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cluster.masterTimeoutSeconds",
-    "label": "Silence before another machine takes the lead (seconds)",
+    "label": "Leader failover timeout",
     "type": "number",
     "default": 15,
     "description": "How long a standby node waits without a heartbeat before it decides the responsible node has crashed and holds an election, in seconds. This is the CRASH path only: a node shut down normally hands over immediately, so ordinary restarts never wait this out. Used as at least two heartbeats: a value below that is raised to two heartbeats at runtime. Applies after the daemon restarts.",
@@ -2419,7 +2419,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cluster.bootProbeSeconds",
-    "label": "Wait for a lead machine at start (seconds)",
+    "label": "Leader boot probe",
     "type": "number",
     "default": 3,
     "description": "How long a starting node listens for an existing responsible node before claiming the role itself, in seconds. Applies after the daemon restarts.",
@@ -2427,7 +2427,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cluster.port",
-    "label": "Port your machines talk on",
+    "label": "Cluster port",
     "type": "number",
     "default": 61860,
     "description": "UDP port used for node-to-node coordination on the local network. Every node that should coordinate must share this port. Change it only to avoid a collision with something else on your network. Applies after the daemon restarts.",
@@ -2435,21 +2435,21 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cluster.multicastGroup",
-    "label": "Network group your machines talk on",
+    "label": "Multicast group",
     "type": "string",
     "default": "239.255.71.86",
     "description": "IPv4 multicast group the nodes coordinate over. The default sits in the administratively-scoped range (239.0.0.0/8), which routers do not forward off the local network. Every node that should coordinate must share this value. Applies after the daemon restarts."
   },
   {
     "key": "cluster.secret",
-    "label": "Shared phrase for machines outside a group",
+    "label": "Cluster secret",
     "type": "string",
     "default": "",
     "description": "Optional shared phrase for coordinating machines that are not in a group (no `cluster create` or `cluster join`). When set, their coordination messages are signed with it and any message that does not verify is ignored, so only nodes that know the phrase can take the responsible role; every such node must use the same value. When it names a stored secret that cannot be read, this machine sends and takes no coordination messages at all until it can (rather than run unsigned), and `cluster status` says election traffic is unavailable. Inside a group it is not used: the group key signs every coordination message."
   },
   {
     "key": "cluster.keyRotationHours",
-    "label": "How often the group key changes (hours)",
+    "label": "Key rotation interval",
     "type": "number",
     "default": 24,
     "description": "How often the group replaces the internal key it signs coordination messages with, in hours. This is NOT the join key you type when adding a machine, that one is stable and changes only when you change it. This key rotates by itself, is never shown to you, and rotating it limits how long a copy taken off an old disk or a backup would be accepted. Lower means a shorter window and a little more network traffic once per rotation; the changeover never interrupts anything, because both the new key and the previous one are accepted for a few minutes either side of it. Applies after the daemon restarts.",
@@ -2457,7 +2457,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cluster.keyRotationGraceMinutes",
-    "label": "Old group key still accepted for (minutes)",
+    "label": "Key rotation grace",
     "type": "number",
     "default": 5,
     "description": "How long both the new and the previous internal group key are accepted around a rotation, in minutes. This exists so that machines which have not yet picked up the new key are still heard while they catch up, without it, a rotation would look like every other machine going silent at once, and the group would needlessly hand work around. Raise it if your machines are often asleep or on a flaky link. It does NOT apply when you remove a machine: that rotation takes effect at once, which is the point of it. Applies after the daemon restarts.",
@@ -2465,7 +2465,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cluster.beaconSeconds",
-    "label": "How often this machine announces its group (seconds)",
+    "label": "Cluster beacon interval",
     "type": "number",
     "default": 15,
     "description": "How often this machine advertises its group on the local network, in seconds. The advertisement carries the group's id, its name, how many machines are in it and this build's version, and nothing else. It is what lets a new machine running `cluster join` see the group and pick it from a list. Lower means a new machine finds the group faster; higher means slightly less traffic. Applies after the daemon restarts.",
@@ -2473,7 +2473,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cluster.rosterGossipSeconds",
-    "label": "How often machines compare shared settings (seconds)",
+    "label": "Roster gossip interval",
     "type": "number",
     "default": 60,
     "description": "How often this machine tells the others which revision of the group's shared settings and of its record (members, removals, key generations, devices, users) it holds, in seconds. A change is sent to every machine when it is made; this is how a machine that missed one (a lost message, or switched off at the time) notices and takes it. Checked on a 30 second timer, so any value below 30 behaves as 30. Higher means a missed change settles more slowly. Applies after the daemon restarts.",
@@ -2828,7 +2828,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "surfaces.telegram.mode",
-    "label": "How Telegram messages arrive",
+    "label": "Telegram delivery mode",
     "type": "enum",
     "default": "webhook",
     "description": "Telegram ingress mode: webhook or polling",
@@ -2919,7 +2919,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "surfaces.whatsapp.provider",
-    "label": "How WhatsApp is reached",
+    "label": "WhatsApp provider",
     "type": "enum",
     "default": "meta-cloud",
     "description": "WhatsApp provider mode: Meta Cloud API or bridge",
@@ -2987,7 +2987,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "surfaces.telephony.provider",
-    "label": "How texts and calls are sent",
+    "label": "Telephony provider",
     "type": "enum",
     "default": "twilio",
     "description": "Telephony provider mode: direct Twilio API or bridge. Delivery goes through the bridge when either this or the delivery mode below is bridge.",
@@ -3425,7 +3425,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "surfaces.email.inbound.source",
-    "label": "How new mail is read",
+    "label": "Inbound mail source",
     "type": "enum",
     "default": "auto",
     "description": "Which mechanism reads the mailbox. \"auto\" uses Gmail when Google credentials have been adopted and the configured mail account is a Gmail account, and IMAP otherwise, so connecting Google is the whole of the setup and no IMAP host, username or app password has to be found. \"gmail\" and \"imap\" force one of them. The two are not equivalent and the difference is a real cost: IMAP holds an IDLE connection, which is true push and delivers in under a second, while Gmail has no push available to a daemon on a home machine and is POLLED on a timer, its worst-case delay is the whole poll interval below, never less. Forcing \"gmail\" without adopted Google credentials, or on an account that is not a Gmail account, is refused rather than quietly served over IMAP.",
@@ -3453,7 +3453,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "surfaces.email.inbound.mode",
-    "label": "How new mail is noticed",
+    "label": "Inbound mail mode",
     "type": "enum",
     "default": "auto",
     "description": "How the IMAP source receives new mail: \"idle\" holds a persistent IMAP IDLE connection, \"poll\" checks on a timer, \"auto\" uses IDLE when the server advertises it and falls back to polling when it does not. Leave at auto unless a specific provider needs to be forced one way. Applies only to the IMAP source; the Gmail source has no IDLE to hold and is always polled, on the two intervals above.",
@@ -3489,14 +3489,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "surfaces.email.inbound.notice.route",
-    "label": "Where you hear about new mail",
+    "label": "Mail notice channel",
     "type": "string",
     "default": "default",
     "description": "Where the owner is told about inbound mail: the literal \"default\" uses the owner's most recently used one-to-one conversation with the daemon (never a group or shared channel); a specific route binding id, shared or not, sends inbound-mail notices there instead. A second place to configure \"where to reach me\" is a second place to get it wrong, so most installations should leave this at default."
   },
   {
     "key": "surfaces.email.inbound.notice.mode",
-    "label": "Which new mail you hear about",
+    "label": "Mail notice filter",
     "type": "enum",
     "default": "all",
     "description": "How much inbound mail generates an owner notice: \"all\" announces every message, \"expected-only\" announces only mail matching a registered expectation (quieter for a high-volume mailbox), \"none\" announces nothing. Choosing \"none\" means mail can arrive with no notice at all, a deliberate but silent choice.",
@@ -3508,7 +3508,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "surfaces.email.inbound.expectationWindowMinutes",
-    "label": "How long to wait for an expected email (minutes)",
+    "label": "Expected mail window",
     "type": "number",
     "default": 15,
     "description": "Default lifetime, in minutes, of a verification expectation opened for inbound-mail matching (for example an account signup awaiting its confirmation email). Raising it gives a slower-to-arrive confirmation more time to match; lowering it shrinks how long a stale expectation can be satisfied by a late message. Hard-capped at 60 to match MAX_VERIFICATION_WINDOW_MS. Applies after the daemon restarts.",
@@ -3548,7 +3548,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "surfaces.email.inbound.onInsufficientCapability",
-    "label": "When a mailbox lacks access",
+    "label": "Missing mailbox access",
     "type": "enum",
     "default": "refuse-and-notify",
     "description": "\"refuse-and-notify\" stops the watcher for that account and tells the owner once, naming what is missing and the exact step to fix it, the account is not watched again until the recheck above finds it fixed. \"notice-only\" is a deliberate downgrade: it keeps announcing that mail arrived using envelope fields alone (sender, subject, delivery evidence), stating plainly in every notice that bodies are unavailable, and it can never satisfy a verification expectation while degraded, an account signup or order confirmation will not work under it. \"notice-only\" applies to exactly one condition: a Google grant that authorizes message headers and excludes message bodies (the gmail.metadata scope), which is the only case where mail can be seen arriving without being readable. Every other insufficient condition, no stored password, a refused sign-in, a mailbox that will not open, a lost cursor, a refused or unreadable fetch, leaves no envelope fields to announce, so \"notice-only\" behaves as \"refuse-and-notify\" there and the notice says which one is in force.",
@@ -3723,7 +3723,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "watchers.pollIntervalMs",
-    "label": "How often a new watcher checks (ms)",
+    "label": "Watcher poll interval",
     "type": "number",
     "default": 60000,
     "description": "Default polling interval in milliseconds for new watchers registered through the API; existing watchers and other registration paths keep their own interval",
@@ -3731,7 +3731,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "watchers.heartbeatIntervalMs",
-    "label": "How often watchers report in (ms)",
+    "label": "Watcher heartbeat",
     "type": "number",
     "default": 15000,
     "description": "Heartbeat interval for watcher services in milliseconds",
@@ -3739,7 +3739,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "watchers.ciPollIntervalMs",
-    "label": "How often CI results are checked (ms)",
+    "label": "CI poll interval",
     "type": "number",
     "default": 60000,
     "description": "Cadence (ms) for the daemon's recurring CI-watch poll; the poller enforces a 15s floor to respect the status source's rate limits. Read once when the daemon starts: a new value applies after the next restart.",
@@ -3998,7 +3998,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "batch.fallback",
-    "label": "When a provider can't batch",
+    "label": "Batch fallback",
     "type": "enum",
     "default": "live",
     "description": "What a batch job does when its provider has no Batch API: live runs the request once, now, as an ordinary request and answers the job already finished; fail refuses the job. A job that asks for a live execution mode is refused either way: the batch API only queues.",
@@ -4009,7 +4009,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "batch.queueBackend",
-    "label": "Where batched requests wait",
+    "label": "Batch queue backend",
     "type": "enum",
     "default": "local",
     "description": "Queue backend for daemon batch signals. local stores jobs under the daemon config directory; cloudflare sends them through the provisioned Worker's queue. Deploying on Cloudflare (the Cloudflare tab of Devices and network) switches this to cloudflare only after the Worker reaches the daemon.",
@@ -4020,7 +4020,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "batch.tickIntervalMs",
-    "label": "How often batches are sent (ms)",
+    "label": "Batch send interval",
     "type": "number",
     "default": 60000,
     "description": "Daemon-local batch scheduler tick interval in milliseconds. Read once when the scheduler starts: a new value applies after the next restart.",
@@ -4309,7 +4309,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "watchers.triggers.defaultCheckIntervalMs",
-    "label": "How often a trigger checks its condition (ms)",
+    "label": "Trigger check interval",
     "type": "number",
     "default": 60000,
     "description": "Cadence used by a condition trigger that does not declare its own interval. This is the steady-state polling rate; the backoff ladder overrides it while a trigger is failing.",
@@ -4365,7 +4365,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "watchers.triggers.sweepIntervalMs",
-    "label": "How often old trigger records are cleared (ms)",
+    "label": "Trigger cleanup interval",
     "type": "number",
     "default": 300000,
     "description": "Cadence of the recurring housekeeping sweep: reap records whose owning process or session is gone, retire fired one-shot triggers, enforce the count bounds and the correlation log's window, and re-validate persisted state by content. A daemon that only sweeps at boot never sweeps. Read once when the daemon starts; restart to apply a change.",
@@ -4373,7 +4373,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "watchers.triggers.supervisionTickMs",
-    "label": "How often watched processes are checked (ms)",
+    "label": "Process check interval",
     "type": "number",
     "default": 1000,
     "description": "How often the supervisor checks whether a supervised on-exit child has terminated and whether any condition check is due. This is the floor on how quickly an on-exit trigger notices its process ended; raise it to trade detection latency for less polling on a machine running long builds. Read once when the daemon starts; restart to apply a change.",
@@ -4440,14 +4440,14 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "update.autoUpdateAtLaunch",
-    "label": "Update when an app starts",
+    "label": "Auto-update on launch",
     "type": "boolean",
     "default": true,
     "description": "The terminal app and the Agent check for and install a newer release at launch. Set false to disable launch updates; the Agent's while-running updates also stop unless update.auto is explicitly set. A daemon setting: one value for every program on this machine, kept in the daemon's settings file; a project settings file cannot set it. The release installer's --no-auto-update sets it false"
   },
   {
     "key": "update.launchCheckTimeoutMs",
-    "label": "Longest the start-up update check may take (ms)",
+    "label": "Launch check timeout",
     "type": "number",
     "default": 2500,
     "description": "Maximum milliseconds spent checking for a terminal update at launch; the installed version starts if the check cannot complete",
@@ -4455,7 +4455,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "update.applyTimeoutMs",
-    "label": "Longest start-up waits for an update (ms)",
+    "label": "Update apply timeout",
     "type": "number",
     "default": 45000,
     "description": "Maximum milliseconds the terminal app and the Agent wait at launch for a new release to download, verify and swap in before starting the installed version. Past it the update is not cancelled: it keeps downloading and installing in the background and says so when it is done; restart to use it",
@@ -4471,7 +4471,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "update.firstCheckSeconds",
-    "label": "First update check after start (seconds)",
+    "label": "Initial check delay",
     "type": "number",
     "default": 30,
     "description": "Seconds after daemon start before the FIRST update check (a boot-settle delay, so a daemon that was down while releases shipped does not stay stale for a whole interval). Capped at one check interval",
@@ -4479,7 +4479,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "update.releasesUrl",
-    "label": "Where updates come from",
+    "label": "Update source URL",
     "type": "string",
     "default": "https://github.com/mgd34msu/goodvibes/releases/latest",
     "description": "GitHub releases/latest URL for a complete GoodVibes monorepo suite. Exact historical default feeds migrate to goodvibes. Native suite updates replace installed sibling programs and configured release WebUI/browser support together. Must be a release URL of the GoodVibes repository itself (https://github.com/mgd34msu/goodvibes/releases/...), or an http URL on this machine (loopback address) (empty turns the update loop off): the binaries and checksums are downloaded from this origin and are not signed, so any other repository or remote host would let a config write replace the installed programs",
@@ -4487,7 +4487,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "update.rollbackAfterFailedStarts",
-    "label": "Go back to the previous version after this many failed starts",
+    "label": "Rollback threshold",
     "type": "number",
     "default": 3,
     "description": "Consecutive rapid boots that fail to reach a fully-started daemon before the startup path automatically restores the kept previous binary and restarts onto it. 0 leaves a bad update in place for a hand-run rollback",
@@ -4495,7 +4495,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "update.alertAfterFailedChecks",
-    "label": "Tell you after this many failed update checks",
+    "label": "Failed check alerts",
     "type": "number",
     "default": 3,
     "description": "Consecutive failed update checks before the daemon tells the owner over a channel that still works that it can no longer update itself. Lower is louder; 1 reports the first failure. A repeat is held back for 12 hours so an ongoing outage is one message rather than one an hour",
@@ -4643,7 +4643,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "tools.overflowSpillBackend",
-    "label": "Where long tool output is kept",
+    "label": "Tool overflow backend",
     "appliesWhen": "restart",
     "type": "enum",
     "default": "file",
@@ -4710,7 +4710,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "cache.stableTtl",
-    "label": "How long cached prompts last",
+    "label": "Prompt cache TTL",
     "type": "enum",
     "default": "1h",
     "description": "Cache TTL for stable content (system prompt + tools): 5m or 1h. On Anthropic a 1h write is billed at 2x the input rate (5m: 1.25x) and session cost prices it that way; 1h pays off when a session pauses more than five minutes between requests.",
@@ -4757,7 +4757,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.hitlMode",
-    "label": "How much GoodVibes tells you",
+    "label": "Supervision verbosity",
     "appliesWhen": "now",
     "type": "enum",
     "default": "balanced",
@@ -4778,7 +4778,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "contract.commitScope",
-    "label": "What a finished contract commits",
+    "label": "Contract commit scope",
     "type": "enum",
     "default": "scoped",
     "description": "What a passing contract commits: off (never commit; the work is left as uncommitted changes), scoped (only the contract's own changes, default), all (the whole working tree in shared mode)",
@@ -4790,7 +4790,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "contract.acceptanceStakes",
-    "label": "How strict a contract's checks are",
+    "label": "Contract check strictness",
     "type": "enum",
     "default": "high",
     "description": "How strong a reading must be before a criterion counts as met: high (default) or critical (the strictest declared pass band)",
@@ -4888,7 +4888,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "contract.isolation",
-    "label": "Where contract work runs",
+    "label": "Contract isolation",
     "type": "enum",
     "default": "auto",
     "description": "Where contract work runs: auto (a git worktree when the project is a git repository with a commit, otherwise the shared tree), worktree, or shared",
@@ -4916,7 +4916,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "judgment.volumeMonitor",
-    "label": "Alerts when decisions are used heavily",
+    "label": "Jev volume alerts",
     "type": "object",
     "default": {
       "budgets": [],
@@ -4930,7 +4930,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "judgment.policy",
-    "label": "When the decision model is missing or fails",
+    "label": "Jev fallback policy",
     "type": "enum",
     "default": "Hybrid",
     "description": "Who answers is set in one place, When GoodVibes asks (permissions.mode); this setting only says what happens while a set decision model fails, or that none is used. Hybrid (default): while it fails, each decision takes its own fallback (a permission call comes to you instead, or is held to the end of the run in Just vibes), and the failure is shown once with the model, what failed and the next step. Decision Model Only: while it fails, a call it would have decided is refused with its error and the turn goes on. No Decision Model: no decision model is asked, as with none set, and every decision takes its fallback (a permission call comes to you, or is held in Just vibes). YOLO asks no decision model, so this setting does not change it.",
@@ -4950,7 +4950,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "judgment.keySource",
-    "label": "Where the decision model key comes from",
+    "label": "Jev key source",
     "type": "enum",
     "default": "env",
     "description": "Where the decision model's key comes from. Environment variable: the variable named in Decision model key name. Secret store: the secret of that name in GoodVibes' secret store. No key is sent: for a decision model server that needs none. Only this choice is stored here, never a key",
@@ -4998,7 +4998,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "judgment.timeoutMs",
-    "label": "Give up on the decision model after (ms)",
+    "label": "Jev request timeout",
     "type": "number",
     "default": 30000,
     "description": "How long one attempt at one decision target may go without its answer before that target is treated as not answering, so the next target or the decision's own fallback is used; 0 uses 30000 ms. It exists for a server that took the request and never answered, or a connection lost without a reset: the decision API sends its whole answer at once, so nothing else can tell such an attempt from a slow one. Decisions are sized to what the model accepts and answer in seconds; raise it for a slow local model. Cancellation stops the operation sooner",
@@ -5232,7 +5232,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "policy.bundleSource",
-    "label": "Where the starting policy bundle comes from",
+    "label": "Policy bundle source",
     "type": "enum",
     "default": "none",
     "description": "Where the policy bundle registry loads its initial bundle from at startup: none (no bundle loaded; bundles supplied programmatically or via commands), or file (load policy.bundlePath). Only consulted when policy.registryEnabled is true.",
@@ -5274,7 +5274,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "agents.passiveInjection.relevanceFloor",
-    "label": "How relevant brought-in material must be",
+    "label": "Context relevance floor",
     "type": "number",
     "default": 95,
     "description": "Minimum relevance score (higher = stricter) a knowledge/code candidate must clear to be eligible for per-turn passive injection. Filters filler before the token budget is applied. A per-run passiveKnowledgeInjectionRelevanceFloor override still wins.",
@@ -5334,7 +5334,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.engine",
-    "label": "Which permission rules apply",
+    "label": "Permission engine",
     "appliesWhen": "restart",
     "type": "enum",
     "default": "baseline",
@@ -5346,7 +5346,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.simulation",
-    "label": "Compare the new permission rules without applying them",
+    "label": "Rule simulation",
     "appliesWhen": "restart",
     "type": "boolean",
     "default": true,
@@ -5354,7 +5354,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.divergenceDashboard",
-    "label": "Report where the permission rules disagree",
+    "label": "Divergence dashboard",
     "appliesWhen": "now",
     "type": "boolean",
     "default": true,
@@ -5362,7 +5362,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "permissions.commandParser",
-    "label": "Check a command's parts before running it",
+    "label": "Command parser",
     "appliesWhen": "now",
     "type": "enum",
     "default": "ast",
@@ -5374,7 +5374,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "behavior.toolResultReconciliation",
-    "label": "When a tool call is left unanswered",
+    "label": "Unanswered tool calls",
     "appliesWhen": "now",
     "type": "enum",
     "default": "reconcile",
@@ -5386,7 +5386,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.localContextIngestion",
-    "label": "Use the context size local models report",
+    "label": "Local context size",
     "appliesWhen": "now",
     "type": "boolean",
     "default": true,
@@ -5394,7 +5394,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "planner.showPlanFirst",
-    "label": "Show me the plan before it runs",
+    "label": "Preview plan first",
     "appliesWhen": "now",
     "type": "boolean",
     "default": false,
@@ -5598,7 +5598,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "provider.fallbackModels",
-    "label": "Backup models, in order",
+    "label": "Fallback models",
     "appliesWhen": "next-answer",
     "type": "object",
     "default": [],
@@ -5670,7 +5670,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "sandbox.egressAllowlist",
-    "label": "Commands allowed on the network in the sandbox",
+    "label": "Sandbox network commands",
     "type": "object",
     "default": [],
     "description": "Commands the exec sandbox lets reach the network, by base name; every other sandboxed command runs with the network off. The entry * lets every command reach the network. Applies from the next command",
@@ -5678,7 +5678,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "sandbox.egressDomains",
-    "label": "Domains allowed through the sandbox egress proxy",
+    "label": "Egress allowlist domains",
     "type": "object",
     "default": [],
     "description": "Domain patterns (exact or *.domain) reachable from sandboxed commands through the host-side egress proxy while keeping direct network access off. Rejects wildcards (*), IP literals, localhost, and private/SSRF targets. Applies from the next command",
@@ -5686,7 +5686,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "sandbox.secretInjections",
-    "label": "Host-injected secret headers for sandboxed egress",
+    "label": "Egress secret headers",
     "type": "object",
     "default": [],
     "description": "Rules of the form \"domain|Header-Name|secretKey\" or \"domain|Header-Name|prefix|secretKey\" resolved strictly on the host from the secret store and injected only into matching egress-proxy requests, so sandboxed processes never see raw credentials. Applies from the next command",
@@ -5694,7 +5694,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
   },
   {
     "key": "sandbox.workspaceWritable",
-    "label": "Extra folders commands may write in the sandbox",
+    "label": "Extra writable paths",
     "type": "object",
     "default": [],
     "description": "Extra absolute paths the exec sandbox lets commands write besides the workspace. Applies from the next command",

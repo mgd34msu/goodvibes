@@ -290,6 +290,7 @@ export const EVENT_FIELD_RULES: EventFieldRulesTable = {
     strategyFallbackReason: { kind: 'string', optional: true },
     outcome: { kind: 'enum', values: ['applied', 'failed', 'kept-original'] },
     detail: { kind: 'string', optional: true },
+    snapshotId: { kind: 'string', optional: true },
   },
   COMPANION_PAIR_REQUESTED: {
     clientIp: { kind: 'string' },

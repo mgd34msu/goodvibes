@@ -394,7 +394,12 @@ function laneTexts(info: AgentLaneInfo, name: string, rows: readonly TimedRow[],
     fold: string;
     time: string | undefined;
 } {
-    const tools = info.contract ? plural(info.contract.units.length, 'unit') : plural(info.toolCallCount, 'tool');
+    const stepCount = info.delegatedRun?.steps.length ?? 0;
+    const tools = info.contract
+        ? plural(info.contract.units.length, 'unit')
+        : stepCount > 0
+            ? plural(stepCount, 'step')
+            : plural(info.toolCallCount, 'tool');
     const end = info.completedAt ?? ctx.now;
     const elapsed = info.startedAt !== undefined ? formatBeadTime(end - info.startedAt) : undefined;
     const cost = info.costUsd !== undefined ? formatUsd(info.costUsd, { estimated: info.costEstimated, compact: true }) : undefined;
@@ -417,8 +422,165 @@ function laneTexts(info: AgentLaneInfo, name: string, rows: readonly TimedRow[],
         lead = `${name} finished`;
     }
     const merge = [lead, tools, nested > 0 ? `${plural(nested, 'agent')} inside` : undefined, elapsed, cost].filter(Boolean).join(' · ');
-    const fold = [info.contract ? contractStatusSummary(info.contract) : undefined, tools, cost].filter(Boolean).join(' · ');
+    const delegatedSummary = info.delegatedRun?.statusLine || info.progress;
+    const fold = [
+        info.contract ? contractStatusSummary(info.contract) : delegatedSummary ? firstLine(delegatedSummary, 72) : undefined,
+        tools,
+        cost,
+    ].filter(Boolean).join(' · ');
     return { merge, fold, time: elapsed };
+}
+function delegatedStepStatus(status: string): BeadStatus {
+    if (status === 'passed' || status === 'completed' || status === 'done')
+        return 'ok';
+    if (status === 'failed')
+        return 'err';
+    if (status === 'cancelled' || status === 'stopped' || status === 'killed')
+        return 'cancel';
+    if (status === 'awaiting-owner' || status === 'needs-you' || status === 'plan-waiting' || status === 'awaiting-approval')
+        return 'wait';
+    if (status === 'running' || status === 'nudged' || status === 'checking' || status === 'fixing' || status === 'thinking' || status === 'executing-tool' || status === 'streaming' || status === 'retrying')
+        return 'run';
+    return 'unknown';
+}
+function daemonChildRows(ctx: BuildContext, children: readonly NonNullable<AgentLaneInfo['daemonChildren']>[number][], lane: LaneId, scope: string): TimedRow[] {
+    return children.map((child) => {
+        const id = `${scope}daemon:${child.id}`;
+        const key = beadKeyOf(id);
+        ctx.beadKeys.push(key);
+        const status = delegatedStepStatus(child.state);
+        if (status === 'run' || status === 'wait')
+            ctx.live = true;
+        const elapsed = child.elapsedMs !== undefined
+            ? formatBeadTime(child.elapsedMs)
+            : child.startedAt !== undefined
+                ? formatBeadTime(Math.max(0, ctx.now - child.startedAt))
+                : undefined;
+        const activity = child.currentActivity?.text?.trim();
+        const detailParts = [child.model, child.state, activity].filter(Boolean);
+        const lines = [
+            `${child.label} (${child.state})`,
+            ...(child.model ? [`Model: ${child.model}`] : []),
+            ...(activity ? [`Activity: ${activity}`] : []),
+            ...(elapsed ? [`Elapsed: ${elapsed}`] : []),
+        ].map(cellText);
+        const body: BeadBody | null = lines.length > 0 ? { kind: 'text', lines } : null;
+        return {
+            t: child.startedAt,
+            row: {
+                kind: 'bead',
+                bead: {
+                    id,
+                    lane,
+                    call: { id, name: 'agent', arguments: {} },
+                    messageIndex: -1,
+                    resultIndex: undefined,
+                    scope,
+                    result: lines.join('\n'),
+                    status,
+                    name: cellText(child.label),
+                    arg: firstLine(activity ?? child.model ?? child.state, 100),
+                    summary: {
+                        text: cellText(detailParts.join(' · ') || child.state),
+                        tone: status === 'ok' ? 'good' : status === 'err' ? 'bad' : status === 'wait' ? 'warn' : 'faint',
+                    },
+                    time: elapsed,
+                    body,
+                    open: body !== null && ctx.collapse.get(key) === false,
+                    expanded: ctx.collapse.get(beadMoreKeyOf(id)) === true,
+                },
+            },
+        };
+    });
+}
+function delegatedLaneRows(ctx: BuildContext, info: AgentLaneInfo, lane: LaneId, scope: string): TimedRow[] {
+    const out: TimedRow[] = [];
+    const run = info.delegatedRun;
+    if (run && run.steps.length > 0) {
+        for (const step of run.steps) {
+            const id = `${scope}step:${step.id}`;
+            const key = beadKeyOf(id);
+            ctx.beadKeys.push(key);
+            const status = delegatedStepStatus(step.status);
+            if (status === 'run' || status === 'wait')
+                ctx.live = true;
+            const roleTag = step.role ? `${step.role} · ` : '';
+            const lines = [
+                `${step.id} · ${step.title}`,
+                `Status: ${step.status}${step.role ? ` (${step.role})` : ''}`,
+                ...(step.activity ? [`Activity: ${step.activity}`] : []),
+            ].map(cellText);
+            const body: BeadBody | null = { kind: 'text', lines };
+            out.push({
+                t: step.heardAt ?? info.startedAt,
+                row: {
+                    kind: 'bead',
+                    bead: {
+                        id,
+                        lane,
+                        call: { id, name: 'step', arguments: {} },
+                        messageIndex: -1,
+                        resultIndex: undefined,
+                        scope,
+                        result: lines.join('\n'),
+                        status,
+                        name: step.role ? cellText(step.role) : 'step',
+                        arg: firstLine(step.title, 100),
+                        summary: {
+                            text: cellText(`${roleTag}${step.activity ? `${step.status} · ${step.activity}` : step.status}`),
+                            tone: status === 'ok' ? 'good' : status === 'err' ? 'bad' : status === 'wait' ? 'warn' : 'faint',
+                        },
+                        time: step.heardAt !== undefined && status === 'run' ? formatBeadTime(Math.max(0, ctx.now - step.heardAt)) : undefined,
+                        body,
+                        open: ctx.collapse.get(key) === false,
+                        expanded: ctx.collapse.get(beadMoreKeyOf(id)) === true,
+                    },
+                },
+            });
+        }
+    }
+    if (info.daemonChildren && info.daemonChildren.length > 0) {
+        out.push(...daemonChildRows(ctx, info.daemonChildren, lane, scope));
+    }
+    if (out.length === 0) {
+        const headline = run?.statusLine || info.progress;
+        if (headline) {
+            const id = `${scope}progress`;
+            const key = beadKeyOf(id);
+            ctx.beadKeys.push(key);
+            const status: BeadStatus = info.status === 'failed' ? 'err' : info.status === 'cancelled' ? 'cancel' : info.status === 'completed' ? 'ok' : run?.state === 'needs-you' || run?.state === 'plan-waiting' ? 'wait' : 'run';
+            if (status === 'run' || status === 'wait')
+                ctx.live = true;
+            const lines = [headline, ...(run?.held ? [`Held back: ${run.held}`] : [])].map(cellText);
+            out.push({
+                t: info.startedAt,
+                row: {
+                    kind: 'bead',
+                    bead: {
+                        id,
+                        lane,
+                        call: { id, name: 'work', arguments: {} },
+                        messageIndex: -1,
+                        resultIndex: undefined,
+                        scope,
+                        result: lines.join('\n'),
+                        status,
+                        name: 'work',
+                        arg: firstLine(headline, 110),
+                        summary: {
+                            text: cellText(run?.status ?? info.status),
+                            tone: status === 'ok' ? 'good' : status === 'err' ? 'bad' : status === 'wait' ? 'warn' : 'faint',
+                        },
+                        time: info.startedAt !== undefined ? formatBeadTime(Math.max(0, (info.completedAt ?? ctx.now) - info.startedAt)) : undefined,
+                        body: { kind: 'text', lines },
+                        open: ctx.collapse.get(key) === false,
+                        expanded: ctx.collapse.get(beadMoreKeyOf(id)) === true,
+                    },
+                },
+            });
+        }
+    }
+    return out;
 }
 /**
  * The rows of an agent's own lane: its tool calls as beads, its own spawns as
@@ -427,8 +589,12 @@ function laneTexts(info: AgentLaneInfo, name: string, rows: readonly TimedRow[],
 function agentLaneRows(ctx: BuildContext, info: AgentLaneInfo, scope: string, depth: number, ancestors: readonly string[]): TimedRow[] {
     const lane = info.id;
     const active = info.status === 'running' || info.status === 'pending';
-    if (info.contract)
-        return contractLaneRows(ctx, info.contract, lane, scope);
+    if (info.contract) {
+        const rows = contractLaneRows(ctx, info.contract, lane, scope);
+        if (info.daemonChildren && info.daemonChildren.length > 0)
+            return [...rows, ...daemonChildRows(ctx, info.daemonChildren, lane, scope)];
+        return rows;
+    }
     const results = new Map<string, {
         content: string;
         index: number;
@@ -445,6 +611,9 @@ function agentLaneRows(ctx: BuildContext, info: AgentLaneInfo, scope: string, de
             items.push(...callRows(ctx, lane, scope, call, messageIndex, k, result, active, depth, ancestors));
         });
     });
+    if (items.length === 0 && (info.delegatedRun || info.progress || (info.daemonChildren && info.daemonChildren.length > 0))) {
+        return inheritTimes(delegatedLaneRows(ctx, info, lane, scope), info.startedAt);
+    }
     return inheritTimes(resolvePending(items), info.startedAt);
 }
 /** The same typed tree appears in a main lane and in the owner's full-screen view. */

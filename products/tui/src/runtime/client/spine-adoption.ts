@@ -101,7 +101,10 @@ export function createSpineAdoptionSync(
           // This client always goes to the daemon it was made for: answers owed to it are sent only through it.
           targetId: () => parseDaemonOrigin(baseUrl)?.baseUrl ?? baseUrl,
         },
-        sessionList: { list: (limit: number) => httpTransport.operator.sessions.list(limit) },
+        sessionList: {
+          list: (limit?: number, opts?: { readonly signal?: AbortSignal | undefined; readonly retry?: false | undefined }) =>
+            httpTransport.operator.sessions.list(limit, opts),
+        },
         memoryTransport: createTuiMemorySpineTransport({ baseUrl, authToken }),
       };
     },

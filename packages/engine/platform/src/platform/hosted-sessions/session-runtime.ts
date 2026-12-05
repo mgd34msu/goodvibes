@@ -26,6 +26,7 @@ import { FeatureAnnouncementStore, featureAnnouncementsPath } from '../runtime/f
 import { createApprovalDerivedHandlers } from '../runtime/permissions/permission-composition.js';
 import { readSessionContextUsage, type SessionLiveTurnControls } from '../control-plane/routes/session-runtime.js';
 import { estimateConversationTokens } from '../core/context-compaction.js';
+import { getCompactionSnapshot } from '../core/compaction-snapshots.js';
 import type { ModelDefinition } from '../providers/registry.js';
 import { withHostedSessionModel } from './model-route.js';
 import { combinePreInputHookText, firePreInputHook } from '../hooks/dispatch-helpers.js';
@@ -656,6 +657,26 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         const deleted = orchestrator.deleteQueuedMessage(id);
         busyEnded();
         return deleted;
+      },
+      restoreCompactionSnapshot: (snapshotRef: string) => {
+        if (disposed) {
+          return { restored: false, reason: 'This hosted session is no longer running.' };
+        }
+        if (orchestrator.isTurnInFlight) {
+          return { restored: false, reason: 'A turn is still running; stop it or wait for it to finish, then try again.' };
+        }
+        const ref = snapshotRef.trim() || 'latest';
+        const snapshot = getCompactionSnapshot(ref, sessionId) ?? getCompactionSnapshot(ref);
+        if (!snapshot) {
+          return { restored: false, reason: `No pre-compaction snapshot matched "${ref}".` };
+        }
+        conversation.fromJSON(snapshot.before as Parameters<typeof conversation.fromJSON>[0]);
+        return {
+          restored: true,
+          snapshotId: snapshot.snapshotId,
+          messagesBefore: snapshot.messagesBefore,
+          tokensBeforeEstimate: snapshot.tokensBeforeEstimate,
+        };
       },
     },
     isRunning: () => orchestrator.isTurnInFlight,

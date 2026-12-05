@@ -693,22 +693,38 @@ export function createNativeWorkExecutionHost(deps: {
     });
     standingWrites.add(write); void write.finally(() => standingWrites.delete(write));
   }
-  /** Runs the owner stopped by their answer to a question ("stop", "cancel"), already written to the ledger as stopped. */
+  /** Runs whose terminal failure or stop was already written to the ledger from contract events. */
   const answeredStops = new Set<string>();
   const ANSWERED_STOPS_BOUND = 1024;
+  function rememberTerminalWrite(contractId: string): boolean {
+    if (answeredStops.has(contractId)) return false;
+    if (answeredStops.size >= ANSWERED_STOPS_BOUND) {
+      const oldest = answeredStops.values().next().value;
+      if (oldest !== undefined) answeredStops.delete(oldest);
+    }
+    answeredStops.add(contractId);
+    return true;
+  }
   function sayStanding(contract: ContractView): void {
     const key = contract.durableAdmission?.key; if (!key) return;
-    // Stopped by the owner's answer (not through cancel here): the ledger says stopped too, as for their stop in Work.
-    if (contract.status === 'cancelled' && contract.failureKind === 'owner-rejected' && deps.storage.reportStopped && !answeredStops.has(contract.id)) {
-      if (answeredStops.size >= ANSWERED_STOPS_BOUND) {
-        const oldest = answeredStops.values().next().value;
-        if (oldest !== undefined) answeredStops.delete(oldest);
-      }
-      answeredStops.add(contract.id);
+    // Any terminal failure (including one that was previously in awaiting-owner / "needs you", or reaped as a zombie
+    // on restart) must overwrite any prior "Waits for you" blocker in the ledger so it settles to `failed`.
+    if (contract.status === 'failed' && deps.storage.reportFailed && rememberTerminalWrite(contract.id)) {
       lastStanding.delete(contract.id);
-      const write = deps.storage.reportStopped(key, contract.error ?? 'Stopped by you.', active.get(key.attemptId)?.record).catch((error: unknown) => {
+      const reason = (contract.statusLine ?? contract.error ?? 'the work failed').replace(/\s+/g, ' ').trim().replace(/^(?:The work failed:\s*)+/iu, '');
+      const write = deps.storage.reportFailed(key, `The work failed: ${reason}`, active.get(key.attemptId)?.record).catch((error: unknown) => {
         answeredStops.delete(contract.id);
-        logger.warn('A piece of work the owner stopped by their answer was not written to the ledger as stopped', { attemptId: key.attemptId, error: summarizeError(error) });
+        logger.warn('Native work failure was not written to the ledger', { attemptId: key.attemptId, error: summarizeError(error) });
+      });
+      standingWrites.add(write); void write.finally(() => standingWrites.delete(write));
+      return;
+    }
+    // Stopped (by owner reply, cancel, or abort): the ledger says stopped too, never left stuck in "needs you".
+    if (contract.status === 'cancelled' && deps.storage.reportStopped && rememberTerminalWrite(contract.id)) {
+      lastStanding.delete(contract.id);
+      const write = deps.storage.reportStopped(key, contract.error ?? 'Stopped.', active.get(key.attemptId)?.record).catch((error: unknown) => {
+        answeredStops.delete(contract.id);
+        logger.warn('A stopped piece of work was not written to the ledger as stopped', { attemptId: key.attemptId, error: summarizeError(error) });
       });
       standingWrites.add(write); void write.finally(() => standingWrites.delete(write));
       return;

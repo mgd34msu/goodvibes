@@ -1,5 +1,7 @@
+import { getDisplayWidth } from '@goodvibes/engine/platform/platform/utils/terminal-width';
 import { activeTokens } from './theme.js';
 import { fitValue } from './settings-documentation.js';
+import { clipText } from './surface-kit.js';
 import { mcpTrustRows, type McpTrustRowEntry } from './mcp-form-rows.js';
 import { type SubscriptionEntry } from '../settings-subscriptions.js';
 import type { SettingsTopicRow } from '../settings-navigation.js';
@@ -42,6 +44,8 @@ export function createSettingsRows<Modal extends SettingsRowState<Entry, Categor
   readonly routeLabel: (route: string) => string;
   /** The title of the section an open list belongs to, drawn above it; undefined draws none. */
   readonly listSection?: ((modal: Modal) => string | undefined) | undefined;
+  /** The active topic's title and muted scope line, shown at the top of the topic's rows. */
+  readonly topicBanner?: ((modal: Modal) => { readonly title: string; readonly scope: string } | undefined) | undefined;
   readonly specialRow?:
     | ((modal: Modal, entry: Entry, selected: boolean, focused: boolean, width: number) => KitRow | undefined)
     | undefined;
@@ -120,17 +124,35 @@ export function createSettingsRows<Modal extends SettingsRowState<Entry, Categor
       }
     }
     const rows = policy.visibleRows(modal);
-    if (!rows.length) return { rows: [{ label: 'Nothing in this topic yet.', muted: true }], selected: -1 };
+    const banner = policy.topicBanner?.(modal);
+    const fitScope = (title: string, scope: string): string | undefined => {
+      if (!scope) return undefined;
+      const room = width - getDisplayWidth(title) - 3;
+      return room >= 8 ? clipText(scope, room) : undefined;
+    };
+    if (!rows.length) {
+      const header: KitRow[] = banner
+        ? [{ header: banner.title, headerAsWritten: true, headerRight: fitScope(banner.title, banner.scope), selectable: false }]
+        : [];
+      return { rows: [...header, { label: 'Nothing in this topic yet.', muted: true }], selected: -1 };
+    }
     const selected = clamp(rows.length);
     // Each section's title on a line of its own above its rows (not selectable), so a section a person is sent to
-    // ("secure address") is one they see named.
+    // ("secure address") is one they see named. The topic's title and muted scope line lead the topic.
     const drawn: KitRow[] = [];
     let at = -1;
     let section: string | undefined;
+    let bannerShown = false;
+    if (banner && rows[0]!.place.section !== banner.title) {
+      drawn.push({ header: banner.title, headerAsWritten: true, headerRight: fitScope(banner.title, banner.scope), selectable: false });
+      bannerShown = true;
+    }
     rows.forEach((row, index) => {
       if (row.place.sectionId !== section) {
         section = row.place.sectionId;
-        drawn.push({ header: row.place.section, headerAsWritten: true, selectable: false });
+        const headerRight = !bannerShown && banner ? fitScope(row.place.section, banner.scope) : undefined;
+        bannerShown = true;
+        drawn.push({ header: row.place.section, headerAsWritten: true, ...(headerRight ? { headerRight } : {}), selectable: false });
       }
       if (index === selected) at = drawn.length;
       drawn.push(row.kind === 'setting'

@@ -104,7 +104,7 @@ export const memoryConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'memory.tripwire.sustainSec',
-    label: 'How long growth must last to count as a leak (seconds)',
+    label: 'Leak sustain window',
     type: 'number',
     description:
       'How long, in seconds, that growth must last before the daemon records why and restarts itself cleanly. Applies after the daemon restarts.',

@@ -55,7 +55,7 @@ export const occasionsConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'occasions.nudgeChannel', valueKind: 'endpoint',
-    label: 'Where date reminders are sent',
+    label: 'Reminder channel',
     type: 'string',
     description:
       'Where a nudge is delivered: a comma-separated list of channel destinations, each a surface or surface:address, "telegram", "agent", "telegram,agent", "telegram:12345,agent". Telegram by default, because an occasion nudge that waits to be asked for has already missed the date it existed to protect, the owner ruled that these push out of the box, to Telegram and to the agent. Naming "agent" puts the reminder in the Agent\'s conversation: the host tells a connected Agent to read it at once (when no turn is running; otherwise when the turn ends), and an Agent that was not connected reads it at its next turn or idle check, because the reminder stays outstanding until you answer it. Naming both means both get it, and a broken credential on one cannot silence the other. Set it to empty to make the feature pull-only instead: nothing is pushed or announced, and a surface picks up what is outstanding at the end of a turn. The TUI is refused as a destination whatever is set here: it is a get-work-done interface, and life admin does not belong in it.',
@@ -107,7 +107,7 @@ export const occasionsConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'occasions.sweepIntervalMinutes',
-    label: 'How often to look for upcoming dates (minutes)',
+    label: 'Date sweep interval',
     type: 'number',
     description:
       'How often the daemon looks for dates entering their lead window, in minutes. Hourly by default, which is frequent enough that a nudge lands within an hour of the window opening and cheap enough to be invisible, the pass reads memory and touches one small file. It cannot over-nudge whatever this is set to: each occasion carries its own next-due date, so a shorter interval makes the FIRST nudge land sooner and changes nothing about the rhythm after it. Housekeeping runs on every pass, including the ones that are inside quiet hours or that raise nothing.',

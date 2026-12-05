@@ -67,6 +67,8 @@ export type ThrobberActivity = {
 } | {
     readonly kind: 'agents';
     readonly count: number;
+    readonly subject?: string | undefined;
+    readonly elapsedMs?: number | undefined;
 } | {
     readonly kind: 'contract';
     readonly phrase: string;
@@ -108,6 +110,10 @@ export interface ThrobberActivityInput {
     } | null) | undefined;
     /** Active agents, including the interval before their results resume main. */
     readonly runningAgentCount?: number | undefined;
+    /** Live progress headline for active agents (e.g. delegated contract step progress). */
+    readonly runningAgentSubject?: string | undefined;
+    /** Epoch ms when the oldest active agent started, for the elapsed timer. */
+    readonly runningAgentStartedAtMs?: number | undefined;
     /** This session's contracts, including shaping and gaps between workers. */
     readonly contracts?: readonly {
         readonly status: ContractStatus;
@@ -173,8 +179,16 @@ export function resolveThrobberActivity(input: ThrobberActivityInput): ThrobberA
         if (contract)
             return { kind: 'contract', phrase: contract.status === 'committing' && contract.commit?.status === 'failed'
                     ? 'Recovering publication...' : CONTRACT_ACTIVITY[contract.status] ?? 'Waiting for work...' };
-        if (runningAgentCount > 0)
-            return { kind: 'agents', count: runningAgentCount };
+        if (runningAgentCount > 0) {
+            const subject = input.runningAgentSubject?.trim() || undefined;
+            const elapsedMs = since(input.runningAgentStartedAtMs);
+            return {
+                kind: 'agents',
+                count: runningAgentCount,
+                ...(subject !== undefined ? { subject } : {}),
+                ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+            };
+        }
         return null;
     };
     if (!input.turnActive)
@@ -211,8 +225,14 @@ function textOf(activity: ThrobberActivity): ThrobberText {
             return { label: activity.phase === 'waiting' ? 'Jev is recovering verification...' : 'Jev is checking completion...', subject: '', tail: elapsed };
         case 'contract':
             return { label: activity.phrase, subject: '', tail: [] };
-        case 'agents':
-            return { label: `Waiting for ${activity.count} ${activity.count === 1 ? 'agent' : 'agents'}...`, subject: '', tail: [] };
+        case 'agents': {
+            const hasDetail = Boolean(activity.subject) || elapsed.length > 0;
+            return {
+                label: `Waiting for ${activity.count} ${activity.count === 1 ? 'agent' : 'agents'}${hasDetail ? '' : '...'}`,
+                subject: activity.subject ?? '',
+                tail: elapsed,
+            };
+        }
         case 'approval':
             return { label: 'Waiting for your approval', subject: [activity.tool, activity.argument].filter(Boolean).join(SEP), tail: elapsed };
         case 'compacting':

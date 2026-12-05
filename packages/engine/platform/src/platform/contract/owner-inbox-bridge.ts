@@ -23,7 +23,7 @@ import type { ContractEvent } from '../../events/contract.js';
 import type { RuntimeEventBus } from '../runtime/events/index.js';
 import { logger } from '../utils/logger.js';
 import { ACCEPTANCE_ANSWERS, CONFLICT_ANSWERS, isConflictPause, isOwnerAcceptance, isRepeatedPlanPause, type OwnerReplyOutcome } from './escalation.js';
-import type { ContractView } from './types.js';
+import { isTerminalContractStatus, type ContractUnitView, type ContractView } from './types.js';
 
 /** Key prefix of the inbox items this bridge posts; the escalation id follows. */
 export const CONTRACT_QUESTION_KEY_PREFIX = 'contract-question:';
@@ -55,6 +55,11 @@ export interface ContractQuestionInbox {
   latestByKey(kind: 'question', key: string): QuestionItem | undefined;
   listNow(filter?: { readonly status?: 'open' | 'closed' | 'all' | undefined; readonly kinds?: readonly 'question'[] | undefined; readonly limit?: number | undefined }): readonly QuestionItem[];
   withdraw(id: string, reason: string): unknown;
+  retireContractApprovals?(options: {
+    readonly sessionId?: string | undefined;
+    readonly agentIds?: ReadonlySet<string> | undefined;
+    readonly reason: string;
+  }): unknown;
   subscribe(listener: (item: QuestionItem) => void): () => void;
 }
 
@@ -207,6 +212,34 @@ export function bridgeContractQuestionsToInbox(
     }
   };
 
+  const collectContractAgentIds = (contract: ContractView): ReadonlySet<string> => {
+    const ids = new Set<string>([contract.ownerAgentId, ...contract.plannerAgentIds]);
+    const visitUnit = (unit: ContractUnitView): void => {
+      for (const id of unit.agentIds) ids.add(id);
+      if (unit.activeAgentId) ids.add(unit.activeAgentId);
+      for (const attempt of unit.attemptUnits ?? []) visitUnit(attempt);
+    };
+    for (const unit of contract.units) visitUnit(unit);
+    return ids;
+  };
+
+  const retireEndedContract = (contractId: string, contract: ContractView | null, reason: string): void => {
+    withdrawWhere((item) => item.metadata?.['contractId'] === contractId, reason);
+    if (!contract || !inbox.retireContractApprovals) return;
+    const agentIds = collectContractAgentIds(contract);
+    const sessionId = contract.durableAdmission !== undefined ? contract.sessionId : undefined;
+    try {
+      const pending = inbox.retireContractApprovals({
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        agentIds,
+        reason,
+      });
+      if (pending && typeof (pending as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(pending).catch(() => undefined);
+      }
+    } catch { /* best effort */ }
+  };
+
   const stopEvents = events((event) => {
     if (stopped || event.contractId === undefined) return;
     const contractId = event.contractId;
@@ -228,7 +261,11 @@ export function bridgeContractQuestionsToInbox(
       case 'CONTRACT_PASSED':
       case 'CONTRACT_FAILED':
       case 'CONTRACT_CANCELLED':
-        withdrawWhere((item) => item.metadata?.['contractId'] === contractId, 'The contract has ended, so this question no longer needs an answer.');
+        retireEndedContract(
+          contractId,
+          contracts.get(contractId),
+          'The contract has ended, so this question no longer needs an answer.',
+        );
         return;
       default: {
         // A contract heard from for the first time (resumed after a restart) may hold a question, or an answer it has not taken.
@@ -242,10 +279,33 @@ export function bridgeContractQuestionsToInbox(
   const stopAnswers = inbox.subscribe((item) => { if (!stopped) void apply(item); });
 
   // Questions asked, and answers given, while this host was not listening.
+  // Also retire any stale open questions/approvals tied to contracts that ended or vanished across a restart.
   const syncAll = (): void => {
     if (stopped) return;
     try {
       for (const contract of contracts.list({ includeTerminal: false })) if (!synced.has(contract.id)) sync(contract);
+      const openQuestions = inbox.listNow({ status: 'open', kinds: ['question'], limit: 500 });
+      const retiredContracts = new Set<string>();
+      for (const item of openQuestions) {
+        if (!item.key?.startsWith(CONTRACT_QUESTION_KEY_PREFIX)) continue;
+        const contractId = item.metadata?.['contractId'];
+        if (typeof contractId !== 'string') continue;
+        const contract = contracts.get(contractId);
+        if (contract === null || isTerminalContractStatus(contract.status)) {
+          if (!retiredContracts.has(contractId)) {
+            retiredContracts.add(contractId);
+            retireEndedContract(contractId, contract, 'The contract has ended, so this question no longer needs an answer.');
+          }
+          continue;
+        }
+        const escalationId = item.metadata?.['escalationId'];
+        if (typeof escalationId === 'string') {
+          const stillOpen = contract.escalations.some((entry) => entry.id === escalationId && entry.resolvedAt === undefined);
+          if (!stillOpen) {
+            try { inbox.withdraw(item.id, 'The question was already resolved.'); } catch { /* answered meanwhile */ }
+          }
+        }
+      }
     } catch (error) {
       logger.warn('[contracts] open contract questions could not be read; each is posted when its contract is next heard from', {
         error: error instanceof Error ? error.message : String(error),

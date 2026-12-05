@@ -397,7 +397,7 @@ export const featureConfigSettings: ConfigSettingRow[] = [
   },
   {
     key: 'policy.bundleSource',
-    label: 'Where the starting policy bundle comes from',
+    label: 'Policy bundle source',
     type: 'enum',
     description:
       'Where the policy bundle registry loads its initial bundle from at startup: none (no bundle loaded; bundles supplied programmatically or via commands), or file (load policy.bundlePath). Only consulted when policy.registryEnabled is true.',
@@ -436,7 +436,7 @@ export const featureConfigSettings: ConfigSettingRow[] = [
   },
   {
     key: 'agents.passiveInjection.relevanceFloor',
-    label: 'How relevant brought-in material must be',
+    label: 'Context relevance floor',
     type: 'number',
     description:
       'Minimum relevance score (higher = stricter) a knowledge/code candidate must clear to be eligible for per-turn passive injection. Filters filler before the token budget is applied. A per-run passiveKnowledgeInjectionRelevanceFloor override still wins.',

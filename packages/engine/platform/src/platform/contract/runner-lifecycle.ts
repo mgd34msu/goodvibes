@@ -297,6 +297,13 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
     });
   }
 
+  function closeOpenEscalations(contract: Contract, at: number): void {
+    for (const escalation of contract.escalations) {
+      if (escalation.resolvedAt === undefined) escalation.resolvedAt = at;
+    }
+    contract.statusBeforeOwner = undefined;
+  }
+
   /** Fails the contract. `settled` states the members settled (a zombie's agents did not survive the restart); otherwise it is read from their records. */
   function fail(run: ContractRun, kind: ContractFailureKind, reason: string, settled?: boolean): void {
     if (run.terminal) return;
@@ -304,6 +311,7 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
     contract.failureKind = kind;
     contract.error = reason;
     contract.completedAt = state.now();
+    closeOpenEscalations(contract, contract.completedAt);
     run.moveContract('failed');
     run.endOpenUnits('cancelled', reason);
     run.abort.abort();
@@ -332,6 +340,7 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
     const { contract } = run;
     contract.error = reason;
     contract.completedAt = state.now();
+    closeOpenEscalations(contract, contract.completedAt);
     run.moveContract('cancelled');
     run.endOpenUnits('cancelled', reason);
     run.abort.abort();

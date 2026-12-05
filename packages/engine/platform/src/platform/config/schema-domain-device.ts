@@ -78,7 +78,7 @@ export const deviceConfigDefaults: { device: DeviceConfig } = {
 export const deviceConfigSettings: ConfigSettingDefinition[] = [
   {
     key: 'device.capabilities.mode', valueKind: 'protection-switch',
-    label: "How a paired phone's camera, location and more are used",
+    label: 'Phone capability mode',
     appliesWhen: 'now',
     type: 'enum',
     enumValues: ['off', 'ask-every-time', 'honor-grants'],
@@ -86,21 +86,21 @@ export const deviceConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'device.capabilities.allowAlwaysOffer', valueKind: 'protection-switch',
-    label: 'Which phone features may be allowed for good',
+    label: 'Standing phone permissions',
     type: 'enum',
     enumValues: ['every-capability', 'standard-only', 'never'],
     description: 'Which capabilities may offer a durable "always allow" on their confirmation prompt. every-capability (stock): all of them, front camera, screen capture, precise location, and clipboard included. standard-only: the elevated ones (front camera, screen capture, precise location, clipboard read) still ask every time and never offer a grant, while everyday ones can be granted. never: no durable grant is ever offered anywhere; existing grants stop being honoured.',
   },
   {
     key: 'device.capabilities.requestTimeoutSeconds',
-    label: 'How long to wait for the phone to answer (seconds)',
+    label: 'Phone request timeout',
     type: 'number',
     ...intRange(5, 600),
     description: 'How long the agent waits for a phone to answer one capability request before giving up. A phone that is asleep or off the network usually answers within a few seconds of waking; a long timeout keeps a slow wake from failing, a short one keeps the agent from stalling.',
   },
   {
     key: 'device.location.precision', valueKind: 'protection-switch',
-    label: "How exact the phone's location may be",
+    label: 'Location precision',
     type: 'enum',
     enumValues: ['coarse-only', 'ask-precise', 'precise-grantable'],
     description: 'How exact a location the phone will report. precise-grantable (stock): both approximate and street-level fixes are available, and either may be granted durably. ask-precise: street-level fixes are available but always ask, permissions.mode yolo included, and neither offer nor honour "always allow". coarse-only: street-level fixes are refused entirely; only city-scale approximate location is served.',
@@ -128,7 +128,7 @@ export const deviceConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'device.capture.sweepIntervalMinutes',
-    label: 'How often old phone captures are cleared (minutes)',
+    label: 'Capture cleanup interval',
     type: 'number',
     ...intRange(1, 1440),
     description: 'How often housekeeping runs over stored captures and grants while the runtime is up. A sweep also runs at every start; this interval is what keeps a long-running daemon from going days without one. Each sweep writes what it removed and why.',

@@ -44,6 +44,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { existsSync, statSync } from 'node:fs';
 import type { ConfigManager, DaemonConfigPatch } from '@goodvibes/engine/platform/platform/config';
 import { resolveRuntimeEndpointBinding } from '@goodvibes/engine/terminal-shell';
+import { buildLanHttpsGuidanceLines, detectLanHttpsGuidance, type BuildLanHttpsGuidanceInput } from '@goodvibes/engine/terminal-shell/guided-https';
 import { WEBUI_BINDING_RESULT, WEBUI_ENABLE_RESULT } from '../cli/machine-contracts.js';
 import {
   explicitPublicBaseUrl, isLoopbackHost, lanHttpsOriginOf, lanHttpsPort, probeStableHostInputs, publicBaseUrlIsOwnOrigin, resolveControlPlaneOrigin, type StableHostInputs,
@@ -71,6 +72,8 @@ export interface WebuiCommandDeps {
    * gets the Tailscale and `.local` rungs. Injected in tests.
    */
   readonly probeStableHost?: (() => StableHostInputs) | undefined;
+  /** Optional overrides for read-only guided HTTPS detection (used in tests). */
+  readonly guidedHttps?: Omit<BuildLanHttpsGuidanceInput, 'config' | 'origin'> | undefined;
 }
 
 type Posture = 'lan' | 'loopback' | 'unchanged';
@@ -82,6 +85,8 @@ interface ParsedWebuiArgs {
   readonly json: boolean;
   /** `enable --https`: also turn the LAN https listener on. */
   readonly https: boolean;
+  /** `enable --lan --https-tailscale`: enable LAN serving and guide Tailscale Serve HTTPS setup. */
+  readonly httpsTailscale: boolean;
   /** `https off|status`. */
   readonly httpsAction: 'off' | 'status' | undefined;
   /** `https off --forget-certificate`: remove the certificate authority too. */
@@ -105,6 +110,7 @@ function parseWebuiArgs(argv: readonly string[]): ParsedWebuiArgs {
   let sawSubcommand = false;
   let json = false;
   let https = false;
+  let httpsTailscale = false;
   let httpsAction: 'off' | 'status' | undefined;
   let forgetCertificate = false;
   let certificate: HttpsCertificateSource | undefined;
@@ -138,6 +144,10 @@ function parseWebuiArgs(argv: readonly string[]): ParsedWebuiArgs {
     }
     if (arg === '--https') {
       https = true;
+      continue;
+    }
+    if (arg === '--https-tailscale') {
+      httpsTailscale = true;
       continue;
     }
     if (arg === '--forget-certificate') {
@@ -188,6 +198,9 @@ function parseWebuiArgs(argv: readonly string[]): ParsedWebuiArgs {
   }
   if (https && subcommand !== 'enable') errors.push(`--https only applies to 'webui enable', not '${subcommand}'`);
   if (https && loopback) errors.push('--https serves your network over https, so it cannot go with --loopback');
+  if (httpsTailscale && subcommand !== 'enable') errors.push(`--https-tailscale only applies to 'webui enable', not '${subcommand}'`);
+  if (httpsTailscale && loopback) errors.push('--https-tailscale serves your network over Tailscale HTTPS, so it cannot go with --loopback');
+  if (httpsTailscale && https) errors.push('--https-tailscale and --https ask for two different TLS listeners; pass one of them');
   if (subcommand === 'https' && httpsAction === undefined) errors.push("webui https needs 'off' or 'status' (turn it on with: goodvibes-daemon webui enable --lan --https)");
   if (forgetCertificate && !(subcommand === 'https' && httpsAction === 'off')) errors.push("--forget-certificate only applies to 'webui https off'");
   if ((certificate || domain || certFile || keyFile) && !https) errors.push('--certificate, --domain, --cert-file and --key-file go with \'webui enable --lan --https\'');
@@ -209,7 +222,7 @@ function parseWebuiArgs(argv: readonly string[]): ParsedWebuiArgs {
   if (json && subcommand === 'disable') {
     errors.push('--json applies to \'webui status\' and \'webui enable\', not \'disable\'');
   }
-  return { subcommand, bundleDir, posture, json, https, httpsAction, forgetCertificate, certificate, domain, certFile, keyFile, errors };
+  return { subcommand, bundleDir, posture, json, https, httpsTailscale, httpsAction, forgetCertificate, certificate, domain, certFile, keyFile, errors };
 }
 
 function readString(config: Pick<ConfigManager, 'get'>, key: 'controlPlane.webui.bundleDir' | 'web.publicBaseUrl' | 'web.staticAssetsDir'): string {
@@ -464,16 +477,44 @@ function runWebui(argv: readonly string[], deps: WebuiCommandDeps): WebuiCommand
   lines.push(...postureLines(serving.origin, serving.loopback, projected.get('controlPlane.enabled') === true, serving.alternate));
   if (parsed.https) {
     lines.push(...httpsOnLines(projected, serving.origin));
+  } else if (parsed.httpsTailscale) {
+    const hostInfo = stableProbe();
+    const guidance = detectLanHttpsGuidance({
+      config: projected,
+      origin: serving.origin,
+      ...(hostInfo.tailscale ? { tailscaleState: hostInfo.tailscale } : {}),
+      ...deps.guidedHttps,
+    });
+    if (guidance.tailscale.available && guidance.tailscale.loggedIn && guidance.tailscale.httpsUrl && guidance.tailscale.serveCommand) {
+      lines.push(
+        `  Tailscale Serve HTTPS detected (${guidance.tailscale.magicDnsName ?? guidance.tailscale.httpsUrl}):`,
+        `    Run: ${guidance.tailscale.serveCommand}`,
+        `    Then open: ${guidance.tailscale.httpsUrl}`,
+        `    Unlocks: ${guidance.unlocks.join(', ')}.`,
+      );
+    } else {
+      lines.push(
+        `  Tailscale Serve HTTPS: ${guidance.tailscale.detail}.`,
+        `    Once Tailscale is signed in with MagicDNS enabled, run: tailscale serve --bg http://127.0.0.1:${guidance.port}`,
+        ...buildLanHttpsGuidanceLines({
+          config: projected,
+          origin: serving.origin,
+          ...(hostInfo.tailscale ? { tailscaleState: hostInfo.tailscale } : {}),
+          ...deps.guidedHttps,
+          heading: 'Other HTTPS options for LAN browsers:',
+        }),
+      );
+    }
   } else if (parsed.posture === 'lan' && serving.origin.startsWith('http://')) {
     const hostInfo = stableProbe();
-    const port = Number(projected.get('controlPlane.port') ?? 3421);
-    lines.push('  HTTPS checklist for LAN browsers (unlocks clipboard write, microphone/voice, WebAuthn passkeys, and push notifications):');
-    lines.push('    1. Built-in HTTPS:  goodvibes-daemon webui enable --lan --https [--certificate local-authority|lets-encrypt|own-files]');
-    if (hostInfo.tailscale?.up && hostInfo.tailscale.magicDnsName) {
-      lines.push(`    2. Tailscale Serve detected (${hostInfo.tailscale.magicDnsName}):  tailscale serve --bg http://127.0.0.1:${port}`);
-    } else {
-      lines.push(`    2. Or reverse-proxy / Tailscale Serve in front of http://127.0.0.1:${port} and set web.publicBaseUrl to the https:// origin.`);
-    }
+    lines.push(
+      ...buildLanHttpsGuidanceLines({
+        config: projected,
+        origin: serving.origin,
+        ...(hostInfo.tailscale ? { tailscaleState: hostInfo.tailscale } : {}),
+        ...deps.guidedHttps,
+      }),
+    );
   }
   // The daemon reads the serving settings per request and rebinds its listener on a host or port change.
   lines.push('  A running daemon applies this within about a second; no restart is needed.');

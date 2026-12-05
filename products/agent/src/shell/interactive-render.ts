@@ -161,7 +161,23 @@ export function createAgentFrameRenderer(deps: {
     const sessionSnapshot = uiServices.readModels.session.getSnapshot();
     const agentSnapshot = uiServices.readModels.agents.getSnapshot();
     const activeAgents = agentSnapshot.active;
+    const managerActiveAgents = ctx.services.agentManager.list().filter((a) => a.status === 'running' || a.status === 'pending');
     const primaryActiveAgent = activeAgents.find((agent) => agent.latestProgress?.trim()) ?? activeAgents[0];
+    const runningAgentCount = Math.max(activeAgents.length, managerActiveAgents.length);
+    const oldestAgentStartedAt = (() => {
+      let oldest: number | undefined;
+      for (const a of managerActiveAgents) {
+        if (a.startedAt > 0 && (oldest === undefined || a.startedAt < oldest)) oldest = a.startedAt;
+      }
+      for (const a of activeAgents) {
+        if (a.spawnedAt > 0 && (oldest === undefined || a.spawnedAt < oldest)) oldest = a.spawnedAt;
+      }
+      return oldest;
+    })();
+    const liveAgentSubject =
+      managerActiveAgents.find((a) => a.delegatedRun?.statusLine?.trim())?.delegatedRun?.statusLine?.trim()
+      ?? managerActiveAgents.find((a) => a.progress?.trim())?.progress?.trim()
+      ?? primaryActiveAgent?.latestProgress?.trim();
 
     const viewFrame = sessionViews.frame(width);
     const headerLines = viewFrame ? [viewFrame.header] : UIFactory.createHeader(width, currentModel.id, conversation.title || undefined);
@@ -182,12 +198,14 @@ export function createAgentFrameRenderer(deps: {
       clock: thinkingClock,
       streamToolPreview: getHostedToolPreview() ?? sessionSnapshot.streamToolPreview,
       approvalPending: mainPermissionAsk(pendingPermission) !== null,
+      runningAgentCount,
+      runningAgentSubject: liveAgentSubject,
+      runningAgentStartedAtMs: oldestAgentStartedAt,
     };
     const throbber =
       pendingPermission !== null
         ? null
         : throbberSource.state({ ...thinkingDeps, width, pendingApproval: mainPermissionAsk(pendingPermission) });
-    const runningAgentCount = activeAgents.length;
     const { runningProcessCount, promptInfo, commandArgsHint } = readShellFrameFacts(
       processManager,
       input,
@@ -268,6 +286,7 @@ export function createAgentFrameRenderer(deps: {
       throbber,
       turnRunning: mainTurnBusy(),
       backToBottom,
+      queuedPrompts: orchestrator.listPendingUserPrompts().map((entry) => entry.text),
       belowEditorLines: belowEditorWidgetRows,
       footerWidgetLines: footerWidgetRows,
     });
@@ -291,8 +310,9 @@ export function createAgentFrameRenderer(deps: {
 
     workTreeWiring.syncSession();
     conversation.workTree.reduceMotion = configManager.get('display.reduceMotion') === true;
-    conversation.workTree.tickLive();
-    conversation.getDisplayBlocks();
+    const waitingOnDelegatedWork = throbber?.activity.kind === 'agents' || throbber?.activity.kind === 'contract';
+    conversation.workTree.tickLive(undefined, waitingOnDelegatedWork);
+    conversation.flushHistory();
 
     let overlayRows = 0;
     const thinkingRows = buildThinkingOverlay({ ...thinkingDeps, width: conversationWidth });

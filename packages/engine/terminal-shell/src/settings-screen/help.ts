@@ -207,19 +207,32 @@ export function currentSettingValue(state: HelpState, entry: ScreenEntry, select
   return CONTEXTS[state.viewed].currentSettingValue(state, entry, selected);
 }
 
+/** Quiet dotted config key + owning store shown at the top of the help pane (`sandbox.mcpIsolation · daemon`). */
+function keyOwnerFact(state: HelpState, entry: ScreenEntry): HelpLine | undefined {
+  if (entry.cards) return undefined;
+  const store = entry.owner === 'daemon' ? 'daemon' : state.viewed;
+  const quiet = `${entry.setting.key} · ${store}`;
+  return helpFact('Key', quiet, quiet);
+}
+
 /** The help for one setting. */
 export function settingHelp(state: HelpState, entry: ScreenEntry): HelpLine[] {
   const lines = CONTEXTS[state.viewed].buildSettingHelp(state, entry);
+  const keyFact = keyOwnerFact(state, entry);
   // Who keeps it, after what it does: the second line names the setting's purpose, this one its owner.
   const owner = ownerLines(state, entry);
-  return owner.length > 0 ? [...lines.slice(0, 2), ...owner, ...lines.slice(2)] : lines;
+  const withOwner = owner.length > 0 ? [...lines.slice(0, 2), ...owner, ...lines.slice(2)] : lines;
+  return keyFact ? [withOwner[0]!, keyFact, ...withOwner.slice(1)] : withOwner;
 }
 
 /** A feature's switch, in words: what it does, whether it is on, when a change takes effect, a restart still pending. */
 export function flagHelp(state: HelpState, flag: ScreenFlag, entry: ScreenEntry | null): HelpLine[] {
   const { feature, state: on, pendingRestart } = flag;
+  const store = entry ? (entry.owner === 'daemon' ? 'daemon' : state.viewed) : (isDaemonOwnedConfigKey(feature.enablement.key) ? 'daemon' : state.viewed);
+  const quietKey = `${feature.enablement.key} · ${store}`;
   const lines: HelpLine[] = [
     helpText(feature.name),
+    helpFact('Key', quietKey, quietKey),
     ...(entry ? settingStateWarnings(entry) : []),
     ...(feature.operable === false && feature.inoperableDetail ? [helpWarning(`Not available in this build: ${feature.inoperableDetail}`)] : []),
     ...(pendingRestart ? [helpWarning(`Saved ${on === 'enabled' ? 'on' : 'off'}; the change takes effect at the next start.`)] : []),

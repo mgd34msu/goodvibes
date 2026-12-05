@@ -134,6 +134,7 @@ export function settlePublishedBranch(root: string, branch: string, contractId: 
   if (!tip.ok) return published ? `it is in ${here}` : 'it has no branch of its own left';
   if (!git(root, ['merge-base', '--is-ancestor', tip.out, 'HEAD']).ok) return `its changes are kept on its own branch ${branch}, not in ${here}: in Work, History, merge it into ${here} or discard it`;
   const removed = git(root, ['branch', '-d', branch]);
+  invalidateKeptBranchCache(root, branch);
   if (removed.ok) return `${landed}its own branch was removed`;
   logger.warn('contract runner: a published work\'s branch was not removed', { contractId, branch, error: removed.err });
   return `${landed}its own branch ${branch} could not be removed`;
@@ -141,6 +142,42 @@ export function settlePublishedBranch(root: string, branch: string, contractId: 
 
 /** A finished or stopped work's own branch whose commits are not in the project's branch: its name and that branch's. */
 export interface KeptBranch { readonly branch: string; readonly into: string }
+
+/** Short TTL cache for `readKeptBranch` / `branchPresent` so `work.list` does not synchronously fork `git` for every historical ended contract on every SSE event. */
+const KEPT_BRANCH_CACHE_TTL_MS = 20_000;
+const KEPT_BRANCH_CACHE_MAX = 500;
+const keptBranchCache = new Map<string, { readonly at: number; readonly value: KeptBranch | null }>();
+const branchPresentCache = new Map<string, { readonly at: number; readonly value: boolean }>();
+
+function branchCacheKey(root: string, branch: string): string {
+  return `${root}\u0000${branch}`;
+}
+
+function trimBranchCache<T>(cache: Map<string, T>): void {
+  while (cache.size > KEPT_BRANCH_CACHE_MAX) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
+}
+
+/** Drop cached kept-branch / branch-presence entries (for one branch, one repo, or all). */
+export function invalidateKeptBranchCache(root?: string, branch?: string): void {
+  if (root === undefined) {
+    keptBranchCache.clear();
+    branchPresentCache.clear();
+    return;
+  }
+  if (branch !== undefined) {
+    const key = branchCacheKey(root, branch);
+    keptBranchCache.delete(key);
+    branchPresentCache.delete(key);
+    return;
+  }
+  const prefix = `${root}\u0000`;
+  for (const key of keptBranchCache.keys()) if (key.startsWith(prefix)) keptBranchCache.delete(key);
+  for (const key of branchPresentCache.keys()) if (key.startsWith(prefix)) branchPresentCache.delete(key);
+}
 
 /** The project's current branch by name, or undefined when HEAD names none (detached). */
 function currentBranch(root: string): string | undefined {
@@ -160,16 +197,29 @@ function treeHolding(root: string, branch: string): string | undefined {
   return undefined;
 }
 
-/**
- * Whether an ended work's own branch is still there with commits the project's branch lacks: what Work offers to merge
- * or discard. Null when the branch is gone or already in the project's branch, or HEAD names no branch.
- */
-export function readKeptBranch(root: string, branch: string | undefined): KeptBranch | null {
-  if (!branch) return null;
+function readKeptBranchUncached(root: string, branch: string): KeptBranch | null {
   const into = currentBranch(root);
   const tip = git(root, ['rev-parse', '--verify', '--quiet', `${branch}^{commit}`]);
   if (into === undefined || !tip.ok || git(root, ['merge-base', '--is-ancestor', tip.out, 'HEAD']).ok) return null;
   return { branch, into };
+}
+
+/**
+ * Whether an ended work's own branch is still there with commits the project's branch lacks: what Work offers to merge
+ * or discard. Null when the branch is gone or already in the project's branch, or HEAD names no branch.
+ * Cached briefly per `(root, branch)` so frequent `work.list` reads do not starve the daemon event loop.
+ */
+export function readKeptBranch(root: string, branch: string | undefined): KeptBranch | null {
+  if (!branch) return null;
+  const now = Date.now();
+  const key = branchCacheKey(root, branch);
+  const cached = keptBranchCache.get(key);
+  if (cached !== undefined && now - cached.at < KEPT_BRANCH_CACHE_TTL_MS) return cached.value;
+  const value = readKeptBranchUncached(root, branch);
+  keptBranchCache.delete(key);
+  keptBranchCache.set(key, { at: now, value });
+  trimBranchCache(keptBranchCache);
+  return value;
 }
 
 /** Why a kept branch was left as it is, said to the person (the refusal's reason, then what to do). */
@@ -232,7 +282,8 @@ function removeBranchAndTree(root: string, branch: string, force: boolean): void
  * that conflicts with the project's branch is undone and nothing changes. Returns what landed.
  */
 export function mergeKeptBranch(root: string, branch: string, title: string, inputCommit?: string): { readonly into: string; readonly commit: string } {
-  const kept = readKeptBranch(root, branch);
+  invalidateKeptBranchCache(root, branch);
+  const kept = readKeptBranchUncached(root, branch);
   if (kept === null) throw new KeptBranchRefusal(`its branch ${branch} is not there any more, or its changes are already in the project`, 'Read Work again.');
   if (ownerMergeInProgress(root)) throw new KeptBranchRefusal(`the project is in the middle of a merge of your own`, 'Finish or abort that merge, then merge it again.');
   const { base, snapshot } = workBase(root, branch, inputCommit);
@@ -263,6 +314,7 @@ export function mergeKeptBranch(root: string, branch: string, title: string, inp
   }
   const commit = git(root, ['rev-parse', '--short', 'HEAD']).out;
   removeBranchAndTree(root, branch, false);
+  invalidateKeptBranchCache(root);
   return { into: kept.into, commit };
 }
 
@@ -272,17 +324,27 @@ export function mergeKeptBranch(root: string, branch: string, title: string, inp
  * owner's and stays; it is named. Decided by the permission manager under the owner's mode: it cannot be undone.
  */
 export function discardKeptBranch(root: string, branch: string, inputCommit?: string): { readonly left: readonly string[] } {
-  if (readKeptBranch(root, branch) === null) throw new KeptBranchRefusal(`its branch ${branch} is not there any more, or its changes are already in the project`, 'Read Work again.');
+  invalidateKeptBranchCache(root, branch);
+  if (readKeptBranchUncached(root, branch) === null) throw new KeptBranchRefusal(`its branch ${branch} is not there any more, or its changes are already in the project`, 'Read Work again.');
   const { base } = workBase(root, branch, inputCommit);
   const onDisk = workFilesOnDisk(root, branch, base);
   unapply(root, onDisk.applied);
   removeBranchAndTree(root, branch, true);
+  invalidateKeptBranchCache(root, branch);
   return { left: onDisk.changedSince };
 }
 
-/** Whether the project still has this branch. */
+/** Whether the project still has this branch (briefly cached to avoid blocking `work.list`). */
 export function branchPresent(root: string, branch: string): boolean {
-  return git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
+  const now = Date.now();
+  const key = branchCacheKey(root, branch);
+  const cached = branchPresentCache.get(key);
+  if (cached !== undefined && now - cached.at < KEPT_BRANCH_CACHE_TTL_MS) return cached.value;
+  const value = git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
+  branchPresentCache.delete(key);
+  branchPresentCache.set(key, { at: now, value });
+  trimBranchCache(branchPresentCache);
+  return value;
 }
 
 /**
@@ -291,8 +353,10 @@ export function branchPresent(root: string, branch: string): boolean {
  * False when that branch is not there any more.
  */
 export function discardConflictBranch(root: string, branch: string): boolean {
-  if (!branchPresent(root, branch)) return false;
+  invalidateKeptBranchCache(root, branch);
+  if (!git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok) return false;
   removeBranchAndTree(root, branch, true);
+  invalidateKeptBranchCache(root, branch);
   return true;
 }
 

@@ -21,7 +21,7 @@ export interface WorkTreeConversation {
     readMessagesInPlace(): readonly ConversationMessageSnapshot[];
     setWorkTreeSources(sources: WorkTreeSources): void;
 }
-import { WorkTreeTimingStore, userMessageFingerprint, type AgentLaneInfo, type TurnOutcome } from './work-tree-sources.js';
+import { WorkTreeTimingStore, resolveDaemonContractView, resolveDaemonContractChildren, userMessageFingerprint, type AgentLaneInfo, type TurnOutcome } from './work-tree-sources.js';
 import { loadWorkTreeFolds, loadWorkTreeTurnOutcomes, saveWorkTreeFolds, sweepOrphanWorkTreeFolds } from './work-tree-fold-store.js';
 import { onSemanticSummaryReady } from './semantic-diff-memo.js';
 import { onSyntaxHighlightReady } from './renderer/code-block.js';
@@ -81,6 +81,14 @@ export function wireWorkTree(deps: WorkTreeWiringDeps): WorkTreeWiring {
     const unsubs: Array<() => void> = [];
     const { conversation, events } = deps;
     if (deps.contracts) unsubs.push(deps.contracts.subscribe(() => { conversation.workTree.invalidate(); deps.requestRender(); }));
+    const onAgentChanged = (): void => {
+        conversation.workTree.invalidate();
+        deps.requestRender();
+    };
+    unsubs.push(events.agents.on('AGENT_PROGRESS', onAgentChanged));
+    unsubs.push(events.agents.on('AGENT_RUNNING', onAgentChanged));
+    unsubs.push(events.agents.on('AGENT_COMPLETED', onAgentChanged));
+    unsubs.push(events.agents.on('AGENT_FAILED', onAgentChanged));
     unsubs.push(events.tools.on('TOOL_EXECUTING', (ev) => timings.callStarted(ev.callId, ev.startedAt)));
     unsubs.push(events.tools.on('TOOL_SUCCEEDED', (ev) => timings.callSettled(ev.callId, ev.durationMs, Date.now())));
     unsubs.push(events.tools.on('TOOL_FAILED', (ev) => timings.callSettled(ev.callId, ev.durationMs, Date.now())));
@@ -173,7 +181,10 @@ export function wireWorkTree(deps: WorkTreeWiringDeps): WorkTreeWiring {
     const costEstimatedOf = (agentId: string): boolean => deps.fleetNodes().find((n) => n.id === agentId)?.costState === 'estimated';
     const agent = (agentId: string): AgentLaneInfo | null => {
         const record = deps.agentManager.getStatus(agentId);
-        const contract = deps.contracts?.byOwner(agentId);
+        const nodes = deps.fleetNodes();
+        const contractId = record?.contractId ?? record?.delegatedRun?.contractId;
+        const contract = deps.contracts?.byOwner(agentId) ?? resolveDaemonContractView(nodes, contractId);
+        const daemonChildren = resolveDaemonContractChildren(nodes, contractId);
         if (!record && !contract)
             return null;
         if (!record && contract && deps.includeContractOnlyAgents)
@@ -182,6 +193,7 @@ export function wireWorkTree(deps: WorkTreeWiringDeps): WorkTreeWiring {
                 status: contract.status === 'passed' ? 'completed' : contract.status === 'failed' ? 'failed' : contract.status === 'cancelled' ? 'cancelled' : 'running',
                 startedAt: contract.createdAt, completedAt: contract.completedAt,
                 toolCallCount: 0, costUsd: costOf(agentId), costEstimated: costEstimatedOf(agentId), messages: [], contract,
+                ...(daemonChildren.length > 0 ? { daemonChildren } : {}),
             };
         if (!record)
             return null;
@@ -198,10 +210,21 @@ export function wireWorkTree(deps: WorkTreeWiringDeps): WorkTreeWiring {
             error: record.error,
             messages: contract ? [] : messagesOf(record),
             contract,
+            progress: record.progress,
+            delegatedWorkId: record.delegatedWorkId,
+            delegatedRun: record.delegatedRun,
+            daemonChildren: daemonChildren.length > 0 ? daemonChildren : undefined,
         };
     };
     conversation.setWorkTreeSources({
-        contract: agentId => deps.contracts?.byOwner(agentId),
+        contract: (agentId) => {
+            const direct = deps.contracts?.byOwner(agentId);
+            if (direct)
+                return direct;
+            const record = deps.agentManager.getStatus(agentId);
+            const contractId = record?.contractId ?? record?.delegatedRun?.contractId;
+            return resolveDaemonContractView(deps.fleetNodes(), contractId);
+        },
         callTiming: (callId) => timings.callTiming(callId),
         turnTiming: (index) => timings.turnTiming(index),
         agent,

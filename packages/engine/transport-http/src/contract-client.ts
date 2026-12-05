@@ -33,6 +33,7 @@ export interface ContractRouteLike {
 
 export interface ContractInvokeOptions {
   readonly signal?: AbortSignal | undefined;
+  readonly retry?: false | undefined;
   readonly headers?: HeadersInit | undefined;
   /**
    * The `Idempotency-Key` for a mutating call, when the caller keeps its own
@@ -90,6 +91,7 @@ export async function invokeContractRoute<T = unknown>(
     body: resolved.body,
     headers: options.headers,
     signal: options.signal,
+    ...(options.retry !== undefined ? { retry: options.retry } : {}),
     methodId: route.id,
     idempotent: route.idempotent === true,
     idempotencyKey: options.idempotencyKey,

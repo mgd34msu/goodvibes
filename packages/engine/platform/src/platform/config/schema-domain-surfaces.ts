@@ -478,7 +478,7 @@ export const surfaceConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.telegram.mode',
-    label: 'How Telegram messages arrive',
+    label: 'Telegram delivery mode',
     type: 'enum',
     description: 'Telegram ingress mode: webhook or polling',
     enumValues: ['webhook', 'polling'],
@@ -554,7 +554,7 @@ export const surfaceConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.whatsapp.provider',
-    label: 'How WhatsApp is reached',
+    label: 'WhatsApp provider',
     type: 'enum',
     description: 'WhatsApp provider mode: Meta Cloud API or bridge',
     enumValues: ['meta-cloud', 'bridge'],
@@ -610,7 +610,7 @@ export const surfaceConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.telephony.provider',
-    label: 'How texts and calls are sent',
+    label: 'Telephony provider',
     type: 'enum',
     description: 'Telephony provider mode: direct Twilio API or bridge. Delivery goes through the bridge when either this or the delivery mode below is bridge.',
     enumValues: ['twilio', 'bridge'],

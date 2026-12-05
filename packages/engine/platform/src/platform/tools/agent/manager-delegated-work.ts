@@ -42,14 +42,26 @@ export function startDelegatedAgentWork(
   say('Handing it to the daemon as a piece of work');
   // The work's end settles the record as a contract's end settled its owner record (contract/runner.ts settleEnded).
   const report = (update: DelegatedWorkUpdate): void => {
+    const nextContractId = update.contractId ?? update.run?.contractId;
+    if (nextContractId) record.contractId = nextContractId;
     if (update.kind === 'progress') {
       if (record.status !== 'running') return;
+      if (update.run !== undefined) record.delegatedRun = update.run;
       // Set before the progress is announced, so whoever reads the record on that event sees it waiting.
       record.delegatedWorkWaiting = update.waiting === true ? update.line : undefined;
       say(update.line);
       return;
     }
     if (record.status !== 'running') return;
+    if (update.run !== undefined) {
+      record.delegatedRun = update.run;
+    } else if (record.delegatedRun !== undefined) {
+      record.delegatedRun = {
+        ...record.delegatedRun,
+        state: update.kind === 'done' ? 'done' : update.kind === 'failed' ? 'failed' : 'stopped',
+        status: update.kind === 'done' ? 'passed' : update.kind === 'failed' ? 'failed' : 'cancelled',
+      };
+    }
     record.delegatedWorkWaiting = undefined;
     record.completedAt = Date.now();
     const durationMs = Math.max(0, record.completedAt - record.startedAt);

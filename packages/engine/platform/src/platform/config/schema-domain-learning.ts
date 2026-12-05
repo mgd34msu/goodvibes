@@ -69,7 +69,7 @@ export const learningConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'learning.consolidation.intervalMs',
-    label: 'How often memory is tidied (ms)',
+    label: 'Consolidation interval',
     type: 'number',
     description: 'The least time between two tidy-ups. Doubles as the schedule cadence (default: 6 hours).',
     ...intRange(1, 30 * 24 * 60 * 60 * 1000),

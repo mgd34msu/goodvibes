@@ -47,6 +47,7 @@ import { useToast } from '../lib/toast';
 import { useConfirm } from '../components/ui/ConfirmDialog';
 import { useWakeTranscriptSink } from '../lib/voice/useWake';
 import { useChatStream } from './chat/useChatStream';
+import { useCompactionReceipts } from '../hooks/useCompactionReceipts';
 import { createLiveReplyStore } from './chat/live-reply-store';
 import { useStableCallback } from '../hooks/useStableCallback';
 import { openOverlayCount } from '../components/ui/overlay';
@@ -111,6 +112,7 @@ export function ChatView({
 }: ChatViewProps) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const compaction = useCompactionReceipts(activeSessionId, Boolean(activeSessionId));
   const headerSlots = useHeaderSlots();
   const findRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -1158,6 +1160,8 @@ export function ChatView({
         workingLabel={workingLabel}
         trailing={activeSessionId ? <InlineAsks key={activeSessionId} sessionId={activeSessionId} /> : undefined}
         onUseAnotherModel={onUseAnotherModel}
+        sessionId={activeSessionId}
+        compactionReceipts={compaction.receipts}
       />
       <div className="chat-dock">
         {activeSessionId && (

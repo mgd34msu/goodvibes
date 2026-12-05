@@ -19,6 +19,7 @@ import {
   buildUrl,
   invokeGatewayMethod,
   invokeOperator,
+  invokeOwnerMethod,
   type WithoutSessionId,
 } from './transport';
 
@@ -26,6 +27,20 @@ import {
 
 /** `deleted: true` means the record and its messages were removed, not merely closed. */
 export type SessionDeleteResult = OperatorMethodOutput<'sessions.delete'>;
+
+/** Result of restoring a pre-compaction snapshot for a session via `session.compactions.restore`. */
+export interface SessionCompactionRestoreResult {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly text: string;
+  readonly detail?: string;
+  readonly data?: {
+    readonly sessionId?: string;
+    readonly snapshotId?: string;
+    readonly messagesBefore?: number;
+    readonly tokensBeforeEstimate?: number;
+  };
+}
 
 /**
  * hostedSessionDetachBeacon, best-effort detach for a page teardown (pagehide /
@@ -140,6 +155,21 @@ export const sessionsClient = {
   },
   contextUsage: {
     get: (sessionId: string) => invokeOperator('sessions.contextUsage.get', { sessionId }),
+  },
+  // compaction.restore: restore pre-compaction context on a live daemon-hosted
+  // session via the `session.compactions.restore` capability, naming either a
+  // specific snapshot id (cmp_...) or 'latest'.
+  compaction: {
+    restore: (
+      sessionId: string,
+      snapshot = 'latest',
+      signal?: AbortSignal,
+    ): Promise<SessionCompactionRestoreResult> =>
+      invokeOwnerMethod(
+        'capabilities.run',
+        { id: 'session.compactions.restore', inputs: { snapshot: snapshot.trim() || 'latest' }, sessionId },
+        signal,
+      ) as Promise<SessionCompactionRestoreResult>,
   },
   // changes.get: the session-scoped aggregate workspace diff, joined over checkpoints
   // stamped with this session's id (ws-only, generic-invoke). A session with no stamped

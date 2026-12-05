@@ -64,7 +64,7 @@ export const hostedSessionsConfigDefaults = {
 export const hostedSessionsConfigSettings: ConfigSettingDefinition[] = [
   {
     key: 'hostedSessions.detachPolicy',
-    label: 'What happens to a daemon session when its last window closes',
+    label: 'Detach behavior',
     type: 'enum',
     description: 'What happens to a daemon-hosted session when its last client detaches. kill (default): the session ends, which is what closing a client has always done. survive: the session stays alive and reattachable, so work continues while nothing is watching and you can pick it up again from any surface. A single session can override this when it is created.',
     enumValues: ['kill', 'survive'],
@@ -92,7 +92,7 @@ export const hostedSessionsConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'hostedSessions.attachmentTtlMs',
-    label: 'How long a silent window stays attached (ms)',
+    label: 'Attachment timeout',
     type: 'number',
     description: 'How long a client stays attached to a daemon-hosted session without renewing, in milliseconds. Attaching again renews it, and a client whose control-plane connection is still open renews automatically. A client that crashed or closed its tab never detaches, so without this its attachment stands forever and a kill-policy session waits for a departure that never comes. When the last attachment lapses the session is treated as detached, and hostedSessions.detachPolicy decides what happens next. Between 30 seconds and a day.',
     ...intRange(30_000, 86_400_000),

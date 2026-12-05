@@ -143,8 +143,8 @@ function createOperatorClient(
     sessions: {
       current: async (): Promise<UiSessionSnapshot> =>
         await requestJsonRaw(fetchImpl, buildTransportUrl(paths.baseUrl, '/api/session'), createJsonRequestInit(token)),
-      list: async (limit = 100): Promise<readonly SharedSessionRecord[]> =>
-        (await operatorApi.sessions.list({ limit })).sessions.map((entry) => normalizeSharedSessionRecord(entry as Record<string, unknown>)),
+      list: async (limit = 100, options?: { readonly signal?: AbortSignal | undefined; readonly retry?: false | undefined }): Promise<readonly SharedSessionRecord[]> =>
+        (await operatorApi.sessions.list({ limit }, options)).sessions.map((entry) => normalizeSharedSessionRecord(entry as Record<string, unknown>)),
       get: async (sessionId): Promise<SharedSessionRecord | null> => {
         const response = await withNullOnNotFound(() => operatorApi.sessions.get(sessionId));
         return response?.session ? normalizeSharedSessionRecord(response.session as Record<string, unknown>) : null;

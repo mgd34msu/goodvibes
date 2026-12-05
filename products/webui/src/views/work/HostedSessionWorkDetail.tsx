@@ -28,7 +28,8 @@ import { SteerComposer } from '../sessions/SteerComposer';
 import { SessionChanges } from '../sessions/SessionChanges';
 import { SessionRewind } from '../sessions/SessionRewind';
 import { CheckpointsPanel } from './CheckpointsPanel';
-import { outcomeLabel } from '../../lib/compaction';
+import { isCompactionHandoffMessage } from '../../lib/compaction';
+import { CompactionRestoreCard } from '../../components/compaction/CompactionRestoreCard';
 import { useCompactionReceipts } from '../../hooks/useCompactionReceipts';
 import { HostedSessionShare, HostedTurnStop, type HostedAttachment } from './HostedSessionDetail';
 import type { SessionTab } from './SessionDetail';
@@ -161,19 +162,28 @@ export function HostedSessionWorkDetail({ sessionId, attachment, record, listed,
           {compaction.receipts.length > 0 && (
             <DetailSection title="Compaction receipts">
               {compaction.receipts.map((receipt, index) => (
-                <p key={`${receipt.receivedAt}-${index}`} className="dv-notice" role="status">
-                  {outcomeLabel(receipt.outcome)}
-                </p>
+                <CompactionRestoreCard
+                  key={`${receipt.receivedAt}-${index}`}
+                  sessionId={sessionId}
+                  receipt={receipt}
+                  disabled={ended}
+                />
               ))}
             </DetailSection>
           )}
           <DetailSection title="Transcript">
             <ol className="work-transcript" aria-label="Transcript">
               {attachment.history.map((message, index) => (
-                <li key={`history-${String(index)}`} className="work-transcript__message">
-                  <span className="work-transcript__role">{message.role}</span>
-                  <span className="work-transcript__body">{message.content}</span>
-                </li>
+                message.role === 'user' && isCompactionHandoffMessage(message.content) ? (
+                  <li key={`history-${String(index)}`} className="work-transcript__receipt">
+                    <CompactionRestoreCard sessionId={sessionId} handoffText={message.content} disabled={ended} />
+                  </li>
+                ) : (
+                  <li key={`history-${String(index)}`} className="work-transcript__message">
+                    <span className="work-transcript__role">{message.role}</span>
+                    <span className="work-transcript__body">{message.content}</span>
+                  </li>
+                )
               ))}
               {attachment.liveMessages.map((message, index) => (
                 <li key={`live-${String(index)}`} className="work-transcript__message">

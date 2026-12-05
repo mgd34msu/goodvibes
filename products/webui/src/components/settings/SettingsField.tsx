@@ -407,9 +407,20 @@ export function SettingsField({ field, onCommit, onCommitMany, onReset, persiste
       data-daemon-owned={field.daemonOwned}
     >
       <div className="settings-field-text">
-        <div className="settings-field-label">{field.label}</div>
+        <div className="settings-field-label-row">
+          <div className="settings-field-label">{field.label}</div>
+          {defaultNote}
+          {field.validationHint && field.type === "number" && (
+            <span className="settings-field-hint">{field.validationHint}</span>
+          )}
+        </div>
+        {field.description && <p className="settings-field-desc">{field.description}</p>}
+        {appliesWhenWords(field) && <p className="settings-field-desc settings-field-applies">{appliesWhenWords(field)}</p>}
         <div className="settings-field-head">
-          <code className="settings-field-key">{field.key}</code>
+          <code className="settings-field-key">
+            {field.key}
+            {field.daemonOwned ? " · daemon" : ""}
+          </code>
           {field.daemonOwned && (
             <Chip
               size="sm"
@@ -419,13 +430,7 @@ export function SettingsField({ field, onCommit, onCommitMany, onReset, persiste
               Daemon-owned
             </Chip>
           )}
-          {defaultNote}
-          {field.validationHint && field.type === "number" && (
-            <span className="settings-field-hint">{field.validationHint}</span>
-          )}
         </div>
-        {field.description && <p className="settings-field-desc">{field.description}</p>}
-        {appliesWhenWords(field) && <p className="settings-field-desc settings-field-applies">{appliesWhenWords(field)}</p>}
       </div>
       <div className="settings-field-control">
         {control}

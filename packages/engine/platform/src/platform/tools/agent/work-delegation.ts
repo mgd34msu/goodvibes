@@ -11,16 +11,57 @@
  */
 import type { AgentRecord } from './record.js';
 
+/** One step of a piece of work delegated to the daemon. */
+export interface DelegatedWorkStep {
+  readonly id: string;
+  readonly title: string;
+  readonly status: string;
+  readonly role?: string | undefined;
+  readonly activity?: string | undefined;
+  readonly heardAt?: number | undefined;
+}
+
+/** Summary of an active child agent running a delegated work step on the daemon. */
+export interface DelegatedWorkChildSummary {
+  readonly id: string;
+  readonly label: string;
+  readonly role?: string | undefined;
+  readonly model?: string | undefined;
+  readonly state: string;
+  readonly activity?: string | undefined;
+  readonly elapsedMs?: number | undefined;
+  readonly startedAt?: number | undefined;
+  readonly contractUnitId?: string | undefined;
+}
+
+/** Structured live view of a delegated work run on the daemon. */
+export interface DelegatedWorkRunView {
+  readonly workId?: string | undefined;
+  readonly contractId?: string | undefined;
+  readonly state?: string | undefined;
+  readonly status: string;
+  readonly statusLine?: string | undefined;
+  readonly held?: string | undefined;
+  readonly steps: readonly DelegatedWorkStep[];
+  readonly activeChildren?: readonly DelegatedWorkChildSummary[] | undefined;
+}
+
 /** What following a piece of work tells the record that follows it. */
 export type DelegatedWorkUpdate =
   /** Where the work stands now, in the Work place's words; `waiting` when it waits on the owner in Work. */
-  | { readonly kind: 'progress'; readonly line: string; readonly waiting?: boolean | undefined }
+  | {
+      readonly kind: 'progress';
+      readonly line: string;
+      readonly waiting?: boolean | undefined;
+      readonly contractId?: string | undefined;
+      readonly run?: DelegatedWorkRunView | undefined;
+    }
   /** It is done: its result, as the conversation reads it. */
-  | { readonly kind: 'done'; readonly output: string }
+  | { readonly kind: 'done'; readonly output: string; readonly contractId?: string | undefined; readonly run?: DelegatedWorkRunView | undefined }
   /** It failed: why, in words, with where to act on it. */
-  | { readonly kind: 'failed'; readonly error: string }
+  | { readonly kind: 'failed'; readonly error: string; readonly contractId?: string | undefined; readonly run?: DelegatedWorkRunView | undefined }
   /** It was stopped (in Work, by a script, or by this conversation). */
-  | { readonly kind: 'stopped'; readonly reason: string };
+  | { readonly kind: 'stopped'; readonly reason: string; readonly contractId?: string | undefined; readonly run?: DelegatedWorkRunView | undefined };
 
 /** What following one piece of work came to: the record was settled, or the program stopped following it. */
 export interface DelegatedWork {

@@ -60,6 +60,8 @@ export type CompactionEvent =
       strategyFallbackReason?: string | undefined;
       outcome: 'applied' | 'kept-original' | 'failed';
       detail?: string | undefined;
+      /** Pre-compaction snapshot id that can restore the conversation before this compaction. */
+      snapshotId?: string | undefined;
     };
 
 /** All compaction event type literals as a union. */

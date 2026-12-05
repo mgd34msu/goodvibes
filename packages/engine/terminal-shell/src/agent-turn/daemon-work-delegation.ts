@@ -15,7 +15,15 @@
  * the conversation's own cancel of the record stops the work.
  */
 import { programCallHeadersFor, subscribeDaemonEventFrames } from '@goodvibes/engine/platform/platform/runtime/client';
-import type { AgentRecord, AgentWorkDelegation, DelegatedWork, DelegatedWorkUpdate } from '@goodvibes/engine/platform/platform/tools';
+import type {
+  AgentRecord,
+  AgentWorkDelegation,
+  DelegatedWork,
+  DelegatedWorkChildSummary,
+  DelegatedWorkRunView,
+  DelegatedWorkStep,
+  DelegatedWorkUpdate,
+} from '@goodvibes/engine/platform/platform/tools';
 import type { ShellPathService } from '@goodvibes/engine/platform/platform/runtime/shell';
 import { logger, summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import type { ConnectedHostConfigReader } from './connected-host-client.js';
@@ -85,6 +93,76 @@ function stepProgressSummary(state: string, runView: Answer): string {
     return `${count} · checking: ${namesOf(checking)}`;
   }
   return done >= steps.length ? `${count} · finalizing on the daemon` : `${count} · running on the daemon`;
+}
+
+/** Minimum interval between fleet-driven delegated-work refreshes so child tool chatter doesn't hammer `work.list`. */
+const FLEET_REFRESH_DEBOUNCE_MS = 750;
+
+/** Extract structured run info from a `work.list` entry's `run` payload for live agent tabs and work-tree rows. */
+export function extractDelegatedWorkRunView(workId: string, state: string, runView: Answer): DelegatedWorkRunView {
+  const contractId = text(runView['contractId']) || undefined;
+  const status = text(runView['status']) || state || 'running';
+  const statusLine = text(runView['statusLine']) || undefined;
+  const held = text(runView['held']) || undefined;
+  const steps: DelegatedWorkStep[] = list(runView['steps']).map((entry) => {
+    const step = record(entry);
+    const id = text(step['id']);
+    const stepTitle = text(step['title']) || id || 'step';
+    const stepStatus = text(step['status']) || 'pending';
+    const role = text(step['role']) || undefined;
+    const activity = text(step['activity']) || undefined;
+    const heardAt = typeof step['heardAt'] === 'number' && Number.isFinite(step['heardAt']) ? step['heardAt'] : undefined;
+    return {
+      id: id || stepTitle,
+      title: stepTitle,
+      status: stepStatus,
+      ...(role !== undefined ? { role } : {}),
+      ...(activity !== undefined ? { activity } : {}),
+      ...(heardAt !== undefined ? { heardAt } : {}),
+    };
+  });
+  const rawChildren = list(runView['activeChildren']).map(record);
+  const activeChildren: DelegatedWorkChildSummary[] = [];
+  for (const child of rawChildren) {
+    const id = text(child['id']);
+    const label = text(child['label']) || text(child['name']) || id;
+    if (!id && !label) continue;
+    const role = text(child['role']) || undefined;
+    const model = text(child['model']) || undefined;
+    const childState = text(child['state']) || text(child['status']) || 'running';
+    const activity = text(child['activity']) || undefined;
+    const elapsedMs = typeof child['elapsedMs'] === 'number' && Number.isFinite(child['elapsedMs']) ? child['elapsedMs'] : undefined;
+    const startedAt = typeof child['startedAt'] === 'number' && Number.isFinite(child['startedAt']) ? child['startedAt'] : undefined;
+    const contractUnitId = text(child['contractUnitId']) || undefined;
+    activeChildren.push({
+      id: id || label,
+      label,
+      ...(role !== undefined ? { role } : {}),
+      ...(model !== undefined ? { model } : {}),
+      state: childState,
+      ...(activity !== undefined ? { activity } : {}),
+      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(contractUnitId !== undefined ? { contractUnitId } : {}),
+    });
+  }
+  return {
+    workId,
+    ...(contractId !== undefined ? { contractId } : {}),
+    ...(state ? { state } : {}),
+    status,
+    ...(statusLine !== undefined ? { statusLine } : {}),
+    ...(held !== undefined ? { held } : {}),
+    steps,
+    ...(activeChildren.length > 0 ? { activeChildren } : {}),
+  };
+}
+
+/** Stable comparison string so progress emits whenever either the text line or structured run details change. */
+function delegatedRunFingerprint(run: DelegatedWorkRunView): string {
+  const stepPart = run.steps.map((s) => `${s.id}:${s.status}:${s.title}:${s.role ?? ''}:${s.activity ?? ''}:${s.heardAt ?? ''}`).join('|');
+  const childPart = (run.activeChildren ?? []).map((c) => `${c.id}:${c.state}:${c.activity ?? ''}`).join('|');
+  return `${run.contractId ?? ''}|${run.state ?? ''}|${run.status}|${run.statusLine ?? ''}|${run.held ?? ''}|${stepPart}|${childPart}`;
 }
 
 /** Format the live progress line reported to the terminal while a delegated work runs on the daemon. */
@@ -182,15 +260,33 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
       if (!workId) throw new Error(ran.text || 'The daemon did not say which piece of work it made.');
       const title = shortTitleOf(text(ran.data['title']) || owner.task);
       const planWaiting = ran.data['planWaiting'] === true;
-      report({ kind: 'progress', line: planWaiting ? `"${title}": its plan waits for you in Work (Ctrl+G then w)` : `"${title}": handed to the daemon; planning steps`, waiting: planWaiting });
+      const initialLine = planWaiting
+        ? `"${title}": its plan waits for you in Work (Ctrl+G then w)`
+        : `"${title}": handed to the daemon; planning steps`;
+      const initialRun: DelegatedWorkRunView = {
+        workId,
+        state: planWaiting ? 'plan-waiting' : 'starting',
+        status: planWaiting ? 'awaiting-owner' : 'queued',
+        statusLine: initialLine,
+        steps: [],
+      };
+      report({ kind: 'progress', line: initialLine, waiting: planWaiting, run: initialRun });
 
       let ended = false;
       let settle!: () => void;
       const settled = new Promise<void>((resolve) => { settle = resolve; });
       let stopFollowing: () => void = () => {};
+      let fleetDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearFleetDebounce = (): void => {
+        if (fleetDebounceTimer !== null) {
+          clearTimeout(fleetDebounceTimer);
+          fleetDebounceTimer = null;
+        }
+      };
       const finish = (update?: DelegatedWorkUpdate): void => {
         if (ended) return;
         ended = true;
+        clearFleetDebounce();
         if (update) report(update);
         stopFollowing();
         following.delete(end);
@@ -202,6 +298,7 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
       following.add(end);
 
       let lastLine = '';
+      let lastRunFingerprint = '';
       let reading = false;
       let again = false;
       const read = async (): Promise<void> => {
@@ -219,21 +316,54 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
             if (work === undefined) { finish({ kind: 'stopped', reason: `"${title}" is no longer in Work` }); return; }
             const state = text(work['state']);
             const runView = record(work['run']);
-            if (state === 'done') { finish({ kind: 'done', output: resultOf(work) }); return; }
+            const structuredRun = extractDelegatedWorkRunView(workId, state, runView);
+            const contractId = structuredRun.contractId;
+            if (state === 'done') {
+              finish({ kind: 'done', output: resultOf(work), ...(contractId ? { contractId } : {}), run: structuredRun });
+              return;
+            }
             if (state === 'failed') {
               // The run's own line says "The work failed: <why>"; the why alone is said here.
               const why = (text(runView['statusLine']) || text(record(work['attempt'])['blocker']) || 'it failed')
                 .replace(/^(?:The work failed:\s*)+/iu, '').replace(/[.\s]+$/u, '');
-              finish({ kind: 'failed', error: `The work "${title}" failed: ${why}. It is in Work, where it can be asked for again.` });
+              finish({
+                kind: 'failed',
+                error: `The work "${title}" failed: ${why}. It is in Work, where it can be asked for again.`,
+                ...(contractId ? { contractId } : {}),
+                run: structuredRun,
+              });
               return;
             }
-            if (state === 'stopped') { finish({ kind: 'stopped', reason: `the work "${title}" was stopped` }); return; }
+            if (state === 'stopped') {
+              finish({ kind: 'stopped', reason: `the work "${title}" was stopped`, ...(contractId ? { contractId } : {}), run: structuredRun });
+              return;
+            }
             const line = formatDelegatedWorkProgress(title, state, runView);
-            if (line !== lastLine) { lastLine = line; report({ kind: 'progress', line, waiting: WAITS_ON_OWNER.has(state) }); }
+            const runFp = delegatedRunFingerprint(structuredRun);
+            if (line !== lastLine || runFp !== lastRunFingerprint) {
+              lastLine = line;
+              lastRunFingerprint = runFp;
+              report({
+                kind: 'progress',
+                line,
+                waiting: WAITS_ON_OWNER.has(state),
+                ...(contractId ? { contractId } : {}),
+                run: structuredRun,
+              });
+            }
           } while (again && !ended);
         } finally {
           reading = false;
         }
+      };
+
+      const scheduleFleetRead = (): void => {
+        if (ended || fleetDebounceTimer !== null) return;
+        fleetDebounceTimer = setTimeout(() => {
+          fleetDebounceTimer = null;
+          if (!ended) void read();
+        }, FLEET_REFRESH_DEBOUNCE_MS);
+        fleetDebounceTimer.unref?.();
       };
 
       // The conversation's own cancel of the record stops the work; the program closing does not.
@@ -251,9 +381,21 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
       const connection = captureOperatorConnection(options.shellPaths, options.configManager, () => {});
       stopFollowing = subscribeDaemonEventFrames(
         { baseUrl: connection.baseUrl, getAuthToken: () => connection.token, workingDirectory: options.shellPaths.workingDirectory, ...(connection.fetch ? { fetchImpl: connection.fetch } : {}) },
-        { domains: ['workspace', 'contracts'], events: ['NATIVE_REQUEST_CHANGED', 'contracts'], lists: ['work'] },
-        () => { void read(); },
-        (state) => { if (state.kind === 'open') void read(); },
+        { domains: ['workspace', 'contracts', 'fleet'], events: ['NATIVE_REQUEST_CHANGED', 'contracts', 'fleet'], lists: ['work'] },
+        (change) => {
+          if (change?.event === 'fleet') {
+            scheduleFleetRead();
+            return;
+          }
+          clearFleetDebounce();
+          void read();
+        },
+        (state) => {
+          if (state.kind === 'open') {
+            clearFleetDebounce();
+            void read();
+          }
+        },
       );
       void read();
       return {

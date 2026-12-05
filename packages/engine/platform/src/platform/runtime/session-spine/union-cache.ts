@@ -49,7 +49,7 @@ export type LocalSessionReader = Pick<SharedSessionBroker, 'listSessions' | 'get
 
 /** The async wire reader, HttpTransport.operator.sessions.list against an adopted daemon. */
 export interface WireSessionReader {
-  list(limit?: number): Promise<readonly SharedSessionRecord[]>;
+  list(limit?: number, options?: { readonly signal?: AbortSignal | undefined; readonly retry?: false | undefined }): Promise<readonly SharedSessionRecord[]>;
 }
 
 export type SessionUnionMode = 'local' | 'embedded' | 'adopted';
@@ -142,6 +142,7 @@ export interface SessionUnionCacheOptions {
 }
 
 const DEFAULT_REFRESH_INTERVAL_MS = 5_000;
+const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_STALE_AFTER_MS = 20_000;
 const DEFAULT_WIRE_LIMIT = 200;
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
@@ -197,7 +198,9 @@ export class SessionUnionCache implements SessionReadFacade {
    * lastSyncAt. A liveness probe moves `online` only.
    */
   private rowsSyncedAt: number | null = null;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private consecutiveFailures = 0;
+  private activeProbeController: AbortController | null = null;
   /** Guards against overlapping refresh() calls racing the same wire. */
   private refreshInFlight: Promise<void> | null = null;
   /** Whether the call in flight pulls the rows (a refresh) or only probes liveness. */
@@ -257,20 +260,19 @@ export class SessionUnionCache implements SessionReadFacade {
 
   /**
    * Enter ADOPTED mode against a reachable daemon's wire reader. Kicks an immediate
-   * refresh and starts the interval poll. Idempotent per reader.
+   * refresh and schedules the adaptive liveness probe. Idempotent per reader.
    */
   activate(wireReader: WireSessionReader): void {
     this.stopTimer();
+    this.abortActiveProbe('superseded by new daemon adoption');
     this.generation += 1; // supersede any probe still in flight under the prior reader
     this.wireReader = wireReader;
     this.mode = 'adopted';
     this.online = false; // unconfirmed until the first successful refresh
     this.rowsSyncedAt = null;
     this.wireCache = [];
+    this.consecutiveFailures = 0;
     this.refreshInFlight = null; // a new adoption starts a fresh probe, not a stale prior reader's
-    this.timer = this.scheduler.setInterval(() => void this.probe(), this.refreshIntervalMs);
-    // An injected scheduler may hand back a ref-ed handle; the probe must never pin the process.
-    this.timer?.unref?.();
     void this.refresh();
   }
 
@@ -280,6 +282,7 @@ export class SessionUnionCache implements SessionReadFacade {
    */
   markEmbedded(): void {
     this.stopTimer();
+    this.abortActiveProbe('entered embedded mode');
     this.generation += 1; // supersede any adopted-mode probe still in flight
     this.mode = 'embedded';
     this.resetWireState();
@@ -291,6 +294,7 @@ export class SessionUnionCache implements SessionReadFacade {
       this.log.debug('[session-union] deactivating adopted read facade', { reason });
     }
     this.stopTimer();
+    this.abortActiveProbe(reason);
     this.generation += 1; // supersede any probe still in flight from before deactivation
     this.mode = 'local';
     this.resetWireState();
@@ -348,11 +352,18 @@ export class SessionUnionCache implements SessionReadFacade {
     const wasOnline = this.online;
     let rows: readonly SharedSessionRecord[] | undefined;
     let succeeded = false;
+    const controller = new AbortController();
+    this.activeProbeController = controller;
     try {
-      rows = await this.raceWithProbeTimeout(this.wireReader!.list(pullRows ? this.wireLimit : 1));
+      rows = await this.raceWithProbeTimeout(
+        this.wireReader!.list(pullRows ? this.wireLimit : 1, { signal: controller.signal, retry: false }),
+        controller,
+      );
       succeeded = true;
     } catch (err) {
       this.log.debug('[session-union] wire refresh failed; serving local-only', { error: String(err) });
+    } finally {
+      if (this.activeProbeController === controller) this.activeProbeController = null;
     }
     // This probe's reader may have been superseded by a newer
     // activate()/markEmbedded()/deactivate() while the wire call was pending. If so,
@@ -365,30 +376,53 @@ export class SessionUnionCache implements SessionReadFacade {
         this.rowsSyncedAt = this.now();
       }
       this.online = true;
+      this.consecutiveFailures = 0;
     } else {
       // Degrade honestly: keep the last rows but stop serving them as live.
       this.online = false;
+      this.consecutiveFailures += 1;
     }
     if (this.online !== wasOnline) {
       this.onTransition?.(this.online);
     }
+    this.scheduleNextProbe(generation);
+  }
+
+  /** Compute the next probe delay with exponential backoff on consecutive failures (5s -> 10s -> 20s -> 30s cap). */
+  nextProbeDelayMs(): number {
+    if (this.consecutiveFailures <= 0) return this.refreshIntervalMs;
+    const cap = Math.max(DEFAULT_MAX_BACKOFF_MS, this.refreshIntervalMs);
+    return Math.min(cap, this.refreshIntervalMs * (2 ** Math.min(this.consecutiveFailures, 6)));
+  }
+
+  private scheduleNextProbe(generation: number): void {
+    if (generation !== this.generation || this.mode !== 'adopted' || !this.wireReader) return;
+    this.stopTimer();
+    const delayMs = this.nextProbeDelayMs();
+    const handle = this.scheduler.setTimeout(() => {
+      if (this.timer === handle) this.timer = null;
+      if (generation !== this.generation || this.mode !== 'adopted') return;
+      void this.probe();
+    }, delayMs);
+    handle?.unref?.();
+    this.timer = handle;
   }
 
   /**
-   * Bound how long refresh() will wait on the wire promise. The underlying promise is
-   * NOT cancelled (no AbortSignal reaches this layer today), it may still settle later
-   * in the background and its result is simply ignored, but refresh() itself never
-   * waits past probeTimeoutMs, which is what keeps the liveness probe honest under a
-   * hung connection.
+   * Bound how long refresh() will wait on the wire promise and abort the
+   * underlying HTTP request when the timeout fires so hung sockets/retries do
+   * not accumulate in the background.
    */
-  private raceWithProbeTimeout<T>(promise: Promise<T>): Promise<T> {
+  private raceWithProbeTimeout<T>(promise: Promise<T>, controller: AbortController): Promise<T> {
     if (!(this.probeTimeoutMs > 0)) return promise;
     return new Promise<T>((resolve, reject) => {
       let settled = false;
       const timer = this.scheduler.setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error(`wire probe timed out after ${this.probeTimeoutMs}ms`));
+        const timeoutError = new Error(`wire probe timed out after ${this.probeTimeoutMs}ms`);
+        if (!controller.signal.aborted) controller.abort(timeoutError);
+        reject(timeoutError);
       }, this.probeTimeoutMs);
       promise.then(
         (value) => {
@@ -465,6 +499,14 @@ export class SessionUnionCache implements SessionReadFacade {
 
   dispose(): void {
     this.stopTimer();
+    this.abortActiveProbe('session union cache disposed');
+  }
+
+  private abortActiveProbe(reason: string): void {
+    if (this.activeProbeController && !this.activeProbeController.signal.aborted) {
+      this.activeProbeController.abort(new Error(reason));
+    }
+    this.activeProbeController = null;
   }
 
   private resetWireState(): void {
@@ -472,12 +514,13 @@ export class SessionUnionCache implements SessionReadFacade {
     this.wireCache = [];
     this.online = false;
     this.rowsSyncedAt = null;
+    this.consecutiveFailures = 0;
     this.refreshInFlight = null;
   }
 
   private stopTimer(): void {
     if (this.timer !== null) {
-      this.scheduler.clearInterval(this.timer);
+      this.scheduler.clearTimeout(this.timer);
       this.timer = null;
     }
   }

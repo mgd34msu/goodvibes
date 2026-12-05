@@ -81,6 +81,9 @@ export interface ThinkingOverlayDeps {
   readonly approvalPending: boolean;
   readonly width: number;
   readonly clock: ThinkingStallClock;
+  readonly runningAgentCount?: number;
+  readonly runningAgentSubject?: string;
+  readonly runningAgentStartedAtMs?: number;
 }
 
 export interface ThrobberDeps extends ThinkingOverlayDeps {
@@ -117,6 +120,9 @@ export function buildThrobberState(deps: ThrobberDeps): ThrobberState | null {
   const showSpeed = deps.configManager.get('display.showTokenSpeed') as boolean;
   const activity = resolveThrobberActivity({
     turnActive,
+    runningAgentCount: deps.runningAgentCount,
+    runningAgentSubject: deps.runningAgentSubject,
+    runningAgentStartedAtMs: deps.runningAgentStartedAtMs,
     compacting: deps.compacting,
     compactingSinceMs: deps.compactingSinceMs,
     pendingApproval: deps.pendingApproval,

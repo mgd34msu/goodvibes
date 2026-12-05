@@ -5,6 +5,8 @@ import { Spark } from '../../components/shell/Spark';
 import { useReducedMotion } from '../../components/motion/useReducedMotion';
 import { motionReduced } from '../../lib/ui-preferences';
 import { MessageItem } from './MessageItem';
+import { CompactionRestoreCard } from '../../components/compaction/CompactionRestoreCard';
+import { isCompactionHandoffMessage, type CompactionReceipt } from '../../lib/compaction';
 import { runningCallSummary, ToolCallLine } from './ToolActivityGroup';
 import { lineageNodeKey, type LineageNode } from './lineage';
 import { bestId, canResendUserMessage, messageText, messageTone } from './message-utils';
@@ -72,6 +74,10 @@ interface MessageListProps {
   jumpRequest?: { readonly messageId: string; readonly seq: number } | null;
   /** Called once the jump-to message is on screen. */
   onJumped?: (messageId: string) => void;
+  /** Active session id for inline Compaction Restore Cards. */
+  sessionId?: string;
+  /** Live compaction receipts observed for the active session. */
+  compactionReceipts?: readonly CompactionReceipt[];
 }
 
 /** One message's place in the transcript: the message when it is near the screen, else its plain text at its height. */
@@ -140,6 +146,8 @@ export function MessageList({
   onUseAnotherModel,
   jumpRequest = null,
   onJumped,
+  sessionId = '',
+  compactionReceipts = [],
 }: MessageListProps) {
   const reducedMotion = useReducedMotion();
   const window_ = useTranscriptWindow(nodes, scrollRef, jumpRequest, onJumped);
@@ -170,6 +178,26 @@ export function MessageList({
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
     if (messageTone(nodes[index].message) === 'assistant') { lastReply = index; break; }
   }
+
+  // Pair compaction handoff messages in order with applied compaction receipts;
+  // any remaining live receipts (e.g. before a handoff message reloads, or a
+  // kept-original / failed receipt) render inline beneath the message list.
+  const appliedReceipts = compactionReceipts.filter((receipt) => receipt.outcome === 'applied');
+  let handoffCount = 0;
+  const handoffReceiptByIndex = new Map<number, CompactionReceipt>();
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
+    if (messageTone(node.message) === 'user' && isCompactionHandoffMessage(messageText(node.message))) {
+      const matched = appliedReceipts[handoffCount];
+      if (matched) handoffReceiptByIndex.set(index, matched);
+      handoffCount += 1;
+    }
+  }
+  const trailingReceipts = compactionReceipts.filter((receipt) => {
+    if (receipt.outcome !== 'applied') return true;
+    const appliedIdx = appliedReceipts.indexOf(receipt);
+    return appliedIdx >= handoffCount;
+  });
 
   return (
     <div className="chat-thread">
@@ -209,11 +237,22 @@ export function MessageList({
                     isStreaming={isStreaming}
                     latestFailure={index === lastReply && !isStreaming}
                     onUseAnotherModel={onUseAnotherModel}
+                    sessionId={sessionId}
+                    compactionReceipt={handoffReceiptByIndex.get(index)}
                   />
                 )}
               </TranscriptRow>
             );
           })}
+          {sessionId && trailingReceipts.map((receipt, receiptIdx) => (
+            <div key={`compaction-receipt-${receipt.receivedAt}-${receiptIdx}`} className="chat-row">
+              <CompactionRestoreCard
+                sessionId={sessionId}
+                receipt={receipt}
+                disabled={isStreaming}
+              />
+            </div>
+          ))}
           {/* A screen reader hears that a reply started and that it finished, not every token:
               a live region over the streaming text would read it out word by word. The finished
               reply is the newest message above, to read at the reader's own pace. */}

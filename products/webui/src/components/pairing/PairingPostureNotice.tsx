@@ -17,7 +17,11 @@ export function PairingPostureNotice({ notice, onDismiss }: PairingPostureNotice
   return (
     <div className="banner info pairing-posture-notice" role="status" aria-live="polite">
       <Info size={16} aria-hidden="true" />
-      <span>{notice}</span>
+      <span>
+        {notice}{' '}
+        <strong>HTTPS unlocks PWA install, Web Push, WebAuthn passkeys, camera, and microphone:</strong>{' '}
+        run <code>goodvibes-daemon webui enable --lan --https</code> (or <code>--https-tailscale</code>), or configure Secure address / Tailscale in Settings.
+      </span>
       <Button size="sm" variant="ghost" className="pairing-posture-notice__dismiss" onClick={onDismiss}>
         Dismiss
       </Button>

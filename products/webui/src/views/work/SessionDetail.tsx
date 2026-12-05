@@ -37,7 +37,8 @@ import { companionMessagesFromListResponse } from '../../lib/companion-chat';
 import { asRecord, firstString } from '../../lib/object';
 import { errorCode, formatError, isMethodUnavailableError, isSessionNotLocalError } from '../../lib/errors';
 import { gatePresetLabel, type SettableGatePresetName } from '@goodvibes/engine/platform/platform/gate/presets';
-import { outcomeLabel, type CompactionCheck, type CompactionReceipt } from '../../lib/compaction';
+import { isCompactionHandoffMessage, type CompactionCheck, type CompactionReceipt } from '../../lib/compaction';
+import { CompactionRestoreCard } from '../../components/compaction/CompactionRestoreCard';
 import { useCompactionReceipts } from '../../hooks/useCompactionReceipts';
 import { PermissionModeSheet } from '../../components/confirm/PermissionModeSheet';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
@@ -172,20 +173,10 @@ function useKnownCost(sessionId: string) {
   );
 }
 
-function CompactionReceiptNote({ receipt }: { receipt: CompactionReceipt }) {
+function CompactionReceiptNote({ sessionId, receipt }: { sessionId: string; receipt: CompactionReceipt }) {
   return (
     <li className="work-transcript__receipt" role="note">
-      <span className="work-transcript__role">Compaction</span>
-      <span>
-        {outcomeLabel(receipt.outcome)} · {receipt.trigger} · {receipt.strategy || 'unknown strategy'}
-        {receipt.qualityGrade ? ` · grade ${receipt.qualityGrade} (${Math.round(receipt.qualityScore * 100)}%)` : ''}
-        {' · '}{receipt.tokensBefore.toLocaleString()} to {receipt.tokensAfter.toLocaleString()} tokens
-        {' · '}{receipt.messagesBefore} to {receipt.messagesAfter} messages
-        {receipt.requestedStrategy ? ` · requested ${receipt.requestedStrategy}${receipt.strategyFallbackReason ? `: ${receipt.strategyFallbackReason}` : ''}` : ''}
-        {receipt.instructionsReinjected ? ' · instructions reinjected' : ' · instructions not reinjected'}
-        {receipt.validationPassed ? ' · validation passed' : ' · validation failed'}
-        {receipt.detail ? ` · ${receipt.detail}` : ''}
-      </span>
+      <CompactionRestoreCard sessionId={sessionId} receipt={receipt} />
     </li>
   );
 }
@@ -398,14 +389,26 @@ export function SessionDetail({ record, agents, tab, onTabChange, streamPaused, 
                     </Button>
                   </li>
                 )}
-                {items.map((message, index) => (
-                  <li key={firstString(message, ['id', 'messageId']) || String(index)} className="work-transcript__message">
-                    <span className="work-transcript__role">{firstString(message, ['role', 'author', 'kind']) || 'message'}</span>
-                    <span className="work-transcript__body">{firstString(message, ['body', 'content', 'text', 'message'])}</span>
-                  </li>
-                ))}
+                {items.map((message, index) => {
+                  const role = firstString(message, ['role', 'author', 'kind']) || 'message';
+                  const body = firstString(message, ['body', 'content', 'text', 'message']);
+                  const key = firstString(message, ['id', 'messageId']) || String(index);
+                  if (role === 'user' && isCompactionHandoffMessage(body)) {
+                    return (
+                      <li key={key} className="work-transcript__receipt">
+                        <CompactionRestoreCard sessionId={record.id} handoffText={body} />
+                      </li>
+                    );
+                  }
+                  return (
+                    <li key={key} className="work-transcript__message">
+                      <span className="work-transcript__role">{role}</span>
+                      <span className="work-transcript__body">{body}</span>
+                    </li>
+                  );
+                })}
                 {compaction.receipts.map((receipt, index) => (
-                  <CompactionReceiptNote key={`${receipt.receivedAt}-${index}`} receipt={receipt} />
+                  <CompactionReceiptNote key={`${receipt.receivedAt}-${index}`} sessionId={record.id} receipt={receipt} />
                 ))}
               </ol>
             )}

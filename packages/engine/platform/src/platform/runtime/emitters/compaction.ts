@@ -134,6 +134,7 @@ export function emitCompactionReceipt(
     strategyFallbackReason?: string | undefined;
     outcome: 'applied' | 'kept-original' | 'failed';
     detail?: string | undefined;
+    snapshotId?: string | undefined;
   },
 ): void {
   bus.emit(

@@ -2,58 +2,56 @@
  * The settings dialog's pages and sections (design doc "Navigation map",
  * "Settings dialog sections"). Pure data and search logic, no React.
  *
- * The pages, their sections, their names, their one-line descriptions and the
- * config namespaces each section shows are the engine's one list of setting
- * topics (platform/config/setting-topics.ts SETTING_TOPICS), which the terminal
+ * The twelve pages, their sections, their two-word names, their muted scope
+ * lines, their one-line descriptions and the config namespaces each section
+ * shows are the engine's one list of setting topics
+ * (platform/config/setting-topics.ts SETTING_TOPICS), which the terminal
  * programs file every setting under too, so a setting is under the same topic
- * everywhere. This file adds only what the browser needs on top: the order a
- * page's sections render in (the topic's own order), the search words of each
- * section and the names of the hand-built settings it shows, and the old
- * section names a `?settings=` link may still carry.
+ * everywhere.
  *
  * A page's namesake section (the one sharing its id, always first) renders
  * under the page title with no heading of its own; every further section
  * carries its own heading. A `?settings=<section>` link opens the section's
  * page and scrolls to it.
- *
- * Every config namespace belongs to exactly one section: the section that
- * lists it, else "Advanced", which also holds namespaces the daemon reports
- * that this build has never heard of. So a schema key is never unreachable.
- *
- * Search matches a section when every word of the query, in any order, is in
- * its name, its search words or the names of the hand-built settings it shows
- * (`items`), and separately counts the schema settings inside it whose name,
- * key and description hold every word (settings-model.ts's filterSettingsModel).
  */
 import { SETTING_TOPICS, UNCLAIMED_SETTINGS_SECTION, type SettingTopicId } from '@goodvibes/engine/platform/platform/config/setting-topics';
 import type { SettingsGroupModel } from '../../../lib/settings-model';
 import { filterSettingsModel, matchesEveryWord, searchWords } from '../../../lib/settings-model';
 
 export type SettingsSectionId =
-  | 'general'
-  | 'account'
-  | 'devices'
-  | 'people'
+  | 'look-and-feel'
   | 'models'
   | 'decision-models'
+  | 'safety'
   | 'credentials'
-  | 'usage'
-  | 'voice'
-  | 'notifications'
+  | 'tools'
+  | 'sessions'
   | 'memory'
-  | 'permissions'
+  | 'account'
+  | 'voice'
+  | 'channels'
+  | 'mail'
+  | 'people'
+  | 'schedules'
+  | 'checkins'
+  | 'automation'
   | 'network'
   | 'secure-address'
-  | 'all'
+  | 'devices'
+  | 'payments'
+  | 'usage'
+  | 'daemon'
   | 'about'
-  | 'checkins';
+  | 'all';
 
-/** The seven pages the nav lists: the setting topics. Each page's id is also its first section's id. */
+/** The twelve pages the nav lists: the setting topics. Each page's id is also its first section's id. */
 export type SettingsPageId = SettingTopicId;
 
 export interface SettingsPageDef {
   id: SettingsPageId;
   label: string;
+  /** Short muted scope line listing the concrete areas inside this category. */
+  scope: string;
   /** One line under the page title. */
   description: string;
 }
@@ -61,6 +59,7 @@ export interface SettingsPageDef {
 export const SETTINGS_PAGES: readonly SettingsPageDef[] = SETTING_TOPICS.map((topic) => ({
   id: topic.id,
   label: topic.label,
+  scope: topic.scope,
   description: topic.description,
 }));
 
@@ -82,73 +81,101 @@ export interface SettingsSectionDef {
 
 /** What the browser adds to each section: its search words and the hand-built settings it shows. */
 const SECTION_SEARCH: Readonly<Record<SettingsSectionId, { keywords: readonly string[]; items: readonly string[] }>> = {
-  general: {
-    keywords: ['appearance', 'theme', 'dark', 'light', 'neon', 'density', 'compact', 'timezone'],
-    items: ['Theme', 'GoodVibes Neon', 'Density', 'Language', 'Line numbers in code blocks'],
-  },
-  account: {
-    keywords: ['sign in', 'login', 'password', 'token', 'auth', 'passkey', 'step-up', 'profile', 'mail', 'calendar', 'admin'],
-    items: ['Sign in', 'Sign-in code', 'Current sign-in', 'Step-up verification', 'Owner profile', 'Mail and calendar accounts'],
-  },
-  devices: {
-    keywords: ['pair', 'pairing', 'phone', 'device', 'qr', 'revoke', 'keep awake', 'sleep', 'slack', 'discord', 'telegram'],
-    items: ['Paired devices', 'Power', 'This browser as a phone node', 'Telegram delegated intake'],
-  },
-  people: {
-    keywords: ['principals', 'identity', 'channel', 'binding', 'profiles'],
-    items: ['Principals', 'Channel profiles'],
+  'look-and-feel': {
+    keywords: ['general', 'appearance', 'theme', 'dark', 'light', 'neon', 'density', 'compact', 'layout', 'prompt', 'statusline', 'behavior'],
+    items: ['Theme', 'GoodVibes Neon', 'Density', 'Language', 'Reduce motion', 'Line numbers in code blocks'],
   },
   models: {
-    keywords: ['model', 'provider', 'llm', 'ai', 'route', 'context', 'price', 'openai', 'anthropic', 'failover', 'fallback', 'backup', 'budget'],
+    keywords: ['model', 'provider', 'llm', 'ai', 'route', 'routing', 'effort', 'thinking', 'context', 'price', 'openai', 'anthropic', 'failover', 'fallback', 'backup', 'cache', 'batch', 'web search'],
     items: ['Current model', 'Providers', 'Models', 'Sign-in routes', 'Browse models'],
   },
   'decision-models': {
     keywords: ['judgment', 'decision', 'jev', 'policy', 'hybrid', 'deadline', 'fallback', 'backup', 'volume', 'advanced', 'decision model'],
     items: ['Decision models', 'Decision call-volume alerts'],
   },
+  safety: {
+    keywords: ['permissions', 'approval', 'approve', 'allow', 'deny', 'ask', 'when goodvibes asks', 'mode', 'jev', 'yolo', 'sandbox', 'bwrap', 'egress', 'policy', 'security', 'safety', 'danger'],
+    items: ['Approval mode', 'Ask me', 'Jev decides', 'Just vibes', 'YOLO', 'Approval rules', 'Sandbox'],
+  },
   credentials: {
-    keywords: ['secret', 'key', 'api key', 'subscription', 'accounts', 'store'],
+    keywords: ['secret', 'secrets', 'key', 'api key', 'subscription', 'accounts', 'store', 'redaction', 'at rest'],
     items: ['Credential status', 'Accounts and subscriptions'],
   },
-  usage: {
-    keywords: ['usage', 'cost', 'spend', 'budget', 'payment', 'card', 'tokens'],
-    items: ['Provider usage'],
+  tools: {
+    keywords: ['tool', 'tools', 'mcp', 'server', 'codemode', 'agent', 'agents', 'subagent', 'subagents', 'orchestration', 'planner', 'contract', 'wrfc', 'worktree', 'worktrees', 'helper', 'fetch', 'browser'],
+    items: ['Tool servers (MCP)', 'Subagents', 'Worktrees'],
+  },
+  sessions: {
+    keywords: ['session', 'sessions', 'history', 'rewind', 'checkpoint', 'checkpoints', 'compaction', 'detach', 'hosted', 'storage'],
+    items: ['Hosted sessions', 'Checkpoints', 'Storage'],
+  },
+  memory: {
+    keywords: ['provenance', 'consolidation', 'remember', 'recall', 'knowledge', 'learning', 'diagnostics'],
+    items: ['Memory provenance chips', 'Memory diagnostics'],
+  },
+  account: {
+    keywords: ['sign in', 'login', 'password', 'token', 'auth', 'passkey', 'step-up', 'profile', 'owner profile', 'admin'],
+    items: ['Sign in', 'Sign-in code', 'Current sign-in', 'Step-up verification', 'Owner profile'],
   },
   voice: {
-    keywords: ['speech', 'microphone', 'mic', 'dictation', 'wake', 'stt', 'tts'],
-    items: ['Voice input', 'Wake word'],
+    keywords: ['speech', 'audio', 'microphone', 'mic', 'dictation', 'wake', 'wake word', 'stt', 'tts'],
+    items: ['Voice input', 'Wake word', 'Browser dictation'],
   },
-  notifications: {
-    keywords: ['push', 'install', 'alert', 'reminder'],
+  channels: {
+    keywords: ['channel', 'channels', 'telegram', 'discord', 'slack', 'whatsapp', 'matrix', 'signal', 'ntfy', 'webhook', 'surfaces', 'integrations', 'conversation gate'],
+    items: ['Telegram delegated intake', 'Telegram cursor recovery'],
+  },
+  mail: {
+    keywords: ['mail', 'email', 'imap', 'smtp', 'calendar', 'google', 'outlook', 'inbox'],
+    items: ['Mail and calendar accounts'],
+  },
+  people: {
+    keywords: ['principals', 'identity', 'channel', 'binding', 'profiles'],
+    items: ['Principals', 'Channel profiles'],
+  },
+  schedules: {
+    keywords: ['notifications', 'push', 'install', 'alert', 'alerts', 'reminder', 'reminders', 'occasions', 'dates'],
     items: ['Push notifications', 'Install'],
   },
   checkins: {
-    keywords: ['check-in', 'checkin', 'proactive', 'schedule', 'quiet hours', 'cadence'],
+    keywords: ['check-in', 'checkin', 'check-ins', 'proactive', 'schedule', 'quiet hours', 'cadence'],
     items: ['Check-in settings', 'Run check-in now', 'Recent receipts'],
   },
-  memory: {
-    keywords: ['provenance', 'consolidation', 'remember', 'recall', 'diagnostics'],
-    items: ['Memory provenance chips', 'Memory diagnostics'],
-  },
-  permissions: {
-    keywords: ['approval', 'approve', 'allow', 'deny', 'ask', 'stop asking', 'ask less', 'how often', 'mode', 'jev', 'yolo', 'sandbox', 'policy', 'safety', 'mcp', 'server'],
-    items: ['When GoodVibes asks', 'Ask me', 'Jev decides', 'Just vibes', 'YOLO', 'Approval rules', 'MCP tool rules'],
+  automation: {
+    keywords: ['automation', 'routines', 'triggers', 'watchers', 'supervision', 'ci', 'schedule'],
+    items: ['Automation routines', 'Watchers and triggers'],
   },
   network: {
-    keywords: ['tailscale', 'cloudflare', 'tunnel', 'worker', 'https', 'serve', 'lan', 'relay', 'port', 'listener'],
+    keywords: ['lan', 'tailscale', 'cloudflare', 'tunnel', 'worker', 'https', 'serve', 'relay', 'port', 'listener', 'control plane'],
     items: ['Tailscale', 'Cloudflare'],
   },
   'secure-address': {
     keywords: ['https', 'certificate', 'tls', 'ssl', 'lets encrypt', 'letsencrypt', 'acme', 'domain', 'dns', 'cloudflare', 'tailscale', 'phone', 'microphone', 'push', 'install', 'passkey', 'secure'],
     items: ['Secure address', 'In force now', 'A certificate for a domain you own (Let\'s Encrypt)', 'A certificate you made', 'Tailscale', 'GoodVibes\' own certificate'],
   },
-  all: {
-    keywords: ['triggers', 'supervision', 'all settings', 'config', 'key', 'schema'],
-    items: ['Supervised triggers'],
+  devices: {
+    keywords: ['pair', 'pairing', 'phone', 'device', 'devices', 'qr', 'revoke', 'keep awake', 'sleep', 'power', 'fleet', 'cluster'],
+    items: ['Paired devices', 'Power', 'This browser as a phone node'],
+  },
+  payments: {
+    keywords: ['payment', 'payments', 'card', 'cards', 'spend', 'limit', 'limits', 'budget', 'budgets', 'cvv', 'veto'],
+    items: ['Payment cards', 'Approval windows', 'Repeat purchases'],
+  },
+  usage: {
+    keywords: ['usage', 'cost', 'spend', 'tokens', 'provider usage'],
+    items: ['Provider usage'],
+  },
+  daemon: {
+    keywords: ['daemon', 'service', 'runtime', 'telemetry', 'otlp', 'otel', 'diagnostics', 'update', 'updates', 'timezone', 'features'],
+    items: ['Daemon updates', 'Telemetry', 'Diagnostics'],
   },
   about: {
-    keywords: ['version', 'status', 'daemon', 'origin', 'realtime', 'diagnostics'],
+    keywords: ['version', 'status', 'daemon', 'origin', 'realtime', 'diagnostics', 'local sign-in'],
     items: ['Daemon status', 'Connection', 'Local sign-in'],
+  },
+  all: {
+    keywords: ['other settings', 'all settings', 'config', 'key', 'schema'],
+    items: [],
   },
 };
 
@@ -157,7 +184,6 @@ function isSectionId(id: string): id is SettingsSectionId {
 }
 
 export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = SETTING_TOPICS.flatMap((topic) => topic.sections.flatMap((section): SettingsSectionDef[] => {
-  // A section this build has no page code for is left out rather than drawn empty.
   if (!isSectionId(section.id)) return [];
   return [{
     id: section.id,
@@ -195,18 +221,21 @@ export function sectionsOfPage(id: SettingsPageId): SettingsSectionDef[] {
 
 /** Old or alternate section names that deep links may carry. */
 const SECTION_ALIASES: Readonly<Record<string, SettingsSectionId>> = {
+  general: 'look-and-feel',
+  permissions: 'safety',
+  notifications: 'schedules',
   admin: 'account',
   providers: 'models',
   principals: 'people',
   pairing: 'devices',
-  advanced: 'all',
+  advanced: 'daemon',
   checkin: 'checkins',
   https: 'secure-address',
 };
 
-export const DEFAULT_SETTINGS_SECTION: SettingsSectionId = 'general';
+export const DEFAULT_SETTINGS_SECTION: SettingsSectionId = 'look-and-feel';
 
-/** The section a `?settings=` value names; unknown values open General. */
+/** The section a `?settings=` value names; unknown values open Look & Feel. */
 export function resolveSettingsSection(raw: string | null | undefined): SettingsSectionId {
   const key = (raw ?? '').trim();
   if (SECTION_BY_ID.has(key as SettingsSectionId)) return key as SettingsSectionId;
@@ -222,12 +251,12 @@ for (const section of SETTINGS_SECTIONS) {
   for (const ns of section.namespaces) NAMESPACE_OWNER.set(ns, section.id);
 }
 
-/** The section that renders a config namespace ("All settings" for the rest). */
+/** The section that renders a config namespace ("Other settings" for anything unknown). */
 export function sectionForNamespace(namespace: string): SettingsSectionId {
   return NAMESPACE_OWNER.get(namespace) ?? 'all';
 }
 
-/** The config groups a section renders, in its declared order ("All settings": everything unclaimed). */
+/** The config groups a section renders, in its declared order ("Other settings": everything unclaimed). */
 export function groupsForSection(id: SettingsSectionId, groups: readonly SettingsGroupModel[]): SettingsGroupModel[] {
   if (id === UNCLAIMED_SETTINGS_SECTION) return groups.filter((g) => !NAMESPACE_OWNER.has(g.id));
   const order = settingsSection(id).namespaces;
@@ -262,8 +291,10 @@ export function matchSettingsSections(query: string, groups: readonly SettingsGr
   if (words.length === 0) return SETTINGS_SECTIONS.map((s) => ({ id: s.id, whole: true, settingCount: 0 }));
   const out: SectionMatch[] = [];
   for (const section of SETTINGS_SECTIONS) {
-    // Every word of the query, in any order, among the section's name, search words and settings.
-    const whole = matchesEveryWord([section.label, ...section.keywords, ...section.items], words);
+    const page = settingsPage(section.page);
+    const scopeTerms = section.id === page.id ? [page.label, page.scope] : [];
+    // Every word of the query, in any order, among the section's name, scope, search words and settings.
+    const whole = matchesEveryWord([section.label, ...scopeTerms, ...section.keywords, ...section.items], words);
     const filtered = filterSettingsModel(groupsForSection(section.id, groups), query);
     const settingCount = countSettings(filtered);
     if (whole || settingCount > 0) out.push({ id: section.id, whole, settingCount });

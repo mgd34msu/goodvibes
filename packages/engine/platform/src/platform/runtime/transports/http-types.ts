@@ -85,7 +85,7 @@ export interface HttpTransportSnapshot {
 
 export interface HttpTransportSessionsClient {
   current(): Promise<UiSessionSnapshot>;
-  list(limit?: number): Promise<readonly SharedSessionRecord[]>;
+  list(limit?: number, options?: { readonly signal?: AbortSignal | undefined; readonly retry?: false | undefined }): Promise<readonly SharedSessionRecord[]>;
   get(sessionId: string): Promise<SharedSessionRecord | null>;
   messages(sessionId: string, limit?: number): Promise<readonly SharedSessionMessage[]>;
   inputs(sessionId: string, limit?: number, options?: { readonly state?: string | undefined; readonly since?: number | undefined }): Promise<readonly SharedSessionInputRecord[]>;

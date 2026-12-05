@@ -216,6 +216,19 @@ export function createTuiFrameRenderer(deps: {
     // This program runs no contracts: its running agents are its own (work runs on the daemon).
     const runningAgentSummary = summarizeRunningAgents(managerAgents, runtimeAgents, []);
     const runningAgentCount = runningAgentSummary.count;
+    const oldestAgentStartedAt = (() => {
+      let oldest: number | undefined;
+      for (const a of managerAgents) {
+        if (a.startedAt > 0 && (oldest === undefined || a.startedAt < oldest)) oldest = a.startedAt;
+      }
+      for (const a of runtimeAgents) {
+        if (a.spawnedAt > 0 && (oldest === undefined || a.spawnedAt < oldest)) oldest = a.spawnedAt;
+      }
+      return oldest;
+    })();
+    const liveAgentSubject =
+      managerAgents.find((a) => a.delegatedRun?.statusLine?.trim())?.delegatedRun?.statusLine?.trim()
+      ?? runningAgentSummary.progress;
     const { runningProcessCount, promptInfo, commandArgsHint } = readShellFrameFacts(
       processManager,
       input,
@@ -249,6 +262,8 @@ export function createTuiFrameRenderer(deps: {
       modelActive: streamMetrics.modelActive,
       completionActivity: orchestrator.completionActivity,
       runningAgentCount,
+      runningAgentSubject: liveAgentSubject,
+      runningAgentStartedAtMs: oldestAgentStartedAt,
       compacting,
       compactingSinceMs,
       pendingApproval: mainApproval ? { name: mainApproval.tool, args: mainApproval.args } : null,
@@ -275,7 +290,8 @@ export function createTuiFrameRenderer(deps: {
     });
     // display.reduceMotion: the spinner is one still mark and its colour does not sweep; the elapsed time still counts.
     const reduceMotion = configManager.get('display.reduceMotion') === true;
-    activityAnimation.setActive(throbberActivity !== null && !orchestrator.isThinking, reduceMotion);
+    const waitingOnDelegatedWork = throbberActivity?.kind === 'agents' || throbberActivity?.kind === 'contract';
+    activityAnimation.setActive(throbberActivity !== null && !orchestrator.isThinking, reduceMotion, waitingOnDelegatedWork);
     conversation.workTree.reduceMotion = reduceMotion;
     const activityFrame = reduceMotion ? 0 : orchestrator.isThinking ? orchestrator.thinkingFrame : activityAnimation.frame;
     // Suppress the redundant throbber row when the centered approval modal is already open on screen.
@@ -350,6 +366,7 @@ export function createTuiFrameRenderer(deps: {
       throbber,
       turnRunning: turnActive,
       backToBottom,
+      queuedPrompts: orchestrator.listPendingUserPrompts().map((entry) => entry.text),
       belowEditorLines: belowEditorWidgetRows,
       footerWidgetLines: footerWidgetRows,
     });
@@ -375,8 +392,8 @@ export function createTuiFrameRenderer(deps: {
     // so the transcript and splash rebuild against the current shell layout.
     if (!viewFrame) {
       workTreeWiring.syncSession(); // a recovered or resumed session's folds come back with it
-      conversation.workTree.tickLive(); // animate only the visible transcript
-      conversation.getDisplayBlocks();
+      conversation.workTree.tickLive(undefined, waitingOnDelegatedWork); // animate only the visible transcript
+      conversation.flushHistory();
     }
     if (conversation.consumeSplashTransition()) compositor.requestFullRepaint(); // splash → transcript: repaint the whole viewport once
 

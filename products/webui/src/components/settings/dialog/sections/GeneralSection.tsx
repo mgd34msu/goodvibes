@@ -14,7 +14,6 @@ import { Toggle } from '../../../ui/Toggle';
 import { ConfigGroupList, useConfigSettings } from '../ConfigSettings';
 import { SettingRow, SettingsBlock } from '../parts';
 import { groupsForSection } from '../sections';
-import { DaemonUpdates } from '../../DaemonUpdates';
 import { SetupChecklist } from '../../SetupChecklist';
 import { openSettingsSection } from '../../../../views/personal/openSettings';
 
@@ -99,8 +98,7 @@ export function GeneralSection() {
           />
         </div>
       </SettingsBlock>
-      <DaemonUpdates />
-      <ConfigGroupList groups={groupsForSection('general', groups)} />
+      <ConfigGroupList groups={groupsForSection('look-and-feel', groups)} />
     </>
   );
 }

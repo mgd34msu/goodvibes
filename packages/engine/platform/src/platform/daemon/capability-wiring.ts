@@ -37,6 +37,8 @@ import { OUTSIDE_AGENT_ISSUE_METHOD_ID } from '../control-plane/method-catalog-p
 import { issueOutsideAgent, OUTSIDE_AGENT_NAME } from './outside-agent.js';
 import { credentialMakerOfInvocation } from '../control-plane/routes/pairing.js';
 import { CARRIED_UPLOAD_PURPOSE, CARRIED_UPLOADS_KEPT } from '../capabilities/carried-files.js';
+import { join } from 'node:path';
+import { configureCompactionSnapshotDir } from '../core/compaction-snapshots.js';
 import { resolveGoodVibesDaemonHome } from '../config/goodvibes-home.js';
 
 /** One call of another method through the daemon's own dispatch, as the caller of the outer call. */
@@ -171,7 +173,9 @@ export function registerDaemonCapabilities(runtime: Pick<RuntimeServices, 'gatew
   // An outside caller's call decided under the owner's mode (capability-owner-gate.ts): the owner's approvals and the gate's own parts.
   | 'approvalBroker' | 'policyRuntimeState' | 'featureFlags'
   // Who asks, by name, on the card and to Jev.
-  | 'pairingTokens'>, call: DaemonMethodCall,
+  | 'pairingTokens'
+  // Live session turn controls for daemon-side session.compactions.restore.
+  | 'sessionLiveTurnControls'>, call: DaemonMethodCall,
   // The daemon's machine-group verbs (capabilities/builtin/cluster.ts), composed by the host after the router.
   composed: {
     readonly clusterVerbs?: (() => import('./http/cluster-group-routes.js').ClusterGroupVerbs | null) | undefined;
@@ -214,6 +218,8 @@ export function registerDaemonCapabilities(runtime: Pick<RuntimeServices, 'gatew
   // A daemon turn's method by id (or an action with its own method) goes through this same dispatch as a capability's
   // nested method (tools/capability/daemon-tools.ts): one door, with what the dispatch gives and checks.
   runtime.gatewayMethods.setDaemonTurnMethodCall((methodId, body, invocation) => sendNested(methodId, body, undefined, invocation));
+  const daemonHome = resolveGoodVibesDaemonHome(runtime.shellPaths.homeDirectory);
+  configureCompactionSnapshotDir(join(daemonHome, 'compaction-snapshots'));
   registerCapabilityGatewayMethods(runtime.gatewayMethods, {
     catalog: daemonCapabilityCatalog,
     services,
@@ -225,7 +231,7 @@ export function registerDaemonCapabilities(runtime: Pick<RuntimeServices, 'gatew
     // Files sent with a call (capabilities/carried-files.ts): put in scratch folders in the daemon's own home, owner-only;
     // content larger than one method body arrives ahead as artifact uploads made for it, read once and removed.
     carried: {
-      daemonHome: resolveGoodVibesDaemonHome(runtime.shellPaths.homeDirectory),
+      daemonHome,
       uploads: {
         async read(id) {
           const record = runtime.artifactStore.getRecord(id);
@@ -246,6 +252,7 @@ export function registerDaemonCapabilities(runtime: Pick<RuntimeServices, 'gatew
     // program's own key for a session that program registered (pairing/terminal-program-registration.ts).
     terminalProgram: (registration) => isTerminalProgramRegistration(runtime.shellPaths.homeDirectory, registration),
     sessionRegistrant: (sessionId) => held.sessionBroker?.registrantOf(sessionId),
+    sessionLiveTurnControls: runtime.sessionLiveTurnControls,
   });
   // The outside agent's one credential (daemon/outside-agent.ts): asked for with the operator token on this machine (the
   // `mcp serve` program, a script to this daemon), once per daemon, nothing asked. It holds full operator authority and

@@ -58,14 +58,14 @@ export const contractConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'contract.commitScope',
-    label: 'What a finished contract commits',
+    label: 'Contract commit scope',
     type: 'enum',
     description: 'What a passing contract commits: off (never commit; the work is left as uncommitted changes), scoped (only the contract\'s own changes, default), all (the whole working tree in shared mode)',
     enumValues: ['off', 'scoped', 'all'],
   },
   {
     key: 'contract.acceptanceStakes',
-    label: "How strict a contract's checks are",
+    label: 'Contract check strictness',
     type: 'enum',
     description: 'How strong a reading must be before a criterion counts as met: high (default) or critical (the strictest declared pass band)',
     enumValues: ['high', 'critical'],
@@ -148,7 +148,7 @@ export const contractConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'contract.isolation',
-    label: 'Where contract work runs',
+    label: 'Contract isolation',
     type: 'enum',
     description: 'Where contract work runs: auto (a git worktree when the project is a git repository with a commit, otherwise the shared tree), worktree, or shared',
     enumValues: ['auto', 'worktree', 'shared'],

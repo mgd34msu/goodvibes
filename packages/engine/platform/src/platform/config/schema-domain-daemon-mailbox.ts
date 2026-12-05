@@ -265,7 +265,7 @@ export const daemonMailboxConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.email.inbound.source',
-    label: 'How new mail is read',
+    label: 'Inbound mail source',
     type: 'enum',
     description: 'Which mechanism reads the mailbox. "auto" uses Gmail when Google credentials have been adopted '
       + 'and the configured mail account is a Gmail account, and IMAP otherwise, so connecting Google is the '
@@ -302,7 +302,7 @@ export const daemonMailboxConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.email.inbound.mode',
-    label: 'How new mail is noticed',
+    label: 'Inbound mail mode',
     type: 'enum',
     description: 'How the IMAP source receives new mail: "idle" holds a persistent IMAP IDLE connection, "poll" '
       + 'checks on a timer, "auto" uses IDLE when the server advertises it and falls back to polling when it '
@@ -339,7 +339,7 @@ export const daemonMailboxConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.email.inbound.notice.route',
-    label: 'Where you hear about new mail',
+    label: 'Mail notice channel',
     type: 'string',
     description: 'Where the owner is told about inbound mail: the literal "default" uses the owner\'s most recently '
       + 'used one-to-one conversation with the daemon (never a group or shared channel); a specific route binding id, '
@@ -349,7 +349,7 @@ export const daemonMailboxConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.email.inbound.notice.mode',
-    label: 'Which new mail you hear about',
+    label: 'Mail notice filter',
     type: 'enum',
     description: 'How much inbound mail generates an owner notice: "all" announces every message, '
       + '"expected-only" announces only mail matching a registered expectation (quieter for a high-volume '
@@ -359,7 +359,7 @@ export const daemonMailboxConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.email.inbound.expectationWindowMinutes',
-    label: 'How long to wait for an expected email (minutes)',
+    label: 'Expected mail window',
     type: 'number',
     description: 'Default lifetime, in minutes, of a verification expectation opened for inbound-mail matching '
       + '(for example an account signup awaiting its confirmation email). Raising it gives a slower-to-arrive '
@@ -407,7 +407,7 @@ export const daemonMailboxConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'surfaces.email.inbound.onInsufficientCapability',
-    label: 'When a mailbox lacks access',
+    label: 'Missing mailbox access',
     type: 'enum',
     description: '"refuse-and-notify" stops the watcher for that account and tells the owner once, naming what '
       + 'is missing and the exact step to fix it, the account is not watched again until the recheck above '

@@ -64,22 +64,22 @@ export function useSetupChecklist(withOptional = true): { readonly steps: readon
 
   const steps: SetupStep[] = [
     {
-      id: 'provider', title: 'Connect a model provider', section: 'models', action: 'Open Models and providers',
+      id: 'provider', title: 'Connect a model provider', section: 'models', action: 'Open Models & Routing',
       state: signedIn ? 'done' : 'recommended',
       detail: signedIn ? 'A provider is signed in and answering.' : 'GoodVibes needs one signed-in provider to answer you.',
     },
     {
-      id: 'model', title: 'Choose the model new chats use', section: 'models', action: 'Open Models and providers',
+      id: 'model', title: 'Choose the model new chats use', section: 'models', action: 'Open Models & Routing',
       state: model ? 'done' : 'recommended',
       detail: model ? `New chats use ${model}.` : 'No model is set for new chats yet.',
     },
     {
-      id: 'permissions', title: 'Decide when GoodVibes asks you', section: 'permissions', action: 'Open Permissions',
+      id: 'permissions', title: 'Choose your approval mode', section: 'safety', action: 'Open Safety & Sandbox',
       state: words && words.inForce === undefined ? 'done' : 'recommended',
       detail: words ? (words.inForce === undefined ? `${words.chosen}.` : words.sentence) : 'Read from the daemon when it answers.',
     },
     {
-      id: 'notifications', title: 'Get notified on this device', section: 'notifications', action: 'Open Notifications',
+      id: 'notifications', title: 'Get notified on this device', section: 'schedules', action: 'Open Schedules & Alerts',
       state: support !== 'ok' ? 'blocked' : notified ? 'done' : 'optional',
       detail: support === 'insecure-context'
         ? 'Notifications need this page over HTTPS (for example through Tailscale).'
@@ -87,7 +87,7 @@ export function useSetupChecklist(withOptional = true): { readonly steps: readon
           : notified ? 'This browser gets a notice when something waits for you.' : 'A notice when something waits for you, even with this page closed.',
     },
     {
-      id: 'device', title: 'Pair a phone or another browser', section: 'devices', action: 'Open Devices and pairing',
+      id: 'device', title: 'Pair a phone or another browser', section: 'devices', action: 'Open Network & Devices',
       state: paired ? 'done' : 'optional',
       detail: paired ? 'A device signs in with its own code.' : 'Answer GoodVibes from your phone.',
     },

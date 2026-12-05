@@ -67,7 +67,7 @@ export interface InboundInputsActivation {
 
 /** The cross-surface union read model, as this module drives it. */
 export interface SessionUnionActivation {
-  activate(source: { list(limit: number): Promise<readonly unknown[]> }): void;
+  activate(source: { list(limit?: number, options?: { readonly signal?: AbortSignal | undefined; readonly retry?: false | undefined }): Promise<readonly unknown[]> }): void;
   deactivate(reason: string): void;
 }
 
@@ -91,7 +91,7 @@ export interface SpineWireBundle {
   /** `sessions.inputs.list` / `sessions.inputs.deliver`. */
   readonly inboundInputs: SessionInputsWireClient;
   /** `sessions.list`, for the cross-surface union. */
-  readonly sessionList: { list(limit: number): Promise<readonly unknown[]> };
+  readonly sessionList: { list(limit?: number, options?: { readonly signal?: AbortSignal | undefined; readonly retry?: false | undefined }): Promise<readonly unknown[]> };
   /** The memory wire. Absent ⇒ this product mirrors memory nowhere. */
   readonly memoryTransport?: MemoryTransport | undefined;
 }

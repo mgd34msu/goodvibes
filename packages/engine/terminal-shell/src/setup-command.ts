@@ -16,6 +16,12 @@ import { SETUP_TOPIC_WORDS, readSetupState, type SystemSessionServices } from '@
 import { runDaemonCapability, type DaemonCapabilityBinding } from './command-actions/capability-actions.js';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import { gatePresetLabel } from '@goodvibes/engine/platform/platform/gate/presets';
+import {
+  formatAgentSetupPreflight,
+  formatPreflightOverviewForSetupPlace,
+  summarizePreflightHeadline,
+  type AgentSetupPreflightReport,
+} from './agent-setup-preflight.js';
 
 export type SetupTopicId =
   | 'model'
@@ -129,6 +135,15 @@ export interface SetupCommandOptions<Ctx> {
   readonly whoDecides?: ((ctx: Ctx) => Promise<WhoDecidesState>) | undefined;
   /** This program's services: a topic is the capability `setup.<topic>`, run with them (its `setupTopic` runs `runs`). */
   readonly services?: ((ctx: Ctx) => SystemSessionServices) | undefined;
+  /**
+   * Optional unified setup preflight: runs once (deduplicated with startup probes)
+   * and shows a consolidated readiness overview row before/alongside setup topics.
+   */
+  readonly preflight?: {
+    peek?(ctx: Ctx): AgentSetupPreflightReport | null;
+    run(ctx: Ctx, options?: { readonly force?: boolean | undefined }): Promise<AgentSetupPreflightReport>;
+    invalidate?(): void;
+  } | undefined;
 }
 
 /** "Who decides" on the checklist: whether it is settled, and what is in force or missing. */
@@ -199,7 +214,7 @@ export function readSetupChecklist(settings: SetupSettings): SetupChecklistItem[
 
 /** One row of the Setup list. */
 export interface SetupPlaceItem {
-  readonly id: SetupTopicId | SetupExtraId | 'who-decides';
+  readonly id: SetupTopicId | SetupExtraId | 'who-decides' | 'preflight';
   /**
    * `done` / `not-done` / `skipped` for the checklist (`undecided`: "Who decides" not done, which cannot be
    * skipped); `topic` for the rest.
@@ -210,6 +225,10 @@ export interface SetupPlaceItem {
   readonly note: string;
   /** What opening it does. */
   readonly sentence: string;
+  /** Optional right-side badge override for `topic` rows (such as the preflight overview). */
+  readonly right?: string | undefined;
+  /** Optional status indicator override for `topic` rows (such as the preflight overview). */
+  readonly mark?: 'ok' | 'paused' | 'attention' | undefined;
 }
 
 /**
@@ -256,6 +275,40 @@ export function setupPlaceHooks<Ctx>(options: SetupCommandOptions<Ctx>, ctx: Ctx
   const wordsOf = (id: SetupTopicId | SetupExtraId): SetupTopicWords => (id === 'pair' || id === 'unpair' ? EXTRA_WORDS[id] : SETUP_TOPICS[id]);
   // What this program opens for the topic: its own sentence where the two programs open different things.
   const sentenceOf = (id: SetupTopicId | SetupExtraId): string => wordsOf(id)[options.program] ?? wordsOf(id).sentence;
+  const preflightRow = (report: AgentSetupPreflightReport | null, errorMessage?: string): SetupPlaceItem => {
+    if (errorMessage) {
+      return {
+        id: 'preflight',
+        state: 'topic',
+        label: 'Readiness overview',
+        note: `preflight could not be read: ${errorMessage}`,
+        sentence: 'Press Enter to retry the unified setup preflight check.',
+        right: 'error',
+        mark: 'attention',
+      };
+    }
+    if (!report) {
+      return {
+        id: 'preflight',
+        state: 'topic',
+        label: 'Readiness overview',
+        note: 'Checking daemon host, model auth, Agent Knowledge, channels, and voice…',
+        sentence: 'Running unified setup preflight. Press Enter to refresh.',
+        right: 'checking',
+        mark: 'paused',
+      };
+    }
+    const headline = summarizePreflightHeadline(report);
+    return {
+      id: 'preflight',
+      state: 'topic',
+      label: 'Readiness overview',
+      note: headline.note,
+      sentence: formatPreflightOverviewForSetupPlace(report),
+      right: headline.right,
+      mark: headline.mark,
+    };
+  };
   const syncItems = (): SetupPlaceItem[] => {
     const settings = options.settings?.(ctx);
     const skipped = options.skipped?.read(ctx) ?? new Set<string>();
@@ -264,29 +317,45 @@ export function setupPlaceHooks<Ctx>(options: SetupCommandOptions<Ctx>, ctx: Ctx
       label: SETUP_TOPICS[item.id].label, note: item.note, sentence: sentenceOf(item.id),
     }));
     const topics = SYSTEM_SETUP_TOPICS.filter(served).map((id): SetupPlaceItem => ({ id, state: 'topic', label: wordsOf(id).label, note: '', sentence: sentenceOf(id) }));
-    return [...checklist, ...topics];
+    const overview = options.preflight ? [preflightRow(options.preflight.peek?.(ctx) ?? null)] : [];
+    return [...overview, ...checklist, ...topics];
   };
-  const fullItems = async (): Promise<SetupPlaceItem[]> => {
-    const rest = syncItems();
-    let decides: WhoDecidesState | undefined;
-    try { decides = await options.whoDecides?.(ctx); } catch (error) {
-      decides = { done: false, note: `could not be read: ${error instanceof Error ? error.message : String(error)}` };
+  const fullItems = async (forcePreflight = false): Promise<SetupPlaceItem[]> => {
+    const base = syncItems();
+    const rest = options.preflight ? base.slice(1) : base;
+    const [decidesResult, preflightResult] = await Promise.all([
+      (async (): Promise<WhoDecidesState | undefined> => {
+        try { return await options.whoDecides?.(ctx); } catch (error) {
+          return { done: false, note: `could not be read: ${error instanceof Error ? error.message : String(error)}` };
+        }
+      })(),
+      (async (): Promise<{ readonly report: AgentSetupPreflightReport | null; readonly error?: string | undefined } | undefined> => {
+        if (!options.preflight) return undefined;
+        try { return { report: await options.preflight.run(ctx, forcePreflight ? { force: true } : undefined) }; }
+        catch (error) { return { report: null, error: error instanceof Error ? error.message : String(error) }; }
+      })(),
+    ]);
+    const head: SetupPlaceItem[] = [];
+    if (preflightResult) {
+      head.push(preflightRow(preflightResult.report, preflightResult.error));
     }
-    if (!decides) return rest;
-    return [{
-      // A short row title (it fits beside "not done" at 80 columns); the sentence under it says what is decided.
-      id: 'who-decides', state: decides.done ? 'done' : 'undecided', label: 'Who decides', note: decides.note,
-      sentence: `${WHO_DECIDES_LABEL}: opens first run's "Who decides" step, where a decision model (Jev) decides or GoodVibes asks you.`,
-    }, ...rest];
+    if (decidesResult) {
+      head.push({
+        // A short row title (it fits beside "not done" at 80 columns); the sentence under it says what is decided.
+        id: 'who-decides', state: decidesResult.done ? 'done' : 'undecided', label: 'Who decides', note: decidesResult.note,
+        sentence: `${WHO_DECIDES_LABEL}: opens first run's "Who decides" step, where a decision model (Jev) decides or GoodVibes asks you.`,
+      });
+    }
+    return [...head, ...rest];
   };
   // Read when the list is first read, not when the program wires its places.
   let items: readonly SetupPlaceItem[] | undefined;
   let seq = 0;
   const listeners = new Set<() => void>();
   // Read again behind every read; the list is told only when something changed, so a read never starts another.
-  const refresh = (): void => {
+  const refresh = (forcePreflight = false): void => {
     const mine = ++seq;
-    void fullItems().then((next) => {
+    void fullItems(forcePreflight).then((next) => {
       if (mine !== seq || JSON.stringify(next) === JSON.stringify(items)) return;
       items = next;
       for (const listener of [...listeners]) listener();
@@ -302,11 +371,20 @@ export function setupPlaceHooks<Ctx>(options: SetupCommandOptions<Ctx>, ctx: Ctx
       subscribe(onChange) {
         listeners.add(onChange);
         // After the change is made: the listener is told as it starts.
-        const stop = program.onSettingsChange?.(() => { queueMicrotask(refresh); });
+        const stop = program.onSettingsChange?.(() => {
+          options.preflight?.invalidate?.();
+          queueMicrotask(() => { refresh(); });
+        });
         return () => { listeners.delete(onChange); stop?.(); };
       },
     },
     async open(id, runTopic) {
+      if (id === 'preflight') {
+        if (!options.preflight) return 'Setup preflight is not available here.';
+        const report = await options.preflight.run(ctx, { force: true });
+        refresh();
+        return formatAgentSetupPreflight(report);
+      }
       if (id === 'who-decides') {
         if (await program.openWhoDecides()) return undefined;
         return 'Nothing to decide here: GoodVibes asks you, or a decision model can answer.';

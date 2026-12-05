@@ -115,7 +115,7 @@ export const triggersConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'watchers.triggers.defaultCheckIntervalMs',
-    label: 'How often a trigger checks its condition (ms)',
+    label: 'Trigger check interval',
     type: 'number',
     description:
       'Cadence used by a condition trigger that does not declare its own interval. This is the steady-state polling rate; the backoff ladder overrides it while a trigger is failing.',
@@ -171,7 +171,7 @@ export const triggersConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'watchers.triggers.sweepIntervalMs',
-    label: 'How often old trigger records are cleared (ms)',
+    label: 'Trigger cleanup interval',
     type: 'number',
     description:
       'Cadence of the recurring housekeeping sweep: reap records whose owning process or session is gone, retire fired one-shot triggers, enforce the count bounds and the correlation log\'s window, and re-validate persisted state by content. A daemon that only sweeps at boot never sweeps. Read once when the daemon starts; restart to apply a change.',
@@ -179,7 +179,7 @@ export const triggersConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'watchers.triggers.supervisionTickMs',
-    label: 'How often watched processes are checked (ms)',
+    label: 'Process check interval',
     type: 'number',
     description:
       'How often the supervisor checks whether a supervised on-exit child has terminated and whether any condition check is due. This is the floor on how quickly an on-exit trigger notices its process ended; raise it to trade detection latency for less polling on a machine running long builds. Read once when the daemon starts; restart to apply a change.',

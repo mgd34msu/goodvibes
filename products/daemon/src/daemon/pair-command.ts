@@ -69,6 +69,7 @@ import {
   resolveRuntimeEndpointBinding,
   type RemoteDaemonTarget,
 } from '@goodvibes/engine/terminal-shell';
+import { buildLanHttpsGuidanceLines, type BuildLanHttpsGuidanceInput } from '@goodvibes/engine/terminal-shell/guided-https';
 import type { DaemonCommandResult, RemoteCommandFlags } from './status-command.js';
 
 export interface PairCommandDeps {
@@ -95,6 +96,8 @@ export interface PairCommandDeps {
    * no one can answer (not a terminal), which answers No.
    */
   readonly askYesNo?: ((question: string) => Promise<boolean>) | undefined;
+  /** Optional overrides for read-only guided HTTPS detection (used in tests). */
+  readonly guidedHttps?: Omit<BuildLanHttpsGuidanceInput, 'config' | 'origin'> | undefined;
 }
 
 /** The listener `/api/health` reports. */
@@ -357,8 +360,12 @@ async function runLocalReprint(input: RunPairCommandInput, named?: RemoteDaemonT
   const httpsGuidance = origin.origin.startsWith('http://') && lanHttpsPort(input.configManager) === undefined
     ? [
       '',
-      'HTTPS tip: plain HTTP on a LAN disables browser clipboard write, microphone/voice, WebAuthn passkeys, and push notifications.',
-      '  Enable HTTPS in one command: goodvibes-daemon webui enable --lan --https',
+      ...buildLanHttpsGuidanceLines({
+        config: input.configManager,
+        origin: origin.origin,
+        indent: '',
+        ...input.guidedHttps,
+      }),
     ]
     : [];
 
@@ -628,6 +635,7 @@ async function runPairForNetwork(input: RunPairCommandInput, named: RemoteDaemon
       'pair --lan: this will serve the web UI to your network (every device on it can reach the sign-in page;',
       'only a device with a code signs in), then print the code for the phone.',
       'It stays served to your network until you run: goodvibes-daemon webui enable --loopback',
+      'Plain HTTP fallback keeps chat, sessions, tasks, and approvals working on your LAN; for PWA install, Web Push, WebAuthn passkeys, camera, and microphone, enable HTTPS (goodvibes-daemon webui enable --lan --https or --https-tailscale).',
       '',
       'Nothing has been changed. Re-run with -y (or --yes) to do it.',
     ];

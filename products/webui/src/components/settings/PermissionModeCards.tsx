@@ -34,7 +34,7 @@ export function PermissionModeCards() {
 
   return (
     <div className="permission-modes">
-      <div className="permission-modes__grid" role="radiogroup" aria-label="When GoodVibes asks">
+      <div className="permission-modes__grid" role="radiogroup" aria-label="Approval mode">
         {CARD_MODES.map((mode) => {
           const preset = GATE_PRESETS[mode];
           const checked = mode === chosen;

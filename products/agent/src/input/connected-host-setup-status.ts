@@ -20,6 +20,11 @@
  */
 import type { CommandContext } from './command-registry.ts';
 import { readConnectedHostMethod, resolveConnectedHostConnection } from './connected-host-routes.ts';
+import {
+  invalidateAgentSetupPreflightCache,
+  peekConnectedHostKnowledgeProbe,
+  seedConnectedHostPreflightProbe,
+} from '@goodvibes/engine/terminal-shell/agent-setup-preflight';
 
 const HOST_PROBE_DEADLINE_MS = 3_000;
 
@@ -70,13 +75,75 @@ export function checkConnectedHostSetup(
   const key = readingKey(connection.baseUrl, connection.tokenPath);
   const held = readings.get(key) ?? {};
   readings.set(key, held);
+  if (options.force === true) {
+    invalidateAgentSetupPreflightCache();
+  }
   if (held.pending) return held.pending;
   const fresh = held.reading !== undefined && (options.freshMs === undefined || Date.now() - held.reading.checkedAt <= options.freshMs);
   if (held.reading && fresh && options.force !== true) return Promise.resolve(held.reading);
+
+  // Deduplicate with the unified setup preflight probe when a fresh observation already exists.
+  const homeDirectory = context.workspace?.shellPaths?.homeDirectory ?? context.platform.configManager.getHomeDirectory?.();
+  if (options.force !== true && homeDirectory) {
+    const shared = peekConnectedHostKnowledgeProbe({
+      configManager: context.platform.configManager,
+      homeDirectory,
+      freshMs: options.freshMs,
+    });
+    if (shared && shared.baseUrl === connection.baseUrl) {
+      const reused: CheckedReading = {
+        state: 'checked',
+        checkedAt: shared.checkedAt,
+        reachable: shared.reachable,
+        credentialAccepted: !shared.reachable
+          ? (shared.operatorToken.present ? null : false)
+          : !shared.operatorToken.present || shared.statusCode === 401 || shared.statusCode === 403
+            ? false
+            : shared.statusCode !== null && shared.statusCode >= 200 && shared.statusCode < 300
+              ? true
+              : null,
+        credentialPresent: shared.operatorToken.present,
+        detail: !shared.reachable
+          ? `No connected host answered at ${shared.baseUrl}; the Agent works on its own without one.`
+          : !shared.operatorToken.present
+            ? `A host answers at ${shared.baseUrl}, and this Agent holds no credential for it.`
+            : shared.statusCode === 401 || shared.statusCode === 403
+              ? `The host at ${shared.baseUrl} refused this Agent's credential (${shared.error ?? `HTTP ${shared.statusCode}`}).`
+              : `The host at ${shared.baseUrl} answered and accepted this Agent's credential.`,
+      };
+      held.reading = reused;
+      return Promise.resolve(reused);
+    }
+  }
+
   const credentialPresent = Boolean(connection.token);
   const pending = (credentialPresent ? probeWithCredential(context, connection.baseUrl) : probeWithoutCredential(connection.baseUrl))
     .then((reading) => {
       held.reading = reading;
+      // Seed the unified preflight cache for unreachable / unauthenticated outcomes (where
+      // Agent Knowledge is not probed anyway) so opening /setup immediately after startup
+      // avoids a second connect timeout against the same host.
+      if (!reading.reachable || reading.credentialAccepted === false) {
+        seedConnectedHostPreflightProbe(
+          { baseUrl: connection.baseUrl, tokenPath: connection.tokenPath, tokenPresent: credentialPresent },
+          {
+            baseUrl: connection.baseUrl,
+            statusCode: reading.reachable ? (credentialPresent ? 401 : 200) : null,
+            reachable: reading.reachable,
+            compatible: false,
+            operatorToken: { present: credentialPresent, path: connection.tokenPath, source: null },
+            agentKnowledge: {
+              route: '/api/goodvibes-agent/knowledge/status',
+              ready: false,
+              kind: reading.reachable ? 'auth_required' : 'connected_host_unavailable',
+              statusCode: null,
+              probed: false,
+            },
+            error: reading.reachable ? null : reading.detail,
+            checkedAt: reading.checkedAt,
+          },
+        );
+      }
       return reading;
     }).finally(() => {
       held.pending = undefined;

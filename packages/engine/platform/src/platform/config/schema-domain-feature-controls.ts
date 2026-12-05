@@ -13,7 +13,7 @@ import { intRange, numRange } from './schema-shared.js';
 export const featureControlSettings: ConfigSettingRow[] = [
   {
     key: 'permissions.engine',
-    label: 'Which permission rules apply',
+    label: 'Permission engine',
     appliesWhen: 'restart',
     type: 'enum',
     description:
@@ -22,7 +22,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
   },
   {
     key: 'permissions.simulation',
-    label: 'Compare the new permission rules without applying them',
+    label: 'Rule simulation',
     appliesWhen: 'restart',
     type: 'boolean',
     description:
@@ -30,7 +30,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
   },
   {
     key: 'permissions.divergenceDashboard',
-    label: 'Report where the permission rules disagree',
+    label: 'Divergence dashboard',
     appliesWhen: 'now',
     type: 'boolean',
     description:
@@ -38,7 +38,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
   },
   {
     key: 'permissions.commandParser',
-    label: "Check a command's parts before running it",
+    label: 'Command parser',
     appliesWhen: 'now',
     type: 'enum',
     description:
@@ -47,7 +47,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
   },
   {
     key: 'behavior.toolResultReconciliation',
-    label: 'When a tool call is left unanswered',
+    label: 'Unanswered tool calls',
     appliesWhen: 'now',
     type: 'enum',
     description:
@@ -56,7 +56,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
   },
   {
     key: 'provider.localContextIngestion',
-    label: 'Use the context size local models report',
+    label: 'Local context size',
     appliesWhen: 'now',
     type: 'boolean',
     description:
@@ -64,7 +64,7 @@ export const featureControlSettings: ConfigSettingRow[] = [
   },
   {
     key: 'planner.showPlanFirst',
-    label: 'Show me the plan before it runs',
+    label: 'Preview plan first',
     appliesWhen: 'now',
     type: 'boolean',
     description:

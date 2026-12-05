@@ -127,6 +127,7 @@ export interface ShellFooterBuildOptions {
    * absent at the bottom.
    */
   readonly backToBottom?: BackToBottomState | null;
+  readonly queuedPrompts?: readonly string[];
   readonly belowEditorLines?: readonly Line[];
   readonly footerWidgetLines?: readonly Line[];
 }

@@ -84,16 +84,175 @@ function stateText(agent: AgentLaneInfo, parentName: string, now: number): {
         const contract = agent.contract;
         return { text: contractStatusSummary(contract), tone: contract.status === 'failed' ? 'bad' : contract.status === 'awaiting-owner' || contract.commit?.status === 'failed' ? 'warn' : contract.status === 'passed' ? 'good' : 'faint' };
     }
-    const started = agent.startedAt !== undefined ? `started by ${parentName} ${formatElapsed(Math.max(0, now - agent.startedAt))} ago` : `started by ${parentName}`;
+    const elapsed = agent.startedAt !== undefined ? formatElapsed(Math.max(0, (agent.completedAt ?? now) - agent.startedAt)) : undefined;
+    const started = elapsed !== undefined ? `started by ${parentName} ${elapsed} ago` : `started by ${parentName}`;
     switch (agent.status) {
-        case 'running': return { text: started, tone: 'faint' };
+        case 'running': {
+            if (agent.delegatedRun?.state === 'needs-you' || agent.delegatedRun?.state === 'plan-waiting') {
+                return { text: `${agent.delegatedRun.state === 'plan-waiting' ? 'plan waiting' : 'needs you'}${elapsed ? ` · ${elapsed}` : ''}`, tone: 'warn' };
+            }
+            if (agent.delegatedRun?.steps.length) {
+                const done = agent.delegatedRun.steps.filter((s) => s.status === 'passed' || s.status === 'completed').length;
+                return { text: `${done}/${agent.delegatedRun.steps.length} steps${elapsed ? ` · ${elapsed}` : ''}`, tone: 'faint' };
+            }
+            return { text: started, tone: 'faint' };
+        }
         case 'pending': return { text: `waiting to start · ${started}`, tone: 'faint' };
         case 'completed': {
             const took = agent.startedAt !== undefined && agent.completedAt !== undefined ? ` in ${formatElapsed(agent.completedAt - agent.startedAt)}` : '';
+            if (agent.delegatedRun?.steps.length) {
+                return { text: `finished${took} · ${agent.delegatedRun.steps.length} step${agent.delegatedRun.steps.length === 1 ? '' : 's'}`, tone: 'good' };
+            }
             return { text: `finished${took} · ${agent.toolCallCount} tool${agent.toolCallCount === 1 ? '' : 's'}`, tone: 'good' };
         }
         case 'failed': return { text: `failed${agent.error ? `: ${agent.error.split('\n')[0]}` : ''}`, tone: 'bad' };
         case 'cancelled': return { text: 'stopped', tone: 'warn' };
+    }
+}
+function blankLine(width: number): Line {
+    const line = createEmptyLine(width);
+    for (const cell of line)
+        cell.bg = '';
+    return line;
+}
+function delegatedGlyph(status: string): { readonly glyph: string; readonly tone: 'good' | 'bad' | 'warn' | 'active' | 'faint' } {
+    if (status === 'passed' || status === 'completed' || status === 'done')
+        return { glyph: '✓', tone: 'good' };
+    if (status === 'failed')
+        return { glyph: '✕', tone: 'bad' };
+    if (status === 'cancelled' || status === 'stopped' || status === 'killed')
+        return { glyph: '○', tone: 'warn' };
+    if (status === 'awaiting-owner' || status === 'needs-you' || status === 'plan-waiting' || status === 'awaiting-approval')
+        return { glyph: '◌', tone: 'warn' };
+    if (status === 'running' || status === 'nudged' || status === 'checking' || status === 'fixing' || status === 'thinking' || status === 'executing-tool' || status === 'streaming' || status === 'retrying')
+        return { glyph: '◐', tone: 'active' };
+    return { glyph: '·', tone: 'faint' };
+}
+function renderDaemonChildrenSection(lines: { push: (...more: Line[]) => void }, input: AgentViewInput): void {
+    const children = input.agent.daemonChildren ?? [];
+    const runChildren = input.agent.delegatedRun?.activeChildren ?? [];
+    if (children.length === 0 && runChildren.length === 0)
+        return;
+    const t = activeTokens();
+    const end = input.width - 3;
+    const color = laneColor(input.colorIndex);
+    lines.push(blankLine(input.width));
+    const heading = blankLine(input.width);
+    put(heading, TEXT_X + 2, end, 'Active daemon agents', { fg: t.textMuted, bold: true });
+    lines.push(heading);
+    const seen = new Set<string>();
+    for (const child of children) {
+        seen.add(child.id);
+        const mark = delegatedGlyph(child.state);
+        const markFg = mark.tone === 'good' ? t.success : mark.tone === 'bad' ? t.error : mark.tone === 'warn' ? t.warning : mark.tone === 'active' ? color : t.textFaint;
+        const row = blankLine(input.width);
+        let x = put(row, TEXT_X + 2, end, mark.glyph, { fg: markFg, bold: mark.tone === 'active' });
+        const raw = typeof child.raw === 'object' && child.raw !== null ? child.raw as Record<string, unknown> : undefined;
+        const role = typeof raw?.['template'] === 'string' && raw['template'].trim() ? raw['template'].trim() : child.label;
+        x = put(row, x + 1, end, truncateDisplay(role, 28), { fg: t.text, bold: true });
+        if (child.model) {
+            x = put(row, x + 1, end, '·', { fg: t.textFaint });
+            x = put(row, x + 1, end, truncateDisplay(child.model, 28), { fg: t.textMuted });
+        }
+        const elapsed = child.elapsedMs !== undefined
+            ? formatElapsed(child.elapsedMs)
+            : child.startedAt !== undefined
+                ? formatElapsed(Math.max(0, input.now - child.startedAt))
+                : undefined;
+        const activity = child.currentActivity?.text?.trim() || child.state;
+        if (activity) {
+            x = put(row, x + 1, end, '·', { fg: t.textFaint });
+            x = put(row, x + 1, end, truncateDisplay(activity, Math.max(10, end - x - (elapsed ? elapsed.length + 4 : 1))), { fg: t.textFaint });
+        }
+        if (elapsed && x + 3 < end) {
+            x = put(row, x + 1, end, '·', { fg: t.textFaint });
+            put(row, x + 1, end, elapsed, { fg: t.textFaint });
+        }
+        lines.push(row);
+    }
+    for (const child of runChildren) {
+        if (seen.has(child.id))
+            continue;
+        const mark = delegatedGlyph(child.state);
+        const markFg = mark.tone === 'good' ? t.success : mark.tone === 'bad' ? t.error : mark.tone === 'warn' ? t.warning : mark.tone === 'active' ? color : t.textFaint;
+        const row = blankLine(input.width);
+        let x = put(row, TEXT_X + 2, end, mark.glyph, { fg: markFg, bold: mark.tone === 'active' });
+        x = put(row, x + 1, end, truncateDisplay(child.role || child.label, 28), { fg: t.text, bold: true });
+        if (child.model) {
+            x = put(row, x + 1, end, '·', { fg: t.textFaint });
+            x = put(row, x + 1, end, truncateDisplay(child.model, 28), { fg: t.textMuted });
+        }
+        const elapsed = child.elapsedMs !== undefined
+            ? formatElapsed(child.elapsedMs)
+            : child.startedAt !== undefined
+                ? formatElapsed(Math.max(0, input.now - child.startedAt))
+                : undefined;
+        const activity = child.activity || child.state;
+        if (activity) {
+            x = put(row, x + 1, end, '·', { fg: t.textFaint });
+            x = put(row, x + 1, end, truncateDisplay(activity, Math.max(10, end - x - (elapsed ? elapsed.length + 4 : 1))), { fg: t.textFaint });
+        }
+        if (elapsed && x + 3 < end) {
+            x = put(row, x + 1, end, '·', { fg: t.textFaint });
+            put(row, x + 1, end, elapsed, { fg: t.textFaint });
+        }
+        lines.push(row);
+    }
+}
+function renderDelegatedWorkBody(lines: { push: (...more: Line[]) => void }, input: AgentViewInput): void {
+    const t = activeTokens();
+    const end = input.width - 3;
+    const color = laneColor(input.colorIndex);
+    const run = input.agent.delegatedRun;
+    const headline = run?.statusLine || input.agent.progress || (input.agent.delegatedWorkId ? 'Running on the daemon...' : '');
+    if (headline) {
+        const statusRow = blankLine(input.width);
+        const mark = delegatedGlyph(run?.state ?? run?.status ?? input.agent.status);
+        const markFg = mark.tone === 'good' ? t.success : mark.tone === 'bad' ? t.error : mark.tone === 'warn' ? t.warning : mark.tone === 'active' ? color : t.textFaint;
+        let x = put(statusRow, TEXT_X + 2, end, mark.glyph, { fg: markFg, bold: true });
+        put(statusRow, x + 1, end, truncateDisplay(headline, Math.max(0, end - x - 1)), { fg: t.text });
+        lines.push(statusRow);
+    }
+    if (run?.held) {
+        const heldRow = blankLine(input.width);
+        put(heldRow, TEXT_X + 2, end, truncateDisplay(`Held back: ${run.held}`, Math.max(0, end - TEXT_X - 2)), { fg: t.warning });
+        lines.push(heldRow);
+    }
+    if (run && run.steps.length > 0) {
+        lines.push(blankLine(input.width));
+        const done = run.steps.filter((s) => s.status === 'passed' || s.status === 'completed').length;
+        const header = blankLine(input.width);
+        put(header, TEXT_X + 2, end, `Steps (${done}/${run.steps.length} done)`, { fg: t.textMuted, bold: true });
+        lines.push(header);
+        for (const step of run.steps) {
+            const mark = delegatedGlyph(step.status);
+            const markFg = mark.tone === 'good' ? t.success : mark.tone === 'bad' ? t.error : mark.tone === 'warn' ? t.warning : mark.tone === 'active' ? color : t.textFaint;
+            const row = blankLine(input.width);
+            let x = put(row, TEXT_X + 2, end, mark.glyph, { fg: markFg, bold: mark.tone === 'active' });
+            const titleText = step.title.replace(/\s+/g, ' ').trim();
+            const metaParts = [
+                step.role,
+                step.status,
+                step.activity,
+                step.heardAt !== undefined && mark.tone === 'active' ? `heard ${formatElapsed(Math.max(0, input.now - step.heardAt))} ago` : undefined,
+            ].filter(Boolean).join(' · ');
+            const metaW = metaParts ? getDisplayWidth(metaParts) + 3 : 0;
+            const titleRoom = Math.max(12, end - x - 1 - metaW);
+            x = put(row, x + 1, end, truncateDisplay(titleText, titleRoom), { fg: mark.tone === 'active' ? t.text : t.textMuted });
+            if (metaParts && x + 3 < end) {
+                x = put(row, x + 1, end, '·', { fg: t.textFaint });
+                put(row, x + 1, end, truncateDisplay(metaParts, Math.max(0, end - x - 1)), { fg: t.textFaint });
+            }
+            lines.push(row);
+        }
+    }
+    renderDaemonChildrenSection(lines, input);
+    if (input.agent.delegatedWorkId) {
+        lines.push(blankLine(input.width));
+        const hint = blankLine(input.width);
+        const contractSuffix = run?.contractId ? ` · contract ${run.contractId}` : '';
+        put(hint, TEXT_X + 2, end, truncateDisplay(`Running on daemon (work ${input.agent.delegatedWorkId}${contractSuffix}) · Ctrl+G then w opens Work`, Math.max(0, end - TEXT_X - 2)), { fg: t.textFaint });
+        lines.push(hint);
     }
 }
 /** The ◆ head row. */
@@ -144,6 +303,12 @@ export function createAgentViewRenderer(renderer: Pick<ReturnType<typeof createC
             focusId: null,
             frame: input.frame,
         };
+        const hasDelegatedView = Boolean(
+            input.agent.delegatedWorkId
+            || input.agent.delegatedRun
+            || input.agent.progress?.trim()
+            || (input.agent.daemonChildren && input.agent.daemonChildren.length > 0),
+        );
         if (input.agent.contract) {
             input.contentCache?.begin();
             const model = buildContractOwnerModel({ info: input.agent, sources: context.workTreeSources ?? {}, collapse: input.collapse, beadContentCache: input.contentCache, presentation });
@@ -156,8 +321,9 @@ export function createAgentViewRenderer(renderer: Pick<ReturnType<typeof createC
                 for (const block of drawn.blocks)
                     context.blockRegistry.push({ ...block, startLine: block.startLine + base });
             });
+            renderDaemonChildrenSection(lines, input);
         }
-        else {
+        else if (input.messages.length > 0) {
             withLaneColorBase(input.colorIndex, () => {
                 if (input.lineCache)
                     input.lineCache.renderInto(context, [...input.messages], input.width, [], 0, -1);
@@ -165,10 +331,11 @@ export function createAgentViewRenderer(renderer: Pick<ReturnType<typeof createC
                     renderer.appendConversationMessages(context, [...input.messages], input.width, []);
             });
         }
-        if (!input.agent.contract && input.messages.length === 0) {
-            const note = createEmptyLine(input.width);
-            for (const cell of note)
-                cell.bg = '';
+        else if (hasDelegatedView) {
+            renderDelegatedWorkBody(lines, input);
+        }
+        else {
+            const note = blankLine(input.width);
             put(note, TEXT_X + 2, input.width - 3, running ? 'No transcript yet: the agent has not taken a turn.' : 'This agent left no transcript.', { fg: t.textFaint });
             lines.push(note);
         }

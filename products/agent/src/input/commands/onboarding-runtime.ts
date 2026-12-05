@@ -2,11 +2,21 @@ import {
   daemonSetupSkips, setupPlaceHooks, setupTopicOf,
   type SetupCommandOptions, type SetupPlaceHooks, type SetupRun, type SetupTopicId, type WhoDecidesState,
 } from '@goodvibes/engine/terminal-shell/setup-command';
+import {
+  invalidateAgentSetupPreflightCache,
+  peekAgentSetupPreflight,
+  runAgentSetupPreflight,
+  type AgentSetupPreflightReport,
+} from '@goodvibes/engine/terminal-shell/agent-setup-preflight';
+import { readCliModelInUse } from '@goodvibes/engine/terminal-shell/cli-status-facts';
+import { resolveDefaultModelReadiness } from '@goodvibes/engine/platform/platform/providers';
 import { firstRunDecisionModel, whoDecidesOnChecklist } from '@goodvibes/engine/terminal-shell/first-run';
 import { readSetupState } from '@goodvibes/engine/platform/platform/capabilities';
 import { systemSessionOfSlot as systemSessionOf } from './session-capability-slots.ts';
 import { requireSecretsManager } from './runtime-services.ts';
 import { unpairAgentHost } from '../../runtime/agent-host-pairing.ts';
+import { agentTrustsScannedServer } from '../../runtime/lan-scan-consent-store.ts';
+import { GOODVIBES_AGENT_SURFACE_ROOT } from '../../config/surface.ts';
 import { resolveConnectedHost } from '@goodvibes/engine/terminal-shell/agent-turn/connected-host-client';
 import { inspectCliExternalRuntime } from '../../cli/external-runtime.ts';
 import { formatSetupPairing } from '../../runtime/setup-pairing-presentation.ts';
@@ -139,6 +149,62 @@ async function whoDecides(ctx: CommandContext): Promise<WhoDecidesState> {
   return whoDecidesOnChecklist(firstRunDecisionModel(config, requireSecretsManager(ctx)), config, record);
 }
 
+/** Build unified preflight options from a live Agent CommandContext. */
+function livePreflightInputs(ctx: CommandContext) {
+  const configManager = ctx.platform.configManager;
+  const shellPaths = ctx.workspace?.shellPaths;
+  const homeDirectory = shellPaths?.homeDirectory ?? configManager.getHomeDirectory?.() ?? '';
+  const workingDirectory = shellPaths?.workingDirectory ?? configManager.getWorkingDirectory?.() ?? process.cwd();
+  const registry = ctx.provider?.providerRegistry;
+  let modelInUse: ReturnType<typeof readCliModelInUse> | undefined;
+  let activeModelReady: boolean | undefined;
+  if (registry) {
+    try {
+      modelInUse = readCliModelInUse(registry);
+      const readiness = resolveDefaultModelReadiness(registry, modelInUse.registryKey);
+      activeModelReady = readiness.kind === 'configured' || readiness.kind === 'keyless';
+    } catch {
+      modelInUse = undefined;
+      activeModelReady = undefined;
+    }
+  }
+  return {
+    configManager,
+    workingDirectory,
+    homeDirectory,
+    surfaceRoot: GOODVIBES_AGENT_SURFACE_ROOT,
+    timeoutMs: STATUS_READ_MS,
+    ...(modelInUse ? { modelInUse } : {}),
+    ...(activeModelReady !== undefined ? { activeModelReady } : {}),
+    ...(shellPaths
+      ? { trustScannedServer: (server: Parameters<typeof agentTrustsScannedServer>[0]) => agentTrustsScannedServer(server, shellPaths, GOODVIBES_AGENT_SURFACE_ROOT) }
+      : {}),
+  };
+}
+
+/**
+ * Run (or reuse) the unified Agent setup preflight inside a live Agent session.
+ * Shared between `goodvibes-agent setup` startup warm-up and System -> Setup.
+ */
+export function runLiveAgentSetupPreflight(
+  ctx: CommandContext,
+  options?: { readonly force?: boolean | undefined },
+): Promise<AgentSetupPreflightReport> {
+  return runAgentSetupPreflight({
+    ...livePreflightInputs(ctx),
+    ...(options?.force !== undefined ? { force: options.force } : {}),
+  });
+}
+
+function peekLiveAgentSetupPreflight(ctx: CommandContext): AgentSetupPreflightReport | null {
+  const configManager = ctx.platform.configManager;
+  const shellPaths = ctx.workspace?.shellPaths;
+  const homeDirectory = shellPaths?.homeDirectory ?? configManager.getHomeDirectory?.() ?? '';
+  const workingDirectory = shellPaths?.workingDirectory ?? configManager.getWorkingDirectory?.() ?? process.cwd();
+  if (!homeDirectory) return null;
+  return peekAgentSetupPreflight({ configManager, workingDirectory, homeDirectory });
+}
+
 const SETUP_OPTIONS: SetupCommandOptions<CommandContext> = {
   program: 'agent',
   runs: {
@@ -168,6 +234,12 @@ const SETUP_OPTIONS: SetupCommandOptions<CommandContext> = {
   // Skipped for now: the daemon's one setup record, the same in both programs.
   skipped: daemonSetupSkips<CommandContext>((ctx) => ctx.workspace?.shellPaths?.homeDirectory, capabilityBinding),
   whoDecides,
+  // Unified Agent setup preflight: runs once (deduplicated with startup) and shows a consolidated readiness overview.
+  preflight: {
+    peek: peekLiveAgentSetupPreflight,
+    run: (ctx, options) => runLiveAgentSetupPreflight(ctx, options),
+    invalidate: invalidateAgentSetupPreflightCache,
+  },
   // Each topic is the capability setup.<topic>, run with the Agent's services (session-capabilities.ts `setupTopic`).
   services: (ctx) => ({ systemSession: systemSessionOf(ctx) }),
 };

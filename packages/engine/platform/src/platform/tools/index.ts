@@ -124,7 +124,14 @@ export type { BackgroundProcess, BgCommandResult, SpawnOptions, ProcessLifecycle
 export { AGENT_TEMPLATES, AgentManager } from './agent/index.js';
 export type { AgentExecutor, AgentRecord, AgentFleetOwnership } from './agent/index.js';
 // A terminal program's delegations, run as pieces of work on the daemon's one runner.
-export type { AgentWorkDelegation, DelegatedWork, DelegatedWorkUpdate } from './agent/work-delegation.js';
+export type {
+  AgentWorkDelegation,
+  DelegatedWork,
+  DelegatedWorkChildSummary,
+  DelegatedWorkRunView,
+  DelegatedWorkStep,
+  DelegatedWorkUpdate,
+} from './agent/work-delegation.js';
 export { AutoHealer } from './shared/auto-heal.js';
 export {
   appendSchemaFingerprint,

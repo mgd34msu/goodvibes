@@ -923,6 +923,11 @@
       "types": "./platform/dist/platform/pairing/index.d.ts",
       "import": "./platform/dist/platform/pairing/index.js"
     },
+    "./platform/platform/remote-access/guided-https": {
+      "bun": "./platform/src/platform/remote-access/guided-https.ts",
+      "types": "./platform/dist/platform/remote-access/guided-https.d.ts",
+      "import": "./platform/dist/platform/remote-access/guided-https.js"
+    },
     "./platform/platform/judgment-browser/catalogs": {
       "bun": "./platform/src/platform/judgment-browser/batteries/catalogs.ts",
       "types": "./platform/dist/platform/judgment-browser/batteries/catalogs.d.ts",
@@ -1927,6 +1932,16 @@
       "bun": "./terminal-shell/src/session-focus.ts",
       "types": "./terminal-shell/dist/session-focus.d.ts",
       "import": "./terminal-shell/dist/session-focus.js"
+    },
+    "./terminal-shell/guided-https": {
+      "bun": "./terminal-shell/src/guided-https.ts",
+      "types": "./terminal-shell/dist/guided-https.d.ts",
+      "import": "./terminal-shell/dist/guided-https.js"
+    },
+    "./terminal-shell/compaction-restore-card": {
+      "bun": "./terminal-shell/src/compaction-restore-card.ts",
+      "types": "./terminal-shell/dist/compaction-restore-card.d.ts",
+      "import": "./terminal-shell/dist/compaction-restore-card.js"
     },
     "./terminal-shell/turn-anchor-recording": {
       "bun": "./terminal-shell/src/turn-anchor-recording.ts",
@@ -3132,6 +3147,11 @@
       "bun": "./terminal-shell/src/setup-command.ts",
       "types": "./terminal-shell/dist/setup-command.d.ts",
       "import": "./terminal-shell/dist/setup-command.js"
+    },
+    "./terminal-shell/agent-setup-preflight": {
+      "bun": "./terminal-shell/src/agent-setup-preflight.ts",
+      "types": "./terminal-shell/dist/agent-setup-preflight.d.ts",
+      "import": "./terminal-shell/dist/agent-setup-preflight.js"
     },
     "./terminal-shell/command-palette-types": {
       "bun": "./terminal-shell/src/command-palette-types.ts",

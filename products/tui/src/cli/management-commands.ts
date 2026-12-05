@@ -12,6 +12,7 @@ import {
   type PairingHandoffOfferKind,
 } from '@goodvibes/engine/platform/platform/pairing';
 import { formatPairingOffers, formatPostureCapabilities, pairingNoWebUiLines, pairingPostureNotice, pairingReadySteps, pairingThisMachineLines, pairingUnreachableLines, SERVE_TO_NETWORK_QUESTION, type OriginPosture } from '@goodvibes/engine/platform/platform/pairing';
+import { buildLanHttpsGuidanceLines } from '@goodvibes/engine/terminal-shell/guided-https';
 
 /** The ordinary ask of a terminal command, opening on No (`[y/N]`). */
 async function askYesNoOnTerminal(question: string): Promise<boolean> {
@@ -250,9 +251,9 @@ export async function renderPairing(runtime: CliCommandRuntime): Promise<{ reado
     const notice = pairingPostureNotice(result.posture);
     if (notice) lines.push('', notice);
     // Tailscale detection is read-only here (the interactive serve lives in the
-    // pairing modal); when detected with an https MagicDNS URL, name the encrypted
-    // path. Absence stays quiet.
-    lines.push(...(await renderPairingTailscaleLines(daemonVerbs)));
+    // pairing modal); when pairing over plain HTTP on a LAN, present the concrete
+    // detected HTTPS options (Tailscale Serve, local certs, mkcert, or built-in).
+    lines.push(...(await renderPairingHttpsLines(daemonVerbs, runtime.configManager, result.posture)));
     return lines.join('\n');
   })();
   // A stable web origin frozen above is a daemon setting: wait for the daemon's
@@ -265,25 +266,51 @@ export async function renderPairing(runtime: CliCommandRuntime): Promise<{ reado
 
 interface TailscaleGetResult {
   readonly available: boolean;
+  readonly loggedIn?: boolean | undefined;
+  readonly magicDnsName?: string | undefined;
   readonly httpsUrl?: string | undefined;
   readonly detail: string;
 }
 
 /**
- * Read-only tailscale detection for the `gv pair` block: when tailscale is
- * available with a served https MagicDNS URL, name the encrypted path (the
- * interactive one-action serve lives in the pairing modal). Quiet, an empty
- * array, when tailscale is absent or the probe fails.
+ * Read-only guided HTTPS & Tailscale detection for `goodvibes pair`:
+ * - When pairing on plain HTTP over LAN (not a secure context), show detected
+ *   HTTPS options (Tailscale Serve, existing local certs, mkcert, built-in HTTPS).
+ * - Otherwise, if Tailscale is available with an HTTPS MagicDNS URL, note it quietly.
  */
-async function renderPairingTailscaleLines(daemonVerbs: DaemonVerbCaller): Promise<string[]> {
+async function renderPairingHttpsLines(
+  daemonVerbs: DaemonVerbCaller,
+  configManager: CliCommandRuntime['configManager'],
+  posture?: OriginPosture,
+): Promise<string[]> {
+  let ts: TailscaleGetResult | undefined;
   try {
-    const ts = await daemonVerbs.invoke<TailscaleGetResult>('tailscale.get', {});
-    if (!ts.available) return [];
-    if (ts.httpsUrl) return ['', `Encrypted access (Tailscale): ${ts.httpsUrl}`];
-    return ['', 'Tailscale detected: run it as a serve target for encrypted https access (see the pairing modal).'];
+    ts = await daemonVerbs.invoke<TailscaleGetResult>('tailscale.get', {});
   } catch {
-    return [];
+    ts = undefined;
   }
+  if (posture && posture.scheme === 'http' && !posture.secureContext) {
+    return [
+      '',
+      ...buildLanHttpsGuidanceLines({
+        config: configManager,
+        origin: posture.origin,
+        indent: '',
+        ...(ts ? {
+          tailscaleState: {
+            available: ts.available,
+            loggedIn: ts.loggedIn ?? Boolean(ts.httpsUrl),
+            ...(ts.magicDnsName ? { magicDnsName: ts.magicDnsName } : {}),
+            ...(ts.httpsUrl ? { httpsUrl: ts.httpsUrl } : {}),
+            detail: ts.detail,
+          },
+        } : { probeTailscale: false }),
+      }),
+    ];
+  }
+  if (!ts?.available) return [];
+  if (ts.httpsUrl) return ['', `Encrypted access (Tailscale): ${ts.httpsUrl}`];
+  return ['', 'Tailscale detected: run it as a serve target for encrypted https access (see the pairing modal).'];
 }
 
 export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' | 'bridge'): Promise<string> {

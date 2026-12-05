@@ -40,7 +40,8 @@ import {
   tasksClient,
   watchersClient,
 } from './goodvibes/fleet';
-import { sessionsClient } from './goodvibes/sessions';
+import { sessionsClient, type SessionCompactionRestoreResult } from './goodvibes/sessions';
+export type { SessionCompactionRestoreResult };
 import { chatClient } from './goodvibes/chat';
 import {
   pairingClient,

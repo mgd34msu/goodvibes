@@ -3,6 +3,7 @@ import {
   wireTerminalMcpReload,
   announceTerminalSessionStarted,
 } from '@goodvibes/engine/terminal-shell/bootstrap-lifecycle';
+import { buildCompactionRestoreCard } from '@goodvibes/engine/terminal-shell/compaction-restore-card';
 import {
   createTerminalOrchestrator,
   terminalCompanionInputHandler,
@@ -782,6 +783,23 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
     },
   };
   wireTerminalMcpReload(services.shellPaths, services.mcpRegistry, mcpServers, bootstrapUnsubs, systemMessageRouter, requestRender);
+
+  // Surface inline Compaction Restore Card whenever auto- or manual compaction commits.
+  bootstrapUnsubs.push(
+    runtimeBus.on('COMPACTION_RECEIPT', (envelope) => {
+      try {
+        const payload = envelope.payload;
+        if (payload.type !== 'COMPACTION_RECEIPT') return;
+        systemMessageRouter.high(
+          buildCompactionRestoreCard(payload),
+          payload.outcome === 'failed' ? 'error' : payload.outcome === 'kept-original' ? 'warning' : undefined,
+        );
+        requestRender();
+      } catch (err) {
+        logger.debug('agent-bootstrap: compaction-receipt render error', { error: String(err) });
+      }
+    }),
+  );
 
   // ── Phase 12: Session:start lifecycle hook ─────────────────────────────
 

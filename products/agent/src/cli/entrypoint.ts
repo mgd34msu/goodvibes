@@ -167,6 +167,11 @@ export async function prepareShellCliRuntime(
     process.exit(await runOnboardingStatusCommand(commandRuntime));
   }
 
+  if (cli.command === 'onboarding' && cli.commandArgs[0] === 'preflight') {
+    const { runSetupPreflightCommand } = await import('./status-command.ts');
+    process.exit(await runSetupPreflightCommand(commandRuntime));
+  }
+
   if (cli.command === 'status' || cli.command === 'doctor') {
     const { runStatusCommand } = await import('./status-command.ts');
     process.exit(await runStatusCommand(commandRuntime));

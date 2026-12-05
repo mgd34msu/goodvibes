@@ -130,7 +130,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.threshold',
-    label: 'How sure it must be that it heard the wake word (0 to 1)',
+    label: 'Wake-word sensitivity',
     type: 'number',
     ...numRange(0, 1),
     description:
@@ -144,7 +144,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.patienceFrames',
-    label: 'How long the wake word must be heard (80 ms steps)',
+    label: 'Wake-word patience',
     type: 'number',
     ...intRange(1, 10),
     description:
@@ -154,7 +154,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.cooldownMs',
-    label: 'Ignore the wake word right after it is heard (ms)',
+    label: 'Wake-word cooldown',
     type: 'number',
     ...intRange(0, 60_000),
     description:
@@ -164,7 +164,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.vadThreshold',
-    label: 'How sure it must be that someone is speaking (0 to 1)',
+    label: 'Speech detection threshold',
     type: 'number',
     ...numRange(0, 1),
     description:
@@ -267,7 +267,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.activationSound',
-    label: 'Sound when the wake word is heard',
+    label: 'Activation sound',
     type: 'enum',
     enumValues: ['none', 'chime', 'custom'],
     description:
@@ -277,7 +277,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.activationSoundPath', valueKind: 'path',
-    label: 'Your own wake sound file',
+    label: 'Custom wake sound',
     type: 'string',
     description:
       'Absolute path to the audio file played on wake. Read only when voice.wake.activationSound is "custom"; ignored otherwise. '
@@ -287,7 +287,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.indicator', valueKind: 'protection-switch',
-    label: 'Show when the microphone is listening',
+    label: 'Listening indicator',
     type: 'enum',
     enumValues: ['off', 'statusline', 'banner'],
     description:
@@ -298,7 +298,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.preRollMs',
-    label: 'Audio kept from just before the wake word (ms)',
+    label: 'Wake pre-roll',
     type: 'number',
     ...intRange(0, 2000),
     description:
@@ -308,7 +308,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.captureMaxSeconds',
-    label: 'Longest a spoken request may last (seconds)',
+    label: 'Max capture length',
     type: 'number',
     ...intRange(0, 120),
     description:
@@ -325,7 +325,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.silenceStopMs',
-    label: 'Silence that ends a spoken request (ms)',
+    label: 'Silence stop delay',
     type: 'number',
     ...intRange(100, 10_000),
     description:
@@ -336,7 +336,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.silenceFloorRms',
-    label: 'Sound level that counts as silence',
+    label: 'Silence floor RMS',
     type: 'number',
     ...intRange(0, 8000),
     description:
@@ -357,7 +357,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.speechRetriggerMs',
-    label: 'Sound that counts as talking again (ms)',
+    label: 'Speech retrigger delay',
     type: 'number',
     ...intRange(0, 2000),
     description:
@@ -372,7 +372,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.autoSubmit', valueKind: 'opening-switch',
-    label: 'Send a spoken request without review',
+    label: 'Auto-submit speech',
     type: 'boolean',
     description:
       'Submit the transcribed text as a turn automatically instead of placing it in the input for review. Applies to the '
@@ -395,7 +395,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.customModelDir', valueKind: 'path',
-    label: 'Folder of your own wake word models',
+    label: 'Custom wake models',
     type: 'string',
     description:
       'Directory searched for wake models whose ids are not the pinned default. Empty uses the managed wake model directory '
@@ -404,7 +404,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.maxRestarts',
-    label: 'Restarts after the listener crashes',
+    label: 'Listener max restarts',
     type: 'number',
     ...intRange(0, 20),
     description:
@@ -414,7 +414,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.restartBackoffMs',
-    label: 'Wait before restarting the listener (ms)',
+    label: 'Listener restart backoff',
     type: 'number',
     ...intRange(0, 60_000),
     description:
@@ -423,7 +423,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.crashWindowSeconds',
-    label: 'Window in which listener crashes are counted (seconds)',
+    label: 'Crash count window',
     type: 'number',
     ...intRange(1, 3600),
     description:
@@ -433,7 +433,7 @@ export const voiceWakeConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'voice.wake.browserBackend',
-    label: 'How the browser runs the wake word listener',
+    label: 'Browser wake backend',
     type: 'enum',
     enumValues: ['wasm', 'webgpu'],
     description:

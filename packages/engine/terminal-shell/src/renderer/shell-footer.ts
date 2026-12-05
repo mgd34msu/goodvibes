@@ -1,4 +1,5 @@
-import type { Line } from '@goodvibes/engine/platform/platform/types';
+import { createEmptyLine, type Line } from '@goodvibes/engine/platform/platform/types';
+import { getDisplayWidth, truncateDisplay } from '@goodvibes/engine/platform/platform/utils';
 import { calcSessionCost, isModelPriced, type SessionPricing } from '@goodvibes/engine/platform/platform/providers';
 import { voiceCaptureRowVisible, type VoiceCaptureIndicatorState } from '../voice-capture-status.js';
 import type { ShellFooterView } from '../shell-footer-view.js';
@@ -89,6 +90,8 @@ export interface SharedShellFooterOptions {
    * absent at the bottom.
    */
   readonly backToBottom?: (BackToBottomState | null) | undefined;
+  /** Prompts submitted mid-turn (steered or queued) awaiting delivery, shown visibly above the composer. */
+  readonly queuedPrompts?: readonly string[] | undefined;
   /** Optional plugin widget lines placed below the composer and above the status line (`placement: 'below-editor'`). */
   readonly belowEditorLines?: readonly Line[] | undefined;
   /** Optional plugin widget lines placed below the status line (`placement: 'footer'`). */
@@ -187,6 +190,38 @@ export function dismissStaleDaemonOfflineNotices<Entry extends { readonly key: s
   return dismissed;
 }
 
+/** Format and draw a single-line queued-prompt pill above the composer when mid-turn input is waiting. */
+export function renderQueuedPromptsLine(width: number, prompts: readonly string[]): Line | null {
+  const cleaned = prompts
+    .map((entry) => entry.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter((entry) => entry.length > 0);
+  if (cleaned.length === 0) return null;
+  const t = activeTokens();
+  const line = createEmptyLine(width);
+  for (const cell of line) cell.bg = '';
+  const startX = 3;
+  const endX = Math.max(startX, width - 3);
+  if (endX <= startX) return line;
+  const label = cleaned.length === 1 ? '⧗ Queued: ' : `⧗ Queued (${cleaned.length}): `;
+  const body = cleaned.join(' · ');
+  let cx = startX;
+  const write = (text: string, fg: string, bold = false): void => {
+    for (const ch of text) {
+      const w = getDisplayWidth(ch);
+      if (w <= 0) continue;
+      if (cx + w > endX || cx >= line.length) break;
+      line[cx] = { char: ch, fg, bg: '', bold, dim: false, underline: false, italic: false, strikethrough: false };
+      if (w === 2 && cx + 1 < line.length) line[cx + 1] = { ...line[cx]!, char: '' };
+      cx += w;
+    }
+  };
+  write(truncateDisplay(label, endX - cx), t.warning, true);
+  if (cx < endX) {
+    write(truncateDisplay(body, endX - cx), t.text, false);
+  }
+  return line;
+}
+
 export function createShellFooter<Options extends SharedShellFooterOptions>(ports: {
   readonly blankRow: (width: number) => Line;
   readonly renderStatusLine?: typeof renderStatusLine | undefined;
@@ -229,6 +264,11 @@ export function createShellFooter<Options extends SharedShellFooterOptions>(port
       above.push(
         (ports.renderThrobberLine ?? renderThrobberLine)(options.width, view ? { ...options.throbber, owner: 'main' } : options.throbber),
       );
+    // Mid-turn submitted/queued prompts: always visible directly above the composer until dequeued.
+    if (!view && options.queuedPrompts && options.queuedPrompts.length > 0) {
+      const queuedLine = renderQueuedPromptsLine(options.width, options.queuedPrompts);
+      if (queuedLine) above.push(queuedLine);
+    }
     // The back-to-bottom pill is a fill row: a full empty row keeps it off any text row above it.
     if (options.backToBottom) {
       if (above.length > 0) above.push(blankRow(options.width));

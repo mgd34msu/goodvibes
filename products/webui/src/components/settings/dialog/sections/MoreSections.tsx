@@ -31,6 +31,8 @@ import { PowerSettings } from '../../PowerSettings';
 import { TailscaleSettings } from '../../TailscaleSettings';
 import { CloudflareSettings } from '../../CloudflareSettings';
 import { SecureAddressSettings } from '../../SecureAddressSettings';
+import { MailAccountSettings } from '../../MailAccountSettings';
+import { DaemonUpdates } from '../../DaemonUpdates';
 import { PrincipalsView } from '../../../../views/principals/PrincipalsView';
 import { ConfigGroupList, useConfigSettings } from '../ConfigSettings';
 import { ReadableValue, SettingRow, SettingsBlock } from '../parts';
@@ -205,7 +207,7 @@ export function NotificationsSection() {
   return (
     <>
       <NotificationSettings />
-      <SectionConfig id="notifications" />
+      <SectionConfig id="schedules" />
     </>
   );
 }
@@ -215,6 +217,57 @@ export function CheckinsSection() {
     <>
       <CheckInSettings />
       <SectionConfig id="checkins" />
+    </>
+  );
+}
+
+export function AutomationSection() {
+  return <SectionConfig id="automation" emptyText="No automation or watcher settings reported." />;
+}
+
+export function ToolsSection({ onOpenView }: { onOpenView: (view: ViewId, options?: { readonly tab?: string }) => void }) {
+  return (
+    <>
+      <SettingsBlock title="Tool servers (MCP)" description="Server trust, roles, and per-tool rules live in Tools and extensions.">
+        <div className="settings-rows">
+          <SettingRow
+            label="Tool servers (MCP)"
+            description="Review connected MCP servers, trust modes, and blocked tools."
+            control={<Button size="sm" onClick={() => onOpenView('places', { tab: 'tools' })}>Open Tools and extensions</Button>}
+          />
+        </div>
+      </SettingsBlock>
+      <SectionConfig id="tools" emptyText="No tool or agent settings reported." />
+    </>
+  );
+}
+
+export function SessionsSection() {
+  return <SectionConfig id="sessions" emptyText="No session or history settings reported." />;
+}
+
+export function ChannelsSection() {
+  return <SectionConfig id="channels" emptyText="No channel settings reported." />;
+}
+
+export function MailSection() {
+  return (
+    <>
+      <MailAccountSettings />
+      <SectionConfig id="mail" />
+    </>
+  );
+}
+
+export function PaymentsSection() {
+  return <SectionConfig id="payments" emptyText="No payment settings reported." />;
+}
+
+export function DaemonSection() {
+  return (
+    <>
+      <DaemonUpdates />
+      <SectionConfig id="daemon" emptyText="No daemon or telemetry settings reported." />
     </>
   );
 }
@@ -259,7 +312,7 @@ export function PermissionsSection({ onOpenView }: { onOpenView: (view: ViewId, 
             description="Their trust, role and which of their tools are blocked are kept in Tools and extensions."
             control={<Button size="sm" onClick={() => onOpenView('places', { tab: 'tools' })}>Open Tools and extensions</Button>}
           />
-          <SectionConfig id="permissions" emptyText="No permission settings reported." />
+          <SectionConfig id="safety" emptyText="No permission settings reported." />
         </div>
       </details>
     </>

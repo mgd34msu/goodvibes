@@ -23,7 +23,8 @@ import type { WorkLedgerReadClient } from '../../workflow/work-ledger/index.js';
 import type { NativeWorkExecutionHost, NativeWorkExecutionObservation } from '../../workflow/work-ledger/native-execution.js';
 import { WorkPlanRefusal, type WorkPlans, type WorkPlanView } from '../../workflow/work-ledger/work-plans.js';
 import { nativeBoundRevisions } from '../../workflow/work-ledger/service.js';
-import { isTerminalContractStatus, type ContractView } from '../../contract/types.js';
+import { isTerminalContractStatus, type Contract, type ContractView } from '../../contract/types.js';
+import { findZombieCause } from '../../contract/resume.js';
 import { liveContractStatusLine } from '../../contract/live-progress.js';
 import { canGoOnWithout, CONFLICT_ANSWERS, isConflictPause, type ConflictAnswer } from '../../contract/escalation.js';
 import { branchPresent, discardConflictBranch, discardKeptBranch, KeptBranchRefusal, mergeKeptBranch, readKeptBranch, type KeptBranch } from '../../contract/completion.js';
@@ -185,28 +186,37 @@ function ownBranchLine(contract: ContractView): string {
   return line;
 }
 
-function runOf(contract: ContractView): WorkRunView {
-  const statusLine = contract.statusLine ? settledLine(contract) : liveContractStatusLine(contract);
+function isDeadUnresumable(observed: NativeWorkExecutionObservation | null): boolean {
+  if (observed?.kind !== 'execution' || observed.recovery !== 'required' || observed.contract === null) return false;
+  if (isTerminalContractStatus(observed.contract.status)) return false;
+  return findZombieCause(observed.contract as Contract) !== null;
+}
+
+function runOf(contract: ContractView, deadAfterRestart = false): WorkRunView {
+  const terminal = deadAfterRestart || isTerminalContractStatus(contract.status);
+  const statusLine = deadAfterRestart
+    ? 'The work failed: it could not resume after the daemon stopped.'
+    : (contract.statusLine ? settledLine(contract) : liveContractStatusLine(contract));
   return {
     contractId: contract.id,
-    status: contract.status,
+    status: deadAfterRestart ? 'failed' : contract.status,
     ...(statusLine ? { statusLine } : {}),
     // What last held a step's change back, while the work is live or after it failed: in words, with what to do.
     ...(contract.heldChange && contract.status !== 'passed' && contract.status !== 'cancelled' ? { held: contract.heldChange.said } : {}),
     ...(contract.status === 'passed' && contract.answer ? { answer: contract.answer } : {}),
     steps: contract.units.map((unit) => ({ id: unit.id, title: unit.title || unit.brief || unit.id, status: unit.status, role: unit.role, dependsOn: [...unit.dependsOn],
       ...(unit.dropped !== undefined ? { dropped: unit.dropped } : {}),
-      ...(unit.heardAt !== undefined && !isTerminalContractStatus(contract.status) && (unit.status === 'running' || unit.status === 'nudged') ? { heardAt: unit.heardAt } : {}) })),
+      ...(unit.heardAt !== undefined && !terminal && (unit.status === 'running' || unit.status === 'nudged') ? { heardAt: unit.heardAt } : {}) })),
     results: contract.criteria.map((criterion) => ({ text: criterion.text, status: String((criterion as { status?: unknown }).status ?? 'unshown') })),
-    // Only live work waits on a question: one left open when the run ended (stopped while it asked) is history, and
+    // Only live work waits on a question: one left open when the run ended (or died across a restart) is history, and
     // the work is not said to ask anything.
-    questions: isTerminalContractStatus(contract.status) ? [] : contract.escalations.filter((entry) => entry.resolvedAt === undefined && !isStepFailure(entry)).map((entry) => ({ id: entry.id, question: entry.question })),
+    questions: terminal ? [] : contract.escalations.filter((entry) => entry.resolvedAt === undefined && !isStepFailure(entry)).map((entry) => ({ id: entry.id, question: entry.question })),
     // The stuck conflict takes only its three answers: offered as choices, pressed, not typed.
-    answerChoices: isTerminalContractStatus(contract.status) ? [] : contract.escalations
+    answerChoices: terminal ? [] : contract.escalations
       .filter((entry) => entry.resolvedAt === undefined && isConflictPause(entry))
       .flatMap((entry) => CONFLICT_ANSWERS.map((value) => ({ question: entry.id, value, label: CONFLICT_CHOICE_LABELS[value] }))),
     // Only live work stops at a failed step: once the run ended, its step's pause is history.
-    failedSteps: isTerminalContractStatus(contract.status) ? [] : contract.escalations.filter((entry) => entry.resolvedAt === undefined && isStepFailure(entry)).map((entry) => {
+    failedSteps: terminal ? [] : contract.escalations.filter((entry) => entry.resolvedAt === undefined && isStepFailure(entry)).map((entry) => {
       const unit = contract.units.find((candidate) => candidate.id === entry.targetId);
       return { id: entry.targetId, title: unit?.title || unit?.brief || entry.targetId, reason: unit?.failureReason ?? '', canGoOn: canGoOnWithout(contract, entry.targetId), pause: entry.id };
     }),
@@ -232,6 +242,13 @@ function stateOf(reported: string, attemptState: string | undefined, observed: N
   // waiting for the owner (a question, a failed step, cut off by a stop): the run says which; unread, the words do.
   if (reported === 'blocked' && (observed === null || (observed.kind === 'execution' && observed.contract === null))) {
     if (blocker?.startsWith('Its plan waits')) return plan && plan.state !== 'approved' ? 'plan-waiting' : 'not-started';
+    if (observed?.kind === 'execution' && observed.execution.state === 'cancelled') return 'stopped';
+    // When we explicitly observed an execution whose contract is gone, or the attempt is no longer active, it cannot
+    // take an owner reply and must settle to `failed` (or `interrupted` if cut off), never stay stuck in `needs-you`.
+    if ((observed?.kind === 'execution' && observed.contract === null) || (attemptState !== undefined && attemptState !== 'active')) {
+      if (attemptState === 'cancelled') return 'stopped';
+      return blocker?.startsWith('Cut off') ? 'interrupted' : 'failed';
+    }
     return blocker !== null && !blocker.startsWith('The work failed') ? (blocker.startsWith('Cut off') ? 'interrupted' : blocker.startsWith('Stopped at the failed step') ? 'step-failed' : 'needs-you') : 'failed';
   }
   // A start cut off (by a restart of the daemon) waits to be gone on with; one still under way is starting.
@@ -241,12 +258,15 @@ function stateOf(reported: string, attemptState: string | undefined, observed: N
     const contract = observed.contract;
     if (contract) {
       if (isTerminalContractStatus(contract.status)) return contract.status === 'passed' ? 'done' : contract.status === 'cancelled' ? 'stopped' : 'failed';
+      // A run dead after a restart (missing worktree/workstream) always settles to `failed`, even if it previously
+      // held open owner escalations ("needs you"). A resumable non-live run after restart reads `interrupted`.
+      if (observed.recovery === 'required') {
+        return findZombieCause(contract as Contract) !== null ? 'failed' : 'interrupted';
+      }
       const open = contract.escalations.filter((entry) => entry.resolvedAt === undefined);
       // A question the work asks needs you; a failed step alone asks nothing: the work stopped at that step.
       if (open.some((entry) => !isStepFailure(entry))) return 'needs-you';
       if (open.length > 0) return 'step-failed';
-      // Its run is kept but not live here: the daemon stopped while parts of it ran. It waits to be gone on with.
-      if (observed.recovery === 'required') return 'interrupted';
       return 'running';
     }
     return observed.execution.state === 'prepared' ? 'starting' : 'running';
@@ -289,7 +309,7 @@ async function works(host: WorkRouteHost, invocation: GatewayMethodInvocation): 
       verification: { state: view.verification.state, reason: view.verification.reason },
       attention: view.attention.map((entry) => entry.reason),
       attempt: view.attempt ? { id: view.attempt.id, state: view.attempt.state, report: view.attempt.report, blocker: view.attempt.blocker } : null,
-      run: contract ? runOf(contract) : null,
+      run: contract ? runOf(contract, isDeadUnresumable(observed)) : null,
       plan,
       createdAt: work.createdAt, updatedAt: work.updatedAt,
     });

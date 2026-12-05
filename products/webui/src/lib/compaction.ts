@@ -76,6 +76,8 @@ export interface CompactionReceipt {
   readonly validationPassed: boolean;
   readonly outcome: CompactionOutcome;
   readonly detail?: string;
+  /** Pre-compaction snapshot id that can restore the conversation before this compaction. */
+  readonly snapshotId?: string;
   /** Client-stamped arrival time (the wire event carries no timestamp field), used
    *  only for ordering receipts within a session, never rendered as an platform-provided
    *  time. */
@@ -146,6 +148,7 @@ export function parseCompactionReceipt(payload: unknown, receivedAt: number = Da
     validationPassed: boolField(record, 'validationPassed'),
     outcome: OUTCOMES.includes(outcome) ? (outcome as CompactionOutcome) : 'failed',
     detail: typeof record.detail === 'string' ? record.detail : undefined,
+    ...(typeof record.snapshotId === 'string' && record.snapshotId.trim() ? { snapshotId: record.snapshotId.trim() } : {}),
     receivedAt,
   };
 }

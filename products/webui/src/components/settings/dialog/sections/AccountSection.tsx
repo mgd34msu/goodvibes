@@ -24,7 +24,6 @@ import { Button } from '../../../ui/Button';
 import { Field, Input } from '../../../ui/Field';
 import { StepUpSettings } from '../../StepUpSettings';
 import { OwnerProfileSettings } from '../../OwnerProfileSettings';
-import { MailAccountSettings } from '../../MailAccountSettings';
 import { ConfigGroupList, useConfigSettings } from '../ConfigSettings';
 import { ReadableValue, SettingsBlock, ShowDetails } from '../parts';
 import { groupsForSection } from '../sections';
@@ -182,7 +181,6 @@ export function AccountSection() {
 
       <StepUpSettings />
       <OwnerProfileSettings />
-      <MailAccountSettings />
       <ConfigGroupList groups={groupsForSection('account', groups)} />
     </>
   );

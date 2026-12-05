@@ -5,6 +5,7 @@ import type { TurnInjectionRecord } from '../../agents/turn-knowledge-injection.
 import type { ProgressBearingRecord } from '../../agents/progress-audience.js';
 import type { ContractAgentRole } from '../../../events/contract.js';
 import type { AgentInput } from './schema.js';
+import type { DelegatedWorkRunView } from './work-delegation.js';
 import type { DecisionModelPolicyState } from '@goodvibes/engine/errors';
 import { defineLifecycle } from '../../utils/lifecycle-machine.js';
 
@@ -105,6 +106,8 @@ export interface AgentRecord extends ProgressBearingRecord {
   delegatedWorkId?: string | undefined;
   /** While that work waits on the owner in Work (a question, its plan, a failed step): where it stands, in words. */
   delegatedWorkWaiting?: string | undefined;
+  /** Latest structured run snapshot from daemon work delegation, so lanes and agent views show live steps/children. */
+  delegatedRun?: DelegatedWorkRunView | undefined;
   outsideContract?: boolean | undefined;
   /** Completion report, or reply to a person; see AgentInput.replyStyle. Absent ⇒ 'report'. */
   replyStyle?: 'report' | 'conversational' | undefined;

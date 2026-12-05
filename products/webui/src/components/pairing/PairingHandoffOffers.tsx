@@ -206,7 +206,11 @@ export function PairingHandoffOffers({ offers, onDone, postureNotice }: PairingH
     >
       <div className="pairing-handoff">
         {postureNotice && (
-          <p className="banner info pairing-handoff-posture-notice" role="status">{postureNotice}</p>
+          <p className="banner info pairing-handoff-posture-notice" role="status">
+            {postureNotice}{' '}
+            To unlock PWA install, Web Push, WebAuthn passkeys, camera, and microphone, run{' '}
+            <code>goodvibes-daemon webui enable --lan --https</code> (or <code>--https-tailscale</code>) on the host, or open Settings → Network → Secure address / Tailscale.
+          </p>
         )}
         {phase === 'done' ? (
           <>

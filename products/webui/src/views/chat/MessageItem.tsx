@@ -14,7 +14,8 @@ import { failureReadingOf, TurnFailureRow } from './TurnFailureRow';
 import { readMemoryProvenanceIds } from '../../lib/memory-provenance';
 import { useWebUiPreferences } from '../../lib/ui-preferences';
 import { formatShortcut } from '../../lib/shortcut-keys';
-import { isCompactionHandoffMessage } from '../../lib/compaction';
+import { isCompactionHandoffMessage, type CompactionReceipt } from '../../lib/compaction';
+import { CompactionRestoreCard } from '../../components/compaction/CompactionRestoreCard';
 import {
   attachmentLabel,
   attachmentMeta,
@@ -66,6 +67,10 @@ interface MessageItemProps {
   onSwitchBranch?: (messageId: string) => void;
   /** A reply is being written: versions cannot be switched until it ends. */
   isStreaming?: boolean;
+  /** Owning session id (for inline Compaction Restore Card actions). */
+  sessionId?: string;
+  /** Matched compaction receipt for a compaction-handoff message, when known. */
+  compactionReceipt?: CompactionReceipt;
 }
 
 /** Memoised: a keystroke in the composer or a streamed token re-renders a message only when its own props change. */
@@ -89,6 +94,8 @@ export const MessageItem = memo(function MessageItem({
   branches,
   onSwitchBranch,
   isStreaming = false,
+  sessionId = '',
+  compactionReceipt,
 }: MessageItemProps) {
   const id = bestId(message) || `${index}`;
   const tone = messageTone(message);
@@ -200,13 +207,15 @@ export const MessageItem = memo(function MessageItem({
   ) : (
     <div className="message-bubble">
       {text && tone === 'user' && isCompactionHandoffMessage(text) ? (
-        // Compactor-authored continuation, not typed input: folded by
-        // default so the re-injected instruction wall doesn't repeat in
-        // the transcript after every automatic compaction.
-        <details className="message-compaction-handoff">
-          <summary>Compaction handoff: context re-injected after auto-compaction ({text.split('\n').length} lines)</summary>
-          <MarkdownMessage content={text} />
-        </details>
+        // Compactor-authored continuation, not typed input: render inline
+        // Compaction Restore Card with folded handoff details so users can
+        // inspect savings and restore pre-compaction context inline.
+        <CompactionRestoreCard
+          sessionId={sessionId || message.sessionId || ''}
+          receipt={compactionReceipt}
+          handoffText={text}
+          disabled={isStreaming}
+        />
       ) : (
         text && <MarkdownMessage content={text} />
       )}

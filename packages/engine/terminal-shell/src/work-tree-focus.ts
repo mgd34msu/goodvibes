@@ -221,10 +221,14 @@ export class WorkTreeController {
    * Repaint live rows as time passes (a running bead spins, its time counts
    * up). Call before each frame; it marks the transcript dirty only while the
    * last build drew something live and the frame moved on.
+   *
+   * Uses a 500ms cadence normally (and 1000ms under reduced motion or when
+   * waiting purely on delegated daemon work) to avoid burning CPU rebuilding
+   * the transcript on every 150ms tick.
    */
-  tickLive(now = Date.now()): void {
-    // With reduced motion a running bead keeps one mark and only its time moves, once a second.
-    const frame = Math.floor(now / (this.reduceMotion ? 1000 : 150));
+  tickLive(now = Date.now(), delegatedOnly = false): void {
+    const stepMs = this.reduceMotion || delegatedOnly ? 1000 : 500;
+    const frame = Math.floor(now / stepMs);
     if (frame === this.liveFrame) return;
     this.liveFrame = frame;
     if (this.deps.drewLive()) (this.deps.markLiveDirty ?? this.deps.markDirty)();

@@ -64,6 +64,8 @@ import { answersTheOwner, isTheUser, makesOwnerOnlyAct, MODEL_NEVER, modelNeverW
 import { isCommandLineRegistration } from '../../daemon/program-registrations.js';
 import type { WorkCause } from '../../workflow/work-ledger/work-plans.js';
 import { REGISTRATION_MARK, registrantMayName } from '../session-broker-sessions.js';
+import { admitOnSession } from './session-admission.js';
+import type { SessionLiveTurnControlsHolder } from './session-runtime.js';
 export interface CapabilityGateRequest {
   readonly entry: CapabilityEntry;
   readonly values: Readonly<Record<string, string>>;
@@ -241,6 +243,8 @@ export interface CapabilityRouteDeps {
   readonly terminalProgram?: ((registration: string) => boolean) | undefined;
   /** Who registered a session the daemon holds (session-broker.ts `registrantOf`); undefined when nobody did. */
   readonly sessionRegistrant?: ((sessionId: string) => string | undefined) | undefined;
+  /** Live hosted/local session turn controls, used by daemon-side `session.compactions.restore`. */
+  readonly sessionLiveTurnControls?: Pick<SessionLiveTurnControlsHolder, 'getSession' | 'get' | 'ownersOf'> | undefined;
   /**
    * Where carried content is put for a call (`<daemon home>/carried`, owner-only) and how parts sent ahead are read
    * (carried-files.ts). Absent: nothing is carried; a call that sends content is refused.
@@ -523,6 +527,44 @@ function createRunHandler(deps: CapabilityRouteDeps, methods: Pick<GatewayMethod
     const handedMethod = handed && handedDescriptor ? { ...methodCallEntry(handedDescriptor, handed), call: handed } : undefined;
     const entry = handedMethod ? handedMethod.entry : id ? catalog.get(id) : undefined;
     if (!entry) throw new GatewayVerbError(`No capability ${id || '(no id given)'}.`, 'CAPABILITY_NOT_FOUND', 404, 'id', { next: ['Say what you need to capabilities.find; it names the capabilities that do it.'] });
+    if (entry.id === 'session.compactions.restore' && deps.sessionLiveTurnControls) {
+      const targetSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'].trim() : '';
+      const controls = targetSessionId
+        ? deps.sessionLiveTurnControls.getSession(targetSessionId)
+        : deps.sessionLiveTurnControls.get();
+      if (controls?.restoreCompactionSnapshot) {
+        const checkedRestore = checkCapabilityInputs(entry, params['inputs']);
+        if (!checkedRestore.ok) {
+          throw new GatewayVerbError(checkedRestore.problem, 'CAPABILITY_INPUT_INVALID', 400, checkedRestore.input ? `inputs.${checkedRestore.input}` : 'inputs');
+        }
+        const owners = targetSessionId ? deps.sessionLiveTurnControls.ownersOf(targetSessionId) : [];
+        admitOnSession(invocation, ['session.steer'], owners);
+        const snapshotRef = (checkedRestore.values['snapshot'] ?? '').trim() || 'latest';
+        const outcome = controls.restoreCompactionSnapshot(snapshotRef);
+        if (!outcome.restored) {
+          throw new GatewayVerbError(
+            outcome.reason ?? `No pre-compaction snapshot matched "${snapshotRef}".`,
+            'COMPACTION_RESTORE_FAILED',
+            409,
+          );
+        }
+        const restoredText = `Restored pre-compaction snapshot ${outcome.snapshotId ?? snapshotRef} (${outcome.messagesBefore ?? 0} messages, ~${(outcome.tokensBeforeEstimate ?? 0).toLocaleString()} tok).`;
+        return {
+          id: entry.id,
+          ok: true,
+          text: restoredText,
+          detail: restoredText,
+          data: {
+            ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+            snapshotId: outcome.snapshotId ?? snapshotRef,
+            messagesBefore: outcome.messagesBefore ?? 0,
+            tokensBeforeEstimate: outcome.tokensBeforeEstimate ?? 0,
+          },
+          risk: entry.risk,
+          ...(entry.repeat ? { repeat: entry.repeat } : {}),
+        };
+      }
+    }
     if (entry.home !== 'daemon') throw new GatewayVerbError(where(entry), 'CAPABILITY_ELSEWHERE', 409, 'id', {
       next: [entry.home === 'session' ? 'Run it in the terminal app or the Agent, from its place there.' : `Run it in the terminal app or the Agent: /${entry.command}${entry.word ? ` ${entry.word}` : ''}.`],
     });

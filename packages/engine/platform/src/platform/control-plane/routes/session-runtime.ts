@@ -83,6 +83,15 @@ export interface SessionContextUsage {
   readonly contextWindowAcceptedFloor?: number | undefined;
 }
 
+/** Outcome of restoring a pre-compaction snapshot on a live hosted or local session. */
+export interface SessionCompactionRestoreOutcome {
+  readonly restored: boolean;
+  readonly snapshotId?: string | undefined;
+  readonly messagesBefore?: number | undefined;
+  readonly tokensBeforeEstimate?: number | undefined;
+  readonly reason?: string | undefined;
+}
+
 /**
  * The live-turn control surface an interactive runtime host (an Orchestrator)
  * binds so remote surfaces can cancel one in-flight tool call and manage the
@@ -101,6 +110,8 @@ export interface SessionLiveTurnControls {
   listQueuedMessages(): ReadonlyArray<{ readonly id: string; readonly queuedAt: number; readonly text: string }>;
   editQueuedMessage(id: string, text: string): boolean | Promise<boolean>;
   deleteQueuedMessage(id: string): boolean;
+  /** Restore the session's conversation from a pre-compaction snapshot (`latest`, `#1`, or `cmp_...`). */
+  restoreCompactionSnapshot?(snapshotRef: string): SessionCompactionRestoreOutcome;
 }
 
 /**

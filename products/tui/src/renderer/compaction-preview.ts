@@ -18,6 +18,7 @@
  */
 
 import { estimateConversationTokens } from '@goodvibes/engine/platform/platform/core';
+import { buildCompactionRestoreHintLines } from '@goodvibes/engine/terminal-shell/compaction-restore-card';
 import { computeContextUsage } from '../core/context-usage.ts';
 import { formatQualityScoreLine } from './compaction-quality.ts';
 import { compactionConfigForWindow, type CompactionEvent } from '@goodvibes/engine/platform/platform/core';
@@ -106,13 +107,15 @@ export function buildCompactionAfterNotice(opts: CompactionAfterOptions): string
   const triggerStr = trigger === 'auto' ? 'Auto-compact complete' : 'Compact complete';
 
   const qualityStr = qualityScore ? `\n  ${formatQualityScoreLine(qualityScore)}` : '';
+  const restoreCard = `\n${buildCompactionRestoreHintLines(event.snapshotId).join('\n')}`;
 
   return (
     `[Context] ${triggerStr}: ${messagesBeforeCompaction} → ${messagesAfterCompaction} messages,` +
     ` ~${fmtN(tokensBeforeEstimate)} → ~${fmtN(tokensAfterEstimate)} tokens` +
     ` (saved ~${fmtN(savings)}, ${savingsPct}%).` +
     (pinStr ? ` ${pinStr.trim()}` : '') +
-    qualityStr
+    qualityStr +
+    restoreCard
   );
 }
 

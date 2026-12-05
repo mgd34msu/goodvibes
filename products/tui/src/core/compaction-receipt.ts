@@ -18,6 +18,8 @@
  * so the receipt cannot be routed away from the transcript and vanish.
  */
 
+import { buildCompactionRestoreCard } from '@goodvibes/engine/terminal-shell/compaction-restore-card';
+
 /** The shape of the platform's COMPACTION_RECEIPT event payload we render from. */
 export interface CompactionReceiptInput {
   readonly trigger: 'auto' | 'manual';
@@ -47,84 +49,16 @@ export interface CompactionReceiptInput {
   readonly requestedStrategy?: string | undefined;
   /** Why the requested strategy fell back to `strategy`. Present only alongside requestedStrategy. */
   readonly strategyFallbackReason?: string | undefined;
-}
-
-function fmtN(n: number): string {
-  return Math.max(0, Math.round(n)).toLocaleString();
-}
-
-/** Human-readable outcome clause naming exactly what happened. */
-function describeOutcome(outcome: CompactionReceiptInput['outcome']): string {
-  switch (outcome) {
-    case 'applied':
-      return 'applied: compacted context committed';
-    case 'kept-original':
-      return 'kept original: quality guard rejected the summary, conversation retained';
-    case 'failed':
-      return 'failed: compaction did not produce a usable result';
-    default:
-      return outcome;
-  }
+  /** Pre-compaction snapshot id that can restore the conversation before this compaction. */
+  readonly snapshotId?: string | undefined;
 }
 
 /**
- * Build the distinct multi-line receipt block. Lines after the header are
- * indented two spaces so the transcript renders them as one grouped block under
- * the `[Compaction] Receipt` heading.
+ * Build the distinct multi-line receipt block with an inline Compaction Restore
+ * Card when compaction was applied. Lines after the header are indented two
+ * spaces so the transcript renders them as one grouped block under the
+ * `[Compaction] Receipt` heading.
  */
 export function buildCompactionReceiptBlock(receipt: CompactionReceiptInput): string {
-  const triggerWord = receipt.trigger === 'auto' ? 'Automatic' : 'Manual';
-  const savings = Math.max(0, receipt.tokensBefore - receipt.tokensAfter);
-  const savingsPct = receipt.tokensBefore > 0
-    ? Math.round((savings / receipt.tokensBefore) * 100)
-    : 0;
-
-  const lines: string[] = [];
-  lines.push(`[Compaction] Receipt: ${triggerWord.toLowerCase()} compaction, outcome: ${describeOutcome(receipt.outcome)}`);
-
-  // Only report the size delta when the summary was actually applied; on
-  // kept-original / failed the "after" counts describe the retained original,
-  // so a savings figure would be misleading.
-  if (receipt.outcome === 'applied') {
-    lines.push(
-      `  ${receipt.messagesBefore} → ${receipt.messagesAfter} messages, ` +
-      `~${fmtN(receipt.tokensBefore)} → ~${fmtN(receipt.tokensAfter)} tokens ` +
-      `(saved ~${fmtN(savings)}, ${savingsPct}%).`,
-    );
-  } else {
-    lines.push(`  Context retained at ~${fmtN(receipt.tokensBefore)} tokens across ${receipt.messagesBefore} messages.`);
-  }
-
-  const gradeStr = receipt.qualityGrade ? `${receipt.qualityGrade} ` : '';
-  const qualitySuffix = receipt.lowQuality ? ' (below the quality bar)' : '';
-  // An empty grade means nothing scored this compaction (no decision model); a 0/100 line would invent a score.
-  lines.push(receipt.qualityGrade === ''
-    ? `  Strategy: ${receipt.strategy || 'unknown'}; no quality score for this compaction.`
-    : `  Quality: ${gradeStr}${Math.round(receipt.qualityScore)}/100${qualitySuffix} · strategy: ${receipt.strategy || 'unknown'}.`);
-
-  // Only present on a distiller→structured fallback, say plainly what was
-  // requested, what actually ran, and why, so the fallback is never silent.
-  if (receipt.requestedStrategy && receipt.requestedStrategy !== receipt.strategy) {
-    const reasonSuffix = receipt.strategyFallbackReason ? `: ${receipt.strategyFallbackReason}` : '';
-    lines.push(`  Requested strategy "${receipt.requestedStrategy}" fell back to "${receipt.strategy}"${reasonSuffix}.`);
-  }
-
-  const reinjected = receipt.instructionsReinjected ? 'standing instructions re-injected' : 'no standing instructions to re-inject';
-  const validated = receipt.validationPassed ? 'validation passed' : 'validation did NOT pass';
-  lines.push(`  ${reinjected}; ${validated}.`);
-
-  // Name the sections carried into the compacted output. Only meaningful when a
-  // summary was actually applied; on kept-original / failed nothing new was
-  // committed, so an empty list there is expected, not a fault.
-  const sections = (receipt.sectionsIncluded ?? []).map((s) => s.trim()).filter((s) => s.length > 0);
-  if (receipt.outcome === 'applied') {
-    const sectionsText = sections.length > 0 ? sections.join(', ') : 'none recorded';
-    lines.push(`  Sections included: ${sectionsText}.`);
-  }
-
-  if (receipt.detail && receipt.detail.trim().length > 0) {
-    lines.push(`  ${receipt.detail.trim()}`);
-  }
-
-  return lines.join('\n');
+  return buildCompactionRestoreCard(receipt);
 }

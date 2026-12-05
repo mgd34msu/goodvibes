@@ -25,6 +25,7 @@ import type { InputToken } from '@goodvibes/engine/platform/platform/core';
 import type { Line } from '@goodvibes/engine/platform/platform/types';
 import type { ContractRunner, ContractView } from '@goodvibes/engine/platform/platform/contract';
 import { contractIsActive } from './work-tree-contract.js';
+import { resolveDaemonContractChildren, resolveDaemonContractView } from './work-tree-sources.js';
 import type { SessionContractViews } from './work-tree-wiring.js';
 import type { ConversationMessageSnapshot } from '@goodvibes/engine/platform/platform/core';
 import type { AgentManager, ProcessManager } from '@goodvibes/engine/platform/platform/tools';
@@ -354,7 +355,8 @@ export class SessionViews implements SessionViewControls {
             return; // the status line asks for the confirming press
         if (target.kind === 'agent') {
             const contract = this.contractOf(target.id);
-            if (contract) {
+            const record = this.deps.agentManager.getStatus(target.id);
+            if (contract && !record?.delegatedWorkId) {
                 if (!this.deps.contractRunner) {
                     this.say('Contract controls are unavailable.', 'error');
                     return;
@@ -411,13 +413,17 @@ export class SessionViews implements SessionViewControls {
         // Chips, breadcrumbs and tab cycling call this several times per agent per
         // frame: every path is a map read into the cached snapshot, never a copy.
         const sources = this.deps.conversation.getWorkTreeSources();
+        const record = this.deps.agentManager.getStatus(agentId);
         if (this.presentation.preferRunnerContract) {
-            const record = this.deps.agentManager.getStatus(agentId);
             const current = record?.contractRole === 'owner' && record.contractId ? this.deps.contracts?.byId(record.contractId) : undefined;
             if (current)
                 return current;
         }
-        return sources.contract ? sources.contract(agentId) : sources.agent?.(agentId)?.contract;
+        const fromSources = sources.contract ? sources.contract(agentId) : sources.agent?.(agentId)?.contract;
+        if (fromSources)
+            return fromSources;
+        const contractId = record?.contractId ?? record?.delegatedRun?.contractId;
+        return resolveDaemonContractView(this.deps.fleetNodes(), contractId);
     }
     private replyToOwner(contract: ContractView, text: string, onFailure?: () => void): boolean {
         const escalation = contract.escalations.filter((entry) => entry.resolvedAt === undefined).at(-1);
@@ -658,8 +664,36 @@ export class SessionViews implements SessionViewControls {
                 this.contractCaches.set(record.id, contentCache);
             }
             const blocks: BlockMeta[] = [];
+            const contractId = record.contractId ?? record.delegatedRun?.contractId;
+            const daemonChildren = info?.daemonChildren ?? resolveDaemonContractChildren(this.deps.fleetNodes(), contractId);
+            const fallbackAgent = {
+                contract,
+                id: record.id,
+                name,
+                task: record.task,
+                status: record.status,
+                startedAt: record.startedAt,
+                completedAt: record.completedAt,
+                toolCallCount: record.toolCallCount,
+                error: record.error,
+                messages: [],
+                progress: record.progress,
+                delegatedWorkId: record.delegatedWorkId,
+                delegatedRun: record.delegatedRun,
+                ...(daemonChildren.length > 0 ? { daemonChildren } : {}),
+            };
             const lines = this.presentation.renderAgentView({
-                width, agent: info ? { ...info, contract } : { contract, id: record.id, name, task: record.task, status: record.status, startedAt: record.startedAt, completedAt: record.completedAt, toolCallCount: record.toolCallCount, error: record.error, messages: [] },
+                width,
+                agent: info
+                    ? {
+                        ...info,
+                        contract,
+                        progress: info.progress ?? record.progress,
+                        delegatedWorkId: info.delegatedWorkId ?? record.delegatedWorkId,
+                        delegatedRun: info.delegatedRun ?? record.delegatedRun,
+                        ...(daemonChildren.length > 0 ? { daemonChildren } : {}),
+                    }
+                    : fallbackAgent,
                 messages, colorIndex, parentName: parent, sources: this.deps.conversation.getWorkTreeSources(),
                 collapse, glyphSet: this.deps.conversation.getTreeGlyphSet(), frame, now, queuedSteers: steers, lineCache, contentCache, blocks,
             });

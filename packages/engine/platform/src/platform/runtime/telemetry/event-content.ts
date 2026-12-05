@@ -223,6 +223,7 @@ const EVENT_FIELD_CLASS = {
   serverId: 'shown',
   sessionId: 'shown',
   sleepEdgeNote: 'shown',
+  snapshotId: 'shown',
   source: 'shown',
   sourceId: 'shown',
   sourceLayer: 'shown',

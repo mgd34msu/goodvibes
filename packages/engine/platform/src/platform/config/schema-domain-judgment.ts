@@ -51,7 +51,7 @@ function validSetAside(value: unknown): boolean {
 export const judgmentConfigSettings: (ConfigSettingDefinition | ConfigSettingRow)[] = [
   {
     key: 'judgment.volumeMonitor', type: 'object', 
-    label: 'Alerts when decisions are used heavily',
+    label: 'Jev volume alerts',
     description: 'Local decision call-volume alerts. Set enabled:true and budgets:[{name:"All decisions",maxLogicalDecisions:1000,maxWireAttempts:2000}]. Optional battery/site restrict each budget; windowMs defaults to one hour, intervalMs to one minute, limit to 10000 log entries. Alerts report usage without calling models or stopping work. Disabled settings retain the optional GOODVIBES_JUDGMENT_MONITOR file override.',
     validate: value => { try { captureJudgmentVolumeMonitorControl(value); return value !== undefined; } catch { return false; } },
     closedShape: true,
@@ -59,7 +59,7 @@ export const judgmentConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
   },
   {
     key: 'judgment.policy', type: 'enum',
-    label: 'When the decision model is missing or fails',
+    label: 'Jev fallback policy',
     enumValues: ['Hybrid', 'Decision Model Only', 'No Decision Model'],
     description: 'Who answers is set in one place, When GoodVibes asks (permissions.mode); this setting only says what happens while a set decision model fails, or that none is used. Hybrid (default): while it fails, each decision takes its own fallback (a permission call comes to you instead, or is held to the end of the run in Just vibes), and the failure is shown once with the model, what failed and the next step. Decision Model Only: while it fails, a call it would have decided is refused with its error and the turn goes on. No Decision Model: no decision model is asked, as with none set, and every decision takes its fallback (a permission call comes to you, or is held in Just vibes). YOLO asks no decision model, so this setting does not change it.',
   },
@@ -73,7 +73,7 @@ export const judgmentConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
   },
   {
     key: 'judgment.keySource',
-    label: 'Where the decision model key comes from',
+    label: 'Jev key source',
     type: 'enum',
     description: 'Where the decision model\'s key comes from. Environment variable: the variable named in Decision model key name. Secret store: the secret of that name in GoodVibes\' secret store. No key is sent: for a decision model server that needs none. Only this choice is stored here, never a key',
     enumValues: ['env', 'secret', 'none'],
@@ -113,7 +113,7 @@ export const judgmentConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
   },
   {
     key: 'judgment.timeoutMs',
-    label: 'Give up on the decision model after (ms)',
+    label: 'Jev request timeout',
     type: 'number',
     description: 'How long one attempt at one decision target may go without its answer before that target is treated as not answering, so the next target or the decision\'s own fallback is used; 0 uses 30000 ms. It exists for a server that took the request and never answered, or a connection lost without a reset: the decision API sends its whole answer at once, so nothing else can tell such an attempt from a slow one. Decisions are sized to what the model accepts and answer in seconds; raise it for a slow local model. Cancellation stops the operation sooner',
     ...intRange(0, 2_147_483_647),

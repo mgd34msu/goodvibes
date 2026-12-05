@@ -453,6 +453,49 @@ export class OwnerInbox implements RevisionSource, OwnerInboxPort, OwnerAnswerRe
     return { applied: true, item };
   }
 
+  /**
+   * Cancel any open approval asks belonging to a contract that has failed, been
+   * cancelled, or ended so dead work never stays stuck waiting on approval.
+   */
+  async retireContractApprovals(options: {
+    readonly sessionId?: string | undefined;
+    readonly agentIds?: ReadonlySet<string> | undefined;
+    readonly reason: string;
+  }): Promise<number> {
+    const actions = this.#approvalActions;
+    if (!actions) return 0;
+    const viewer = this.#viewer(undefined);
+    const note = clip(options.reason.trim() || 'The work ended.', 500);
+    let cancelled = 0;
+    for (const row of actions.list(viewer, MAX_LIST_LIMIT)) {
+      const { record } = row;
+      if (record.status !== 'pending' && record.status !== 'claimed') continue;
+      const matchesSession = options.sessionId !== undefined && record.sessionId === options.sessionId;
+      const attribution = record.request.attribution;
+      const matchesAgent = options.agentIds !== undefined
+        && attribution !== undefined
+        && 'agentId' in attribution
+        && typeof attribution.agentId === 'string'
+        && options.agentIds.has(attribution.agentId);
+      if (!matchesSession && !matchesAgent) continue;
+      try {
+        const outcome = await actions.cancel(record.id, {
+          actor: 'owner-inbox',
+          actorSurface: 'system',
+          expectedRevision: record.revision,
+          note,
+        }, viewer);
+        if (outcome.applied) cancelled += 1;
+      } catch (error) {
+        logger.debug('[owner-inbox] a contract approval could not be retired on end', {
+          approvalId: record.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return cancelled;
+  }
+
   /** {@link OwnerAnswerReader}: one asker's open questions and the answers it has not taken. */
   pendingFor(scope: QuestionAskerScope): readonly OwnerItem[] {
     const now = this.#now();

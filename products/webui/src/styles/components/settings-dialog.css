@@ -20,7 +20,7 @@
 
 .settings-layout {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: 248px minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   height: 100%;
@@ -76,7 +76,7 @@
   flex-direction: column;
 }
 
-/* Seven pages, no group headings. */
+/* Twelve domain pages, no group headings. */
 .settings-nav__pages {
   display: flex;
   flex-direction: column;
@@ -85,7 +85,35 @@
 }
 
 .settings-nav-item {
-  height: 36px;
+  height: auto;
+  min-height: 44px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  align-items: flex-start;
+}
+
+.settings-nav-item .shell-nav-item__icon {
+  margin-top: 2px;
+}
+
+.settings-nav-item__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+  text-align: left;
+}
+
+.settings-nav-item__scope {
+  display: block;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-regular);
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .settings-nav__empty {
@@ -122,12 +150,26 @@
   padding-top: 2px;
 }
 
+.settings-pane-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
 .settings-pane-title {
   margin: 0;
   color: var(--text);
   font-size: var(--text-xl);
   font-weight: var(--weight-semibold);
   line-height: 28px;
+}
+
+.settings-pane-scope {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-ui);
 }
 
 /* Jump links to the page's sections, one compact row under the title. */
@@ -709,7 +751,7 @@
   }
 
   .settings-dialog .settings-nav-item {
-    height: 44px;
+    min-height: 52px;
   }
 
   .settings-dialog .gv-icon-button {

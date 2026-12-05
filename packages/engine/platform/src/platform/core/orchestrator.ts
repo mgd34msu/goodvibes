@@ -409,6 +409,19 @@ export class Orchestrator {
     return listQueuedMessages(this.messageQueue);
   }
 
+  /** Mid-turn steering prompts submitted while this turn is running that have not dequeued yet. */
+  public listPendingSteers(): ReadonlyArray<{ readonly text: string }> {
+    return this.turnSteers.map((steer) => ({ text: steer.text }));
+  }
+
+  /** Every pending user prompt submitted mid-turn (steers first, then queued follow-ups), in delivery order. */
+  public listPendingUserPrompts(): ReadonlyArray<{ readonly kind: 'steer' | 'queued'; readonly text: string }> {
+    return [
+      ...this.turnSteers.map((steer) => ({ kind: 'steer' as const, text: steer.text })),
+      ...this.messageQueue.map((entry) => ({ kind: 'queued' as const, text: entry.text })),
+    ];
+  }
+
   /** Replace a still-queued message's text; false once delivered (immutable). */
   public editQueuedMessage(id: string, text: string): boolean {
     return editOrchestratorQueuedMessage(this.queueHost(), id, text);

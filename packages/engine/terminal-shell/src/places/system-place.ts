@@ -36,6 +36,8 @@ interface SetupItem extends PlaceItem {
   readonly label: string;
   readonly note: string;
   readonly sentence: string;
+  readonly right?: string | undefined;
+  readonly mark?: 'ok' | 'paused' | 'attention' | undefined;
 }
 
 interface StateItem extends PlaceItem {
@@ -67,7 +69,16 @@ const SETUP_STATE_WORDS: Readonly<Record<SetupItem['state'], string | undefined>
 
 function setupItems(raw: unknown): readonly SetupItem[] {
   if (!Array.isArray(raw)) return [];
-  return (raw as SetupPlaceItem[]).map((item): SetupItem => ({ kind: 'setup', id: item.id, state: item.state, label: item.label, note: item.note, sentence: item.sentence }));
+  return (raw as SetupPlaceItem[]).map((item): SetupItem => ({
+    kind: 'setup',
+    id: item.id,
+    state: item.state,
+    label: item.label,
+    note: item.note,
+    sentence: item.sentence,
+    ...(item.right !== undefined ? { right: item.right } : {}),
+    ...(item.mark !== undefined ? { mark: item.mark } : {}),
+  }));
 }
 
 function sleepItems(output: unknown): readonly StateItem[] {
@@ -222,18 +233,20 @@ const SETUP_LIST: PlaceList<Item> = {
   empty: 'Nothing to set up here.',
   row: (item) => {
     const setup = item as SetupItem;
-    const right = SETUP_STATE_WORDS[setup.state];
+    const right = setup.right ?? SETUP_STATE_WORDS[setup.state];
+    const mark = setup.mark ?? (setup.state === 'topic' ? undefined : setup.state === 'done' ? 'ok' as const : setup.state === 'skipped' ? 'paused' as const : 'attention' as const);
     return {
       title: setup.label,
       ...(right ? { right } : {}),
-      ...(setup.state === 'topic' ? {} : { mark: setup.state === 'done' ? 'ok' as const : setup.state === 'skipped' ? 'paused' as const : 'attention' as const }),
+      ...(mark ? { mark } : {}),
     };
   },
   detail: (item) => {
     const setup = item as SetupItem;
+    const sentenceLines = setup.sentence.split('\n').map((line) => ({ text: line }));
     return [
       ...(setup.note ? [{ label: setup.state === 'done' ? 'Set' : setup.state === 'topic' ? 'Now' : 'Missing', text: setup.note, ...(setup.state === 'not-done' || setup.state === 'undecided' ? { tone: 'warning' as const } : {}) }] : []),
-      { text: setup.sentence },
+      ...sentenceLines,
     ];
   },
 };

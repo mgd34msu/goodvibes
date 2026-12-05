@@ -26,13 +26,19 @@ import {
   Box,
   ChevronLeft,
   ChevronRight,
+  CreditCard,
+  History,
+  MessageSquare,
   Mic,
+  Network,
+  Palette,
   Search,
-  Settings2,
+  Server,
   ShieldCheck,
-  UserRound,
+  Wrench,
   X,
 } from 'lucide-react';
+import { UNCLAIMED_SETTINGS_SECTION } from '@goodvibes/engine/platform/platform/config/setting-topics';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { ViewId } from '../../../lib/router';
 import ErrorBoundary from '../../feedback/ErrorBoundary';
@@ -44,6 +50,7 @@ import { PHONE_QUERY, useMediaQuery } from '../../ui/overlay';
 import { ConfigGroupList, ConfigSettingsProvider, useConfigSettings } from './ConfigSettings';
 import { SettingsHeadingLevel } from './parts';
 import {
+  DEFAULT_SETTINGS_SECTION,
   groupsForSection,
   matchSettingsPages,
   matchSettingsSections,
@@ -62,16 +69,23 @@ import { ModelsSection } from './sections/ModelsSection';
 import {
   AboutSection,
   AllSettingsSection,
+  AutomationSection,
+  ChannelsSection,
   CheckinsSection,
   CredentialsSection,
+  DaemonSection,
   DecisionModelsSection,
   DevicesSection,
+  MailSection,
   MemorySection,
   NetworkSection,
   NotificationsSection,
+  PaymentsSection,
   PeopleSection,
   PermissionsSection,
   SecureAddressSection,
+  SessionsSection,
+  ToolsSection,
   UsageSection,
   VoiceSection,
 } from './sections/MoreSections';
@@ -79,13 +93,18 @@ import '../../../styles/components/settings.css';
 import '../../../styles/components/settings-dialog.css';
 
 const PAGE_ICONS: Record<SettingsPageId, ReactNode> = {
-  general: <Settings2 aria-hidden="true" />,
-  account: <UserRound aria-hidden="true" />,
+  'look-and-feel': <Palette aria-hidden="true" />,
   models: <Box aria-hidden="true" />,
-  voice: <Mic aria-hidden="true" />,
-  notifications: <Bell aria-hidden="true" />,
+  safety: <ShieldCheck aria-hidden="true" />,
+  tools: <Wrench aria-hidden="true" />,
+  sessions: <History aria-hidden="true" />,
   memory: <BookOpen aria-hidden="true" />,
-  permissions: <ShieldCheck aria-hidden="true" />,
+  voice: <Mic aria-hidden="true" />,
+  channels: <MessageSquare aria-hidden="true" />,
+  schedules: <Bell aria-hidden="true" />,
+  network: <Network aria-hidden="true" />,
+  payments: <CreditCard aria-hidden="true" />,
+  daemon: <Server aria-hidden="true" />,
 };
 
 /** The DOM id of a section's wrapper, the jump links' and deep links' target. */
@@ -133,8 +152,8 @@ function SettingsDialogBody({ section, onSectionChange, onClose, onOpenView, rea
   const requested = resolveSettingsSection(section);
   const requestedPage = pageOfSection(requested);
   // Phone: the list is its own screen. A link or menu entry naming a section
-  // opens straight on it; the plain "Settings" entry (General) opens the list.
-  const [phoneList, setPhoneList] = useState(() => requested === 'general');
+  // opens straight on it; the plain "Settings" entry opens the list.
+  const [phoneList, setPhoneList] = useState(() => requested === DEFAULT_SETTINGS_SECTION);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
@@ -145,10 +164,17 @@ function SettingsDialogBody({ section, onSectionChange, onClose, onOpenView, rea
   // While a search hides the open page, show the first matching page instead.
   const activePageMatch = pageMatches.find((p) => p.id === requestedPage) ?? pageMatches[0] ?? null;
   const activePage = activePageMatch ? settingsPage(activePageMatch.id) : null;
+  const hasUnclaimed = useMemo(() => groupsForSection(UNCLAIMED_SETTINGS_SECTION, groups).length > 0, [groups]);
   const visibleSections: SectionMatch[] = activePageMatch
-    ? (searching ? activePageMatch.sections : sectionsOfPage(activePageMatch.id).map((s) => ({ id: s.id, whole: true, settingCount: 0 })))
+    ? (searching
+      ? activePageMatch.sections
+      : sectionsOfPage(activePageMatch.id)
+        .filter((s) => s.id !== UNCLAIMED_SETTINGS_SECTION || hasUnclaimed)
+        .map((s) => ({ id: s.id, whole: true, settingCount: 0 })))
     : [];
-  const multi = activePage ? sectionsOfPage(activePage.id).length > 1 : false;
+  const multi = activePage
+    ? sectionsOfPage(activePage.id).filter((s) => s.id !== UNCLAIMED_SETTINGS_SECTION || hasUnclaimed).length > 1
+    : false;
   const scrollTarget: SettingsSectionId | null = activePageMatch
     ? (visibleSections.some((s) => s.id === requested) ? requested : (searching ? visibleSections[0]?.id ?? null : null))
     : null;
@@ -246,7 +272,10 @@ function SettingsDialogBody({ section, onSectionChange, onClose, onOpenView, rea
                 onClick={() => selectPage(page.id)}
               >
                 <span className="shell-nav-item__icon">{PAGE_ICONS[page.id]}</span>
-                <span className="shell-nav-item__label">{page.label}</span>
+                <span className="settings-nav-item__text">
+                  <span className="shell-nav-item__label">{page.label}</span>
+                  <span className="settings-nav-item__scope">{page.scope}</span>
+                </span>
                 {searching && match.settingCount > 0 && (
                   <span className="settings-nav-item__count" aria-label={`${match.settingCount} matching setting${match.settingCount === 1 ? '' : 's'}`}>{match.settingCount}</span>
                 )}
@@ -297,7 +326,10 @@ function SettingsDialogBody({ section, onSectionChange, onClose, onOpenView, rea
                 <IconButton label="Back to settings" icon={<ChevronLeft />} onClick={() => setPhoneList(true)} noTooltip />
               )}
               <div className="settings-pane-head__titles">
-                <h2 className="settings-pane-title">{activePage ? activePage.label : 'Settings'}</h2>
+                <div className="settings-pane-title-row">
+                  <h2 className="settings-pane-title">{activePage ? activePage.label : 'Settings'}</h2>
+                  {activePage && <span className="settings-pane-scope">{activePage.scope}</span>}
+                </div>
                 {activePage && <p className="settings-pane-description">{activePage.description}</p>}
                 {multi && visibleSections.length > 1 && (
                   <nav className="settings-jump" aria-label={`Sections in ${activePage?.label ?? 'this page'}`}>
@@ -381,22 +413,29 @@ function SectionContent({
   realtimeError?: string | null;
 }) {
   switch (id) {
-    case 'general': return <GeneralSection />;
-    case 'account': return <AccountSection />;
-    case 'devices': return <DevicesSection onOpenView={onOpenView} />;
-    case 'people': return <PeopleSection />;
+    case 'look-and-feel': return <GeneralSection />;
     case 'models': return <ModelsSection />;
     case 'decision-models': return <DecisionModelsSection />;
+    case 'safety': return <PermissionsSection onOpenView={onOpenView} />;
     case 'credentials': return <CredentialsSection />;
-    case 'usage': return <UsageSection />;
-    case 'voice': return <VoiceSection />;
-    case 'notifications': return <NotificationsSection />;
+    case 'tools': return <ToolsSection onOpenView={onOpenView} />;
+    case 'sessions': return <SessionsSection />;
     case 'memory': return <MemorySection />;
-    case 'permissions': return <PermissionsSection onOpenView={onOpenView} />;
+    case 'account': return <AccountSection />;
+    case 'voice': return <VoiceSection />;
+    case 'channels': return <ChannelsSection />;
+    case 'mail': return <MailSection />;
+    case 'people': return <PeopleSection />;
+    case 'schedules': return <NotificationsSection />;
+    case 'checkins': return <CheckinsSection />;
+    case 'automation': return <AutomationSection />;
     case 'network': return <NetworkSection />;
     case 'secure-address': return <SecureAddressSection />;
-    case 'all': return <AllSettingsSection />;
+    case 'devices': return <DevicesSection onOpenView={onOpenView} />;
+    case 'payments': return <PaymentsSection />;
+    case 'usage': return <UsageSection />;
+    case 'daemon': return <DaemonSection />;
     case 'about': return <AboutSection realtimeError={realtimeError} />;
-    case 'checkins': return <CheckinsSection />;
+    case 'all': return <AllSettingsSection />;
   }
 }

@@ -1,7 +1,11 @@
 import { existsSync } from 'node:fs';
 import { readCliModelInUse, readCliProviderSignInFacts, readSavedCliModelInUse } from '@goodvibes/engine/terminal-shell/cli-status-facts';
+import {
+  formatAgentSetupPreflight,
+  runAgentSetupPreflight,
+} from '@goodvibes/engine/terminal-shell/agent-setup-preflight';
 import { agentTrustsScannedServer } from '../runtime/lan-scan-consent-store.ts';
-import { readConnectedHostReadiness } from '../runtime/connected-host-readiness.ts';
+import { readConnectedHostReadiness, type ConnectedHostReadiness } from '../runtime/connected-host-readiness.ts';
 import { canonicalizePairingHost, readAgentHostPairing } from '@goodvibes/engine/terminal-shell/agent-turn/connected-host-pairing-store';
 import { resolveConnectedHostAddress } from '@goodvibes/engine/terminal-shell/agent-turn/connected-host-dial';
 import { connectedHostOperatorTokenPath, readConnectedHostOperatorToken } from '@goodvibes/engine/terminal-shell/agent-turn/connected-host-auth';
@@ -29,12 +33,53 @@ export interface StatusCommandRuntime {
   readonly homeDirectory: string;
 }
 
-/** `onboarding status`: prints the report and returns the exit code. */
+/** `setup preflight` / `onboarding preflight`: runs the unified setup preflight check once and prints the report. */
+export async function runSetupPreflightCommand(runtime: StatusCommandRuntime): Promise<number> {
+  const { cli, configManager, workingDirectory, homeDirectory } = runtime;
+  const shellPaths = createShellPathService({ workingDirectory, homeDirectory });
+  const report = await runAgentSetupPreflight({
+    configManager,
+    workingDirectory,
+    homeDirectory,
+    surfaceRoot: GOODVIBES_AGENT_SURFACE_ROOT,
+    trustScannedServer: (server) => agentTrustsScannedServer(server, shellPaths, GOODVIBES_AGENT_SURFACE_ROOT),
+  });
+  writeExitingStdoutLine(
+    cli.flags.outputFormat === 'json'
+      ? JSON.stringify(report, null, 2)
+      : formatAgentSetupPreflight(report),
+  );
+  return 0;
+}
+
+/** `setup status` / `onboarding status`: runs the unified preflight first, then prints the consolidated report. */
 export async function runOnboardingStatusCommand(runtime: StatusCommandRuntime): Promise<number> {
   const { cli, configManager, workingDirectory, homeDirectory } = runtime;
   const shellPaths = createShellPathService({ workingDirectory, homeDirectory });
   const selectedHost = canonicalizePairingHost(resolveConnectedHostAddress(configManager).baseUrl) ?? '(invalid endpoint)';
-  const nativeReadiness = await readConnectedHostReadiness({ configManager, homeDirectory });
+  const preflight = await runAgentSetupPreflight({
+    configManager,
+    workingDirectory,
+    homeDirectory,
+    surfaceRoot: GOODVIBES_AGENT_SURFACE_ROOT,
+    trustScannedServer: (server) => agentTrustsScannedServer(server, shellPaths, GOODVIBES_AGENT_SURFACE_ROOT),
+  });
+  // Only issue the separate control.auth.current probe when the unified preflight confirmed
+  // a reachable host with a credential; otherwise derive the honest readiness directly without
+  // paying a second connect-timeout wait against an unreachable or disabled host.
+  const nativeReadiness: ConnectedHostReadiness = preflight.daemonHost.state === 'disabled'
+    ? { status: 'disabled', detail: preflight.daemonHost.summary }
+    : preflight.daemonHost.state === 'stopped-but-installed' || preflight.daemonHost.state === 'unreachable'
+      ? {
+          status: 'unavailable',
+          detail: `${preflight.daemonHost.summary}${preflight.daemonHost.shortestFix ? ` Next: ${preflight.daemonHost.shortestFix}` : ''}`,
+        }
+      : !preflight.daemonHost.tokenPresent
+        ? {
+            status: 'missing-credential',
+            detail: `No effective connected-host credential found (${preflight.daemonHost.tokenPath}). Pair with goodvibes-agent setup pair --with-code, then rerun setup status.`,
+          }
+        : await readConnectedHostReadiness({ configManager, homeDirectory });
   const pairingStatus = readAgentHostPairing(homeDirectory, selectedHost).status;
   writeExitingStdoutLine(
     renderOnboardingCliStatus({
@@ -45,6 +90,7 @@ export async function runOnboardingStatusCommand(runtime: StatusCommandRuntime):
       nativeReadiness,
       pairingStatus,
       selectedHost,
+      preflight,
       outputFormat: cli.flags.outputFormat,
     }),
   );

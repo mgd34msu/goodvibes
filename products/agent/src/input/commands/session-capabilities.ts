@@ -12,6 +12,7 @@ import { agentStatusText } from './status-runtime.ts';
 import { switchAlwaysSpeak } from '@goodvibes/engine/terminal-shell/tts-runtime-commands';
 import { refuseWhileTurnRuns } from '@goodvibes/engine/terminal-shell/everyday-commands';
 import { NOTHING_TO_COMPACT_YET, NothingToCompactError } from '@goodvibes/engine/platform/platform/core';
+import { buildCompactionRestoreCard } from '@goodvibes/engine/terminal-shell/compaction-restore-card';
 import { keysServices } from '@goodvibes/engine/terminal-shell/keys-capabilities';
 import { hooksReloadServices } from '@goodvibes/engine/terminal-shell/hooks-command';
 import { toolRegistryServices } from '@goodvibes/engine/terminal-shell/tools-capabilities';
@@ -83,7 +84,25 @@ export function conversationOf(ctx: CommandContext): SessionCapabilityServices['
       if ('dropped' in receipt) {
         return `[Context] Dropped the ${receipt.dropped} oldest message(s) without a summary and kept ${receipt.kept}: this model's context window is too small to summarise them. Their tool results are gone; re-read any file you still need.`;
       }
-      return `Conversation compacted (${receipt.messagesBefore} to ${receipt.messagesAfter} messages).`;
+      return buildCompactionRestoreCard({
+        trigger: receipt.trigger,
+        messagesBefore: receipt.messagesBefore,
+        messagesAfter: receipt.messagesAfter,
+        tokensBefore: receipt.tokensBefore,
+        tokensAfter: receipt.tokensAfter,
+        strategy: receipt.strategy,
+        qualityScore: receipt.qualityScore,
+        qualityGrade: receipt.qualityGrade,
+        lowQuality: receipt.lowQuality,
+        instructionsReinjected: receipt.instructionsReinjected,
+        validationPassed: receipt.validationPassed,
+        sectionsIncluded: receipt.sectionsIncluded,
+        requestedStrategy: receipt.requestedStrategy,
+        strategyFallbackReason: receipt.strategyFallbackReason,
+        outcome: receipt.outcome,
+        detail: receipt.detail,
+        snapshotId: receipt.snapshotId,
+      });
     },
     undoTurn: () => {
       const undone = ctx.session.conversationManager.undo();

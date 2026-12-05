@@ -16,6 +16,10 @@ import {
 export { readPersistedJudgmentDriftStatus, type CliAuthStatus, type CliJudgmentDriftStatus };
 import type { PermissionModeInForce } from '@goodvibes/engine/platform/platform/permissions';
 import { yesNo } from '@goodvibes/engine/terminal-shell/cli-output';
+import {
+  formatAgentSetupPreflight,
+  type AgentSetupPreflightReport,
+} from '@goodvibes/engine/terminal-shell/agent-setup-preflight';
 import type { ConnectedHostReadiness } from '../runtime/connected-host-readiness.ts';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import type { OnboardingCheckMarkerState } from '../runtime/onboarding/index.ts';
@@ -55,6 +59,8 @@ export interface CliStatusOptions {
   readonly nativeReadiness?: ConnectedHostReadiness;
   readonly pairingStatus?: string;
   readonly selectedHost?: string;
+  /** Unified setup preflight report (daemon host, model/auth, Agent Knowledge, channels, voice). */
+  readonly preflight?: AgentSetupPreflightReport;
   readonly auth?: CliAuthStatus;
   readonly service?: CliServicePosture;
   readonly externalRuntime?: CliExternalRuntimeSnapshot;
@@ -565,6 +571,7 @@ export function renderOnboardingCliStatus(options: CliStatusOptions): string {
         selectedHost: options.selectedHost ?? null,
         nativeReadiness: options.nativeReadiness ?? { status: 'unverified', detail: 'No live auth check was performed.' },
         pairingStatus: options.pairingStatus ?? 'unverified',
+        ...(options.preflight ? { preflight: options.preflight } : {}),
         checked: marker?.exists ?? false,
         scope: marker?.scope ?? 'none',
         workingDirectory: options.workingDirectory,
@@ -572,18 +579,23 @@ export function renderOnboardingCliStatus(options: CliStatusOptions): string {
       null,
       2,
     );
-  return [
+  const lines = [
     'GoodVibes Agent setup status',
     `  selected host ${options.selectedHost ?? '(unavailable)'}`,
     `  native intake auth ${options.nativeReadiness?.status ?? 'unverified'}`,
     `  ${options.nativeReadiness?.detail ?? 'No live auth check was performed.'}`,
     `  Agent pairing store ${options.pairingStatus ?? 'unverified'}`,
-    '  Provider, workspace, Jev and execution readiness are separate checks.',
     `  checked ${marker?.exists ? 'yes' : 'no'}`,
     `  scope ${marker?.scope ?? 'none'}`,
     `  origin ${marker?.payload?.source ? formatAgentRecordSource(marker.payload.source) : 'n/a'}`,
     `  mode ${marker?.payload?.mode ?? 'n/a'}`,
     `  updated ${marker?.payload ? appendTemporalLabel(new Date(marker.payload.updatedAt).toISOString(), marker.payload.updatedAt) : 'n/a'}`,
     `  working directory ${options.workingDirectory}`,
-  ].join('\n');
+  ];
+  if (options.preflight) {
+    lines.push('', formatAgentSetupPreflight(options.preflight));
+  } else {
+    lines.splice(5, 0, '  Provider, workspace, Jev and execution readiness are separate checks.');
+  }
+  return lines.join('\n');
 }

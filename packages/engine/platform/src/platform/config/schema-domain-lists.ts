@@ -89,7 +89,7 @@ function worktreeSetupList(value: unknown): boolean {
 export const listConfigSettings: readonly ListConfigSetting[] = [
   {
     key: 'provider.fallbackModels', valueKind: 'request-target',
-    label: 'Backup models, in order',
+    label: 'Fallback models',
     appliesWhen: 'next-answer',
     type: 'object',
     description: 'Your fallback order: the models a turn moves to, in order, when the selected model fails on every sign-in of its provider (OpenAI tries the same model through the API key after the subscription first). Empty (default): the turn stops and says so; no other model is chosen for you. Applies from the next failure, in every program that runs a turn: the terminal app, `goodvibes run`, the Agent, the daemon\'s hosted sessions and its agents. The model that answers instead is named in a [Failover] line, and the next turn starts on the selected model again. A provider may be named by its id or display name.',
@@ -136,7 +136,7 @@ export const listConfigSettings: readonly ListConfigSetting[] = [
   },
   {
     key: 'sandbox.egressAllowlist',
-    label: 'Commands allowed on the network in the sandbox',
+    label: 'Sandbox network commands',
     type: 'object',
     description: 'Commands the exec sandbox lets reach the network, by base name; every other sandboxed command runs with the network off. The entry * lets every command reach the network. Applies from the next command',
     validate: (value) => stringList(value) && value.every((entry) => entry.trim().length > 0),
@@ -145,7 +145,7 @@ export const listConfigSettings: readonly ListConfigSetting[] = [
   },
   {
     key: 'sandbox.egressDomains',
-    label: 'Domains allowed through the sandbox egress proxy',
+    label: 'Egress allowlist domains',
     type: 'object',
     description: 'Domain patterns (exact or *.domain) reachable from sandboxed commands through the host-side egress proxy while keeping direct network access off. Rejects wildcards (*), IP literals, localhost, and private/SSRF targets. Applies from the next command',
     validate: (value) => stringList(value) && value.every(egressDomainPattern),
@@ -154,7 +154,7 @@ export const listConfigSettings: readonly ListConfigSetting[] = [
   },
   {
     key: 'sandbox.secretInjections',
-    label: 'Host-injected secret headers for sandboxed egress',
+    label: 'Egress secret headers',
     type: 'object',
     description: 'Rules of the form "domain|Header-Name|secretKey" or "domain|Header-Name|prefix|secretKey" resolved strictly on the host from the secret store and injected only into matching egress-proxy requests, so sandboxed processes never see raw credentials. Applies from the next command',
     validate: (value) => stringList(value) && value.every(secretInjectionEntry),
@@ -163,7 +163,7 @@ export const listConfigSettings: readonly ListConfigSetting[] = [
   },
   {
     key: 'sandbox.workspaceWritable',
-    label: 'Extra folders commands may write in the sandbox',
+    label: 'Extra writable paths',
     type: 'object',
     description: 'Extra absolute paths the exec sandbox lets commands write besides the workspace. Applies from the next command',
     validate: (value) => stringList(value) && value.every((entry) => isAbsolute(entry)),

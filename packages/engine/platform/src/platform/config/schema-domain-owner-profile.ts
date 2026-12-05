@@ -81,7 +81,7 @@ export const ownerProfileConfigSettings: ConfigSettingDefinition[] = [
   },
   {
     key: 'profile.reloadThrottleMs',
-    label: 'How often to check for edits to your profile (ms)',
+    label: 'Profile reload interval',
     type: 'number',
     description:
       'How often to look for your own edits to the profile file, on a computer that cannot report file changes. Used only on that fallback path and never on a read, so it costs nothing in the common case. 2000 sits under human edit-then-check latency: you save the file, look at the assistant, and it already knows. Applies when the daemon starts.',

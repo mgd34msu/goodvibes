@@ -8,6 +8,7 @@ import { writeOnboardingCheckMarker } from '../runtime/onboarding/markers.ts';
 import { readSetupState } from '@goodvibes/engine/platform/platform/capabilities';
 import { runDaemonCapability } from '@goodvibes/engine/terminal-shell/command-actions';
 import { capabilityBinding } from '../input/commands/capability-binding.ts';
+import { runLiveAgentSetupPreflight } from '../input/commands/onboarding-runtime.ts';
 import { FirstRunModal, firstRunDecisionModel, installSplashAdditions, openWhoDecides, setSplashImportWhere, startFirstRun, type FirstRunDeps } from '@goodvibes/engine/terminal-shell/first-run';
 import { requireSecretsManager, requireServiceRegistry, requireSubscriptionManager } from '../input/commands/runtime-services.ts';
 import { scanThisComputerNow } from '../runtime/lan-scan-consent.ts';
@@ -174,6 +175,11 @@ export function applyInitialTuiCliState(options: {
   // The status line's mode segment, while no decision model can be asked, and the Setup list's row (always): "Who decides".
   commandContext.openWhoDecides = (whoOptions) => openWhoDecides(firstRunDeps(commandContext, shellPaths, render, true, () => { input.conversationManager?.invalidateRenderedLines(); }), whoOptions);
   if (cli.command === 'onboarding') {
+    // Run the unified setup preflight first (deduplicated with System -> Setup and startup host probe)
+    // so the consolidated readiness overview renders beside topic selection without duplicate probes.
+    void runLiveAgentSetupPreflight(commandContext).catch((error: unknown) => {
+      logger.warn('Setup preflight could not complete', { error: summarizeError(error) });
+    });
     // The System place on its Setup tab, over the empty conversation.
     commandContext.openPlace?.('system', { list: 'setup' });
   } else if ((cli.command === 'sessions' && cli.commandArgs[0] === 'resume') || cli.flags.resume !== undefined) {

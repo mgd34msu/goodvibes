@@ -199,12 +199,14 @@ async function main(prepared: PreparedShellCliRuntime) {
   const shellPassthrough = new ShellPassthrough();
   const activityAnimation = new ActivityAnimation(() => render());
   type FleetNodes = ReturnType<typeof ctx.services.processRegistry.query>['nodes'];
-  let currentFleet: FleetNodes = ctx.services.processRegistry.query().nodes;
+  const readMergedFleetNodes = (): FleetNodes => ctx.services.fleetReadModel.getSnapshot().rows.map((row) => row.node);
+  let currentFleet: FleetNodes = readMergedFleetNodes();
   unsubs.push(
     () => shellPassthrough.cancelRunning(),
     () => activityAnimation.dispose(),
-    ctx.services.processRegistry.subscribe((snapshot) => {
-      currentFleet = snapshot.nodes;
+    ctx.services.fleetReadModel.subscribe(() => {
+      currentFleet = readMergedFleetNodes();
+      conversation.workTree.invalidate();
       render();
     }),
   );

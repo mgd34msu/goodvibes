@@ -112,9 +112,11 @@ export function PhoneNodeView() {
 
         {!secureContextOk ? (
           <div role="note" className="banner warning">
-            This page is not on a secure connection, so the browser will not give it the camera,
-            the screen, location, or the clipboard. Everything else still works. An https address
-            (Tailscale gives you one without minting certificates) unlocks the rest.
+            This page is not on a secure connection, so the browser will not give it PWA install,
+            Web Push, WebAuthn passkeys, the camera, microphone, screen, location, or clipboard.
+            Everything else still works over plain HTTP on your LAN. Run{' '}
+            <code>goodvibes-daemon webui enable --lan --https</code> (or <code>--https-tailscale</code>)
+            on the host, or open Settings → Network → Secure address / Tailscale to unlock the rest.
           </div>
         ) : null}
 

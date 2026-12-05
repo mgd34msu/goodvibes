@@ -342,7 +342,9 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
       }
       // A message sent into this turn while its tools ran (Orchestrator.steerRunningTurn) goes in after their
       // results, so the next request carries it.
-      for (const steer of context.takeSteers?.() ?? []) context.conversation.addUserMessage(steer);
+      const dequeuedSteers = context.takeSteers?.() ?? [];
+      for (const steer of dequeuedSteers) context.conversation.addUserMessage(steer);
+      if (dequeuedSteers.length > 0) context.requestRender();
       return round.results;
     },
     checkProgress: (text, progressSignal) => completionGuard.checkProgress({ request: context.text, response: text,

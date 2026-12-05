@@ -11,6 +11,8 @@
  */
 import type { ContractView } from '@goodvibes/engine/platform/platform/contract';
 import type { ConversationMessageSnapshot } from '@goodvibes/engine/platform/platform/core';
+import type { ProcessNode } from '@goodvibes/engine/platform/platform/runtime/fleet';
+import type { DelegatedWorkRunView } from '@goodvibes/engine/platform/platform/tools';
 type Message = ConversationMessageSnapshot;
 export interface CallTiming {
     /** Epoch ms the call started executing. */
@@ -62,8 +64,57 @@ export interface AgentLaneInfo {
     readonly messages: readonly Message[];
     /** The public contract view, only on its owner agent; lifecycle and tree facts remain authoritative. */
     readonly contract?: ContractView | undefined;
+    /** Latest operator progress line reported for this agent (including daemon-delegated work). */
+    readonly progress?: string | undefined;
+    /** The daemon work id this agent record follows when delegated to the daemon. */
+    readonly delegatedWorkId?: string | undefined;
+    /** Latest structured delegated run snapshot (steps, status line, held note, active children). */
+    readonly delegatedRun?: DelegatedWorkRunView | undefined;
+    /** Live daemon child agent ProcessNodes executing steps of this agent's delegated contract. */
+    readonly daemonChildren?: readonly ProcessNode[] | undefined;
     /** The harness name for an agent run by a hosted harness ("Claude Code"): it names the lane. */
     readonly hostedLabel?: string | undefined;
+}
+
+/** Narrow check that a fleet node's `raw` payload is a full `ContractView`. */
+function isContractViewPayload(value: unknown): value is ContractView {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return false;
+    const rec = value as Record<string, unknown>;
+    return typeof rec['id'] === 'string' && typeof rec['status'] === 'string' && Array.isArray(rec['units']) && Array.isArray(rec['groups']);
+}
+
+/** Resolve a live daemon `ContractView` from merged fleet nodes by contract id. */
+export function resolveDaemonContractView(fleetNodes: readonly ProcessNode[], contractId: string | undefined): ContractView | undefined {
+    if (!contractId)
+        return undefined;
+    const contractNodeId = `contract:${contractId}`;
+    const node = fleetNodes.find((candidate) => candidate.kind === 'contract' && candidate.id === contractNodeId);
+    return node && isContractViewPayload(node.raw) ? node.raw : undefined;
+}
+
+/** Collect live daemon child `agent` ProcessNodes belonging to a delegated contract (excluding the synthetic owner). */
+export function resolveDaemonContractChildren(fleetNodes: readonly ProcessNode[], contractId: string | undefined): readonly ProcessNode[] {
+    if (!contractId)
+        return [];
+    const contractParent = `contract:${contractId}`;
+    const unitPrefix = `unit:${contractId}:`;
+    const groupPrefix = `group:${contractId}:`;
+    const children: ProcessNode[] = [];
+    for (const node of fleetNodes) {
+        if (node.kind !== 'agent')
+            continue;
+        const raw = typeof node.raw === 'object' && node.raw !== null ? node.raw as Record<string, unknown> : undefined;
+        if (raw?.['contractRole'] === 'owner')
+            continue;
+        const parent = node.parentId;
+        const matchesContract = raw?.['contractId'] === contractId
+            || parent === contractParent
+            || (parent !== undefined && (parent.startsWith(unitPrefix) || parent.startsWith(groupPrefix)));
+        if (matchesContract)
+            children.push(node);
+    }
+    return children;
 }
 export interface WorkTreeSources {
     /** Lightweight owner lookup; does not clone an agent transcript. */

@@ -416,7 +416,7 @@ export const AGENT_CLI_CATALOG: CliCatalog<GoodVibesCliCommand, FlagField, GoodV
     }
     const isInteractiveSshCommand = command === 'tui'
       || (command === 'sessions' && result.commandArgs[0] === 'resume')
-      || (command === 'onboarding' && result.commandArgs[0] !== 'status' && result.commandArgs[0] !== 'pair' && result.commandArgs[0] !== 'unpair');
+      || (command === 'onboarding' && result.commandArgs[0] !== 'status' && result.commandArgs[0] !== 'preflight' && result.commandArgs[0] !== 'pair' && result.commandArgs[0] !== 'unpair');
     if (flags.ssh !== undefined) {
       if (flags.ssh.trim().length === 0) {
         errors.push('--ssh requires a target.');

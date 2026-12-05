@@ -127,3 +127,19 @@ export type { PairingOfferCopy, PairingStep } from './offer-copy.js';
 
 export { controlPlaneOriginUsesStableHost, controlPlaneScheme, explicitPublicBaseUrl, formatHttpOrigin, isHttpOnLan, lanHttpsOriginOf, lanHttpsPort, pairingOriginUsesStableHost, pairingReachFromSettings, publicBaseUrlIsOwnOrigin, resolveControlPlaneOrigin, resolvePairingWebOrigin, resolveWebUiListener, resolveWebUiOrigin } from './web-origin.js';
 export type { ControlPlaneOrigin, PairingWebOrigin } from './web-origin.js';
+
+export {
+  detectGuidedHttpsOptions,
+  formatGuidedHttpsChecklist,
+  HTTPS_UNLOCKED_FEATURES,
+  PLAIN_HTTP_FALLBACK_NOTE,
+} from '../remote-access/guided-https.js';
+export type {
+  DetectGuidedHttpsInput,
+  FormatGuidedHttpsChecklistOptions,
+  GuidedHttpsLocalCertOption,
+  GuidedHttpsMkcertOption,
+  GuidedHttpsOptions,
+  GuidedHttpsRecommendedKind,
+  GuidedHttpsTailscaleOption,
+} from '../remote-access/guided-https.js';

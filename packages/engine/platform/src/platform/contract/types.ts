@@ -574,6 +574,8 @@ export interface Contract {
   inputSnapshot?: ContractInputSnapshot | undefined;
   /** Settled when the contract is shaped: a session-mode contract (design 6.6) works in the shared tree. */
   isolation: 'worktree' | 'shared';
+  /** Caller-requested isolation mode at start, persisted so read-only settling preserves explicit worktree across restarts. */
+  requestedIsolation?: 'auto' | 'worktree' | 'shared' | undefined;
   /** Worktree mode: `contract/<short>`. */
   branch?: string | undefined;
   worktreePath?: string | undefined;
@@ -625,6 +627,8 @@ export interface Contract {
   agentUsage?: Record<string, KnownAgentUsage> | undefined;
   answer?: string | undefined;
   statusLine?: string | undefined;
+  /** Transient live planning / finalizing sub-phase; never persisted in checkpoints. */
+  planningPhase?: string | undefined;
   /**
    * The last change of a step that was held back (a write its view refused), in words with what to do, said on the
    * work (routes/work.ts) so a step that cannot change its files never fails in silence.

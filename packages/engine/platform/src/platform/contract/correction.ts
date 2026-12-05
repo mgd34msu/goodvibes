@@ -671,13 +671,43 @@ export function createCorrection(context: StepContext, escalations: Pick<Escalat
 
   // ── Groups and the deliverable ────────────────────────────────────────────────
 
+  /** Whether a deliverable check passed all judged criteria, goal and gates, failing strictly on `original-obligations`. */
+  function failedOnlyOnOriginalObligations(
+    contract: ContractRun['contract'],
+    target: { readonly id: string; readonly criteria: readonly Criterion[] },
+    check: UnitCheck,
+  ): boolean {
+    if (check.result === 'pass' || check.goal.verdict !== 'met' || failedGates(check.gates).length > 0) return false;
+    const judgedCriteria = judged(target.criteria);
+    if (!judgedCriteria.every((criterion) => criterion.readings.find((reading) => reading.checkId === check.id)?.verdict === 'met')) return false;
+    const obligationTarget = `${target.id}.original-obligations`;
+    return contract.decisions.some((decision) => {
+      if (decision.targetId !== obligationTarget || decision.decisionIds.length === 0) return false;
+      if (!decision.decisionIds.every((id) => check.decisionIds.includes(id))) return false;
+      try {
+        const receipt = decisionReceipt(decision) as { passed?: unknown } | undefined;
+        return receipt?.passed === false;
+      } catch {
+        return false;
+      }
+    });
+  }
+
   /** A group or the deliverable whose check did not pass: a planned fix, unless its rounds are spent or it stalled. */
   async function targetFailed(run: ContractRun, scope: 'group' | 'deliverable', target: { readonly id: string; readonly goal: string; readonly criteria: readonly Criterion[]; readonly checks: readonly UnitCheck[]; fixRounds: number }, finding: TargetFinding): Promise<void> {
     const unmet = finding.unmet;
+    const repeatedOriginalObligationStall = scope === 'deliverable'
+      && target.fixRounds >= 1
+      && finding.unmet.length === 0
+      && finding.unshown.length === 0
+      && failedGates(finding.gates).length === 0
+      && target.checks.length >= 2
+      && failedOnlyOnOriginalObligations(run.contract, target, target.checks.at(-2)!)
+      && failedOnlyOnOriginalObligations(run.contract, target, target.checks.at(-1)!);
     if (run.contract.nativeSource !== undefined) {
       const lastCheck = target.checks.at(-1);
       const decision = await readDecision(run, { stage: 'stall', targetId: target.id, action: 'Plan a bounded correction of this failed target, preserving all original criteria',
-        allowAct: run.contract.sessionMode !== true && !exhausted(run, target.fixRounds),
+        allowAct: run.contract.sessionMode !== true && !exhausted(run, target.fixRounds) && !repeatedOriginalObligationStall,
         state: () => ({
           scope,
           goal: target.goal,
@@ -694,12 +724,21 @@ export function createCorrection(context: StepContext, escalations: Pick<Escalat
               quality: lastCheck.quality,
             },
           }),
+          repeatedOriginalObligationStall,
           spent: target.fixRounds,
           limit: config().maxFixRounds === 0 ? null : config().maxFixRounds,
           sessionMode: run.contract.sessionMode === true,
         }) as unknown as import('@goodvibes/judgment').EntryType,
         continuations: [], decisionIds: finding.decisionIds, signal: run.abort.signal });
-      if (decision.decision.outcome !== 'act') { run.control.fail('other', decidedWithoutModel(decision) ? 'no correction of the unmet work can start: the fix rounds are used up or the work must stay in the session' : 'the decision model would not start another correction of the unmet work'); return; }
+      if (decision.decision.outcome !== 'act') {
+        const reason = repeatedOriginalObligationStall
+          ? 'original-obligation coverage failed again with no remaining unmet criteria after a fix round, so no further fix round will run'
+          : decidedWithoutModel(decision)
+            ? 'no correction of the unmet work can start: the fix rounds are used up or the work must stay in the session'
+            : 'the decision model would not start another correction of the unmet work';
+        run.control.fail('other', reason);
+        return;
+      }
       decision.recordClaim(); target.fixRounds += 1;
       if (scope === 'group') { const group = run.group(target.id); if (group !== undefined) run.moveGroup(group, 'fixing'); }
       else run.moveContract('fixing');
@@ -708,6 +747,12 @@ export function createCorrection(context: StepContext, escalations: Pick<Escalat
     if (run.contract.sessionMode === true) {
       stalled(run, scope, target.id, 'owner', unmet, SESSION_NO_DELEGATION_NOTE);
       toOwner(run, scope, target.id, 'stalled', unmet, finding.unshown, finding.decisionIds, SESSION_NO_DELEGATION_NOTE);
+      return;
+    }
+    if (repeatedOriginalObligationStall) {
+      const note = 'Original-obligation coverage failed again with no remaining unmet criteria after a fix round.';
+      stalled(run, scope, target.id, 'owner', unmet, note);
+      toOwner(run, scope, target.id, 'stalled', unmet, finding.unshown, finding.decisionIds, note);
       return;
     }
     if (exhausted(run, target.fixRounds)) {

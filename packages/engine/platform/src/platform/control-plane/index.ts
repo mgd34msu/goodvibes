@@ -278,7 +278,7 @@ export * from './host-handlers.js';
 
 export { registerWorkLedgerGatewayMethods } from './routes/work-ledger.js';
 export { registerNativeWorkExecutionGatewayMethods } from './routes/native-work-execution.js';
-export { registerWorkGatewayMethods, type WorkItemView, type WorkRunView, type WorkState, type WorkStepView, type WorkQuestionView } from './routes/work.js';
+export { registerWorkGatewayMethods, type WorkAgentInspection, type WorkItemView, type WorkRouteHost, type WorkRunView, type WorkState, type WorkStepView, type WorkQuestionView } from './routes/work.js';
 export { inProject, projectKey, projectProxy, requestProject, routeByProject } from './project-routing.js';
 export { registerNativeWorkSubmissionGatewayMethods } from './routes/native-work-submission.js';
 

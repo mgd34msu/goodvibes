@@ -8721,6 +8721,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "parentAgentId": "sample",
         "projectRoot": "sample",
         "isolation": "worktree",
+        "requestedIsolation": "auto",
         "branch": "sample",
         "worktreePath": "sample",
         "baseBranch": "sample",
@@ -9711,6 +9712,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "agentUsage": {},
         "answer": "sample",
         "statusLine": "sample",
+        "planningPhase": "sample",
         "commit": {
           "status": "committed",
           "hash": "sample",
@@ -9987,6 +9989,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
       "parentAgentId": "sample",
       "projectRoot": "sample",
       "isolation": "worktree",
+      "requestedIsolation": "auto",
       "branch": "sample",
       "worktreePath": "sample",
       "baseBranch": "sample",
@@ -10977,6 +10980,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
       "agentUsage": {},
       "answer": "sample",
       "statusLine": "sample",
+      "planningPhase": "sample",
       "commit": {
         "status": "committed",
         "hash": "sample",
@@ -11252,6 +11256,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "parentAgentId": "sample",
           "projectRoot": "sample",
           "isolation": "worktree",
+          "requestedIsolation": "auto",
           "branch": "sample",
           "worktreePath": "sample",
           "baseBranch": "sample",
@@ -12242,6 +12247,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "agentUsage": {},
           "answer": "sample",
           "statusLine": "sample",
+          "planningPhase": "sample",
           "commit": {
             "status": "committed",
             "hash": "sample",
@@ -12550,6 +12556,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "parentAgentId": "sample",
         "projectRoot": "sample",
         "isolation": "worktree",
+        "requestedIsolation": "auto",
         "branch": "sample",
         "worktreePath": "sample",
         "baseBranch": "sample",
@@ -13540,6 +13547,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "agentUsage": {},
         "answer": "sample",
         "statusLine": "sample",
+        "planningPhase": "sample",
         "commit": {
           "status": "committed",
           "hash": "sample",
@@ -15684,6 +15692,17 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
       ],
       "truncated": false,
       "totalCount": 0
+    }
+  },
+  "fleet.steer": {
+    "methodId": "fleet.steer",
+    "http": null,
+    "status": 200,
+    "body": {
+      "queued": false,
+      "messageId": "sample",
+      "woke": false,
+      "reason": "sample"
     }
   },
   "fleet.stop": {

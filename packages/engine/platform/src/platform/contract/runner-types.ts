@@ -36,14 +36,15 @@ import type { ContractHold, ResumeReport } from './resume.js';
 import type { ContractRun } from './run-context.js';
 import type { ContractSteps } from './steps.js';
 import type { ContractCreationReservation, ContractRemoval, ContractStore } from './store.js';
-import type {
-  Contract,
-  ContractOwnership,
-  ContractRouteSelector,
-  ContractStatus,
-  ContractView,
-  StartContractInput,
-  StartFromPlanInput,
+import {
+  isTerminalContractStatus,
+  type Contract,
+  type ContractOwnership,
+  type ContractRouteSelector,
+  type ContractStatus,
+  type ContractView,
+  type StartContractInput,
+  type StartFromPlanInput,
 } from './types.js';
 import type { PriceUsageFn, UsagePricing } from './usage.js';
 
@@ -426,5 +427,7 @@ export function failureStatusLine(contract: Pick<Contract, 'id' | 'units' | 'gro
 /** The status line shown on a running contract's owner record. */
 export function ownerProgress(contract: Contract): string {
   // A contract that waits (a budget, the shared tree, a route for its planner) says what for.
-  return contract.statusLine ?? workStatusWords(contract.status);
+  if (contract.statusLine) return contract.statusLine;
+  if (contract.status === 'awaiting-owner' || isTerminalContractStatus(contract.status)) return workStatusWords(contract.status);
+  return contract.planningPhase ?? workStatusWords(contract.status);
 }

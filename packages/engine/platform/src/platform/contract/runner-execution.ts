@@ -7,8 +7,10 @@ import { existsSync } from 'node:fs';
 import { IsolatedWorktree } from '../agents/worktree.js';
 import type { ContractPreSpawn, ContractUnitOutcome, ContractUnitSettlement } from '../orchestration/phase-runner.js';
 import type { WorkItem } from '../orchestration/types.js';
+import { noteListChanged } from '../runtime/list-changes.js';
 import { getContractActionSource } from '../tools/agent/contract-binding.js';
-import { delegationForbidden } from './batteries/request-shape.js';
+import { projectIdentityOf } from '../workspace/project-identity.js';
+import { delegationForbidden, saysYesAtAct } from './batteries/request-shape.js';
 import { briefWithPreviousChecks, buildUnitBrief } from './brief.js';
 import { conflictResolvedBy, startConflictMerge } from './conflict-repair.js';
 import { DurableContractAdmissionError } from './durable-admission.js';
@@ -171,6 +173,14 @@ export function createRunnerExecution(execDeps: RunnerExecutionDeps): RunnerExec
         deps.store.put(run.contract);
         if (!deps.store.write(run.contract.id)) throw new Error('Active planner checkpoint failed');
       },
+      onPlanningPhaseChanged: () => {
+        execDeps.updateOwnerProgress(run);
+        noteListChanged({
+          list: 'work',
+          change: 'changed',
+          project: projectIdentityOf(run.contract.projectRoot),
+        });
+      },
       decompositionRunner: deps.decompositionRunner,
       routeSelector: deps.routeSelector,
       configManager: deps.configManager,
@@ -230,6 +240,24 @@ export function createRunnerExecution(execDeps: RunnerExecutionDeps): RunnerExec
     run.decide('shaped', contract.id, 'session mode: the user does not allow delegating, so the session does the work and no sub-agent is spawned');
   }
 
+  /**
+   * Read-only contracts whose isolation was not explicitly pinned to `'worktree'`
+   * inspect the live checkout in shared mode (preserving uncommitted dirty files)
+   * without creating an isolated worktree or snapshot.
+   */
+  function settleReadOnlyMode(run: ContractRun): void {
+    const { contract } = run;
+    if (contract.isolation !== 'worktree' || contract.inputSnapshot !== undefined || contract.shape === undefined) return;
+    if (!saysYesAtAct(contract.shape.forbids_writing)) return;
+    const requested = contract.durableAdmission?.input.isolation ?? contract.requestedIsolation;
+    if (requested === 'worktree' || (requested === undefined && run.env.config().isolation === 'worktree')) return;
+    contract.isolation = 'shared';
+    contract.branch = undefined;
+    contract.worktreePath = undefined;
+    contract.baseBranch = undefined;
+    run.decide('shaped', contract.id, 'read-only mode: writing is forbidden, so the contract inspects the live checkout in shared mode without creating a worktree');
+  }
+
   /** Whether planning goes on after a shaping or planning outcome; settles the contract when it ended there. */
   function proceed(run: ContractRun, outcome: ShapeOutcome | PlanningOutcome): boolean {
     if (outcome.kind === 'shaped' || outcome.kind === 'accepted') return !run.terminal;
@@ -266,6 +294,9 @@ export function createRunnerExecution(execDeps: RunnerExecutionDeps): RunnerExec
     const { contract } = run;
     if (outcome.kind === 'shaped') {
       settleSessionMode(run);
+      settleReadOnlyMode(run);
+      await prepareInput(run);
+      if (run.terminal) return;
       const planned = await planContract(contract, plannerDeps(run), { proposedUnits: run.proposedUnits, signal: run.abort.signal });
       await continuePlanning(run, planned);
       return;
@@ -286,11 +317,14 @@ export function createRunnerExecution(execDeps: RunnerExecutionDeps): RunnerExec
     const { contract } = run;
     try {
       run.abort.signal.throwIfAborted();
+      const shaped = await shapeContract(contract, plannerDeps(run), { signal: run.abort.signal });
+      if (contract.shape !== undefined) {
+        settleSessionMode(run);
+        settleReadOnlyMode(run);
+      }
+      if (!proceed(run, shaped)) return;
       await prepareInput(run);
       if (run.terminal) return;
-      const shaped = await shapeContract(contract, plannerDeps(run), { signal: run.abort.signal });
-      if (contract.shape !== undefined) settleSessionMode(run);
-      if (!proceed(run, shaped)) return;
       const planned = await planContract(contract, plannerDeps(run), { proposedUnits: run.proposedUnits, signal: run.abort.signal });
       await continuePlanning(run, planned);
     } catch (error) {
@@ -304,6 +338,10 @@ export function createRunnerExecution(execDeps: RunnerExecutionDeps): RunnerExec
   async function replan(run: ContractRun): Promise<void> {
     try {
       run.abort.signal.throwIfAborted();
+      if (run.contract.shape !== undefined) {
+        settleSessionMode(run);
+        settleReadOnlyMode(run);
+      }
       await prepareInput(run);
       if (run.terminal) return;
       const planned = await planContract(run.contract, plannerDeps(run), { proposedUnits: run.proposedUnits, signal: run.abort.signal });

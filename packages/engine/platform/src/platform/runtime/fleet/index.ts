@@ -25,6 +25,7 @@ export type {
   FleetQueryFilter,
   ProcessKillOptions,
   ProcessRegistry,
+  NativeFleetSource,
   SteerOptions,
   SteerResult,
   SteerStep,

@@ -40,24 +40,30 @@ function isStepStop(entry: Contract['escalations'][number]): boolean {
   return entry.resolvedAt === undefined && entry.failurePause === true && entry.scope === 'unit';
 }
 
-/** The contract as a checkpoint stores it: the daemon's Work stopped at a failed step reads as failed to 3.5.0. */
+/** The contract as a checkpoint stores it: strips transient live phase, and the daemon's Work stopped at a failed step reads as failed to 3.5.0. */
 export function storedContractForm(contract: Contract): Contract {
-  if (contract.durableAdmission === undefined || contract.sessionMode === true || contract.status !== 'awaiting-owner') return contract;
-  const stops = contract.escalations.filter(isStepStop);
-  if (stops.length === 0 || contract.escalations.some((entry) => entry.resolvedAt === undefined && !isStepStop(entry))) return contract;
+  const base = 'planningPhase' in contract
+    ? (() => {
+        const { planningPhase: _planningPhase, ...rest } = contract;
+        return rest as Contract;
+      })()
+    : contract;
+  if (base.durableAdmission === undefined || base.sessionMode === true || base.status !== 'awaiting-owner') return base;
+  const stops = base.escalations.filter(isStepStop);
+  if (stops.length === 0 || base.escalations.some((entry) => entry.resolvedAt === undefined && !isStepStop(entry))) return base;
   const held: HeldAtFailedStep = {
-    status: contract.status, escalations: contract.escalations,
-    ...(contract.statusLine === undefined ? {} : { statusLine: contract.statusLine }),
-    ...(contract.error === undefined ? {} : { error: contract.error }),
-    ...(contract.failureKind === undefined ? {} : { failureKind: contract.failureKind }),
-    ...(contract.completedAt === undefined ? {} : { completedAt: contract.completedAt }),
+    status: base.status, escalations: base.escalations,
+    ...(base.statusLine === undefined ? {} : { statusLine: base.statusLine }),
+    ...(base.error === undefined ? {} : { error: base.error }),
+    ...(base.failureKind === undefined ? {} : { failureKind: base.failureKind }),
+    ...(base.completedAt === undefined ? {} : { completedAt: base.completedAt }),
   };
-  const steps = stops.map((entry) => contract.units.find((unit) => unit.id === entry.targetId)).map((unit, index) => `"${unit?.title || unit?.brief || stops[index]!.targetId}"`);
-  const reason = contract.units.find((unit) => unit.id === stops[0]!.targetId)?.failureReason;
+  const steps = stops.map((entry) => base.units.find((unit) => unit.id === entry.targetId)).map((unit, index) => `"${unit?.title || unit?.brief || stops[index]!.targetId}"`);
+  const reason = base.units.find((unit) => unit.id === stops[0]!.targetId)?.failureReason;
   const said = `The work failed at the step ${steps.join(' and ')}${reason ? `: ${reason}` : ''}. Start it again to run it once more.`;
   return {
-    ...contract, status: 'failed', escalations: contract.escalations.filter((entry) => !isStepStop(entry)),
-    statusLine: said, error: said, completedAt: contract.statusChangedAt ?? contract.createdAt,
+    ...base, status: 'failed', escalations: base.escalations.filter((entry) => !isStepStop(entry)),
+    statusLine: said, error: said, completedAt: base.statusChangedAt ?? base.createdAt,
     [HELD_AT_FAILED_STEP_FIELD]: held,
   } as Contract;
 }
@@ -114,6 +120,7 @@ function isContractShape(value: unknown): value is Contract {
   }
   return isContractId(value['id'])
     && (value['isolation'] === 'worktree' || value['isolation'] === 'shared')
+    && (value['requestedIsolation'] === undefined || value['requestedIsolation'] === 'auto' || value['requestedIsolation'] === 'worktree' || value['requestedIsolation'] === 'shared')
     && typeof value['status'] === 'string' && (CONTRACT_STATUSES as readonly string[]).includes(value['status'])
     && typeof value['sessionId'] === 'string'
     && (value['ownerPrincipalId'] === undefined || typeof value['ownerPrincipalId'] === 'string')

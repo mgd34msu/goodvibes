@@ -56,11 +56,17 @@ export function formatLiveStepProgress(steps: readonly LiveProgressStep[]): stri
  * pause/error/completion `statusLine` yet. Returns `undefined` for terminal
  * contracts or when `contract.statusLine` is already populated.
  */
-export function liveContractStatusLine(contract: Pick<ContractView, 'status' | 'statusLine' | 'units'>): string | undefined {
-  if (contract.statusLine || isTerminalContractStatus(contract.status)) return undefined;
-  return formatLiveStepProgress(contract.units.map((unit) => ({
+export function liveContractStatusLine(contract: Pick<ContractView, 'status' | 'statusLine' | 'planningPhase' | 'units'>): string | undefined {
+  if (contract.statusLine || contract.status === 'awaiting-owner' || isTerminalContractStatus(contract.status)) return undefined;
+  const phase = contract.planningPhase?.trim();
+  if (contract.units.length === 0) return phase || formatLiveStepProgress([]);
+  const steps = contract.units.map((unit) => ({
     id: unit.id,
     title: unit.title || unit.brief || unit.id,
     status: unit.status,
-  })));
+  }));
+  if (phase && steps.every((step) => step.status === 'passed')) {
+    return `${steps.length}/${steps.length} steps done · ${phase}`;
+  }
+  return formatLiveStepProgress(steps);
 }

@@ -163,6 +163,11 @@ export function createUnitCheckLoop(deps: UnitCheckLoopDeps): UnitCheckLoop {
     return { run, unit, runtime: run.runtime(unit) };
   }
 
+  function judgmentBudgetExhausted(run: ContractRun): boolean {
+    const budget = run.env.config().judgmentCallBudget;
+    return budget > 0 && run.contract.judgmentUsage.calls >= budget;
+  }
+
   function supersede(runtime: UnitRuntime): void {
     const check = runtime.check;
     if (check === null) return;
@@ -203,6 +208,7 @@ export function createUnitCheckLoop(deps: UnitCheckLoopDeps): UnitCheckLoop {
     deps.activity.touch(record.id);
     if (!turn.toolCalls.some((call) => CHANGING_TOOLS.has(call.name))) return;
     if (!run.env.config().midRunChecks || !WORKING.has(unit.status)) return;
+    if (judgmentBudgetExhausted(run)) return;
     // A mid-run check cannot pass or fail the unit; what it exists to catch is
     // a criterion an earlier check read as met that this turn broke. Until one
     // was met nothing can regress, so the turn costs no judgment request and
@@ -306,6 +312,7 @@ export function createUnitCheckLoop(deps: UnitCheckLoopDeps): UnitCheckLoop {
   async function checkUnit(run: ContractRun, unit: ContractUnit, trigger: CheckTrigger, given?: string): Promise<void> {
     const runtime = run.runtime(unit);
     const config = run.env.config();
+    if (trigger === 'turn-end' && judgmentBudgetExhausted(run)) return;
     // A check asked for after the unit moved on (passed, ended, or taken by correction) has nothing to check.
     if (unit.status !== 'held' && !run.tryMoveUnit(unit, 'checking')) return;
     const check: InFlightCheck = { trigger, abort: new AbortController(), superseded: false };
@@ -404,13 +411,21 @@ export function createUnitCheckLoop(deps: UnitCheckLoopDeps): UnitCheckLoop {
       outcome.recordAction(check.superseded ? 'discarded: superseded by the completion check' : 'discarded: the unit already ended');
       return;
     }
+    if (outcome.check.result === 'nudge' && outcome.check.trigger !== 'turn-end' && judgmentBudgetExhausted(run)) {
+      const budget = run.env.config().judgmentCallBudget;
+      outcome = {
+        ...outcome,
+        check: { ...outcome.check, result: 'stall' },
+        stall: { kind: 'judgment-budget', calls: run.contract.judgmentUsage.calls, budget },
+      };
+    }
     if (!reusedNativeEvidence) record(run, unit, outcome);
     if (comparedEvidence !== undefined && evidenceAuthority !== undefined && outcome.check.result !== 'pass'
       && (outcome.check.problems?.includes('unshown') || outcome.check.goal.verdict === 'unshown' || unit.criteria.some(criterion => criterion.status === 'unshown'))) {
       refusalEvidence.remember(evidenceOwner, reusedNativeEvidence ? unit.checks.at(-1)! : outcome.check, comparedEvidence, evidenceAuthority);
     } else if (!reusedNativeEvidence) refusalEvidence.forget(runtime);
     await act(run, unit, runtime, outcome, output);
-    if (runtime.recheckPending && runtime.check === null && WORKING.has(unit.status)) {
+    if (runtime.recheckPending && runtime.check === null && WORKING.has(unit.status) && !judgmentBudgetExhausted(run)) {
       runtime.recheckPending = false;
       void runCheck(run, unit, 'turn-end');
     }

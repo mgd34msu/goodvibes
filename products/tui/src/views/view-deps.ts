@@ -18,6 +18,7 @@ import type { SessionChangeTracker } from '@goodvibes/engine/platform/platform/s
 import type { PolicyRuntimeState, SandboxSessionRegistry } from '@/runtime/index.ts';
 import type { UiRuntimeServices } from '../runtime/ui-services.ts';
 import type { PluginManager } from '@goodvibes/engine/platform/platform/plugins';
+import type { DaemonVerbCaller } from '@goodvibes/engine/platform/platform/runtime/client';
 
 export interface BuiltinViewDeps {
   readonly providerRegistry: ProviderRegistry;
@@ -42,6 +43,8 @@ export interface BuiltinViewDeps {
   readonly fleetActsNotify?: (message: string) => void;
   /** Hand a spawned session id to the one-key jump affordance (late-bound). */
   readonly armFixSessionAttach?: (sessionId: string) => void;
+  /** Daemon verb caller for remote fleet steer/stop actions from the Agents modal. */
+  readonly daemonVerbs?: Pick<DaemonVerbCaller, 'probe' | 'invoke'>;
 }
 
 /** The deps with everything the modals require resolved from the UI services. */

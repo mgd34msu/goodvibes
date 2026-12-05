@@ -24,6 +24,15 @@ import {
   type ChildFailureEnvelope,
 } from './child-failure-envelope.js';
 export type { AgentContractRunner, AgentExecutor, AgentRecord, AgentFleetOwnership, OwnedAgentExecution } from './manager.js';
+export type {
+  AgentWorkDelegation,
+  DelegatedWork,
+  DelegatedWorkActivityEntry,
+  DelegatedWorkChildSummary,
+  DelegatedWorkRunView,
+  DelegatedWorkStep,
+  DelegatedWorkUpdate,
+} from './work-delegation.js';
 export { AGENT_TEMPLATES, AgentManager, OwnedAgentExecutionUnavailableError } from './manager.js';
 export { isActiveAgent } from './predicates.js';
 export { cancelAllAgentRuns, type CancellableAgentRuns } from './cancel-all.js';

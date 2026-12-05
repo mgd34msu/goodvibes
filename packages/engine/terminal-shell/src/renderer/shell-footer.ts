@@ -61,6 +61,8 @@ export interface SharedShellFooterOptions {
   readonly contextUsageAvailable?: boolean | undefined;
   readonly commandArgsHint?: string | undefined;
   readonly runningAgentCount: number;
+  readonly stalledAgentCount?: number | undefined;
+  readonly agentsKey?: string | undefined;
   readonly runningProcessCount: number;
   readonly indicatorFocused: boolean;
   readonly runningAgentProgress?: string | undefined;
@@ -361,6 +363,8 @@ export function createShellFooter<Options extends SharedShellFooterOptions>(port
           model: options.modelLabel ?? null,
           background: {
             agents: options.runningAgentCount,
+            stalledAgents: options.stalledAgentCount,
+            agentsKey: options.agentsKey,
             processes: options.runningProcessCount,
             focused: options.indicatorFocused,
             progress: options.runningAgentProgress,

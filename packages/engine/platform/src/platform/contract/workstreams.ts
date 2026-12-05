@@ -26,6 +26,7 @@ import { acquireProcessLock, holdProcessLock, ProcessLockBusyError, type HeldPro
 import { writeDocument } from '../utils/atomic-json-store.js';
 import type { CreateWorkstreamInput } from '../orchestration/engine.js';
 import type { BudgetCeiling, PhaseSpec, WorkItemSpec, WorkItemUsage } from '../orchestration/types.js';
+import { saysYesAtAct } from './batteries/request-shape.js';
 import { briefWithPreviousChecks, buildUnitBrief } from './brief.js';
 import type { ContractConfig } from './config.js';
 import { unitToolContract } from './plan-schema.js';
@@ -41,9 +42,14 @@ export function unitTemplate(role: UnitRole): 'engineer' | 'integrator' | 'resea
   return 'general';
 }
 
-/** Units that may run at once in one group: 1 in shared mode, `contract.maxParallelUnits` in worktree mode. */
-export function phaseCapacity(contract: Pick<Contract, 'isolation'>, config: Pick<ContractConfig, 'maxParallelUnits'>): number {
-  return contract.isolation === 'shared' ? 1 : Math.max(1, config.maxParallelUnits);
+/** Whether a contract's shape forbids writing, so every unit runs with read-only tools. */
+function isReadOnlyContract(contract: Partial<Pick<Contract, 'shape'>>): boolean {
+  return contract.shape !== undefined && saysYesAtAct(contract.shape.forbids_writing);
+}
+
+/** Units that may run at once in one group: 1 in writable shared mode, `contract.maxParallelUnits` in worktree or read-only mode. */
+export function phaseCapacity(contract: Pick<Contract, 'isolation'> & Partial<Pick<Contract, 'shape'>>, config: Pick<ContractConfig, 'maxParallelUnits'>): number {
+  return contract.isolation === 'shared' && !isReadOnlyContract(contract) ? 1 : Math.max(1, config.maxParallelUnits);
 }
 
 /**
@@ -255,9 +261,12 @@ export async function takeSharedTreeForGroup(run: ContractRun, groupId: string):
   clearSharedTreeWait(run);
 }
 
-/** Whether a group takes the shared tree itself: a shared-mode group that is not a fix running inside the unit's own group. */
+/** Whether a group takes the shared tree itself: a writable shared-mode group that is not a fix running inside the unit's own group. */
 export function groupTakesSharedTree(contract: Contract, group: ContractGroup): boolean {
-  return contract.isolation === 'shared' && contract.sessionMode !== true && !(group.kind === 'fix' && group.repairs?.scope === 'unit');
+  return contract.isolation === 'shared'
+    && contract.sessionMode !== true
+    && !isReadOnlyContract(contract)
+    && !(group.kind === 'fix' && group.repairs?.scope === 'unit');
 }
 
 /** Unit states in which nothing of the unit can change the tree. */

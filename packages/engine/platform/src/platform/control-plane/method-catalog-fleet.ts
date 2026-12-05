@@ -56,6 +56,8 @@ import {
   FLEET_OBSERVED_STEER_INPUT_SCHEMA,
   FLEET_OBSERVED_STEER_OUTPUT_SCHEMA,
   FLEET_SNAPSHOT_OUTPUT_SCHEMA,
+  FLEET_STEER_INPUT_SCHEMA,
+  FLEET_STEER_OUTPUT_SCHEMA,
   FLEET_UNARCHIVE_OUTPUT_SCHEMA,
 } from './operator-contract-schemas.js';
 
@@ -201,6 +203,17 @@ export const builtinGatewayFleetMethodDescriptors: readonly GatewayMethodDescrip
     transport: ['ws'],
     inputSchema: FLEET_ATTEMPTS_JUDGE_INPUT_SCHEMA,
     outputSchema: FLEET_ATTEMPTS_JUDGE_OUTPUT_SCHEMA,
+  }),
+  methodDescriptor({
+    id: 'fleet.steer',
+    replay: IDEMPOTENCY_KEY_REPLAY,
+    title: 'Steer a Fleet Agent',
+    description: 'Queue a human steering message for one live GoodVibes-owned fleet agent (in-process agent, per-project native work agent, contract unit agent, or hosted ACP/CLI harness agent). Delivered at the agent\'s next turn boundary. Refuses observed-external agents with 400 INVALID_ARGUMENT (use fleet.observed.steer) and unknown ids with 404 FLEET_NODE_NOT_FOUND.',
+    category: 'fleet',
+    effects: ['fleet.write'],
+    transport: ['ws'],
+    inputSchema: FLEET_STEER_INPUT_SCHEMA,
+    outputSchema: FLEET_STEER_OUTPUT_SCHEMA,
   }),
   methodDescriptor({
     id: 'fleet.observed.steer',

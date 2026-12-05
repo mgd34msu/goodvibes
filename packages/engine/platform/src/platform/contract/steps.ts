@@ -49,6 +49,8 @@ export interface StepContext {
   readonly continuePlanning: (run: ContractRun, outcome: ShapeOutcome | PlanningOutcome) => Promise<void>;
   /** The owner record's operator progress follows the contract's status. */
   readonly ownerProgress: (run: ContractRun) => void;
+  /** Update transient live planning/finalizing sub-phase and wake work subscribers. */
+  readonly setLivePhase?: ((run: ContractRun, phase: string | undefined) => void) | undefined;
   /** Persist actual pending work before a transport-dependent check. */
   readonly checkpoint?: (run: ContractRun) => void;
 }

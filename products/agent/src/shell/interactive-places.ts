@@ -12,6 +12,7 @@ import { openModeSegment } from '@goodvibes/engine/terminal-shell/first-run';
 import { createVerbSpawnGateway, FleetSpawn } from '@goodvibes/engine/terminal-shell/fleet-spawn';
 import { subscribeSpendingAlert } from '@goodvibes/engine/terminal-shell/interactive-wiring';
 import { sessionsPlaceSources, UsageTracker, wirePlaces } from '@goodvibes/engine/terminal-shell/places';
+import { createDaemonFleetActions } from '@goodvibes/engine/terminal-shell/session-views';
 import { WorkBoardModal, waitingAskOf } from '@goodvibes/engine/terminal-shell/work-board-input';
 import { ownerPressBinding } from '../input/commands/capability-binding.ts';
 import { setupPlace } from '../input/commands/onboarding-runtime.ts';
@@ -42,6 +43,15 @@ export function wireAgentOpenAgentsModal(deps: {
     markDirty: render,
   });
 
+  const boardFleetActions = createDaemonFleetActions({
+    hasLocalAgent: (id) => Boolean(ctx.services.agentManager.getStatus(id)),
+    hasLocalNode: (id) => Boolean(ctx.services.processRegistry.getNode(id)),
+    localSteer: (id, text) => ctx.services.processRegistry.steer(id, text),
+    localKill: (id, opts) => ctx.services.processRegistry.kill(id, opts),
+    fleetNodes: () => ctx.services.fleetUnion.nodes(),
+    daemonVerbs: ctx.services.daemonVerbs,
+  });
+
   commandContext.openAgents = (opts = {}) => {
     const input = getInput();
     const open = input.surfaceModals.modals().find((modal): modal is WorkBoardModal => modal instanceof WorkBoardModal);
@@ -69,7 +79,7 @@ export function wireAgentOpenAgentsModal(deps: {
           input.processModal.open();
           return true;
         },
-        kill: (id) => ctx.services.processRegistry.kill(id, { cascade: true }),
+        kill: (id) => boardFleetActions.kill(id, { cascade: true }),
         resume: (id) => ctx.services.processRegistry.resume(id),
         confirm: (options) => confirmThrough(input.surfaceModals, options),
         spawn: agentSpawn,

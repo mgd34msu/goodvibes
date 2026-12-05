@@ -1,3 +1,4 @@
+import { RegexAdmissionError } from '@goodvibes/engine/errors';
 import type { FindSearchOptions } from './shared.js';
 import { paginateFindResult } from './pagination.js';
 import { assertCapturedInputPathContext } from '../../contract/input-authority.js';
@@ -16,6 +17,7 @@ import {
   directoryIgnoreFiles,
   heldSearchFiles,
   NESTED_IGNORE_FILES_SHOWN,
+  resolveFindRegexTimeoutMs,
   SEARCH_READ_CONCURRENCY,
   makeCountResult,
   makeFilesResult,
@@ -118,7 +120,13 @@ async function scanFilesQuery(
   }
 
   await using hasContentRegex = query.has_content
-    ? await createSafeRegex(query.has_content, '', { ...options, assertCurrent: current, operation: 'find files has_content' }) : undefined;
+    ? await createSafeRegex(query.has_content, '', {
+        ...options,
+        assertCurrent: current,
+        operation: 'find files has_content',
+        timeoutMs: resolveFindRegexTimeoutMs(options),
+      })
+    : undefined;
 
   const scannedFiles = held
     ? held.files
@@ -212,6 +220,7 @@ async function scanFilesQuery(
         const text = await Bun.file(entry.path).text();
         if (await hasContentRegex.test(text)) filtered.push(entry);
       } catch (err) {
+        try { hasContentRegex.assertCurrent(); } catch (currentErr) { throw err instanceof RegexAdmissionError ? err : currentErr; }
         addFindWarning(diagnostics, `Could not read '${entry.path}' for has_content filtering: ${summarizeError(err)}`);
       }
     }

@@ -12,6 +12,9 @@
  */
 import type { FleetAttentionReason, FleetNodeKind, FleetNodeState } from '../../../events/fleet.js';
 import type { ScheduleCadence, ScheduleRunOutcome } from '@goodvibes/engine/contracts';
+import type { AgentMessageBus } from '../../agents/message-bus.js';
+import type { ContractRunner } from '../../contract/runner.js';
+import type { AgentManager } from '../../tools/agent/manager.js';
 
 /** The source family a ProcessNode was adapted from. */
 export type ProcessKind = FleetNodeKind;
@@ -430,6 +433,14 @@ export type SteerResult =
 /** One step of a steer into a terminal: the typed text, or an Enter key press. */
 export type SteerStep = 'text' | 'Enter';
 
+/** An attached live native work source (e.g. a per-project native work execution graph). */
+export interface NativeFleetSource {
+  readonly id: string;
+  readonly agentManager: Pick<AgentManager, 'list' | 'cancel'> & Partial<Pick<AgentManager, 'wakeWithSteer'>>;
+  readonly messageBus?: Pick<AgentMessageBus, 'send'> | undefined;
+  readonly contractRunner?: (Pick<ContractRunner, 'list' | 'cancel'> & { readonly fleetControls?: ContractRunner['fleetControls'] | undefined }) | undefined;
+}
+
 /**
  * The live process registry surface.
  *
@@ -483,6 +494,12 @@ export interface ProcessRegistry {
    * submitted with Enter only when it is true.
    */
   steer(id: string, text: string, options?: SteerOptions): SteerResult;
+  /**
+   * Attach an additional live native work source (per-project AgentManager + AgentMessageBus +
+   * optional ContractRunner) so its agents/contracts appear in snapshot/query/getNode, emit fleet
+   * lifecycle deltas, and route kill/interrupt/steer to their owning manager/bus. Returns a detach fn.
+   */
+  attachNativeFleetSource?(source: NativeFleetSource): () => void;
   /** Stop the tick, detach runtime-bus taps, drop all listeners. Idempotent. */
   dispose(): void;
 }

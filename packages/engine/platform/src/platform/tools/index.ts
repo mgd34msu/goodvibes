@@ -128,6 +128,7 @@ export type { AgentExecutor, AgentRecord, AgentFleetOwnership } from './agent/in
 export type {
   AgentWorkDelegation,
   DelegatedWork,
+  DelegatedWorkActivityEntry,
   DelegatedWorkChildSummary,
   DelegatedWorkRunView,
   DelegatedWorkStep,

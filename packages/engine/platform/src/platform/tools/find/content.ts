@@ -21,6 +21,7 @@ import {
   makeFilesResult,
   makeLocationsResult,
   readSearchFile,
+  resolveFindRegexTimeoutMs,
   SEARCH_READ_CONCURRENCY,
   statSearchFile,
   FindRuntimeService,
@@ -141,7 +142,12 @@ async function scanContentQuery(
 
   const flags = [query.case_sensitive === false ? 'i' : '', 'g'].join('');
 
-  await using regex = await createSafeRegex(rawPattern, flags, { ...options, assertCurrent: current, operation: 'find content' });
+  await using regex = await createSafeRegex(rawPattern, flags, {
+    ...options,
+    assertCurrent: current,
+    operation: 'find content',
+    timeoutMs: resolveFindRegexTimeoutMs(options),
+  });
 
   const files = await collectFilesForSearch(basePath, query.glob, diagnostics, walkOptions);
   const discoveryCut = options.shouldContinue?.() === false;
@@ -166,8 +172,10 @@ async function scanContentQuery(
   const skips = createSearchSkips();
   const literal = requiredLiteral(searchedPattern, query.case_sensitive === false);
   const firstPass = async (): Promise<ReadonlySet<string> | null> => {
+    if (options.shouldContinue?.() === false) return null;
     const pattern = await ripgrepPattern(runtime, regex, rawPattern, query.case_sensitive === false, files.length);
-    return pattern ? ripgrepFirstPass(pattern, basePath, files, options.signal) : null;
+    if (!pattern || options.shouldContinue?.() === false) return null;
+    return ripgrepFirstPass(pattern, basePath, files, options.signal, options.budgetSignal);
   };
 
   if (query.negate) {
@@ -177,10 +185,10 @@ async function scanContentQuery(
     const candidates = await firstPass();
     const scan = new BatchedLineScan(regex);
     const textFiles: string[] = [];
+    let negateStoppedAt: number | undefined;
     for (let start = 0; start < files.length; start += SEARCH_READ_CONCURRENCY) {
       if (options.shouldContinue?.() === false) {
-        addFindWarning(diagnostics, `Stopped at the time budget: checked ${start} of ${files.length} files, so the list of non-matching files is incomplete. `
-          + "Narrow 'path' or 'glob', or pass a larger timeout_ms.");
+        negateStoppedAt = start;
         break;
       }
       // A binary file is not "text without the pattern": readSearchFile skips it.
@@ -195,8 +203,19 @@ async function scanContentQuery(
         await scan.add(file, read.text);
       }
     }
-    const matched = new Set((await scan.finish()).map((hit) => hit.file));
-    for (const file of textFiles) if (!matched.has(file)) nonMatchingFiles.push(file);
+    const skipFinish = options.shouldContinue?.() === false && scan.pendingCount() > 0;
+    const uncheckedPending = skipFinish ? scan.pendingFiles() : undefined;
+    const hits = skipFinish ? scan.collectedHits() : await scan.finish();
+    if (skipFinish || negateStoppedAt !== undefined) {
+      const checked = Math.max(0, (negateStoppedAt ?? files.length) - (uncheckedPending?.size ?? 0));
+      addFindWarning(diagnostics, `Stopped at the time budget: checked ${checked} of ${files.length} files, so the list of non-matching files is incomplete. `
+        + "Narrow 'path' or 'glob', or pass a larger timeout_ms.");
+    }
+    const matched = new Set(hits.map((hit) => hit.file));
+    for (const file of textFiles) {
+      if (uncheckedPending?.has(file)) continue;
+      if (!matched.has(file)) nonMatchingFiles.push(file);
+    }
     addSearchSkipWarnings(diagnostics, skips);
     const reported = await onlyReadable(nonMatchingFiles);
     noteRestricted();
@@ -234,8 +253,12 @@ async function scanContentQuery(
     // then one read; text or binary is decided from the bytes in hand) and its
     // lines go to the isolated regex executor in batches of many files, one
     // round trip per batch.
-    const plan = await ripgrepPattern(runtime, regex, rawPattern, query.case_sensitive === false, files.length);
-    if (plan) candidates = await ripgrepFirstPass(plan, basePath, files, options.signal);
+    if (options.shouldContinue?.() !== false) {
+      const plan = await ripgrepPattern(runtime, regex, rawPattern, query.case_sensitive === false, files.length);
+      if (plan && options.shouldContinue?.() !== false) {
+        candidates = await ripgrepFirstPass(plan, basePath, files, options.signal, options.budgetSignal);
+      }
+    }
     const scanFiles = candidates ? files.filter((file) => candidates!.has(file)) : files;
     const passed = files.length - scanFiles.length;
     // A broad result is the one a later page asks for again: the files rg passed
@@ -265,7 +288,12 @@ async function scanContentQuery(
         await scan.add(file, read.text);
       }
     }
-    for (const hit of await scan.finish()) {
+    const skipFinish = options.shouldContinue?.() === false && scan.pendingCount() > 0;
+    if (skipFinish) {
+      scanStoppedAt = Math.max(passed, (scanStoppedAt ?? (passed + scanFiles.length)) - scan.pendingCount());
+    }
+    const hits = skipFinish ? scan.collectedHits() : await scan.finish();
+    for (const hit of hits) {
       const lines = hit.searchable.split('\n');
       const fileMatches: ContentMatch[] = [];
       for (const i of hit.lines) {
@@ -488,18 +516,26 @@ async function ripgrepPattern(
   return { rg, pattern: translated };
 }
 
+function combineAbortSignals(a: AbortSignal | undefined, b: AbortSignal | undefined): AbortSignal | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return AbortSignal.any([a, b]);
+}
+
 /** The files rg says may hold a match, or null when rg did not answer (the search then reads every file). */
 async function ripgrepFirstPass(
   plan: { readonly rg: string; readonly pattern: string },
   basePath: string,
   files: readonly string[],
   signal: AbortSignal | undefined,
+  budgetSignal?: AbortSignal | undefined,
 ): Promise<ReadonlySet<string> | null> {
+  const combinedSignal = combineAbortSignals(signal, budgetSignal);
   try {
-    return await ripgrepCandidates(plan.rg, basePath, files, plan.pattern, signal);
+    return await ripgrepCandidates(plan.rg, basePath, files, plan.pattern, combinedSignal);
   } catch (error) {
     if (signal?.aborted) throw error;
-    // rg could not be started: the search reads every file, as on a host without rg.
+    // Budget expiry or rg could not be started: the caller stops at its budget check or reads every file.
     return null;
   }
 }
@@ -539,6 +575,18 @@ class BatchedLineScan {
     this.batch.push({ file, content, searchable, lineCount: countLines(searchable) });
     this.batchChars += searchable.length + 1;
     if (this.batchChars >= SCAN_BATCH_CHARS || this.batch.length >= SCAN_BATCH_FILES) await this.flush();
+  }
+
+  pendingCount(): number {
+    return this.batch.length;
+  }
+
+  pendingFiles(): ReadonlySet<string> {
+    return new Set(this.batch.map((entry) => entry.file));
+  }
+
+  collectedHits(): readonly ScanHit[] {
+    return this.hits;
   }
 
   async finish(): Promise<readonly ScanHit[]> {

@@ -19,6 +19,7 @@ import type {
   AgentRecord,
   AgentWorkDelegation,
   DelegatedWork,
+  DelegatedWorkActivityEntry,
   DelegatedWorkChildSummary,
   DelegatedWorkRunView,
   DelegatedWorkStep,
@@ -46,7 +47,37 @@ const GOAL_LIMIT = 20_000;
 type Answer = Readonly<Record<string, unknown>>;
 const record = (value: unknown): Answer => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Answer : {};
 const text = (value: unknown): string => typeof value === 'string' ? value.trim() : '';
+const num = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 const list = (value: unknown): readonly unknown[] => Array.isArray(value) ? value : [];
+
+function normalizeActivityKind(value: string): DelegatedWorkActivityEntry['kind'] {
+  if (value === 'phase' || value === 'tool' || value === 'message' || value === 'check')
+    return value;
+  return undefined;
+}
+
+function extractActivityEntries(raw: unknown): readonly DelegatedWorkActivityEntry[] {
+  const entries: DelegatedWorkActivityEntry[] = [];
+  for (const item of list(raw)) {
+    const rec = record(item);
+    const entryText = text(rec['text']);
+    const at = num(rec['at']);
+    if (!entryText || at === undefined) continue;
+    const kind = normalizeActivityKind(text(rec['kind']));
+    const state = text(rec['state']) || undefined;
+    const agentId = text(rec['agentId']) || undefined;
+    const agentLabel = text(rec['agentLabel']) || undefined;
+    entries.push({
+      at,
+      text: entryText,
+      ...(kind !== undefined ? { kind } : {}),
+      ...(state !== undefined ? { state } : {}),
+      ...(agentId !== undefined ? { agentId } : {}),
+      ...(agentLabel !== undefined ? { agentLabel } : {}),
+    });
+  }
+  return entries;
+}
 
 /** Where a piece of work stands, as the Work place says it (work-place.ts STATE_WORDS). */
 const STATE_WORDS: Readonly<Record<string, string>> = {
@@ -65,7 +96,10 @@ function shortTitleOf(raw: string): string {
 function stepProgressSummary(state: string, runView: Answer): string {
   const steps = list(runView['steps']).map(record);
   if (steps.length === 0) {
-    return state === 'running' || state === 'starting' ? 'planning steps on the daemon' : (STATE_WORDS[state] ?? state);
+    const planningPhase = text(runView['planningPhase']);
+    return state === 'running' || state === 'starting'
+      ? (planningPhase || 'planning steps on the daemon')
+      : (STATE_WORDS[state] ?? state);
   }
   const done = steps.filter((step) => {
     const status = text(step['status']);
@@ -97,6 +131,9 @@ function stepProgressSummary(state: string, runView: Answer): string {
 
 /** Minimum interval between fleet-driven delegated-work refreshes so child tool chatter doesn't hammer `work.list`. */
 const FLEET_REFRESH_DEBOUNCE_MS = 750;
+/** Watchdog refresh cadence so long same-state daemon runs still pull real progress when no coarse SSE transition fires. */
+const WATCHDOG_REFRESH_INTERVAL_MS = 45_000;
+const WATCHDOG_REFRESH_QUIET_MS = 40_000;
 
 /** Extract structured run info from a `work.list` entry's `run` payload for live agent tabs and work-tree rows. */
 export function extractDelegatedWorkRunView(workId: string, state: string, runView: Answer): DelegatedWorkRunView {
@@ -104,19 +141,26 @@ export function extractDelegatedWorkRunView(workId: string, state: string, runVi
   const status = text(runView['status']) || state || 'running';
   const statusLine = text(runView['statusLine']) || undefined;
   const held = text(runView['held']) || undefined;
+  const planningPhase = text(runView['planningPhase']) || undefined;
+  const lastActivityAt = num(runView['lastActivityAt']);
+  const recentActivity = extractActivityEntries(runView['recentActivity']);
   const steps: DelegatedWorkStep[] = list(runView['steps']).map((entry) => {
     const step = record(entry);
     const id = text(step['id']);
     const stepTitle = text(step['title']) || id || 'step';
     const stepStatus = text(step['status']) || 'pending';
     const role = text(step['role']) || undefined;
+    const agentId = text(step['agentId']) || undefined;
+    const model = text(step['model']) || undefined;
     const activity = text(step['activity']) || undefined;
-    const heardAt = typeof step['heardAt'] === 'number' && Number.isFinite(step['heardAt']) ? step['heardAt'] : undefined;
+    const heardAt = num(step['heardAt']);
     return {
       id: id || stepTitle,
       title: stepTitle,
       status: stepStatus,
       ...(role !== undefined ? { role } : {}),
+      ...(agentId !== undefined ? { agentId } : {}),
+      ...(model !== undefined ? { model } : {}),
       ...(activity !== undefined ? { activity } : {}),
       ...(heardAt !== undefined ? { heardAt } : {}),
     };
@@ -131,9 +175,18 @@ export function extractDelegatedWorkRunView(workId: string, state: string, runVi
     const model = text(child['model']) || undefined;
     const childState = text(child['state']) || text(child['status']) || 'running';
     const activity = text(child['activity']) || undefined;
-    const elapsedMs = typeof child['elapsedMs'] === 'number' && Number.isFinite(child['elapsedMs']) ? child['elapsedMs'] : undefined;
-    const startedAt = typeof child['startedAt'] === 'number' && Number.isFinite(child['startedAt']) ? child['startedAt'] : undefined;
+    const elapsedMs = num(child['elapsedMs']);
+    const startedAt = num(child['startedAt']);
     const contractUnitId = text(child['contractUnitId']) || undefined;
+    const childLastActivityAt = num(child['lastActivityAt']);
+    const toolCalls = num(child['toolCalls']);
+    const turnCount = num(child['turnCount']);
+    const inputTokens = num(child['inputTokens']);
+    const outputTokens = num(child['outputTokens']);
+    const cacheReadTokens = num(child['cacheReadTokens']);
+    const filesRead = num(child['filesRead']);
+    const filesChanged = num(child['filesChanged']);
+    const childRecentActivity = extractActivityEntries(child['recentActivity']);
     activeChildren.push({
       id: id || label,
       label,
@@ -144,6 +197,15 @@ export function extractDelegatedWorkRunView(workId: string, state: string, runVi
       ...(elapsedMs !== undefined ? { elapsedMs } : {}),
       ...(startedAt !== undefined ? { startedAt } : {}),
       ...(contractUnitId !== undefined ? { contractUnitId } : {}),
+      ...(childLastActivityAt !== undefined ? { lastActivityAt: childLastActivityAt } : {}),
+      ...(toolCalls !== undefined ? { toolCalls } : {}),
+      ...(turnCount !== undefined ? { turnCount } : {}),
+      ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+      ...(filesRead !== undefined ? { filesRead } : {}),
+      ...(filesChanged !== undefined ? { filesChanged } : {}),
+      ...(childRecentActivity.length > 0 ? { recentActivity: childRecentActivity } : {}),
     });
   }
   return {
@@ -153,6 +215,9 @@ export function extractDelegatedWorkRunView(workId: string, state: string, runVi
     status,
     ...(statusLine !== undefined ? { statusLine } : {}),
     ...(held !== undefined ? { held } : {}),
+    ...(planningPhase !== undefined ? { planningPhase } : {}),
+    ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+    ...(recentActivity.length > 0 ? { recentActivity } : {}),
     steps,
     ...(activeChildren.length > 0 ? { activeChildren } : {}),
   };
@@ -160,9 +225,11 @@ export function extractDelegatedWorkRunView(workId: string, state: string, runVi
 
 /** Stable comparison string so progress emits whenever either the text line or structured run details change. */
 function delegatedRunFingerprint(run: DelegatedWorkRunView): string {
-  const stepPart = run.steps.map((s) => `${s.id}:${s.status}:${s.title}:${s.role ?? ''}:${s.activity ?? ''}:${s.heardAt ?? ''}`).join('|');
-  const childPart = (run.activeChildren ?? []).map((c) => `${c.id}:${c.state}:${c.activity ?? ''}`).join('|');
-  return `${run.contractId ?? ''}|${run.state ?? ''}|${run.status}|${run.statusLine ?? ''}|${run.held ?? ''}|${stepPart}|${childPart}`;
+  const stepPart = run.steps.map((s) => `${s.id}:${s.status}:${s.title}:${s.role ?? ''}:${s.agentId ?? ''}:${s.model ?? ''}:${s.activity ?? ''}:${s.heardAt ?? ''}`).join('|');
+  const childPart = (run.activeChildren ?? []).map((c) => `${c.id}:${c.state}:${c.activity ?? ''}:${c.toolCalls ?? ''}:${c.turnCount ?? ''}:${c.outputTokens ?? ''}:${c.lastActivityAt ?? ''}:${c.recentActivity?.length ?? 0}`).join('|');
+  const lastActivity = run.recentActivity?.at(-1);
+  const activityPart = `${run.recentActivity?.length ?? 0}:${lastActivity?.at ?? ''}:${lastActivity?.text ?? ''}`;
+  return `${run.contractId ?? ''}|${run.state ?? ''}|${run.status}|${run.statusLine ?? ''}|${run.held ?? ''}|${run.planningPhase ?? ''}|${run.lastActivityAt ?? ''}|${activityPart}|${stepPart}|${childPart}`;
 }
 
 /** Format the live progress line reported to the terminal while a delegated work runs on the daemon. */
@@ -277,16 +344,24 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
       const settled = new Promise<void>((resolve) => { settle = resolve; });
       let stopFollowing: () => void = () => {};
       let fleetDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+      let watchdogTimer: ReturnType<typeof setInterval> | null = null;
       const clearFleetDebounce = (): void => {
         if (fleetDebounceTimer !== null) {
           clearTimeout(fleetDebounceTimer);
           fleetDebounceTimer = null;
         }
       };
+      const clearWatchdog = (): void => {
+        if (watchdogTimer !== null) {
+          clearInterval(watchdogTimer);
+          watchdogTimer = null;
+        }
+      };
       const finish = (update?: DelegatedWorkUpdate): void => {
         if (ended) return;
         ended = true;
         clearFleetDebounce();
+        clearWatchdog();
         if (update) report(update);
         stopFollowing();
         following.delete(end);
@@ -297,8 +372,10 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
       const end = (): void => finish();
       following.add(end);
 
-      let lastLine = '';
-      let lastRunFingerprint = '';
+      let lastLine = initialLine;
+      let lastRunFingerprint = delegatedRunFingerprint(initialRun);
+      let lastReadAt = Date.now();
+      let isActiveState = !planWaiting;
       let reading = false;
       let again = false;
       const read = async (): Promise<void> => {
@@ -308,6 +385,7 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
         try {
           do {
             again = false;
+            lastReadAt = Date.now();
             const work = await readWork(workId).catch((error: unknown) => {
               logger.debug('[work delegation] the work could not be read; it is read again on the next change', { workId, error: summarizeError(error) });
               return null;
@@ -326,9 +404,13 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
               // The run's own line says "The work failed: <why>"; the why alone is said here.
               const why = (text(runView['statusLine']) || text(record(work['attempt'])['blocker']) || 'it failed')
                 .replace(/^(?:The work failed:\s*)+/iu, '').replace(/[.\s]+$/u, '');
+              const partialOutput = typeof runView['partialOutput'] === 'string' && runView['partialOutput'].trim().length > 0
+                ? runView['partialOutput']
+                : undefined;
               finish({
                 kind: 'failed',
                 error: `The work "${title}" failed: ${why}. It is in Work, where it can be asked for again.`,
+                ...(partialOutput !== undefined ? { partialOutput } : {}),
                 ...(contractId ? { contractId } : {}),
                 run: structuredRun,
               });
@@ -338,6 +420,7 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
               finish({ kind: 'stopped', reason: `the work "${title}" was stopped`, ...(contractId ? { contractId } : {}), run: structuredRun });
               return;
             }
+            isActiveState = state === 'running' || state === 'starting';
             const line = formatDelegatedWorkProgress(title, state, runView);
             const runFp = delegatedRunFingerprint(structuredRun);
             if (line !== lastLine || runFp !== lastRunFingerprint) {
@@ -397,6 +480,12 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
           }
         },
       );
+      watchdogTimer = setInterval(() => {
+        if (ended || !isActiveState || reading) return;
+        if (Date.now() - lastReadAt < WATCHDOG_REFRESH_QUIET_MS) return;
+        void read();
+      }, WATCHDOG_REFRESH_INTERVAL_MS);
+      watchdogTimer.unref?.();
       void read();
       return {
         workId,

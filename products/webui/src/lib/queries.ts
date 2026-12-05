@@ -17,6 +17,8 @@ export const queryKeys = {
   contracts: ['contracts'] as const,
   contractList: (revision: number, includeTerminal: boolean) => ['contracts', revision, 'list', includeTerminal] as const,
   contractDetail: (revision: number, id: string) => ['contracts', revision, 'detail', id] as const,
+  /** Live delegated work snapshots (`capabilities.run` `work.list`) carrying planning phase, active children and recent activity. */
+  workList: ['work', 'list'] as const,
   tasks: ['tasks'] as const,
   // The project work plan, read again only when a planner event or an edit
   // carries a revision other than the one shown (hooks/useWorkPlan.ts).

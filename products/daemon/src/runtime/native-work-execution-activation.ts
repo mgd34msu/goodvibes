@@ -2,7 +2,9 @@
 import { createAgentExecutionGraph } from '@goodvibes/engine/platform/platform/runtime/operations';
 import { ProcessManager, TURN_EXEC_CONTAINMENT, cancelAllAgentRuns, type AgentFleetOwnership } from '@goodvibes/engine/platform/platform/tools';
 import type { AgentOrchestrator } from '@goodvibes/engine/platform/platform/agents';
+import type { WorkAgentInspection } from '@goodvibes/engine/platform/platform/control-plane';
 import type { PermissionManager } from '@goodvibes/engine/platform/platform/permissions';
+import type { ProcessRegistry } from '@goodvibes/engine/platform/platform/runtime/fleet';
 import { NativeWorkExecutionError, type NativeWorkExecutionHost } from '@goodvibes/engine/platform/platform/workflow/work-ledger/native-execution';
 import { createDaemonNativeWorkExecutionServices } from './native-work-execution-composition.js';
 import type { ContractOperatorService } from '@goodvibes/engine/platform/platform/contract';
@@ -20,6 +22,8 @@ export type NativeWorkExecutionActivationOptions = Omit<NativeOptions, 'agentMan
   readonly retry?: NativeSessionDriverOptions['retry'];
   /** Where the owner answers a paused turn's retry-or-cancel question; absent, that question cannot be answered over the operator surface. */
   readonly contractOperator?: Pick<ContractOperatorService, 'attachNative'> | undefined;
+  /** Daemon fleet registry so per-project native work agents appear in snapshot/SSE and route stop/steer. */
+  readonly processRegistry?: Pick<ProcessRegistry, 'attachNativeFleetSource' | 'getNode'> | undefined;
   /**
    * Told each time native work frees a slot of the shared fleet (an agent of its
    * graph or a session turn ended): the daemon's own manager, whose releases
@@ -31,6 +35,8 @@ export type NativeWorkExecutionActivationOptions = Omit<NativeOptions, 'agentMan
 /** Public lifetime boundary: opaque execution authority stays behind the engine host type. */
 export interface NativeWorkExecutionActivation {
   readonly fleetOwnership: () => readonly AgentFleetOwnership[];
+  /** Narrow read-only inspection of a live/recent native work agent while this activation is open. */
+  inspectAgent?(id: string): WorkAgentInspection | undefined;
   acquire(): Promise<NativeWorkExecutionHost>;
   close(): Promise<void>;
 }
@@ -48,11 +54,24 @@ export function createDaemonNativeWorkExecutionActivation(options: NativeWorkExe
   let closing: Promise<void> | undefined;
   let localFleetOwnership: NonNullable<NativeOptions['additionalFleetOwnership']> = () => [];
   let foregroundFleetOwnership: typeof localFleetOwnership = () => [];
+  let inspectCurrentAgent: ((id: string) => WorkAgentInspection | undefined) | undefined;
   async function build() {
     const graph = createAgentExecutionGraph({ runtimeBus: options.runtimeBus, workingDirectory: options.projectRoot,
       configManager: options.configManager, providerRegistry: options.providerRegistry,
       additionalFleetOwnership: () => [...(options.additionalFleetOwnership?.() ?? []), ...foregroundFleetOwnership(),
         ...options.acpHost.fleetOwnership()] });
+    let detachFleet = options.processRegistry?.attachNativeFleetSource?.({
+      id: options.projectId,
+      agentManager: graph.agentManager,
+      messageBus: graph.agentMessageBus,
+    });
+    inspectCurrentAgent = (id: string): WorkAgentInspection | undefined => {
+      const record = graph.agentManager.getStatus(id);
+      if (!record) return undefined;
+      const snapshot = graph.agentManager.getConversationSnapshot(id, { last: 16 });
+      const node = options.processRegistry?.getNode(id) ?? undefined;
+      return { record, snapshot, ...(node ? { node } : {}) };
+    };
     localFleetOwnership = () => {
       const agents = new Map<string, boolean>();
       for (const agent of [...graph.agentManager.fleetOwnership(), ...foregroundFleetOwnership()])
@@ -109,6 +128,12 @@ export function createDaemonNativeWorkExecutionActivation(options: NativeWorkExe
       foregroundFleetOwnership = driver.fleetOwnership;
       // This project's Work runner beside the other projects' (the operator reads and answers each project's own work).
       const detachNative = options.contractOperator?.attachNative(owner.runner);
+      detachFleet = options.processRegistry?.attachNativeFleetSource?.({
+        id: options.projectId,
+        agentManager: graph.agentManager,
+        messageBus: graph.agentMessageBus,
+        contractRunner: owner.runner,
+      }) ?? detachFleet;
       cancelForeground = driver.cancel;
       joinForeground = driver.join;
       releaseForeground = driver.release;
@@ -152,6 +177,8 @@ export function createDaemonNativeWorkExecutionActivation(options: NativeWorkExe
       return { execution, close() {
         if (drain) return drain;
         detachNative?.();
+        detachFleet?.();
+        inspectCurrentAgent = undefined;
         // Fence admission, abort foreground turns and cancel background work
         // before waiting on any one of their drains. The runner is told first that the daemon is closing: the agents
         // cancelled here end with it, which neither stops nor fails the work (it stands interrupted at the next start).
@@ -172,6 +199,8 @@ export function createDaemonNativeWorkExecutionActivation(options: NativeWorkExe
         return drain;
       } };
     } catch (error) {
+      detachFleet?.();
+      inspectCurrentAgent = undefined;
       cancelAllAgentRuns(graph.agentManager);
       try { await Promise.allSettled([native?.close(), processManager.close(), ...graph.agentManager.list().map(record => graph.agentManager.join(record.id))]); }
       finally { graph.agentOrchestrator.dispose(); localFleetOwnership = () => []; }
@@ -181,6 +210,7 @@ export function createDaemonNativeWorkExecutionActivation(options: NativeWorkExe
   return {
     /** Read-only resource ownership; no manager/control handle escapes. */
     fleetOwnership: () => localFleetOwnership(),
+    inspectAgent: (id: string) => inspectCurrentAgent?.(id),
     async acquire() {
       if (closed) throw new NativeWorkExecutionError('closed');
       if (!opening) {

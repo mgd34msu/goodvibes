@@ -3,7 +3,7 @@
   "product": {
     "id": "goodvibes",
     "surface": "operator",
-    "version": "3.9.1"
+    "version": "3.9.2"
   },
   "auth": {
     "modes": [
@@ -51517,6 +51517,14 @@
                     "shared"
                   ]
                 },
+                "requestedIsolation": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "worktree",
+                    "shared"
+                  ]
+                },
                 "branch": {
                   "type": "string"
                 },
@@ -56563,6 +56571,9 @@
                 "statusLine": {
                   "type": "string"
                 },
+                "planningPhase": {
+                  "type": "string"
+                },
                 "commit": {
                   "type": "object",
                   "properties": {
@@ -59869,6 +59880,14 @@
             "isolation": {
               "type": "string",
               "enum": [
+                "worktree",
+                "shared"
+              ]
+            },
+            "requestedIsolation": {
+              "type": "string",
+              "enum": [
+                "auto",
                 "worktree",
                 "shared"
               ]
@@ -64919,6 +64938,9 @@
             "statusLine": {
               "type": "string"
             },
+            "planningPhase": {
+              "type": "string"
+            },
             "commit": {
               "type": "object",
               "properties": {
@@ -68205,6 +68227,14 @@
                   "isolation": {
                     "type": "string",
                     "enum": [
+                      "worktree",
+                      "shared"
+                    ]
+                  },
+                  "requestedIsolation": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
                       "worktree",
                       "shared"
                     ]
@@ -73255,6 +73285,9 @@
                   "statusLine": {
                     "type": "string"
                   },
+                  "planningPhase": {
+                    "type": "string"
+                  },
                   "commit": {
                     "type": "object",
                     "properties": {
@@ -76824,6 +76857,14 @@
                 "isolation": {
                   "type": "string",
                   "enum": [
+                    "worktree",
+                    "shared"
+                  ]
+                },
+                "requestedIsolation": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
                     "worktree",
                     "shared"
                   ]
@@ -81872,6 +81913,9 @@
                   "type": "string"
                 },
                 "statusLine": {
+                  "type": "string"
+                },
+                "planningPhase": {
                   "type": "string"
                 },
                 "commit": {
@@ -92305,6 +92349,67 @@
         "effect": "read",
         "invokable": true,
         "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "fleet.steer",
+        "title": "Steer a Fleet Agent",
+        "description": "Queue a human steering message for one live GoodVibes-owned fleet agent (in-process agent, per-project native work agent, contract unit agent, or hosted ACP/CLI harness agent). Delivered at the agent's next turn boundary. Refuses observed-external agents with 400 INVALID_ARGUMENT (use fleet.observed.steer) and unknown ids with 404 FLEET_NODE_NOT_FOUND.",
+        "category": "fleet",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:fleet"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 20000
+            }
+          },
+          "required": [
+            "id",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "queued": {
+              "type": "boolean"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "woke": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "queued"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "replay": {
+          "in": "header",
+          "name": "Idempotency-Key",
+          "behavior": "Send a key (1 to 255 characters of letters, digits, \".\", \"_\", \":\" or \"-\") chosen once per logical request, and the same key on every retry: a repeat of the same request (for a multipart or raw upload: the same fields and file content, whatever the encoding) under the same key by the same credential, within a day and across a daemon restart, returns the first answer (with the Idempotent-Replayed: true header) instead of acting again. The same key with a different request is 409 IDEMPOTENCY_KEY_REUSED; a repeat while the first is still running is 409 IDEMPOTENCY_KEY_IN_FLIGHT (send it again with the same key after the Retry-After header's seconds, also in the body as retryAfterMs; the SDK does this within its retries); a repeat after the daemon stopped in the middle of the first is 409 IDEMPOTENCY_OUTCOME_UNKNOWN, and a repeat of a first request that failed partway is 500 IDEMPOTENCY_OUTCOME_UNKNOWN (either way: check the state, do not send again). A refusal (4xx) is not remembered, so the same key may be sent again. Over the method-invoke envelope or a WebSocket call frame the key may be sent as `idempotencyKey` beside `body`."
+        },
+        "repeat": "keyed",
         "idempotent": true
       },
       {
@@ -201909,10 +202014,10 @@
       }
     ],
     "schemaCoverage": {
-      "methods": 687,
-      "typedInputs": 682,
+      "methods": 688,
+      "typedInputs": 683,
       "genericInputs": 5,
-      "typedOutputs": 685,
+      "typedOutputs": 686,
       "genericOutputs": 2
     },
     "eventCoverage": {
@@ -201921,8 +202026,8 @@
       "withWireEvents": 36
     },
     "validationCoverage": {
-      "methods": 687,
-      "validated": 680,
+      "methods": 688,
+      "validated": 681,
       "skippedGeneric": 0,
       "skippedUntyped": 7
     }

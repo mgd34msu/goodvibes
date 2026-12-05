@@ -89,6 +89,7 @@ async function readTargetWithoutModel(deps: TargetCheckDeps, run: ContractRun, i
   const scope = gateScope(contract);
   const source = input.scope === 'deliverable' ? captureGateInput(tree, undefined, scope) : undefined;
   if (input.scope === 'deliverable') acceptedSources.delete(run);
+  context.setLivePhase?.(run, input.scope === 'group' ? 'Running group checks' : 'Running verification gates');
   const gates = await runContractGates({ configManager: context.configManager, cwd: tree, runtimeBus: context.runtimeBus, sessionId: contract.sessionId, contractId: contract.id, targetId: input.targetId, scope, project: contract.projectRoot,
     changedPaths: touchedPathsOf(contract, input.scope === 'group' ? input.unitIds : undefined), signal: run.abort.signal });
   for (const unit of contract.units.filter(unit => input.unitIds.has(unit.id))) {
@@ -186,6 +187,7 @@ async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, inpu
   const scope = gateScope(contract);
   const source = input.scope === 'deliverable' ? captureGateInput(tree, undefined, scope) : undefined;
   if (input.scope === 'deliverable') acceptedSources.delete(run);
+  context.setLivePhase?.(run, input.scope === 'group' ? 'Reviewing group evidence' : 'Reviewing deliverable evidence');
   const assembled = await assembleTargetEvidence(context, run, input, tree, scope);
   if (assembled === null) return null;
   const { evidence, rawEvidence, primary, acceptanceEvidence } = assembled;
@@ -252,6 +254,7 @@ async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, inpu
       );
     } finally { addJudgmentUsage(contract.judgmentUsage, usage); }
   };
+  context.setLivePhase?.(run, input.scope === 'group' ? 'Checking group with Jev' : 'Checking deliverables with Jev');
   let judgment = await readFulfillment();
   assertOwnedContractSource(contract);
   if (run.terminal) { judgment.recordAction('discarded: the contract already ended'); return null; }
@@ -262,6 +265,7 @@ async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, inpu
   let originalObligations: OriginalObligationReceipt | undefined;
   let recordedCheck: TargetReading | null | undefined;
   if (input.scope === 'deliverable') {
+    context.setLivePhase?.(run, 'Reviewing final answer with Jev');
     const reviewed = await runFinalAnswerReview({
       context, run, input, judgedCriteria, evidenceOutput: evidence.output, fulfillmentEvidence, primary,
       judgment, reviewBattery, reviewPolicy, bindNativeInput,
@@ -281,6 +285,7 @@ async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, inpu
   if (answerReview?.passed && (criterionVerdict(judgment.goal) !== 'met'
     || judgment.criteria.some(reading => criterionVerdict(reading) !== 'met'))) {
     judgment.recordAction('requirements require reassessment with the completed independent content review');
+    context.setLivePhase?.(run, 'Re-checking deliverables with Jev');
     judgment = await readFulfillment(answerReview, judgment);
     effectiveGoal = judgment.goal;
   }

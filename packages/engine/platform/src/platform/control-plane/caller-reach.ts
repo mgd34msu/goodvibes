@@ -251,7 +251,7 @@ const SHARED_RECORD_MAKERS: Readonly<Record<string, (body: Record<string, unknow
 export const OWN_RECORD_CHANGES: ReadonlySet<string> = new Set([
   'sessions.close', 'sessions.reopen', 'sessions.detach', 'sessions.delete', 'sessions.messages.create', 'sessions.steer',
   'sessions.followUp', 'sessions.inputs.cancel', 'sessions.inputs.deliver', 'sessions.checkpoints.changed', 'sessions.register',
-  'tasks.create', 'tasks.cancel', 'tasks.retry', 'fleet.stop', 'fleet.interrupt', 'fleet.resume',
+  'tasks.create', 'tasks.cancel', 'tasks.retry', 'fleet.stop', 'fleet.interrupt', 'fleet.resume', 'fleet.steer',
   'automation.jobs.create', 'automation.jobs.update', 'automation.jobs.delete', 'automation.jobs.enable', 'automation.jobs.disable',
   'automation.jobs.run', 'automation.runs.cancel', 'automation.runs.retry', 'automation.schedules.create', 'automation.schedules.delete',
   'automation.schedules.resume', 'automation.schedules.pause', 'automation.schedules.run',

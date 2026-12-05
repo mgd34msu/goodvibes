@@ -72,7 +72,7 @@ export const builtinGatewayFleetControlMethodDescriptors: readonly GatewayMethod
   }),
 ];
 
-export type FleetControlRegistry = Pick<ProcessRegistry, 'getNode' | 'kill' | 'interrupt' | 'resume'>;
+export type FleetControlRegistry = Pick<ProcessRegistry, 'getNode' | 'kill' | 'interrupt' | 'resume' | 'steer'>;
 
 const CAPABILITY_FOR: Readonly<Record<FleetControlAction, keyof ProcessNode['capabilities']>> = {
   stop: 'killable',
@@ -114,10 +114,45 @@ export function createFleetControlHandler(registry: FleetControlRegistry, action
   };
 }
 
-/** Attach the three handlers to descriptors the catalog already lists. */
+export const FLEET_STEER_MAX_TEXT_LENGTH = 20_000;
+
+export function createFleetSteerHandler(registry: Pick<ProcessRegistry, 'getNode' | 'steer'>): GatewayMethodHandler {
+  return (invocation) => {
+    const params = readInvocationParams(invocation);
+    const id = typeof params.id === 'string' ? params.id.trim() : '';
+    if (!id) throw new GatewayVerbError('id is required', 'INVALID_ARGUMENT', 400, 'id');
+    const text = typeof params.text === 'string' ? params.text.trim() : '';
+    if (!text) throw new GatewayVerbError('text is required', 'INVALID_ARGUMENT', 400, 'text');
+    if (text.length > FLEET_STEER_MAX_TEXT_LENGTH) {
+      throw new GatewayVerbError(`text must be at most ${FLEET_STEER_MAX_TEXT_LENGTH} characters`, 'INVALID_ARGUMENT', 400, 'text');
+    }
+    const node = registry.getNode(id);
+    if (!node) {
+      throw new GatewayVerbError(`No fleet node ${id} on this daemon. List the fleet with fleet.snapshot and use a current id.`, 'FLEET_NODE_NOT_FOUND', 404);
+    }
+    if (node.kind === 'observed-external') {
+      throw new GatewayVerbError('Observed external agents cannot be steered via fleet.steer; use fleet.observed.steer instead.', 'INVALID_ARGUMENT', 400, 'id');
+    }
+    const result = registry.steer(id, text);
+    const queued = result.queued === true;
+    const messageId = result.queued === true ? result.messageId : undefined;
+    const woke = result.queued === true ? result.woke : undefined;
+    const reason = result.queued !== true ? result.reason : undefined;
+    return {
+      queued,
+      ...(messageId ? { messageId } : {}),
+      ...(woke !== undefined ? { woke } : {}),
+      ...(reason ? { reason } : {}),
+    };
+  };
+}
+
+/** Attach the fleet control handlers (`fleet.stop`, `fleet.interrupt`, `fleet.resume`, `fleet.steer`) to descriptors the catalog already lists. */
 export function registerFleetControlGatewayMethods(catalog: GatewayMethodCatalog, registry: FleetControlRegistry): void {
   for (const [id, action] of [['fleet.stop', 'stop'], ['fleet.interrupt', 'interrupt'], ['fleet.resume', 'resume']] as const) {
     const descriptor = catalog.get(id);
     if (descriptor) catalog.register(descriptor, createFleetControlHandler(registry, action), { replace: true });
   }
+  const steerDescriptor = catalog.get('fleet.steer');
+  if (steerDescriptor) catalog.register(steerDescriptor, createFleetSteerHandler(registry), { replace: true });
 }

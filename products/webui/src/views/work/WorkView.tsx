@@ -71,6 +71,7 @@ import { useContractScope } from '../../hooks/useContracts';
 import type { ClientLifetime } from '../../lib/client-lifetime';
 import { ContractDetail } from './ContractDetail';
 import { ProcessDetail } from './ProcessDetail';
+import { findWorkChildForNode, findWorkRunForContract, selectChildAgentNodes } from './WorkLiveActivity';
 import { SessionDetail, type SessionTab } from './SessionDetail';
 import { TaskDetail } from './TaskDetail';
 import { WorkPlanPanel } from './WorkPlanPanel';
@@ -399,6 +400,7 @@ function WorkViewContent({ contractScope, tab, subscriptionActive = true, sessio
   const refreshAll = () => {
     void Promise.all([
       queryClient.invalidateQueries({ queryKey: queryKeys.contracts }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.workList }),
       queryClient.invalidateQueries({ queryKey: queryKeys.workPlan }),
       queryClient.invalidateQueries({ queryKey: queryKeys.ownerInbox }),
       data.snapshot.refetch(),
@@ -430,10 +432,19 @@ function WorkViewContent({ contractScope, tab, subscriptionActive = true, sessio
     const [type, ...rest] = selectedKey.split(':');
     const id = rest.join(':');
     switch (type) {
-      case 'contract':
+      case 'contract': {
+        const workRun = findWorkRunForContract(data.workRuns, id);
         return <ContractDetail key={id} id={id} lifetime={contractScope} live={subscriptionActive} onClose={closeDetail}
+          allFleetNodes={data.liveNodes}
+          childNodes={selectChildAgentNodes(data.liveNodes, {
+            contractId: id,
+            agentIds: workRun?.activeChildren.map((child) => child.id),
+          })}
+          workRun={workRun}
+          onOpenItem={openItem}
           onOpenProcess={data.liveNodes.some((node) => node.kind === 'contract' && node.id === `contract:${id}`)
             ? () => openItem(`fleet:contract:${id}`) : undefined} />;
+      }
       case 'approval': {
         const record = data.approvalRecords.find((a) => a.id === id);
         const ask = asks.find((entry) => entry.key === selectedKey) ?? (record ? approvalAsk(record) : undefined);
@@ -445,10 +456,23 @@ function WorkViewContent({ contractScope, tab, subscriptionActive = true, sessio
       }
       case 'fleet': {
         const node = data.nodes.find((n) => n.id === id) ?? data.liveNodes.find((n) => n.id === id);
+        const contractId = node?.kind === 'contract' && node.id.startsWith('contract:') ? node.id.slice('contract:'.length) : undefined;
+        const workRun = findWorkRunForContract(data.workRuns, contractId);
+        const workChild = node ? findWorkChildForNode(data.workRuns, node.id) : undefined;
+        const childNodes = node
+          ? selectChildAgentNodes(data.liveNodes, {
+              parentId: node.id,
+              contractId,
+              agentIds: workRun?.activeChildren.map((child) => child.id),
+            })
+          : [];
         return node ? (
           <ProcessDetail
             key={node.id}
             node={node}
+            childNodes={childNodes}
+            workRun={workRun}
+            workChild={workChild}
             archived={archived}
             approvals={data.approvalRecords}
             onOpenItem={openItem}

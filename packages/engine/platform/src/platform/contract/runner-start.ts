@@ -219,6 +219,7 @@ export function createRunnerStart(startDeps: RunnerStartDeps): RunnerStart {
       ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
       projectRoot: input.projectRoot,
       ...execution,
+      ...(input.isolation !== undefined ? { requestedIsolation: input.isolation } : {}),
       ...(input.budget === undefined ? {} : { budget: input.budget }),
       ...(input.nativeSource === undefined ? {} : { nativeSource: input.nativeSource }),
       goal: input.nativeSource?.goal ?? originalSource?.goal ?? '',

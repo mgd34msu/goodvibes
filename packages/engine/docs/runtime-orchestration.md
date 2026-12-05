@@ -530,9 +530,9 @@ for the owner in Waiting for you:
 | `contract.gates` | typecheck, lint and build, all off | Quality gate commands run at each completion check; each runs only once you enable it (`enabled: true`). A gate command runs until it exits or the work is stopped: no clock stops it, so a command left in watch mode runs on, its step shown being checked, until you stop the work. Any gate, `test` included, passes or fails on its command's exit code; under `bun test` its assertion counts are recorded too. A list with a gate that cannot run (missing name or command, a wrong option, a name used twice, an enabled gate with an empty command) is refused when saved, and a contract reports it when it starts. A gate named `test`, enabled or not, is also the command "Run the project's tests" (Code and changes) runs |
 | `contract.acceptanceStakes` | `high` | Which declared pass band the judges use: `high` or `critical` |
 | `contract.midRunChecks` | `true` | Check a unit after turns that write, edit or run commands, once a criterion already reads met (before that nothing can regress) |
-| `contract.evidenceNudgeLimit` | `0` (no limit) | Unsettled checks before the owner is asked; with `0` the owner is not asked on this count, and `contract.stallLimit` still applies |
+| `contract.evidenceNudgeLimit` | `3` | Unsettled checks before the owner is asked; with `0` the owner is not asked on this count, and `contract.stallLimit` still applies |
 | `contract.stallLimit` | `3` | Consecutive checks without progress that make a stall |
-| `contract.maxNudgesPerUnit` | `0` (no limit) | Nudge ceiling per unit; with `0` a unit is not stopped on this count |
+| `contract.maxNudgesPerUnit` | `6` | Nudge ceiling per unit; with `0` a unit is not stopped on this count |
 | `contract.maxFixRounds` | `3` | Fix groups plus fresh agents before the owner decides; `0` removes this limit |
 | `contract.planRepairLimit` | `3` | Planner repairs before the owner decides; a round that repeats the previous round's problems goes to the owner at once; `0` removes this limit |
 | `contract.judgmentCallBudget` | `400` | Decision-model calls one contract may spend; when spent, the next correction asks the owner and says what was spent (`0` off) |

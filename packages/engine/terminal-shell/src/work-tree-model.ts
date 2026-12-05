@@ -74,6 +74,8 @@ export interface BeadModel {
     readonly expanded: boolean;
     /** A correction row can identify the finding it answers. */
     readonly answers?: string | undefined;
+    /** When clicking/pressing Enter on this bead opens an agent tab directly (e.g. daemon child or step). */
+    readonly agentId?: string | undefined;
 }
 export interface LaneModel {
     readonly id: LaneId;
@@ -488,6 +490,68 @@ function daemonChildRows(ctx: BuildContext, children: readonly NonNullable<Agent
                     body,
                     open: body !== null && ctx.collapse.get(key) === false,
                     expanded: ctx.collapse.get(beadMoreKeyOf(id)) === true,
+                    agentId: child.id,
+                },
+            },
+        };
+    });
+}
+function delegatedChildSummaryRows(
+    ctx: BuildContext,
+    children: readonly NonNullable<NonNullable<AgentLaneInfo['delegatedRun']>['activeChildren']>[number][],
+    lane: LaneId,
+    scope: string,
+): TimedRow[] {
+    return children.map((child) => {
+        const id = `${scope}daemon:${child.id}`;
+        const key = beadKeyOf(id);
+        ctx.beadKeys.push(key);
+        const status = delegatedStepStatus(child.state);
+        if (status === 'run' || status === 'wait')
+            ctx.live = true;
+        const elapsed = child.elapsedMs !== undefined
+            ? formatBeadTime(child.elapsedMs)
+            : child.startedAt !== undefined
+                ? formatBeadTime(Math.max(0, ctx.now - child.startedAt))
+                : undefined;
+        const displayName = child.role
+            ? (child.label && child.label.toLowerCase() !== child.role.toLowerCase() && child.label !== child.id
+                ? `${child.role} · ${child.label}`
+                : child.role)
+            : (child.label || child.id);
+        const activity = child.activity?.trim();
+        const detailParts = [child.model, child.state, activity].filter(Boolean);
+        const lines = [
+            `${displayName} (${child.state})`,
+            ...(child.model ? [`Model: ${child.model}`] : []),
+            ...(activity ? [`Activity: ${activity}`] : []),
+            ...(elapsed ? [`Elapsed: ${elapsed}`] : []),
+        ].map(cellText);
+        const body: BeadBody | null = lines.length > 0 ? { kind: 'text', lines } : null;
+        return {
+            t: child.startedAt,
+            row: {
+                kind: 'bead',
+                bead: {
+                    id,
+                    lane,
+                    call: { id, name: 'agent', arguments: {} },
+                    messageIndex: -1,
+                    resultIndex: undefined,
+                    scope,
+                    result: lines.join('\n'),
+                    status,
+                    name: cellText(displayName),
+                    arg: firstLine(activity ?? child.model ?? child.state, 100),
+                    summary: {
+                        text: cellText(detailParts.join(' · ') || child.state),
+                        tone: status === 'ok' ? 'good' : status === 'err' ? 'bad' : status === 'wait' ? 'warn' : 'faint',
+                    },
+                    time: elapsed,
+                    body,
+                    open: body !== null && ctx.collapse.get(key) === false,
+                    expanded: ctx.collapse.get(beadMoreKeyOf(id)) === true,
+                    agentId: child.id,
                 },
             },
         };
@@ -496,7 +560,24 @@ function daemonChildRows(ctx: BuildContext, children: readonly NonNullable<Agent
 function delegatedLaneRows(ctx: BuildContext, info: AgentLaneInfo, lane: LaneId, scope: string): TimedRow[] {
     const out: TimedRow[] = [];
     const run = info.delegatedRun;
+    const matchedStepAgentIds = new Set<string>();
     if (run && run.steps.length > 0) {
+        const unitToAgentId = new Map<string, string>();
+        for (const child of run.activeChildren ?? []) {
+            if (child.contractUnitId)
+                unitToAgentId.set(child.contractUnitId, child.id);
+        }
+        for (const child of info.daemonChildren ?? []) {
+            const raw = typeof child.raw === 'object' && child.raw !== null ? child.raw as Record<string, unknown> : undefined;
+            if (typeof raw?.['contractUnitId'] === 'string' && raw['contractUnitId']) {
+                unitToAgentId.set(raw['contractUnitId'], child.id);
+            }
+            else if (run.contractId && child.parentId?.startsWith(`unit:${run.contractId}:`)) {
+                const unitId = child.parentId.slice(`unit:${run.contractId}:`.length);
+                if (unitId)
+                    unitToAgentId.set(unitId, child.id);
+            }
+        }
         for (const step of run.steps) {
             const id = `${scope}step:${step.id}`;
             const key = beadKeyOf(id);
@@ -504,10 +585,13 @@ function delegatedLaneRows(ctx: BuildContext, info: AgentLaneInfo, lane: LaneId,
             const status = delegatedStepStatus(step.status);
             if (status === 'run' || status === 'wait')
                 ctx.live = true;
+            const matchedAgentId = step.agentId ?? unitToAgentId.get(step.id);
+            if (matchedAgentId !== undefined)
+                matchedStepAgentIds.add(matchedAgentId);
             const roleTag = step.role ? `${step.role} · ` : '';
             const lines = [
                 `${step.id} · ${step.title}`,
-                `Status: ${step.status}${step.role ? ` (${step.role})` : ''}`,
+                `Status: ${step.status}${step.role ? ` (${step.role})` : ''}${step.model ? ` · ${step.model}` : ''}`,
                 ...(step.activity ? [`Activity: ${step.activity}`] : []),
             ].map(cellText);
             const body: BeadBody | null = { kind: 'text', lines };
@@ -534,13 +618,23 @@ function delegatedLaneRows(ctx: BuildContext, info: AgentLaneInfo, lane: LaneId,
                         body,
                         open: ctx.collapse.get(key) === false,
                         expanded: ctx.collapse.get(beadMoreKeyOf(id)) === true,
+                        ...(matchedAgentId !== undefined ? { agentId: matchedAgentId } : {}),
                     },
                 },
             });
         }
     }
+    const emittedDaemonChildIds = new Set<string>();
     if (info.daemonChildren && info.daemonChildren.length > 0) {
+        for (const child of info.daemonChildren)
+            emittedDaemonChildIds.add(child.id);
         out.push(...daemonChildRows(ctx, info.daemonChildren, lane, scope));
+    }
+    const unmatchedRunChildren = (run?.activeChildren ?? []).filter(
+        (child) => !emittedDaemonChildIds.has(child.id) && !matchedStepAgentIds.has(child.id),
+    );
+    if (unmatchedRunChildren.length > 0) {
+        out.push(...delegatedChildSummaryRows(ctx, unmatchedRunChildren, lane, scope));
     }
     if (out.length === 0) {
         const headline = run?.statusLine || info.progress;
@@ -591,9 +685,17 @@ function agentLaneRows(ctx: BuildContext, info: AgentLaneInfo, scope: string, de
     const active = info.status === 'running' || info.status === 'pending';
     if (info.contract) {
         const rows = contractLaneRows(ctx, info.contract, lane, scope);
-        if (info.daemonChildren && info.daemonChildren.length > 0)
-            return [...rows, ...daemonChildRows(ctx, info.daemonChildren, lane, scope)];
-        return rows;
+        const extra: TimedRow[] = [];
+        const seenChildIds = new Set<string>();
+        if (info.daemonChildren && info.daemonChildren.length > 0) {
+            for (const child of info.daemonChildren)
+                seenChildIds.add(child.id);
+            extra.push(...daemonChildRows(ctx, info.daemonChildren, lane, scope));
+        }
+        const runChildren = (info.delegatedRun?.activeChildren ?? []).filter((child) => !seenChildIds.has(child.id));
+        if (runChildren.length > 0)
+            extra.push(...delegatedChildSummaryRows(ctx, runChildren, lane, scope));
+        return extra.length > 0 ? [...rows, ...extra] : rows;
     }
     const results = new Map<string, {
         content: string;

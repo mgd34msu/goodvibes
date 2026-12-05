@@ -11,6 +11,7 @@ import {
 import type { OwnerQuestionCard } from '@goodvibes/engine/terminal-shell/question-card';
 import { whenCrashSnapshotFound } from '@goodvibes/engine/terminal-shell/session-crash-recovery';
 import { createUiEventPublisher } from '@goodvibes/engine/terminal-shell/shell-frame-facts';
+import { createDaemonFleetActions } from '@goodvibes/engine/terminal-shell/session-views';
 import { keycapLabel } from '@goodvibes/engine/terminal-shell/status-line';
 import { allowTerminalWrite } from '@goodvibes/engine/terminal-shell/terminal-output-guard';
 import { readLastSessionPointer } from '@/runtime/index.ts';
@@ -149,13 +150,22 @@ export function createTuiInteractiveInput(deps: {
   orchestratorRefs.getViewportHeight = getViewportHeight;
   orchestratorRefs.scrollToEnd = scrollToEnd;
 
+  const sessionFleetActions = createDaemonFleetActions({
+    hasLocalAgent: (id) => Boolean(agentManager.getStatus(id)),
+    hasLocalNode: (id) => Boolean(ctx.services.processRegistry.getNode(id)),
+    localSteer: (id, text) => ctx.views.fleet.readModel.steer(id, text),
+    localKill: (id, opts) => ctx.views.fleet.readModel.kill(id, opts),
+    fleetNodes,
+    daemonVerbs: ctx.services.daemonVerbs,
+  });
+
   const views = new SessionViews({
     conversation,
     agentManager,
     processManager,
     fleetNodes,
-    steer: (id, text) => ctx.views.fleet.actions.steer(id, text),
-    killAgent: (id) => ctx.views.fleet.actions.kill(id, { cascade: true }),
+    steer: (id, text) => sessionFleetActions.steer(id, text),
+    killAgent: (id) => sessionFleetActions.kill(id, { cascade: true }),
     mainBusy: () => orchestrator.isThinking || orchestrator.isTurnInFlight,
     mainModel: getLastHeaderModel,
     promptText: () => input.prompt,

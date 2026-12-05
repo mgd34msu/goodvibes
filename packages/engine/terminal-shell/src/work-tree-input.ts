@@ -89,7 +89,7 @@ export function handleWorkTreeToken<Conversation extends WorkTreeConversation>(s
                 return true;
             case 'enter': {
                 const wt = tree.focusBlock()?.workTree;
-                const opened = wt?.kind === 'lane' && wt.agentId ? state.openAgent?.(wt.agentId)
+                const opened = wt?.agentId ? state.openAgent?.(wt.agentId)
                     : wt?.kind === 'bead' && wt.processId ? state.openProcess?.(wt.processId)
                         : false;
                 if (opened) {

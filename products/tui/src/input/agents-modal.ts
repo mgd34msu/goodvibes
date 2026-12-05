@@ -55,12 +55,12 @@ import type { SessionBinding } from '@goodvibes/engine/platform/platform/runtime
 export interface FleetActionCallbacks {
   readonly interrupt: (id: string) => boolean;
   readonly resume: (id: string) => boolean;
-  readonly kill: (id: string, opts: { readonly cascade: boolean }) => readonly string[];
+  readonly kill: (id: string, opts: { readonly cascade: boolean }) => readonly string[] | Promise<readonly string[]>;
   /** An agent's conversation, live or just finished (only the newest `last` messages when given); empty when unavailable. */
   readonly getConversationSnapshot: (agentId: string, options?: { readonly last?: number }) => readonly ConversationMessageSnapshot[];
   /** The agent's on-disk event log, the fallback when its conversation is gone. */
   readonly resolveSessionLogPath: (agentId: string) => string;
-  readonly steer: (id: string, text: string) => SteerResult;
+  readonly steer: (id: string, text: string) => SteerResult | Promise<SteerResult>;
 }
 
 export interface AgentsModalDeps {
@@ -108,6 +108,7 @@ export class AgentsModal implements SurfaceModal {
   /** The composer: its target and, for the hosted session, the attachment it was opened for (sent only there). */
   steer: { readonly id: string; draft: string; readonly binding?: SessionBinding | null } | null = null;
   private hostedSending = false;
+  private steerSending = false;
   status: PanelText | null = null;
   private receiptStatus: { nodeId: string; messageId: string; label: string; status: PanelText } | null = null;
   readonly stopTracker = new FleetStopTracker();
@@ -179,6 +180,8 @@ export class AgentsModal implements SurfaceModal {
 
   onClose(): void {
     this.closed = true;
+    this.hostedSending = false;
+    this.steerSending = false;
     this.hostedViewport.reset();
     this.deps.spawn?.cancel();
     this.deps.spawn?.reportTo(null);
@@ -381,33 +384,60 @@ export class AgentsModal implements SurfaceModal {
       return;
     }
     const submittedKind = this.findNode(steer.id)?.kind;
-    const result = this.deps.actions.steer(steer.id, text);
-    // A synchronous host callback can close this panel or replace the composer.
-    // Its receipt must not overwrite a newer target/draft or paint a closed view.
-    if (this.closed || this.steer !== steer) return;
-    if (result.queued === 'partial') {
-      // Part of it reached the target: sending the draft again would type it twice, so it is not kept for a resend.
-      this.say(`${result.reason}. Finish it in that session; it was not sent again.`, 'error');
+    const applySteerResult = (result: SteerResult): void => {
+      // A synchronous or async callback can close this panel or replace the composer.
+      // Its receipt must not overwrite a newer target/draft or paint a closed view.
+      if (this.closed || this.steer !== steer) return;
+      if (result.queued === 'partial') {
+        // Part of it reached the target: sending the draft again would type it twice, so it is not kept for a resend.
+        this.say(`${result.reason}. Finish it in that session; it was not sent again.`, 'error');
+        return;
+      }
+      if (!result.queued) {
+        // The draft stays so nothing typed is lost.
+        const siblings = liveSteerableLabels(this.fleet().rows.map((row) => row.node), steer.id);
+        this.say(steerRefusalMessage(result.reason, siblings), 'error');
+        return;
+      }
+      const badge = steerBadgeFromReceipt(result, submittedKind, Date.now());
+      const node = this.findNode(steer.id);
+      if (node) {
+        const keep = this.tabs.activeTabIndex;
+        this.tabs = attachFleetTab(this.tabs, node);
+        if (this.level() !== 'full' || keep === 0) this.tabs = { tabs: this.tabs.tabs, activeTabIndex: keep };
+        const tab = this.tabs.tabs.find((t) => t.nodeId === steer.id);
+        if (tab) tab.steerBadge = badge;
+      }
+      this.steer = null;
+      this.say(steerReceiptLabel(badge, node?.label ?? steer.id));
+      if (node && this.status) this.receiptStatus = { nodeId: node.id, messageId: badge.messageId, label: node.label, status: this.status };
+    };
+    if (this.steerSending) return;
+    let rawResult: ReturnType<FleetActionCallbacks['steer']>;
+    try {
+      rawResult = this.deps.actions.steer(steer.id, text);
+    } catch (error) {
+      this.say(`Not sent: ${summarizeError(error)}`, 'error');
       return;
     }
-    if (!result.queued) {
-      // The draft stays so nothing typed is lost.
-      const siblings = liveSteerableLabels(this.fleet().rows.map((row) => row.node), steer.id);
-      this.say(steerRefusalMessage(result.reason, siblings), 'error');
+    if (rawResult && typeof (rawResult as PromiseLike<SteerResult>).then === 'function') {
+      this.steerSending = true;
+      this.say('Sending…');
+      void (rawResult as Promise<SteerResult>).then(
+        (result) => {
+          applySteerResult(result);
+        },
+        (error: unknown) => {
+          if (this.closed || this.steer !== steer) return;
+          this.say(`Not sent: ${summarizeError(error)}`, 'error');
+        },
+      ).finally(() => {
+        this.steerSending = false;
+        if (!this.closed) this.deps.requestRender();
+      });
       return;
     }
-    const badge = steerBadgeFromReceipt(result, submittedKind, Date.now());
-    const node = this.findNode(steer.id);
-    if (node) {
-      const keep = this.tabs.activeTabIndex;
-      this.tabs = attachFleetTab(this.tabs, node);
-      if (this.level() !== 'full' || keep === 0) this.tabs = { tabs: this.tabs.tabs, activeTabIndex: keep };
-      const tab = this.tabs.tabs.find((t) => t.nodeId === steer.id);
-      if (tab) tab.steerBadge = badge;
-    }
-    this.steer = null;
-    this.say(steerReceiptLabel(badge, node?.label ?? steer.id));
-    if (node && this.status) this.receiptStatus = { nodeId: node.id, messageId: badge.messageId, label: node.label, status: this.status };
+    applySteerResult(rawResult as SteerResult);
   }
 
   /** s / ctrl+x: stop the node and everything it started, after asking. */
@@ -433,10 +463,40 @@ export class AgentsModal implements SurfaceModal {
       confirmChord: { key: 'x', ctrl: true },
     }).then((ok) => {
       if (ok) {
-        this.deps.actions.kill(node.id, { cascade: true });
-        this.stopTracker.mark(node.id);
-        this.say(`Stopping ${name}…`, 'warning');
-        this.invalidate();
+        const rawStopped = this.deps.actions.kill(node.id, { cascade: true });
+        if (rawStopped && typeof (rawStopped as PromiseLike<readonly string[]>).then === 'function') {
+          this.stopTracker.mark(node.id);
+          this.say(`Stopping ${name}…`, 'warning');
+          this.invalidate();
+          void (rawStopped as Promise<readonly string[]>).then(
+            (stopped) => {
+              if (this.closed) return;
+              if (stopped.length === 0) {
+                this.stopTracker.clear(node.id);
+                this.say(`${name} could not be stopped.`, 'error');
+              }
+              this.invalidate();
+              this.deps.requestRender();
+            },
+            (error: unknown) => {
+              if (this.closed) return;
+              this.stopTracker.clear(node.id);
+              this.say(`Could not stop ${name}: ${summarizeError(error)}`, 'error');
+              this.invalidate();
+              this.deps.requestRender();
+            },
+          );
+        } else {
+          const stopped = rawStopped as readonly string[];
+          if (stopped.length === 0) {
+            this.stopTracker.clear(node.id);
+            this.say(`${name} could not be stopped.`, 'error');
+          } else {
+            this.stopTracker.mark(node.id);
+            this.say(`Stopping ${name}…`, 'warning');
+          }
+          this.invalidate();
+        }
       }
       this.deps.requestRender();
     });

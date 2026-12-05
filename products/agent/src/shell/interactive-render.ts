@@ -21,6 +21,7 @@ import { getSharedModeFlash, type ModeWordsSource } from '@goodvibes/engine/term
 import { highestUnreadNoticeLevel, newestUnreadNoticeTitle } from '@goodvibes/engine/terminal-shell/shell-footer';
 import { readShellFrameFacts, readUiFrame, type createUiEventPublisher } from '@goodvibes/engine/terminal-shell/shell-frame-facts';
 import { keycapLabel } from '@goodvibes/engine/terminal-shell/status-line';
+import { countActiveAgentsAndStalled } from '@goodvibes/engine/terminal-shell/work-tree-sources';
 import type { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
 import { deriveComposerState } from '../core/composer-state.ts';
 import { isConversationContextAvailable, isConversationUsageAvailable } from '../core/conversation-usage.ts';
@@ -163,7 +164,14 @@ export function createAgentFrameRenderer(deps: {
     const activeAgents = agentSnapshot.active;
     const managerActiveAgents = ctx.services.agentManager.list().filter((a) => a.status === 'running' || a.status === 'pending');
     const primaryActiveAgent = activeAgents.find((agent) => agent.latestProgress?.trim()) ?? activeAgents[0];
-    const runningAgentCount = Math.max(activeAgents.length, managerActiveAgents.length);
+    const currentFleet = ctx.services.fleetUnion.nodes();
+    const activeAgentCounts = countActiveAgentsAndStalled({
+      localAgents: managerActiveAgents,
+      runtimeAgents: activeAgents,
+      fleetNodes: currentFleet,
+    });
+    const runningAgentCount = Math.max(activeAgents.length, managerActiveAgents.length, activeAgentCounts.activeCount);
+    const stalledAgentCount = activeAgentCounts.stalledCount;
     const oldestAgentStartedAt = (() => {
       let oldest: number | undefined;
       for (const a of managerActiveAgents) {
@@ -266,6 +274,8 @@ export function createAgentFrameRenderer(deps: {
       commandArgsHint,
       hitlMode: modeManager.getHITLMode(),
       runningAgentCount,
+      stalledAgentCount,
+      agentsKey: keycapLabel(ctx.services.keybindingsManager.getComboLabel('open-agents')),
       runningProcessCount,
       indicatorFocused: input.indicatorFocused,
       promptFocused: !input.indicatorFocused && !conversation.workTree.focused && viewFrame?.footer.disabledReason === undefined,

@@ -429,7 +429,7 @@ export interface WorkBoardModalDeps {
   /** Open what a waiting row waits for (an ask card); false when it is not here. */
   readonly openAsk?: ((row: BoardRow) => boolean) | undefined;
   /** Stop a node and everything it started; the ids stopped. */
-  readonly kill?: ((id: string) => readonly string[]) | undefined;
+  readonly kill?: ((id: string) => readonly string[] | Promise<readonly string[]>) | undefined;
   /** Start a paused or stalled node again. */
   readonly resume?: ((id: string) => boolean) | undefined;
   readonly confirm?: ((options: ConfirmOptions) => Promise<boolean>) | undefined;
@@ -555,10 +555,29 @@ export class WorkBoardModal implements SurfaceModal {
       tone: 'danger',
     }).then((ok) => {
       if (ok && !this.closed) {
-        const stopped = this.deps.kill!(row.ref.id);
-        if (stopped.length > 0) { for (const id of stopped) this.stopping.add(id); this.say(`Stopping ${name}…`, 'warning'); }
-        else this.say(`${name} can't be stopped from here: it runs in the GoodVibes service.`, 'faint');
-        this.list.invalidate();
+        const applyStopped = (stopped: readonly string[]): void => {
+          if (this.closed) return;
+          if (stopped.length > 0) {
+            for (const id of stopped) this.stopping.add(id);
+            this.say(`Stopping ${name}…`, 'warning');
+          } else {
+            this.stopping.delete(row.ref.id);
+            this.say(`${name} could not be stopped.`, 'error');
+          }
+          this.list.invalidate();
+          this.deps.requestRender();
+        };
+        const rawStopped = this.deps.kill!(row.ref.id);
+        if (rawStopped && typeof (rawStopped as PromiseLike<readonly string[]>).then === 'function') {
+          this.stopping.add(row.ref.id);
+          this.say(`Stopping ${name}…`, 'warning');
+          this.list.invalidate();
+          this.deps.requestRender();
+          void (rawStopped as Promise<readonly string[]>).then(applyStopped, () => applyStopped([]));
+          return;
+        }
+        applyStopped(rawStopped as readonly string[]);
+        return;
       }
       this.deps.requestRender();
     });

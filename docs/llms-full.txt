@@ -1,6 +1,6 @@
 # GoodVibes: overview, terms, architecture and where everything is stored
 
-This file describes GoodVibes release 3.9.1 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
+This file describes GoodVibes release 3.9.2 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
 
 How to read this file:
 
@@ -481,7 +481,7 @@ Terms used here:
 - The install directory is the directory that holds the programs. It is `~/.local/bin` unless an option changes it.
 - A release is a tagged GoodVibes version such as `v3.6.0`, published at `https://github.com/mgd34msu/goodvibes/releases`.
 
-This part describes release 3.9.1.
+This part describes release 3.9.2.
 
 ## Choosing an installation method
 
@@ -2586,7 +2586,7 @@ How each option behaves:
 | `--non-interactive` | Disables every interactive prompt and implies `--yes`. |
 | `--strict` | `doctor` only: also fail on advisory findings. Any other command ignores it. |
 | `-h, --help` | Prints help: first `Most used:` (start the app, `run "<prompt>"`, `pair`, `status`, `goodvibes-daemon update --check`; the Agent adds `setup`), then every command, the options and examples. `goodvibes help <command>` prints one command's help. |
-| `-v, --version` | Prints `goodvibes 3.9.1`. |
+| `-v, --version` | Prints `goodvibes 3.9.2`. |
 
 Only one of `--continue`, `--resume` and `--fork` may be given on one launch.
 
@@ -3143,7 +3143,7 @@ goodvibes completion fish > ~/.config/fish/completions/goodvibes.fish
 ### `goodvibes help` and `goodvibes version`
 
 `goodvibes help` prints the overview; `goodvibes help <command>` prints one command's usage and examples.
-`goodvibes version` prints `goodvibes 3.9.1`.
+`goodvibes version` prints `goodvibes 3.9.2`.
 `goodvibes help version` has no detailed help and prints the overview.
 
 ## The interface
@@ -4279,13 +4279,13 @@ A reply that a failure question does not accept is refused before anything is ta
 | `contract.autoCommit` | boolean | `true` |  | each program | Commit the deliverable when a contract passes: worktree mode merges the contract branch, shared mode commits the paths the contract touched. |
 | `contract.commitScope` | enum | `"scoped"` | `off`, `scoped`, `all` | each program | What a passing contract commits: off (never commit; the work is left as uncommitted changes), scoped (only the contract's own changes, default), all (the whole working tree in shared mode) |
 | `contract.defaultAttempts` | number | `1` | integer in [1, 5] | each program | Independent attempts per unit when the request does not ask for several; above 1, the best passing attempt is selected. |
-| `contract.evidenceNudgeLimit` | number | `0` | integer in [0, 9007199254740991] | each program | Consecutive checks where the work does not show a criterion is met before the owner is asked to confirm; 0 disables this limit. |
+| `contract.evidenceNudgeLimit` | number | `3` | integer in [0, 9007199254740991] | each program | Consecutive checks where the work does not show a criterion is met before the owner is asked to confirm; 0 disables this limit. |
 | `contract.gates` | array | `[{"name":"typecheck","command":"npx tsc --noEmit","enabled":false},{"name":"lint","command":"npx eslint . --max-warnings 0","enabled":false},{"name":"build","command":"npm run build","enabled":false}]` | list of { name, command, enabled } objects with optional required (true or false) and verification ("command" or "assertions"); each name once, and an enabled gate needs a command | each program | Quality gates a contract runs before it reports work done: each is { name, command, enabled } with optional required and verification. Any gate passes or fails on its command's exit code. A list with a gate that cannot run is refused when saved. |
 | `contract.isolation` | enum | `"auto"` | `auto`, `worktree`, `shared` | each program | Where contract work runs: auto (a git worktree when the project is a git repository with a commit, otherwise the shared tree), worktree, or shared. |
 | `contract.judgmentCallBudget` | number | `400` | integer in [0, 9007199254740991] | each program | Decision-model calls one contract may spend on its checks, plans and corrections; once spent, the next correction goes to the owner with what was spent and what is still unmet instead of another fix round. 0 disables this budget. |
 | `contract.maxActiveContracts` | number | `6` | integer in [1, 64] | each program | Contracts that may run at once; further contracts wait in a queue. |
 | `contract.maxFixRounds` | number | `3` | integer in [0, 9007199254740991] | each program | Planned-fix rounds plus fresh agents for one unit, group or deliverable before the owner decides; 0 disables this limit. |
-| `contract.maxNudgesPerUnit` | number | `0` | integer in [0, 9007199254740991] | each program | The most corrections one unit receives before it is treated as stalled; 0 disables this limit. |
+| `contract.maxNudgesPerUnit` | number | `6` | integer in [0, 9007199254740991] | each program | The most corrections one unit receives before it is treated as stalled; 0 disables this limit. |
 | `contract.maxParallelUnits` | number | `64` | integer in [1, 256] | each program | Units of one group that may run at once in worktree mode (shared mode always runs one) |
 | `contract.maxUnits` | number | `0` | integer in [0, 9007199254740991] | each program | The most units one contract plan may hold; 0 disables this limit. |
 | `contract.midRunChecks` | boolean | `true` |  | each program | Check a unit's work at the end of each turn that changed files, not only when the unit agent tries to finish. |
@@ -9593,7 +9593,7 @@ goodvibes-daemon completion fish > ~/.config/fish/completions/goodvibes-daemon.f
 
 `check-install-reader <installed-executable>` is run by the release installer: it checks whether this release can read an installation's saved data without loading settings or changing files. `--describe` lists the readers compiled in. A person does not need to run it.
 
-`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.9.1`.
+`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.9.2`.
 
 ## Network exposure
 
@@ -12086,7 +12086,7 @@ The client sends the token as `Authorization: Bearer <token>`, which is what the
 
 ## SDK entry points
 
-The package `@goodvibes/engine` (version 3.9.1) contains typed clients for this API. It does not call model providers itself; the daemon does.
+The package `@goodvibes/engine` (version 3.9.2) contains typed clients for this API. It does not call model providers itself; the daemon does.
 
 How it is published: two packages of the repository are publishable, `@goodvibes/engine` (`packages/engine`) and `@goodvibes/judgment` (`packages/judgment`); the products (`goodvibes`, `goodvibes-agent`, the daemon, the web UI) are private and never published. The release workflow publishes the two packages to `https://registry.npmjs.org` with provenance only when a release runs from a version tag and the repository variable `PUBLISH_NPM` is `true`; otherwise a release produces the native GitHub release and its installer assets and publishes nothing to npm. The repository does not record that variable's value, so whether a given version is on npm is answered by the registry, not by the source:
 
@@ -12097,8 +12097,8 @@ npm view @goodvibes/engine versions --json
 When the version you need is there, install it like any package:
 
 ```sh
-bun add @goodvibes/engine@3.9.1
-npm install @goodvibes/engine@3.9.1
+bun add @goodvibes/engine@3.9.2
+npm install @goodvibes/engine@3.9.2
 ```
 
 When it is not, use it from a source checkout of the same version, inside that checkout's workspace:
@@ -12106,7 +12106,7 @@ When it is not, use it from a source checkout of the same version, inside that c
 ```sh
 git clone https://github.com/mgd34msu/goodvibes.git
 cd goodvibes
-git checkout v3.9.1
+git checkout v3.9.2
 bun install
 bun run build                 # produces the dist/ directories the package's exports name
 mkdir -p products/my-client
@@ -12180,7 +12180,7 @@ Every operator method (id, REST route or invoke-only, scopes) is listed in "Oper
 
 # Reference
 
-This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.9.1 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
+This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.9.2 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
 
 ## Settings
 
@@ -12825,7 +12825,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - A project file may set it only to a stricter value; a change that would let contract work spend more of your models' time and money counts as loosening security.
 
 - `contract.evidenceNudgeLimit`: Consecutive checks where the work does not show a criterion is met before the owner is asked to confirm; 0 disables this limit.
-  - type `number`; default `0`; allowed: integer in [0, 9007199254740991].
+  - type `number`; default `3`; allowed: integer in [0, 9007199254740991].
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may set it only to a stricter value; a change that would let contract work spend more of your models' time and money counts as loosening security.
 
@@ -12855,7 +12855,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - A project file may set it only to a stricter value; a change that would let contract work spend more of your models' time and money counts as loosening security.
 
 - `contract.maxNudgesPerUnit`: The most corrections one unit receives before it is treated as stalled; 0 disables this limit.
-  - type `number`; default `0`; allowed: integer in [0, 9007199254740991].
+  - type `number`; default `6`; allowed: integer in [0, 9007199254740991].
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may set it only to a stricter value; a change that would let contract work spend more of your models' time and money counts as loosening security.
 
@@ -22577,6 +22577,7 @@ A method with no HTTP route is called with `POST /api/control-plane/methods/{met
 | `fleet.observed.steer` | invoke only | authenticated | `write:fleet` | outward (dangerous) | safe with the header `Idempotency-Key` | Type text into an externally-launched coding-agent session goodvibes only OBSERVES (a Claude Code / Codex process it did not spawn or host), over the session's own control channel (a tmux pane). That agent runs with its own permissions, so every steer is first put to the owner through the approval broker, naming the session, its directory, the exact text and whether it is submitted; "always" for that session holds until the daemon stops, for that exact process only (pid with its start time, pane, kind, directory and command line), so a new process that reuses the pid is asked about again, and it is not offered when the start time is unknown. The text is typed only; it is submitted with Enter only when submit is true. queued:false with an honest reason when the owner declines, the row exposes no channel, or the first send fails; nothing was sent then. queued:"partial" when the text (and maybe one Enter) reached the pane and a later send failed: `sent` lists the steps that went out, `failed` the one that did not; do not send the same steer again, finish it in the pane. STOP is never offered on an observed row. |
 | `fleet.resume` | invoke only | authenticated | `write:fleet` | write | safe to repeat | Re-arm one paused trigger or schedule (for a trigger with an open breaker, this is the reset the breaker waits for). Answers the node ids acted on. A node whose capabilities do not include resumable is refused with FLEET_ACTION_UNAVAILABLE; an unknown id with FLEET_NODE_NOT_FOUND. |
 | `fleet.snapshot` | invoke only | authenticated | `read:fleet-content` | read | safe to repeat | Return a point-in-time capture of every live/completed runtime process (agents, contracts with their groups and units, workflow FSMs/triggers/schedules, watchers, background processes) as a flat, parentId-linked node list. Capped at 2000 nodes (truncated:true + totalCount when the live fleet exceeds the cap), use fleet.list to page through a larger fleet. |
+| `fleet.steer` | invoke only | authenticated | `write:fleet` | write | safe with the header `Idempotency-Key` | Queue a human steering message for one live GoodVibes-owned fleet agent (in-process agent, per-project native work agent, contract unit agent, or hosted ACP/CLI harness agent). Delivered at the agent's next turn boundary. Refuses observed-external agents with 400 INVALID_ARGUMENT (use fleet.observed.steer) and unknown ids with 404 FLEET_NODE_NOT_FOUND. |
 | `fleet.stop` | invoke only | authenticated | `write:fleet` | write | safe to repeat | Hard-stop one fleet node through its owning manager (agent cancel, background process stop, watcher stop, workflow cancel, trigger or schedule remove, contract cancel, hosted ACP agent stop). `cascade: true` stops its descendants first. Answers the node ids actually acted on. A node whose capabilities do not include killable is refused with FLEET_ACTION_UNAVAILABLE; an unknown id with FLEET_NODE_NOT_FOUND. |
 | `fleet.unarchive` | invoke only | authenticated | `write:fleet` | write | safe to repeat | Return an archived subtree to the live fleet view. Returns the number of nodes restored (0 when nothing under the id was archived). |
 
@@ -23250,7 +23251,7 @@ A token or user carries scopes; a method or event stream needs every scope it li
 | email | `write:email` | no | 6 | 0 | email |
 | events | `read:events` | yes | 2 | 34 | control-plane |
 | fleet | `read:fleet` | yes | 5 | 0 | acp, contracts |
-| fleet | `write:fleet` | no | 23 | 0 | acp, contracts, fleet, work-ledger |
+| fleet | `write:fleet` | no | 24 | 0 | acp, contracts, fleet, work-ledger |
 | fleet-content | `read:fleet-content` | no | 6 | 0 | fleet |
 | health | `read:health` | yes | 8 | 0 | health |
 | intelligence | `read:intelligence` | yes | 1 | 0 | intelligence |

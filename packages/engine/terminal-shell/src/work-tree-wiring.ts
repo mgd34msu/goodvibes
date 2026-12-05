@@ -184,7 +184,13 @@ export function wireWorkTree(deps: WorkTreeWiringDeps): WorkTreeWiring {
         const nodes = deps.fleetNodes();
         const contractId = record?.contractId ?? record?.delegatedRun?.contractId;
         const contract = deps.contracts?.byOwner(agentId) ?? resolveDaemonContractView(nodes, contractId);
-        const daemonChildren = resolveDaemonContractChildren(nodes, contractId);
+        const byContract = resolveDaemonContractChildren(nodes, contractId);
+        const runChildIds = new Set((record?.delegatedRun?.activeChildren ?? []).map((child) => child.id));
+        const seenChildIds = new Set(byContract.map((node) => node.id));
+        const byRunChildren = runChildIds.size > 0
+            ? nodes.filter((node) => node.kind === 'agent' && runChildIds.has(node.id) && !seenChildIds.has(node.id))
+            : [];
+        const daemonChildren = byRunChildren.length > 0 ? [...byContract, ...byRunChildren] : byContract;
         if (!record && !contract)
             return null;
         if (!record && contract && deps.includeContractOnlyAgents)

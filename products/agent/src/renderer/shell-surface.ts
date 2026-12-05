@@ -103,6 +103,8 @@ export interface ShellFooterBuildOptions {
   /** The interaction mode (quiet / balanced / operator), the mode chip's name at rest. */
   readonly hitlMode?: string;
   readonly runningAgentCount: number;
+  readonly stalledAgentCount?: number;
+  readonly agentsKey?: string;
   readonly runningProcessCount: number;
   readonly indicatorFocused: boolean;
   readonly runningAgentProgress?: string;

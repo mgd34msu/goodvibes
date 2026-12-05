@@ -68,6 +68,8 @@ const LIST_CHANGED_KEYS: Readonly<Record<string, readonly (readonly unknown[])[]
   // Settings > Secure address (SecureAddressSettings.tsx): this machine's group or the group's certificate changed,
   // here or on another machine (the Devices and network place follows the same list itself).
   'machine-group': [['secureAddress', 'get']],
+  // Work (delegated contracts & planning/finalizing phase updates): wake contract & live work-run queries immediately.
+  work: [queryKeys.contracts, queryKeys.workList],
 };
 
 /** Session changes are built from checkpoints: every `['sessions', <id>, 'changes']` read follows that list too. */
@@ -91,7 +93,7 @@ function changedListOf(frame: unknown): string | undefined {
  */
 const DOMAIN_INVALIDATIONS: Record<string, readonly (readonly unknown[])[]> = {
   tasks: [queryKeys.tasks],
-  contracts: [queryKeys.contracts],
+  contracts: [queryKeys.contracts, queryKeys.workList],
   // PERMISSION_MODE_CHANGED rides `gate` without a session id, so the broad
   // `sessions` prefix revalidates whichever session's permission chip is mounted.
   gate: [queryKeys.approvals, queryKeys.sessions, queryKeys.permissionRules],
@@ -107,7 +109,7 @@ const DOMAIN_INVALIDATIONS: Record<string, readonly (readonly unknown[])[]> = {
   // Fleet node lifecycle deltas revalidate the snapshot and archive, at most once per
   // REFETCH_WINDOW_MS; the snapshot stays the one source of truth, so no
   // client-side tree is built from the deltas.
-  fleet: [queryKeys.fleet, queryKeys.fleetArchived],
+  fleet: [queryKeys.fleet, queryKeys.fleetArchived, queryKeys.workList],
   // OPS_POWER_STATE_CHANGED and OPS_MEMORY_PRESSURE ride `ops`.
   ops: [queryKeys.power, queryKeys.opsMemory],
   // A setting changed from any surface (another tab or device, the daemon's CLI):

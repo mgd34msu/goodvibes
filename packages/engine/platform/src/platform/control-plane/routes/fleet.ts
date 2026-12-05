@@ -115,6 +115,7 @@ export type FleetQueryOnlyRegistry = Pick<ProcessRegistry, 'query'>;
  * once, on the contract node (runtime/fleet/contract-wire.ts).
  */
 const CONTRACT_RAW_KINDS: ReadonlySet<ProcessKind> = new Set<ProcessKind>(['contract', 'contract-group', 'contract-unit']);
+const AGENT_WIRE_RAW_KEYS = ['contractRole', 'contractId', 'contractUnitId', 'template'] as const;
 
 function toWireNode(node: ProcessNode): ProcessNode {
   const { raw, ...wire } = node;
@@ -123,8 +124,13 @@ function toWireNode(node: ProcessNode): ProcessNode {
     return wireRaw === undefined ? wire : { ...wire, raw: wireRaw };
   }
   if (node.kind === 'agent' && typeof raw === 'object' && raw !== null) {
-    const contractRole = (raw as { contractRole?: unknown }).contractRole;
-    if (contractRole !== undefined) return { ...wire, raw: { contractRole } };
+    const source = raw as Record<string, unknown>;
+    const projected: Record<string, string> = {};
+    for (const key of AGENT_WIRE_RAW_KEYS) {
+      const value = source[key];
+      if (typeof value === 'string' && value.length > 0) projected[key] = value;
+    }
+    if (Object.keys(projected).length > 0) return { ...wire, raw: projected };
   }
   return wire;
 }

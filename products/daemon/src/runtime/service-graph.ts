@@ -872,6 +872,7 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
           judgmentPort: judgment.port, decisionLog: judgment.decisionLog,
           permissionManager, hookDispatcher, featureFlags, toolDependencies,
           additionalFleetOwnership: () => agentManager.fleetOwnership(), contractOperator,
+          processRegistry: graph.processRegistry,
           notifyFleetSlotReleased: () => agentManager.notifyFleetSlotReleased(),
           onFleetSlotReleased: (listener) => agentManager.onFleetSlotReleased(listener),
         });
@@ -946,8 +947,21 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
       // Who caused each piece of work: a caller below an admin starts only its own (routes/native-work-execution.ts).
       causeOf: (workId) => current().plans.causeOf(workId) });
     // Work as every surface reads it: each piece of work with where it stands and its plan, and what an act on one sends.
-    registerWorkGatewayMethods(routedMethods, { get projectId() { return current().projectId; }, get reader() { return current().reader; },
-      acquire: () => current().activation.acquire(), get plans() { return current().plans; } });
+    registerWorkGatewayMethods(routedMethods, {
+      get projectId() { return current().projectId; },
+      get reader() { return current().reader; },
+      acquire: () => current().activation.acquire(),
+      get plans() { return current().plans; },
+      inspectAgent: (id) => {
+        const inspected = current().activation.inspectAgent?.(id);
+        if (inspected) return inspected;
+        const record = agentManager.getStatus(id);
+        if (!record) return undefined;
+        const snapshot = agentManager.getConversationSnapshot(id, { last: 16 });
+        const node = graph.processRegistry.getNode(id) ?? undefined;
+        return { record, snapshot, ...(node ? { node } : {}) };
+      },
+    });
 
     // This process's own memory pressure, to the operator's configured notice
     // destination. Targeted at OPS_MEMORY_PRESSURE rather than subscribed to the

@@ -4834,7 +4834,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "key": "contract.evidenceNudgeLimit",
     "label": "Unconvincing checks before you are asked (0 for no limit)",
     "type": "number",
-    "default": 0,
+    "default": 3,
     "description": "Consecutive checks where the work does not show a criterion is met before the owner is asked to confirm; 0 disables this limit",
     "validationHint": "integer in [0, 9007199254740991]"
   },
@@ -4850,7 +4850,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "key": "contract.maxNudgesPerUnit",
     "label": "Most corrections per unit (0 for no limit)",
     "type": "number",
-    "default": 0,
+    "default": 6,
     "description": "The most corrections one unit receives before it is treated as stalled; 0 disables this limit",
     "validationHint": "integer in [0, 9007199254740991]"
   },

@@ -206,6 +206,18 @@ export const FLEET_ARCHIVED_LIST_OUTPUT_SCHEMA = objectSchema({
   nodes: arraySchema(PROCESS_NODE_SCHEMA),
 }, ['capturedAt', 'nodes']);
 
+export const FLEET_STEER_INPUT_SCHEMA = objectSchema({
+  id: STRING_SCHEMA,
+  text: { ...STRING_SCHEMA, maxLength: 20_000 },
+}, ['id', 'text']);
+
+export const FLEET_STEER_OUTPUT_SCHEMA = objectSchema({
+  queued: BOOLEAN_SCHEMA,
+  messageId: STRING_SCHEMA,
+  woke: BOOLEAN_SCHEMA,
+  reason: STRING_SCHEMA,
+}, ['queued']);
+
 // ── fleet.observed.steer, drill-in steer of an observed foreign agent ──────
 // Rides the foreign session's own control channel (tmux send-keys). STOP is
 // never offered on an observed row; this is steer only. ws-only invoke verb.

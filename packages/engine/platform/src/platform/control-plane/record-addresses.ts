@@ -145,6 +145,7 @@ const METHODS: Readonly<Record<string, { readonly inputs?: Readonly<Record<strin
   'fleet.stop': { inputs: { id: 'task' } },
   'fleet.interrupt': { inputs: { id: 'task' } },
   'fleet.resume': { inputs: { id: 'task' } },
+  'fleet.steer': { inputs: { id: 'task' } },
   'acp.sessions.create': { inputs: { agentId: not('the outside agent program to start, by its configured name') } },
   'media.collect': { inputs: { taskId: not('a provider\'s media generation job') } },
   // Files.

@@ -4,7 +4,7 @@ Generated from the synced GoodVibes operator contract artifact.
 
 ## Summary
 
-- Methods: `687`
+- Methods: `688`
 - Events: `37`
 - Auth modes: `shared-bearer`, `session-login`
 - HTTP status path: `/status`
@@ -51133,6 +51133,14 @@ Start a contract for `ask` (the person's words verbatim) in a hosted session cre
             "shared"
           ]
         },
+        "requestedIsolation": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "worktree",
+            "shared"
+          ]
+        },
         "branch": {
           "type": "string"
         },
@@ -56179,6 +56187,9 @@ Start a contract for `ask` (the person's words verbatim) in a hosted session cre
         "statusLine": {
           "type": "string"
         },
+        "planningPhase": {
+          "type": "string"
+        },
         "commit": {
           "type": "object",
           "properties": {
@@ -59470,6 +59481,14 @@ One contract with its whole tree, running or ended. The captured input's per-fil
     "isolation": {
       "type": "string",
       "enum": [
+        "worktree",
+        "shared"
+      ]
+    },
+    "requestedIsolation": {
+      "type": "string",
+      "enum": [
+        "auto",
         "worktree",
         "shared"
       ]
@@ -64520,6 +64539,9 @@ One contract with its whole tree, running or ended. The captured input's per-fil
     "statusLine": {
       "type": "string"
     },
+    "planningPhase": {
+      "type": "string"
+    },
     "commit": {
       "type": "object",
       "properties": {
@@ -67800,6 +67822,14 @@ Every contract this daemon holds, newest first, each with its whole tree: the as
           "isolation": {
             "type": "string",
             "enum": [
+              "worktree",
+              "shared"
+            ]
+          },
+          "requestedIsolation": {
+            "type": "string",
+            "enum": [
+              "auto",
               "worktree",
               "shared"
             ]
@@ -72850,6 +72880,9 @@ Every contract this daemon holds, newest first, each with its whole tree: the as
           "statusLine": {
             "type": "string"
           },
+          "planningPhase": {
+            "type": "string"
+          },
           "commit": {
             "type": "object",
             "properties": {
@@ -76353,6 +76386,14 @@ Start a contract for `ask`, the person's words verbatim, which every stated acce
         "isolation": {
           "type": "string",
           "enum": [
+            "worktree",
+            "shared"
+          ]
+        },
+        "requestedIsolation": {
+          "type": "string",
+          "enum": [
+            "auto",
             "worktree",
             "shared"
           ]
@@ -81401,6 +81442,9 @@ Start a contract for `ask`, the person's words verbatim, which every stated acce
           "type": "string"
         },
         "statusLine": {
+          "type": "string"
+        },
+        "planningPhase": {
           "type": "string"
         },
         "commit": {
@@ -91962,6 +92006,68 @@ Return a point-in-time capture of every live/completed runtime process (agents, 
     "nodes",
     "truncated",
     "totalCount"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `fleet.steer`
+
+Queue a human steering message for one live GoodVibes-owned fleet agent (in-process agent, per-project native work agent, contract unit agent, or hosted ACP/CLI harness agent). Delivered at the agent's next turn boundary. Refuses observed-external agents with 400 INVALID_ARGUMENT (use fleet.observed.steer) and unknown ids with 404 FLEET_NODE_NOT_FOUND.
+
+- Title: `Steer a Fleet Agent`
+- Source: `builtin`
+- Access: `authenticated`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `write:fleet`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "text": {
+      "type": "string",
+      "maxLength": 20000
+    }
+  },
+  "required": [
+    "id",
+    "text"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "queued": {
+      "type": "boolean"
+    },
+    "messageId": {
+      "type": "string"
+    },
+    "woke": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "queued"
   ],
   "additionalProperties": false
 }

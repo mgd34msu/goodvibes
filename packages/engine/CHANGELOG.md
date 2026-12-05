@@ -1,5 +1,25 @@
 # Changelog
 
+## [3.9.2] - 2026-12-05
+
+### Added
+
+- **Live daemon planning & finalizing sub-phases, active child projection, and `fleet.steer`:**
+  Emitted live transient `planningPhase` labels across planning (`Shaping request`, `Indexing repository`, `Selecting planner model`, `Planning`, `Repairing plan`, `Checking plan with Jev`, `Confirming plan with Jev`) and finalizing (`Running group checks`/`Running verification gates`, `Reviewing deliverable evidence`, `Checking deliverables with Jev`, `Reviewing final answer with Jev`, `Synthesizing final answer`, `Merging worktree`/`Committing changes`). Attached per-project native work `AgentManager`, `AgentMessageBus`, and `ContractRunner` into the daemon `ProcessRegistry` (linking planner agents to `contract:<id>` and projecting safe attribution fields on `fleet.snapshot`), populated live `activeChildren`, `recentActivity`, `lastActivityAt`, and step `agentId`/`model`/`activity` in `work.list`, and added the cataloged `fleet.steer` operator method with 20,000-character input bounds and `woke` wake reporting.
+- **First-class daemon agent tabs, per-agent steering, clickable activity rows, and bottom-bar discoverability across TUI, Agent, and WebUI:**
+  Promoted live daemon child agents (planner and running contract units) directly into top session tabs with live telemetry, rolling activity feeds, and direct `fleet.steer` / `fleet.observed.steer` / `fleet.stop` controls from the composer and `Agents`/`WorkBoard` modals. Suppressed the redundant `general` contract-wrapper tab whenever live daemon child tabs are active and no owner action is waiting, disabled direct wrapper input with honest guidance when opened manually, made every planner/child/step row clickable in `main` and agent views, added a live clickable `[<key>] agents (<N>)` (with stalled indicator) pill to the bottom status bar in TUI and Agent, and wired multi-project `work.list` active agents and recent activity feeds into WebUI's Work views.
+
+### Fixed
+
+- **Honest stall detection for delegated daemon work:**
+  Stopped false local 20-second `stalled` badges while daemon planners or workers are actively streaming or running tools by basing wrapper liveness on real daemon child/work activity timestamps (`lastActivityAt`), removing synthetic client-local progress heartbeats, adding a bounded 45-second quiet refresh watchdog, and reporting `awaiting-approval` when work is waiting on the owner.
+- **Read-only contracts on dirty repositories, `original-obligation-coverage` fix spirals, and failure output preservation:**
+  Ordered request shaping before worktree capture so read-only contracts (`forbids_writing`) run in parallel directly against the live checkout (preserving dirty and untracked diffs without worktree isolation or writer-lock contention, while honoring explicit `isolation: 'worktree'` across restarts via persisted `requestedIsolation` and documenting synthetic dirty-snapshot provenance in worktree briefs). Added a 1-round stall guard for repeated `original-obligations`-only deliverable failures and propagated completed drafted output (`partialOutput`) end-to-end through `work.list` into `record.fullOutput` on failed delegated work instead of discarding it.
+- **Bounded per-unit `unit-judge` nudge loops and `judgmentCallBudget` enforcement:**
+  Changed `contract.maxNudgesPerUnit` (`6`) and `contract.evidenceNudgeLimit` (`3`) defaults from unlimited `0` to finite bounds, hardened `detectStall` with per-round high-water standing so oscillating quality findings or flickering criteria cannot reset the stall streak indefinitely (while keeping fresh-worker resets intact), and enforced `judgmentCallBudget` directly inside unit check hooks.
+- **`find` (`mode: "content"`) Bun `Worker` hang elimination:**
+  Wired Bun Web `Worker` `'close'` handling with idempotent listener/Blob cleanup and race-free `attach()`/`detach()` lifecycle in `regex-admission.ts` (`admitRegex` and `createSharedRegexTester`), and enforced bounded per-operation regex deadlines (`DEFAULT_FIND_REGEX_TIMEOUT_MS = 30_000`) plus `timeout_ms` budget signal propagation across `find` `content`, `files`, `symbols`, and `ripgrep`.
+
 ## [3.9.1] - 2026-12-05
 
 ### Added

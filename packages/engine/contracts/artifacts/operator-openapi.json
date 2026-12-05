@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "GoodVibes Operator API",
-    "version": "3.9.1",
-    "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 687 cataloged methods: 550 with dedicated REST bindings, 137 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
+    "version": "3.9.2",
+    "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 688 cataloged methods: 550 with dedicated REST bindings, 138 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
   },
   "servers": [
     {
@@ -45571,6 +45571,14 @@
                         "shared"
                       ]
                     },
+                    "requestedIsolation": {
+                      "type": "string",
+                      "enum": [
+                        "auto",
+                        "worktree",
+                        "shared"
+                      ]
+                    },
                     "branch": {
                       "type": "string"
                     },
@@ -50617,6 +50625,9 @@
                     "statusLine": {
                       "type": "string"
                     },
+                    "planningPhase": {
+                      "type": "string"
+                    },
                     "commit": {
                       "type": "object",
                       "properties": {
@@ -53918,6 +53929,14 @@
                           "isolation": {
                             "type": "string",
                             "enum": [
+                              "worktree",
+                              "shared"
+                            ]
+                          },
+                          "requestedIsolation": {
+                            "type": "string",
+                            "enum": [
+                              "auto",
                               "worktree",
                               "shared"
                             ]
@@ -58968,6 +58987,9 @@
                           "statusLine": {
                             "type": "string"
                           },
+                          "planningPhase": {
+                            "type": "string"
+                          },
                           "commit": {
                             "type": "object",
                             "properties": {
@@ -62265,6 +62287,14 @@
                         "isolation": {
                           "type": "string",
                           "enum": [
+                            "worktree",
+                            "shared"
+                          ]
+                        },
+                        "requestedIsolation": {
+                          "type": "string",
+                          "enum": [
+                            "auto",
                             "worktree",
                             "shared"
                           ]
@@ -67313,6 +67343,9 @@
                           "type": "string"
                         },
                         "statusLine": {
+                          "type": "string"
+                        },
+                        "planningPhase": {
                           "type": "string"
                         },
                         "commit": {
@@ -172975,6 +173008,7 @@
           "fleet.observed.steer",
           "fleet.resume",
           "fleet.snapshot",
+          "fleet.steer",
           "fleet.stop",
           "fleet.unarchive",
           "harnesses.list",
@@ -175537,6 +175571,14 @@
     },
     {
       "id": "fleet.snapshot",
+      "category": "fleet",
+      "access": "authenticated",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "fleet.steer",
       "category": "fleet",
       "access": "authenticated",
       "rest": null,

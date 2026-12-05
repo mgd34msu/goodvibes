@@ -12,7 +12,7 @@ import { readOwnedContractCheckpoint, ownedContractCheckpointText, type OwnedCon
 import { acquireCrossProcessLock } from '../workspace/checkpoint/cross-process-lock.js';
 import { CONTRACT_ORIGINS, isContractId, isOpaqueContractId, type ContractView, type StartContractInput } from './types.js';
 import { captureNativeContractSource } from './native-source.js';
-import { delegationForbidden } from './batteries/request-shape.js';
+import { delegationForbidden, saysYesAtAct } from './batteries/request-shape.js';
 const nativeAdmissionApply = Reflect.apply, nativeRequestGet = WeakMap.prototype.get, nativeRequestSet = WeakMap.prototype.set, freezeNativeAdmission = Object.freeze;
 interface NativeDurableKey { readonly identity: string; filename?: string }
 const nativeKeys = new WeakMap<DurableContractKey, NativeDurableKey>();
@@ -296,12 +296,19 @@ export function assertDurableCheckpoint(contract: ContractView, admission: Durab
     }
   }
   if (contract.isolation !== 'worktree' && contract.isolation !== 'shared') throw new DurableContractAdmissionError('checkpoint');
-  // The existing no-delegation rule intentionally uses the session's shared tree.
+  // The existing no-delegation rule intentionally uses the session's shared tree,
+  // and a read-only contract admitted without explicit `worktree` isolation
+  // inspects the live checkout in shared mode before any input capture runs.
   // No other transition may discard the resolved placement or its captured-input path.
   const session = contract.sessionMode === true;
   if (session && (contract.shape === undefined || !delegationForbidden(contract.shape))) throw new DurableContractAdmissionError('checkpoint');
   if (contract.shape !== undefined && contract.status !== 'shaping' && session !== delegationForbidden(contract.shape)) throw new DurableContractAdmissionError('checkpoint');
-  const execution: DurableContractExecution | undefined = session ? { isolation: 'shared' } : admission.execution;
+  const readOnlyShared = admission.input.isolation !== 'worktree'
+    && contract.inputSnapshot === undefined
+    && contract.shape !== undefined
+    && saysYesAtAct(contract.shape.forbids_writing)
+    && contract.isolation === 'shared';
+  const execution: DurableContractExecution | undefined = session || readOnlyShared ? { isolation: 'shared' } : admission.execution;
   if (execution !== undefined) {
     for (const field of ['isolation', 'branch', 'worktreePath', 'baseBranch'] as const) {
       if (contract[field] !== execution[field]) throw new DurableContractAdmissionError('checkpoint');

@@ -150,6 +150,7 @@ function beadMeta(bead: BeadModel, startLine: number, lineCount: number, capped:
         toolName: bead.call.name,
         workTree: {
             kind: 'bead', id: bead.id, hasBody: bead.body !== null, open: bead.open, capped, moreKey: beadMoreKeyOf(bead.id), laneKey,
+            ...(bead.agentId !== undefined ? { agentId: bead.agentId } : {}),
             processId: bead.status === 'bg' ? backgroundProcessId(bead.result) : undefined,
         },
     };

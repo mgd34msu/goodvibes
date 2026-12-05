@@ -43,10 +43,22 @@ import { Checkbox } from '../../components/ui/Checkbox';
 import { Row, RowList } from '../../components/ui/Row';
 import { StatusDot } from '../../components/ui/StatusDot';
 import { FleetSessionActions } from '../fleet/FleetSessionActions';
+import {
+  ActiveAgentsSection,
+  RecentActivitySection,
+  collectRecentActivity,
+  collectWorkRunActivityEntries,
+  formatNodeCurrentActivity,
+  type WorkRunChildSummary,
+  type WorkRunLiveSummary,
+} from './WorkLiveActivity';
 import { approvalTitle, attentionPhrase, fleetKindPhrase, fleetStatePhrase, fleetTone, knownCost, whenLabel } from './work-items';
 
 export interface ProcessDetailProps {
   node: FleetProcessNode;
+  childNodes?: readonly FleetProcessNode[];
+  workRun?: WorkRunLiveSummary;
+  workChild?: WorkRunChildSummary;
   archived: boolean;
   approvals: readonly ApprovalRecord[];
   /** Open another Work item (a correlated approval, a child). */
@@ -138,7 +150,7 @@ function ObservedSteer({ node, observed }: { node: FleetProcessNode; observed: N
   );
 }
 
-export function ProcessDetail({ node, archived, approvals, onOpenItem, onClose, onGone, onOpenContract }: ProcessDetailProps) {
+export function ProcessDetail({ node, childNodes = [], workRun, workChild, archived, approvals, onOpenItem, onClose, onGone, onOpenContract }: ProcessDetailProps) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const confirm = useConfirm();
@@ -301,9 +313,20 @@ export function ProcessDetail({ node, archived, approvals, onOpenItem, onClose, 
 
       {node.currentActivity && (
         <DetailSection title="Current activity">
-          <p className="work-prose">{node.currentActivity.toolName ? `${node.currentActivity.toolName}: ` : ''}{node.currentActivity.text}</p>
+          <p className="work-prose work-mono">{node.currentActivity.toolName ? `${node.currentActivity.toolName}: ` : ''}{node.currentActivity.text}</p>
         </DetailSection>
       )}
+
+      <ActiveAgentsSection nodes={childNodes} workChildren={workRun?.activeChildren} onOpenItem={onOpenItem} />
+      {(() => {
+        const recentActivity = collectRecentActivity([node, ...childNodes], 12, collectWorkRunActivityEntries(workRun, workChild));
+        const currentActivityText = formatNodeCurrentActivity(node);
+        const repeatsCurrentOnly = childNodes.length === 0
+          && currentActivityText !== undefined
+          && recentActivity.length === 1
+          && recentActivity[0]!.text === currentActivityText;
+        return repeatsCurrentOnly ? null : <RecentActivitySection entries={recentActivity} />;
+      })()}
 
       <Facts
         items={[

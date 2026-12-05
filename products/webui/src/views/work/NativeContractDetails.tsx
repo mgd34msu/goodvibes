@@ -4,7 +4,15 @@
  */
 import type { ReactNode } from 'react';
 import { DetailSection } from '../../components/data-view/DataView';
+import type { FleetProcessNode } from '../../lib/goodvibes';
 import type { ContractRecord } from './ContractTree';
+import {
+  ActiveAgentsSection,
+  RecentActivitySection,
+  collectRecentActivity,
+  collectWorkRunActivityEntries,
+  type WorkRunLiveSummary,
+} from './WorkLiveActivity';
 
 function Text({ children }: { children: ReactNode }) {
   return <p className="contract-tree__text">{children}</p>;
@@ -19,13 +27,23 @@ const STANDING: Readonly<Record<string, string>> = {
 /** The first line of a question: what the work waits for, in its own words. */
 const firstLine = (text: string): string => text.split('\n')[0]!.trim();
 
-export function NativeContractDetails({ contract }: { contract: ContractRecord; onShowInputFiles?: (() => void) | undefined }) {
+export function NativeContractDetails({ contract, childNodes, workRun, onOpenItem }: {
+  contract: ContractRecord;
+  childNodes?: readonly FleetProcessNode[] | undefined;
+  workRun?: WorkRunLiveSummary | undefined;
+  onOpenItem?: ((key: string) => void) | undefined;
+  onShowInputFiles?: (() => void) | undefined;
+}) {
   const { nativeSource, nativeWaiting, inputSnapshot } = contract;
   const goal = nativeSource?.goal || contract.goal;
   const criteria = nativeSource?.criteria ?? [];
   const waitsFor = contract.escalations.filter((entry) => entry.resolvedAt === undefined).map((entry) => firstLine(entry.question)).filter(Boolean);
   const retrying = nativeWaiting?.requests.length ?? 0;
   const changed = [...new Set(contract.units.flatMap((unit) => unit.touchedPaths))].sort();
+  const liveChildren = childNodes ?? [];
+  const recentActivity = collectRecentActivity(liveChildren, 12, collectWorkRunActivityEntries(workRun));
+  const standingText = contract.statusLine || workRun?.statusLine || `It is ${STANDING[contract.status] ?? contract.status}.`;
+  const showPlanningPhase = Boolean(workRun?.planningPhase && !standingText.includes(workRun.planningPhase));
   return <>
     <DetailSection title="What the work is">
       <Text>{goal || 'Not recorded.'}</Text>
@@ -34,8 +52,11 @@ export function NativeContractDetails({ contract }: { contract: ContractRecord; 
       </ol>}
     </DetailSection>
     <DetailSection title="Where it stands">
-      <Text>{contract.statusLine || `It is ${STANDING[contract.status] ?? contract.status}.`}</Text>
+      <Text>{standingText}</Text>
+      {showPlanningPhase && workRun?.planningPhase && <Text>{workRun.planningPhase}</Text>}
     </DetailSection>
+    <ActiveAgentsSection nodes={liveChildren} workChildren={workRun?.activeChildren} onOpenItem={onOpenItem} />
+    <RecentActivitySection entries={recentActivity} />
     <DetailSection title="What it waits for">
       {waitsFor.length > 0
         ? waitsFor.map((line, i) => <Text key={i}>{line}</Text>)

@@ -765,3 +765,43 @@
   color: var(--text-3);
   font-size: var(--text-sm);
 }
+
+/* Rolling chronological activity feed for delegated daemon work and child agents. */
+.work-activity {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.work-activity__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-sm);
+  line-height: var(--leading-ui);
+}
+
+.work-activity__time {
+  flex: none;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.work-activity__agent {
+  flex: none;
+  color: var(--text-2);
+  font-weight: var(--weight-medium);
+}
+
+.work-activity__text {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}

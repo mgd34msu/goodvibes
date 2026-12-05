@@ -15,6 +15,7 @@ import {
   makeCountResult,
   makeFilesResult,
   readSearchFile,
+  resolveFindRegexTimeoutMs,
   statSearchFile,
   toSymbolKind,
   validateSearchPath,
@@ -99,7 +100,13 @@ async function scanSymbolsQuery(
   const symbols: SymbolResult[] = [];
 
   await using queryRegex = query.query
-    ? await createSafeRegex(query.query, 'i', { ...options, assertCurrent: current, operation: 'find symbols query' }) : undefined;
+    ? await createSafeRegex(query.query, 'i', {
+        ...options,
+        assertCurrent: current,
+        operation: 'find symbols query',
+        timeoutMs: resolveFindRegexTimeoutMs(options),
+      })
+    : undefined;
 
   // The tool's one code-intelligence instance: the workspace's grammars and language files.
   const supplied = intelligence ? await intelligence() : undefined;

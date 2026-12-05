@@ -16,11 +16,39 @@ import { PRODUCT_WORKTREE_DIR_SEGMENTS } from '../../git/product-worktree-marker
 /** The product's own state folder under a project root. */
 const PRODUCT_STATE_DIR = PRODUCT_WORKTREE_DIR_SEGMENTS[0];
 
+/** Default per-operation regex deadline when a search has no explicit time budget. */
+export const DEFAULT_FIND_REGEX_TIMEOUT_MS = 30_000;
+/** Minimum per-operation regex deadline when a caller's time budget is nearly spent. */
+const MIN_FIND_REGEX_TIMEOUT_MS = 100;
+
 export type FindSearchOptions = JudgmentReadingOptions & WalkDirOptions & {
   allowOutsideProject?: boolean;
   /** The owner's per-file read decision; modes that read file text drop a file it restricts. */
   readAccessFilter?: ReadAccessFilter | undefined;
+  /** Per-operation deadline for isolated regex execution; defaults to {@link DEFAULT_FIND_REGEX_TIMEOUT_MS}. */
+  regexTimeoutMs?: number | undefined;
+  /** Remaining call time budget in milliseconds, when the caller passed `timeout_ms`. */
+  remainingBudgetMs?: (() => number | undefined) | undefined;
+  /** Signal aborted when the call's `timeout_ms` budget expires (distinct from caller cancellation `signal`). */
+  budgetSignal?: AbortSignal | undefined;
 };
+
+/** Bounded per-operation deadline for `find`'s isolated regex workers. */
+export function resolveFindRegexTimeoutMs(options: FindSearchOptions): number {
+  const remaining = options.remainingBudgetMs?.();
+  const boundedRemaining = remaining !== undefined && Number.isFinite(remaining)
+    ? Math.max(MIN_FIND_REGEX_TIMEOUT_MS, Math.ceil(remaining))
+    : undefined;
+  const explicit = options.regexTimeoutMs !== undefined
+    && Number.isSafeInteger(options.regexTimeoutMs)
+    && options.regexTimeoutMs > 0
+    ? options.regexTimeoutMs
+    : undefined;
+  if (explicit !== undefined) {
+    return boundedRemaining !== undefined ? Math.min(explicit, boundedRemaining) : explicit;
+  }
+  return boundedRemaining ?? DEFAULT_FIND_REGEX_TIMEOUT_MS;
+}
 
 export type OutputFormat =
   | 'count_only'

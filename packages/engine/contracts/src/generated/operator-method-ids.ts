@@ -237,6 +237,7 @@ export const OPERATOR_METHOD_IDS = [
   "fleet.observed.steer",
   "fleet.resume",
   "fleet.snapshot",
+  "fleet.steer",
   "fleet.stop",
   "fleet.unarchive",
   "harnesses.list",

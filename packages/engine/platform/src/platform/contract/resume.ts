@@ -129,7 +129,10 @@ export function resumeStepOf(contract: Pick<Contract, 'status' | 'statusBeforeOw
 export function findZombieCause(contract: Contract): string | null {
   if (contract.isolation === 'worktree') {
     if (contract.inputSnapshot === undefined) {
-      if (contract.schemaVersion >= 2 && contract.status === 'queued' && contract.resumeFrom === undefined && contract.shape === undefined) return null;
+      if (contract.schemaVersion >= 2
+        && (contract.status === 'queued' || contract.status === 'shaping')
+        && (contract.resumeFrom === undefined || contract.resumeFrom === 'queued' || contract.resumeFrom === 'shaping')
+        && contract.groups.length === 0 && contract.units.length === 0) return null;
       return 'no recorded input receipt; legacy or interrupted admission needs manual recovery';
     }
     if (contract.worktreePath === undefined || !existsSync(contract.worktreePath)) return `its contract worktree ${contract.worktreePath ?? '(unrecorded)'} no longer exists`;

@@ -19,6 +19,8 @@ import type { UserAuthManager } from '@goodvibes/engine/platform/platform/securi
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import { GOODVIBES_TUI_SURFACE_ROOT } from '../config/surface.ts';
 import { UsageTracker } from '@goodvibes/engine/terminal-shell/places';
+import { createDaemonFleetActions } from '@goodvibes/engine/terminal-shell/session-views';
+import { createDaemonVerbCaller } from '../runtime/client/operator-endpoint.ts';
 import type { FleetActionCallbacks } from '../input/agents-modal.ts';
 import { ModalSurfaceRegistry } from './modal-surface-registry.ts';
 import { registerBuiltinModals } from './builtin-modals.ts';
@@ -109,13 +111,26 @@ export function createShellViews(deps: BuiltinViewDeps): ShellViews {
     markDirty: requestRender,
   });
 
+  const daemonVerbs = deps.daemonVerbs ?? createDaemonVerbCaller({
+    configManager: resolved.configManager,
+    homeDirectory: ui.environment.shellPaths.homeDirectory,
+  });
+  const fleetActions = createDaemonFleetActions({
+    hasLocalAgent: (id) => Boolean(ui.agents.agentManager.getStatus(id)),
+    hasLocalNode: (id) => Boolean(ui.runtime.processRegistry.getNode(id)),
+    localSteer: (id, text) => fleetReadModel.steer(id, text),
+    localKill: (id, opts) => fleetReadModel.kill(id, opts),
+    fleetNodes: () => fleetReadModel.getSnapshot().rows.map((r) => r.node),
+    daemonVerbs,
+  });
+
   const actions: FleetActionCallbacks = {
     interrupt: (id) => fleetReadModel.interrupt(id),
     resume: (id) => fleetReadModel.resume(id),
-    kill: (id, opts) => fleetReadModel.kill(id, opts),
+    kill: (id, opts) => fleetActions.kill(id, opts),
     getConversationSnapshot: (agentId, options) => ui.agents.agentManager.getConversationSnapshot(agentId, options),
     resolveSessionLogPath: (agentId) => ui.environment.shellPaths.resolveProjectPath(GOODVIBES_TUI_SURFACE_ROOT, 'sessions', `${agentId}.jsonl`),
-    steer: (id, text) => fleetReadModel.steer(id, text),
+    steer: (id, text) => fleetActions.steer(id, text),
   };
 
   const modalSurfaces = new ModalSurfaceRegistry();

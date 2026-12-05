@@ -34,8 +34,10 @@
 import type { ContractEvent } from '../../events/contract.js';
 import { setAgentProgress } from '../agents/progress-audience.js';
 import type { BudgetCeiling } from '../orchestration/types.js';
+import { noteListChanged } from '../runtime/list-changes.js';
 import type { AgentRecord } from '../tools/agent/index.js';
 import { logger } from '../utils/logger.js';
+import { projectIdentityOf } from '../workspace/project-identity.js';
 import { createUnitCheckLoop, queueSessionNudge } from './agent-hooks.js';
 import { readContractConfig } from './config.js';
 import { DurableContractAdmissions } from './durable-admission.js';
@@ -138,6 +140,17 @@ export function createContractRunner(deps: ContractRunnerDeps): ContractRunner &
 
   function updateOwnerProgress(run: ContractRun): void {
     setOwnerProgress(run.contract);
+  }
+
+  function setLivePhase(run: ContractRun, phase: string | undefined): void {
+    if (run.contract.planningPhase === phase) return;
+    run.contract.planningPhase = phase;
+    updateOwnerProgress(run);
+    noteListChanged({
+      list: 'work',
+      change: 'changed',
+      project: projectIdentityOf(run.contract.projectRoot),
+    });
   }
 
   /**
@@ -269,6 +282,7 @@ export function createContractRunner(deps: ContractRunnerDeps): ContractRunner &
     checks: () => checks,
     continuePlanning: (run, outcome) => execution.continuePlanning(run, outcome),
     ownerProgress: (run) => updateOwnerProgress(run),
+    setLivePhase: (run, phase) => setLivePhase(run, phase),
     checkpoint: run => { deps.store.put(run.contract); if (!deps.store.write(run.id)) throw new Error('Contract correction checkpoint failed'); },
   });
   const untrackedSteps = { ...ownSteps, ...deps.steps };

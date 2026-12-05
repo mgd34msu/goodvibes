@@ -62,6 +62,11 @@ export function createPublicationCoordinator(
   const publicationRepairs = new WeakMap<ContractRun, { evidence: JsonValue; decisionIds: readonly string[] }>();
   const publicationAssessments = new WeakMap<ContractRun, { evidence: JsonValue; decisionIds: readonly string[] }>();
 
+  function clearLivePhase(run: ContractRun): void {
+    if (context.setLivePhase) context.setLivePhase(run, undefined);
+    else run.contract.planningPhase = undefined;
+  }
+
   /**
    * The latest deliverable check passed and what it accepted is still the
    * result: publish it, with no judgment request. In this process that is the
@@ -81,16 +86,18 @@ export function createPublicationCoordinator(
       if (workingTreeIdentity(tree) !== record.tree) return false;
       const scope = gateScope(contract);
       const source = captureGateInput(tree, undefined, scope);
+      context.setLivePhase?.(run, 'Re-running verification gates');
       const gates = await runContractGates({ configManager: context.configManager, cwd: tree, runtimeBus: context.runtimeBus, sessionId: contract.sessionId, contractId: contract.id, targetId: contract.id, scope, project: contract.projectRoot,
         changedPaths: touchedPathsOf(contract), signal: run.abort.signal });
-      if (run.terminal) return true;
-      if (failedGates(gates).length > 0 || unverifiedGates(gates).length > 0) return false;
+      if (run.terminal) { clearLivePhase(run); return true; }
+      if (failedGates(gates).length > 0 || unverifiedGates(gates).length > 0) { clearLivePhase(run); return false; }
       acceptedSources.set(run, { checkId: check.id, tree, source, gates });
       run.decide('resumed', contract.id, `the accepted result (check ${check.id}) is unchanged; the gates ran again and it is published without judging again`);
     }
     try { assertAcceptedResultCurrent(run); }
     catch (error) {
       if (!(error instanceof PublicationPending)) throw error;
+      clearLivePhase(run);
       acceptedSources.delete(run);
       return false;
     }
@@ -119,11 +126,14 @@ export function createPublicationCoordinator(
     if (run.terminal) return;
     assertOwnedContractSource(contract);
     assertAcceptedResultCurrent(run);
+    context.setLivePhase?.(run, 'Synthesizing final answer');
     const answer = checkedAnswer ?? renderContractAnswer(contract);
     run.moveContract('committing');
-    context.ownerProgress(run);
+    if (context.setLivePhase) context.setLivePhase(run, contract.isolation === 'worktree' ? 'Merging worktree' : 'Committing changes');
+    else context.ownerProgress(run);
     const commit = await commitContract(run);
     if (run.terminal) {
+      clearLivePhase(run);
       recordLatePublication(run, commit);
       return;
     }
@@ -132,6 +142,7 @@ export function createPublicationCoordinator(
     run.decide('committed', contract.id, commit.note);
     run.emit({ type: 'CONTRACT_COMMITTED', contractId: contract.id, status: commit.status, ...(commit.hash === undefined ? {} : { hash: commit.hash }), note: commit.note });
     if (commit.status === 'failed' && contract.isolation === 'worktree') {
+      clearLivePhase(run);
       context.ownerProgress(run);
       const repair = publicationRepairs.get(run);
       if (repair) {
@@ -149,6 +160,7 @@ export function createPublicationCoordinator(
     // When the decision model could not judge some of the work, the result says which units, why, and where the work is.
     const checking = unitCheckingLines(contract).join('\n');
     const delivered = answer.length > 0 ? answer : CONTRACT_PASSED_WITHOUT_OUTPUT;
+    clearLivePhase(run);
     run.control.finishPassed({ answer: checking.length > 0 ? `${delivered}\n\n${checking}` : delivered, statusLine: describeContractOutcome(contract) });
   }
 

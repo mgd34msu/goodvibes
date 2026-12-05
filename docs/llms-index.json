@@ -2,8 +2,8 @@
   "version": 1,
   "fullFile": "docs/llms-full.txt",
   "compactFile": "docs/llms-compact.txt",
-  "fullBytes": 3133395,
-  "estTotalTokens": 783349,
+  "fullBytes": 3133865,
+  "estTotalTokens": 783467,
   "guidance": "Read docs/llms.txt or docs/llms-compact.txt first. Seek exact byte ranges in docs/llms-full.txt using this index (or run `goodvibes docs <topic> --limit-tokens 4000`). Never load docs/llms-full.txt whole into a context window.",
   "sections": [
     {
@@ -1645,10 +1645,10 @@
       "partTitle": "Reference",
       "normative": true,
       "lineStart": 12181,
-      "lineEnd": 24114,
+      "lineEnd": 24115,
       "byteStart": 1754509,
-      "byteEnd": 3133395,
-      "estTokens": 344722
+      "byteEnd": 3133865,
+      "estTokens": 344839
     },
     {
       "id": "settings",
@@ -1933,10 +1933,10 @@
       "partTitle": "Reference",
       "normative": true,
       "lineStart": 22188,
-      "lineEnd": 23205,
+      "lineEnd": 23206,
       "byteStart": 2625467,
-      "byteEnd": 2982949,
-      "estTokens": 89371
+      "byteEnd": 2983419,
+      "estTokens": 89488
     },
     {
       "id": "operator-scopes",
@@ -1944,10 +1944,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 23206,
-      "lineEnd": 23317,
-      "byteStart": 2982949,
-      "byteEnd": 2990231,
+      "lineStart": 23207,
+      "lineEnd": 23318,
+      "byteStart": 2983419,
+      "byteEnd": 2990701,
       "estTokens": 1821
     },
     {
@@ -1956,10 +1956,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 23318,
-      "lineEnd": 23673,
-      "byteStart": 2990231,
-      "byteEnd": 3064451,
+      "lineStart": 23319,
+      "lineEnd": 23674,
+      "byteStart": 2990701,
+      "byteEnd": 3064921,
       "estTokens": 18555
     },
     {
@@ -1968,10 +1968,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 23674,
-      "lineEnd": 24048,
-      "byteStart": 3064451,
-      "byteEnd": 3123991,
+      "lineStart": 23675,
+      "lineEnd": 24049,
+      "byteStart": 3064921,
+      "byteEnd": 3124461,
       "estTokens": 14885
     },
     {
@@ -1980,10 +1980,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 24049,
-      "lineEnd": 24114,
-      "byteStart": 3123991,
-      "byteEnd": 3133395,
+      "lineStart": 24050,
+      "lineEnd": 24115,
+      "byteStart": 3124461,
+      "byteEnd": 3133865,
       "estTokens": 2351
     }
   ]

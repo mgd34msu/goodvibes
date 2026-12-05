@@ -2,8 +2,10 @@
 import { useId } from 'react';
 import type { MouseEvent, ReactNode } from 'react';
 import type { OperatorMethodOutput } from '@goodvibes/engine/contracts';
+import type { FleetProcessNode } from '../../lib/goodvibes';
 import { CodeFrame, DetailSection, Disclosure, Facts } from '../../components/data-view/DataView';
 import { NativeContractDetails } from './NativeContractDetails';
+import type { WorkRunLiveSummary } from './WorkLiveActivity';
 import '../../styles/components/contract-tree.css';
 
 export type ContractRecord = OperatorMethodOutput<'contracts.get'>;
@@ -198,8 +200,11 @@ function Escalations({ escalations }: { escalations: ContractRecord['escalations
     </ol>}
   </DetailSection>;
 }
-export function ContractTree({ contract, onShowInputFiles }: {
+export function ContractTree({ contract, childNodes, workRun, onOpenItem, onShowInputFiles }: {
   contract: ContractRecord;
+  childNodes?: readonly FleetProcessNode[];
+  workRun?: WorkRunLiveSummary;
+  onOpenItem?: (key: string) => void;
   /** Reads the captured per-file list an older input receipt keeps; the tree is read without it. */
   onShowInputFiles?: () => void;
 }) {
@@ -224,7 +229,7 @@ export function ContractTree({ contract, onShowInputFiles }: {
   });
   ungroupedUnits.forEach((unit, i) => indexUnit(unit, `${prefix}-ungrouped-${i}`));
   return <div className="contract-tree">
-    <NativeContractDetails contract={contract} onShowInputFiles={onShowInputFiles} />
+    <NativeContractDetails contract={contract} childNodes={childNodes} workRun={workRun} onOpenItem={onOpenItem} onShowInputFiles={onShowInputFiles} />
     <DetailSection title="Goal">{contract.goal ? <Text>{contract.goal}</Text> : <Empty>No goal recorded.</Empty>}</DetailSection>
     <Disclosure summary="Original ask" defaultOpen>{contract.ask ? <Text>{contract.ask}</Text> : <Empty>No original ask recorded.</Empty>}</Disclosure>
     <Criteria criteria={contract.criteria} index={index} /><Checks checks={contract.checks} scope={prefix} />

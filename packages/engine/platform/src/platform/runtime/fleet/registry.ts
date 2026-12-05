@@ -31,6 +31,7 @@ import type { TurnEvent } from '../../../events/turn.js';
 import type {
   FleetQueryFilter,
   FleetSnapshot,
+  NativeFleetSource,
   ProcessKillOptions,
   ProcessControlFailure,
   ProcessNode,
@@ -310,7 +311,130 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
   const busUnsubscribers: Array<() => void> = [];
   // Asynchronous control requests that failed after their verb already answered.
   const controlFailures = new Map<string, ProcessControlFailure>();
+  // Dynamically attached per-project native work sources (AgentManager + AgentMessageBus + optional ContractRunner).
+  const nativeSources = new Map<string, NativeFleetSource>();
   let disposed = false;
+
+  interface AgentOwner {
+    readonly agentManager: ProcessRegistryDeps['agentManager'];
+    readonly messageBus?: Pick<AgentMessageBus, 'send'> | undefined;
+  }
+
+  interface ContractOwner {
+    readonly contractRunner: NonNullable<ProcessRegistryDeps['contractRunner']>;
+    readonly agentManager: ProcessRegistryDeps['agentManager'];
+    readonly messageBus?: Pick<AgentMessageBus, 'send'> | undefined;
+  }
+
+  function attachNativeFleetSource(source: NativeFleetSource): () => void {
+    if (disposed) return () => undefined;
+    nativeSources.set(source.id, source);
+    markDirty();
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      if (nativeSources.get(source.id) === source) {
+        nativeSources.delete(source.id);
+        markDirty();
+      }
+    };
+  }
+
+  function collectAgents(): { readonly agents: AgentRecord[]; readonly ownerByAgentId: Map<string, AgentOwner> } {
+    const agents: AgentRecord[] = [];
+    const ownerByAgentId = new Map<string, AgentOwner>();
+    for (const record of deps.agentManager.list()) {
+      if (ownerByAgentId.has(record.id)) continue;
+      agents.push(record);
+      ownerByAgentId.set(record.id, { agentManager: deps.agentManager, messageBus: deps.messageBus });
+    }
+    for (const source of nativeSources.values()) {
+      for (const record of source.agentManager.list()) {
+        if (ownerByAgentId.has(record.id)) continue;
+        agents.push(record);
+        ownerByAgentId.set(record.id, { agentManager: source.agentManager, messageBus: source.messageBus });
+      }
+    }
+    return { agents, ownerByAgentId };
+  }
+
+  function collectContracts(): { readonly contracts: ContractView[]; readonly ownerByContractId: Map<string, ContractOwner> } {
+    const contracts: ContractView[] = [];
+    const ownerByContractId = new Map<string, ContractOwner>();
+    if (deps.contractRunner) {
+      for (const contract of deps.contractRunner.list({ includeTerminal: true, includeInputSnapshot: false })) {
+        if (ownerByContractId.has(contract.id)) continue;
+        contracts.push(contract);
+        ownerByContractId.set(contract.id, { contractRunner: deps.contractRunner, agentManager: deps.agentManager, messageBus: deps.messageBus });
+      }
+    }
+    for (const source of nativeSources.values()) {
+      if (!source.contractRunner) continue;
+      for (const contract of source.contractRunner.list({ includeTerminal: true, includeInputSnapshot: false })) {
+        if (ownerByContractId.has(contract.id)) continue;
+        contracts.push(contract);
+        ownerByContractId.set(contract.id, { contractRunner: source.contractRunner, agentManager: source.agentManager, messageBus: source.messageBus });
+      }
+    }
+    return { contracts, ownerByContractId };
+  }
+
+  function collectMergeConflicts(): Map<string, { readonly detail: string }> {
+    const merged = new Map<string, { readonly detail: string }>();
+    for (const [id, detail] of conflictedUnitDetails(deps.contractRunner?.fleetControls?.())) merged.set(id, detail);
+    for (const source of nativeSources.values()) {
+      for (const [id, detail] of conflictedUnitDetails(source.contractRunner?.fleetControls?.())) {
+        if (!merged.has(id)) merged.set(id, detail);
+      }
+    }
+    return merged;
+  }
+
+  function agentOwnerOf(agentId: string): AgentOwner {
+    if (deps.agentManager.list().some((record) => record.id === agentId)) {
+      return { agentManager: deps.agentManager, messageBus: deps.messageBus };
+    }
+    for (const source of nativeSources.values()) {
+      if (source.agentManager.list().some((record) => record.id === agentId)) {
+        return { agentManager: source.agentManager, messageBus: source.messageBus };
+      }
+    }
+    return { agentManager: deps.agentManager, messageBus: deps.messageBus };
+  }
+
+  function unitMessageBus(
+    contractId: string,
+    activeAgentId: string | undefined,
+    ownerByAgentId: ReadonlyMap<string, AgentOwner>,
+    ownerByContractId: ReadonlyMap<string, ContractOwner>,
+  ): Pick<AgentMessageBus, 'send'> | undefined {
+    if (activeAgentId !== undefined && ownerByAgentId.has(activeAgentId)) {
+      return ownerByAgentId.get(activeAgentId)?.messageBus;
+    }
+    if (ownerByContractId.has(contractId)) {
+      return ownerByContractId.get(contractId)?.messageBus;
+    }
+    return deps.messageBus;
+  }
+
+  function cancelAgent(agentId: string, kind: 'kill' | 'interrupt'): boolean {
+    const owner = agentOwnerOf(agentId);
+    if (owner.agentManager.cancel(agentId, kind)) return true;
+    if (owner.agentManager !== deps.agentManager && deps.agentManager.cancel(agentId, kind)) return true;
+    for (const source of nativeSources.values()) {
+      if (source.agentManager !== owner.agentManager && source.agentManager.cancel(agentId, kind)) return true;
+    }
+    return false;
+  }
+
+  function cancelContract(contractId: string, reason: string): boolean {
+    if (deps.contractRunner?.cancel(contractId, reason)) return true;
+    for (const source of nativeSources.values()) {
+      if (source.contractRunner?.cancel(contractId, reason)) return true;
+    }
+    return false;
+  }
 
   function recordActivity(agentId: string, entry: Omit<AgentActivityEntry, 'at'>): void {
     activity.set(agentId, { ...entry, at: now() });
@@ -439,12 +563,17 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
   function agentContext(
     capturedAt: number,
     agents: readonly AgentRecord[],
+    ownerByAgentId: ReadonlyMap<string, AgentOwner>,
     contracts: readonly ContractView[],
     withBindings: boolean,
   ): AgentAdapterContext {
     const contractIds = new Set<string>(contracts.map((contract) => contract.id));
     const unitNodeIds = new Set<string>();
+    const plannerContractByAgentId = new Map<string, string>();
     for (const contract of contracts) {
+      for (const plannerId of contract.plannerAgentIds) {
+        if (!plannerContractByAgentId.has(plannerId)) plannerContractByAgentId.set(plannerId, contract.id);
+      }
       for (const unit of allContractUnits(contract)) unitNodeIds.add(contractUnitNodeId(contract.id, unit.id));
     }
     const agentIds = new Set<string>(agents.map((record) => record.id));
@@ -466,11 +595,13 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       sessionIdByAgentId,
       contractIds,
       unitNodeIds,
+      plannerContractByAgentId,
       agentIdByOrchestrationNodeId,
       agentIds,
       priceUsage: deps.priceUsage,
       priceProvenance: deps.priceProvenance,
       messageBusPresent: deps.messageBus !== undefined,
+      messageBusForAgent: (agentId) => (ownerByAgentId.has(agentId) ? ownerByAgentId.get(agentId)?.messageBus : deps.messageBus) !== undefined,
     };
   }
 
@@ -485,9 +616,9 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
 
   function assemble(): { capturedAt: number; nodes: ProcessNode[] } {
     const capturedAt = now();
-    const agents: AgentRecord[] = deps.agentManager.list();
-    const contracts: readonly ContractView[] = deps.contractRunner?.list({ includeTerminal: true, includeInputSnapshot: false }) ?? [];
-    const agentCtx = agentContext(capturedAt, agents, contracts, true);
+    const { agents, ownerByAgentId } = collectAgents();
+    const { contracts, ownerByContractId } = collectContracts();
+    const agentCtx = agentContext(capturedAt, agents, ownerByAgentId, contracts, true);
     const agentIds = agentCtx.agentIds;
 
     const nodes: ProcessNode[] = [];
@@ -504,7 +635,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     const agentNodesOf = (agentIds: readonly string[]): ProcessNode[] => [...new Set(agentIds)]
       .map((agentId) => agentNodeById.get(agentId))
       .filter((node): node is ProcessNode => node !== undefined);
-    const mergeConflicts = conflictedUnitDetails(deps.contractRunner?.fleetControls?.());
+    const mergeConflicts = collectMergeConflicts();
     for (const contract of contracts) {
       const units = allContractUnits(contract);
       // Members exclude the owner: it runs no model, and its usage is filled
@@ -523,10 +654,11 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
         nodes.push(adaptContractGroup(group, contract, agentNodesOf(groupAgents), capturedAt));
       }
       for (const unit of units) {
+        const unitBus = unitMessageBus(contract.id, unit.activeAgentId, ownerByAgentId, ownerByContractId);
         nodes.push(adaptContractUnit(unit, contract, {
           activeAgent: unit.activeAgentId !== undefined ? agentNodeById.get(unit.activeAgentId) : undefined,
           memberNodes: agentNodesOf(unit.agentIds),
-          messageBusPresent: deps.messageBus !== undefined,
+          messageBusPresent: unitBus !== undefined,
           mergeConflict: mergeConflicts.get(qualifyId(contract.id, unit.id)),
           now: capturedAt,
         }));
@@ -617,12 +749,12 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
   function resolveNode(id: string, forRead: boolean): ProcessNode | null {
     const capturedAt = now();
     const finish = (node: ProcessNode): ProcessNode => (forRead ? decorate(node, capturedAt) : node);
-    const agents: AgentRecord[] = deps.agentManager.list();
-    let contractsRead: readonly ContractView[] | undefined;
-    const contracts = (): readonly ContractView[] =>
-      (contractsRead ??= deps.contractRunner?.list({ includeTerminal: true, includeInputSnapshot: false }) ?? []);
+    const { agents, ownerByAgentId } = collectAgents();
+    let contractsRead: ReturnType<typeof collectContracts> | undefined;
+    const contractsBundle = (): ReturnType<typeof collectContracts> => (contractsRead ??= collectContracts());
+    const contracts = (): readonly ContractView[] => contractsBundle().contracts;
     let ctxRead: AgentAdapterContext | undefined;
-    const ctx = (): AgentAdapterContext => (ctxRead ??= agentContext(capturedAt, agents, contracts(), forRead));
+    const ctx = (): AgentAdapterContext => (ctxRead ??= agentContext(capturedAt, agents, ownerByAgentId, contracts(), forRead));
     const agentNode = (agentId: string | undefined): ProcessNode | undefined => {
       const record = agentId === undefined ? undefined : agents.find((candidate) => candidate.id === agentId);
       return record ? adaptAgent(record, ctx()) : undefined;
@@ -650,11 +782,12 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       }
       for (const unit of allContractUnits(contract)) {
         if (contractUnitNodeId(contract.id, unit.id) !== id) continue;
+        const unitBus = unitMessageBus(contract.id, unit.activeAgentId, ownerByAgentId, contractsBundle().ownerByContractId);
         return finish(adaptContractUnit(unit, contract, {
           activeAgent: agentNode(unit.activeAgentId),
           memberNodes: agentNodesOf(unit.agentIds),
-          messageBusPresent: deps.messageBus !== undefined,
-          mergeConflict: conflictedUnitDetails(deps.contractRunner?.fleetControls?.()).get(qualifyId(contract.id, unit.id)),
+          messageBusPresent: unitBus !== undefined,
+          mergeConflict: collectMergeConflicts().get(qualifyId(contract.id, unit.id)),
           now: capturedAt,
         }));
       }
@@ -790,7 +923,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
   function cancelAgents(agentIds: readonly (string | undefined)[]): string[] {
     const affected: string[] = [];
     for (const agentId of agentIds) {
-      if (agentId && deps.agentManager.cancel(agentId, 'kill')) affected.push(agentId);
+      if (agentId && cancelAgent(agentId, 'kill')) affected.push(agentId);
     }
     return affected;
   }
@@ -816,7 +949,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
   function killNode(node: ProcessNode): string[] {
     switch (node.kind) {
       case 'agent':
-        return deps.agentManager.cancel(node.id, 'kill') ? [node.id] : [];
+        return cancelAgent(node.id, 'kill') ? [node.id] : [];
       case 'background-process':
         return deps.processManager.stop(node.id) ? [node.id] : [];
       case 'watcher':
@@ -840,7 +973,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       }
       case 'contract': {
         const contract = node.raw as ContractView;
-        return deps.contractRunner?.cancel(contract.id, 'stopped by the operator') ? [node.id] : [];
+        return cancelContract(contract.id, 'stopped by the operator') ? [node.id] : [];
       }
       case 'contract-group': {
         // The group's working unit agents. The runner reads an operator
@@ -854,7 +987,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       }
       case 'contract-unit': {
         const agentId = activeUnitAgentId(node);
-        return agentId !== undefined && deps.agentManager.cancel(agentId, 'kill') ? [node.id, agentId] : [];
+        return agentId !== undefined && cancelAgent(agentId, 'kill') ? [node.id, agentId] : [];
       }
       case 'acp-agent':
         if (isHostedHarnessRaw(node.raw)) {
@@ -918,7 +1051,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     if (!target) return false;
     switch (target.kind) {
       case 'agent':
-        return deps.agentManager.cancel(target.id, 'interrupt');
+        return cancelAgent(target.id, 'interrupt');
       case 'trigger':
         // The trigger family has no disable/enable pause cycle, its records
         // are either armed, walking the backoff ladder, or parked by the
@@ -938,7 +1071,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       }
       case 'contract-unit': {
         const agentId = activeUnitAgentId(target);
-        return agentId !== undefined ? deps.agentManager.cancel(agentId, 'interrupt') : false;
+        return agentId !== undefined ? cancelAgent(agentId, 'interrupt') : false;
       }
       case 'acp-agent':
         if (isHostedHarnessRaw(target.raw)) {
@@ -1007,11 +1140,13 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     }
     // An observed foreign agent's steer travels over its own control channel (tmux send-keys); stop is never offered.
     if (target.kind === 'observed-external') return steerObservedNode(deps.observedAgents, target, text, options);
-    if (!deps.messageBus) {
+    const hasAnyMessageBus = deps.messageBus !== undefined || [...nativeSources.values()].some((source) => source.messageBus !== undefined);
+    if (!hasAnyMessageBus) {
       return { queued: false, reason: 'steering is unavailable: no message bus configured' };
     }
     switch (target.kind) {
       case 'agent': {
+        const owner = agentOwnerOf(target.id);
         if (!target.capabilities.steerable) {
           // A wedged agent whose loop has definitively exited ('failed':
           // exhausted turn/circuit-breaker loop, idle-after-error, watchdog kill)
@@ -1019,16 +1154,22 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
           // rather than silently refused. A 'stalled' (still-running, no
           // heartbeat) agent is NOT re-run, that would race a live promise; its
           // steer stays refused honestly rather than falsely claimed delivered.
-          if (target.state === 'failed' && deps.agentManager.wakeWithSteer) {
-            const woke = deps.agentManager.wakeWithSteer(target.id, text);
+          if (target.state === 'failed' && owner.agentManager.wakeWithSteer) {
+            const woke = owner.agentManager.wakeWithSteer(target.id, text);
             return woke.woke
               ? { queued: true, messageId: crypto.randomUUID(), woke: true }
               : { queued: false, reason: woke.reason };
           }
+          if (!owner.messageBus) {
+            return { queued: false, reason: 'steering is unavailable: no message bus configured' };
+          }
           return { queued: false, reason: 'agent is not active and cannot be steered' };
         }
+        if (!owner.messageBus) {
+          return { queued: false, reason: 'steering is unavailable: no message bus configured' };
+        }
         const messageId = crypto.randomUUID();
-        const sent = deps.messageBus.send('operator', target.id, text, {
+        const sent = owner.messageBus.send('operator', target.id, text, {
           kind: 'steer',
           ttlMs: STEER_TTL_MS,
           id: messageId,
@@ -1037,11 +1178,18 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       }
       case 'contract-unit': {
         const agentId = activeUnitAgentId(target);
-        if (agentId === undefined || !target.capabilities.steerable) {
+        if (agentId === undefined) {
+          return { queued: false, reason: 'no live agent to steer for this unit' };
+        }
+        const owner = agentOwnerOf(agentId);
+        if (!owner.messageBus) {
+          return { queued: false, reason: 'steering is unavailable: no message bus configured' };
+        }
+        if (!target.capabilities.steerable) {
           return { queued: false, reason: 'no live agent to steer for this unit' };
         }
         const messageId = crypto.randomUUID();
-        const sent = deps.messageBus.send('operator', agentId, text, { kind: 'steer', ttlMs: STEER_TTL_MS, id: messageId });
+        const sent = owner.messageBus.send('operator', agentId, text, { kind: 'steer', ttlMs: STEER_TTL_MS, id: messageId });
         return sent ? { queued: true, messageId } : { queued: false, reason: 'steering message was blocked' };
       }
       case 'contract':
@@ -1068,6 +1216,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     listeners.clear();
     activity.clear();
     controlFailures.clear();
+    nativeSources.clear();
   }
 
   // A control act changes what the fleet shows; the next tick rebuilds.
@@ -1078,6 +1227,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
   return {
     query, getNode, subscribe,
     interrupt: afterControl(interrupt), kill: afterControl(kill), resume: afterControl(resume), steer: afterControl(steer),
+    attachNativeFleetSource,
     dispose,
   };
 }

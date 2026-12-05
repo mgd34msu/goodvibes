@@ -68,9 +68,9 @@ export const CONTRACT_CONFIG_DEFAULTS: ContractConfig = {
   ],
   acceptanceStakes: 'high',
   midRunChecks: true,
-  evidenceNudgeLimit: 0,
+  evidenceNudgeLimit: 3,
   stallLimit: 3,
-  maxNudgesPerUnit: 0,
+  maxNudgesPerUnit: 6,
   // Finite by default: an unattended contract whose criterion can never be
   // shown ends with a question to its owner, not an endless repair loop.
   maxFixRounds: 3,

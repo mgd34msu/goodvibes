@@ -681,7 +681,7 @@ export function createFeedTokenRoutes<
           const block = state.conversationManager.getBlockRegistry().find((b) => b.startLine === absoluteLine);
           const wt = block?.workTree;
           const target =
-            wt?.kind === 'lane' && wt.agentId
+            wt?.agentId
               ? { kind: 'agent' as const, id: wt.agentId }
               : wt?.processId
                 ? { kind: 'process' as const, id: wt.processId }

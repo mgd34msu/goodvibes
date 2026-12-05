@@ -17,17 +17,25 @@
  * attempt. A caller the native work rule does not admit still reads the works,
  * without the run.
  */
+import { beadArgument, beadName, toolActivityFallback, toolCallActivity } from '@goodvibes/engine/contracts';
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodInvocation } from '../method-catalog-shared.js';
 import type { WorkLedgerReadClient } from '../../workflow/work-ledger/index.js';
 import type { NativeWorkExecutionHost, NativeWorkExecutionObservation } from '../../workflow/work-ledger/native-execution.js';
 import { WorkPlanRefusal, type WorkPlans, type WorkPlanView } from '../../workflow/work-ledger/work-plans.js';
 import { nativeBoundRevisions } from '../../workflow/work-ledger/service.js';
-import { isTerminalContractStatus, type Contract, type ContractView } from '../../contract/types.js';
+import { isTerminalContractStatus, type Contract, type ContractUnitView, type ContractView } from '../../contract/types.js';
 import { findZombieCause } from '../../contract/resume.js';
 import { liveContractStatusLine } from '../../contract/live-progress.js';
 import { canGoOnWithout, CONFLICT_ANSWERS, isConflictPause, type ConflictAnswer } from '../../contract/escalation.js';
 import { branchPresent, discardConflictBranch, discardKeptBranch, KeptBranchRefusal, mergeKeptBranch, readKeptBranch, type KeptBranch } from '../../contract/completion.js';
+import { renderContractAnswer } from '../../contract/answer.js';
+import { allContractUnits } from '../../runtime/fleet/adapters/contract.js';
+import type { ProcessNode } from '../../runtime/fleet/types.js';
+import type { ConversationMessageSnapshot } from '../../core/conversation.js';
+import type { AgentRecord } from '../../tools/agent/record.js';
+import type { DelegatedWorkActivityEntry, DelegatedWorkChildSummary } from '../../tools/agent/work-delegation.js';
+import { toolActivityOf } from '../../tools/registry.js';
 import { WORK_LEDGER_READ_SCOPE } from '../method-catalog-work-ledger.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
 import { readInvocationParams } from './invocation-params.js';
@@ -45,6 +53,12 @@ export type WorkState = 'not-started' | 'plan-waiting' | 'starting' | 'interrupt
 
 export interface WorkStepView {
   readonly id: string; readonly title: string; readonly status: string; readonly role: string; readonly dependsOn: readonly string[];
+  /** Live agent running this step, when active. */
+  readonly agentId?: string | undefined;
+  /** Model running (or routed for) this step. */
+  readonly model?: string | undefined;
+  /** Current live activity text from the step's active agent, when running/nudged/checking. */
+  readonly activity?: string | undefined;
   /** Its change to a conflicting file was dropped, the other side kept: "dropped: the other change to <file> was kept". */
   readonly dropped?: string | undefined;
   /**
@@ -74,11 +88,19 @@ export interface WorkRunView {
   readonly contractId: string;
   readonly status: string;
   readonly statusLine?: string | undefined;
+  /** Transient live planning / finalizing sub-phase while non-terminal. */
+  readonly planningPhase?: string | undefined;
+  /** Most recent activity timestamp across active children and live steps. */
+  readonly lastActivityAt?: number | undefined;
   /** What last held a step's change back (a write its view refused), in words with what to do. */
   readonly held?: string | undefined;
   /** What the work found or did, in its own words, once it is done (what a conversation that handed it over receives). */
   readonly answer?: string | undefined;
+  /** Partial drafted output preserved when a contract failed (never replaces `answer`, which is strictly for passed work). */
+  readonly partialOutput?: string | undefined;
   readonly steps: readonly WorkStepView[];
+  readonly activeChildren?: readonly DelegatedWorkChildSummary[] | undefined;
+  readonly recentActivity?: readonly DelegatedWorkActivityEntry[] | undefined;
   readonly results: readonly { readonly text: string; readonly status: string }[];
   readonly questions: readonly WorkQuestionView[];
   /** The answers an open question takes as choices, when it takes only those (the stuck conflict's). */
@@ -111,11 +133,20 @@ export interface WorkItemView {
 
 type WorkExecution = Pick<NativeWorkExecutionHost, 'statusByAttempt'> & Partial<Pick<NativeWorkExecutionHost, 'planDropped'>>;
 
+/** Narrow read-only inspection of one live or recent agent belonging to a work run. */
+export interface WorkAgentInspection {
+  readonly record: AgentRecord;
+  readonly snapshot?: readonly ConversationMessageSnapshot[] | undefined;
+  readonly node?: ProcessNode | undefined;
+}
+
 export interface WorkRouteHost {
   readonly projectId: string;
   readonly reader: WorkLedgerReadClient;
   readonly acquire: () => Promise<WorkExecution>;
   readonly plans?: WorkPlans | undefined;
+  readonly inspectAgent?: ((id: string) => WorkAgentInspection | undefined) | undefined;
+  readonly fleetNode?: ((id: string) => ProcessNode | undefined) | undefined;
 }
 
 function readable(invocation: GatewayMethodInvocation): void {
@@ -192,21 +223,289 @@ function isDeadUnresumable(observed: NativeWorkExecutionObservation | null): boo
   return findZombieCause(observed.contract as Contract) !== null;
 }
 
-function runOf(contract: ContractView, deadAfterRestart = false): WorkRunView {
+const MAX_ACTIVITY_CHARS = 140;
+const MAX_CHILD_RECENT_ACTIVITY = 10;
+const MAX_RUN_RECENT_ACTIVITY = 15;
+
+function clipText(raw: string, max = MAX_ACTIVITY_CHARS): string {
+  const clean = raw.replace(/\s+/gu, ' ').trim();
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, max - 3)}...`;
+}
+
+function formatToolCallText(call: { readonly name: string; readonly arguments: Readonly<Record<string, unknown>> }): string {
+  const activity = toolActivityOf(call.name);
+  const argument = beadArgument(call);
+  const words = toolCallActivity(activity, call.arguments) ?? toolActivityFallback(call.name);
+  return clipText(argument ? `${words.doing} ${argument}` : beadName({ ...call, activity }));
+}
+
+function formatCompactTokens(totalTokens: number): string {
+  if (totalTokens >= 1_000_000) return `${(totalTokens / 1_000_000).toFixed(1)}M tok`;
+  if (totalTokens >= 1_000) return `${(totalTokens / 1_000).toFixed(1)}k tok`;
+  return `${totalTokens} tok`;
+}
+
+function extractChildRecentActivity(
+  agentId: string,
+  agentLabel: string,
+  record: AgentRecord,
+  snapshot: readonly ConversationMessageSnapshot[] | undefined,
+  lastActivityAt: number,
+): readonly DelegatedWorkActivityEntry[] {
+  const rawEntries: Array<{ readonly text: string; readonly kind: 'phase' | 'tool' | 'message' | 'check'; readonly state?: string | undefined }> = [];
+  if (snapshot && snapshot.length > 0) {
+    const outcomesByCallId = new Map<string, string>();
+    for (const msg of snapshot) {
+      if (msg.role === 'tool' && msg.outcome) outcomesByCallId.set(msg.callId, msg.outcome);
+    }
+    for (const msg of snapshot) {
+      if (msg.role !== 'assistant') continue;
+      if (msg.toolCalls && msg.toolCalls.length > 0) {
+        for (const call of msg.toolCalls) {
+          const outcome = outcomesByCallId.get(call.id);
+          const base = formatToolCallText(call);
+          const text = outcome === 'error'
+            ? clipText(`${base} (failed)`)
+            : outcome === 'cancelled'
+              ? clipText(`${base} (cancelled)`)
+              : base;
+          rawEntries.push({ text, kind: 'tool', ...(outcome ? { state: outcome } : {}) });
+        }
+      } else if (msg.content.trim()) {
+        const firstLine = msg.content.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? msg.content.trim();
+        rawEntries.push({ text: clipText(firstLine), kind: 'message' });
+      }
+    }
+  }
+  if (record.activeCall) {
+    const activeText = formatToolCallText(record.activeCall);
+    const last = rawEntries[rawEntries.length - 1];
+    if (!last || last.text !== activeText) {
+      rawEntries.push({ text: activeText, kind: 'tool', state: 'running' });
+    }
+  }
+  const bounded = rawEntries.slice(-MAX_CHILD_RECENT_ACTIVITY);
+  if (bounded.length === 0) return [];
+  const endAt = lastActivityAt;
+  const startAt = Math.min(record.startedAt, endAt);
+  return bounded.map((entry, index) => ({
+    at: bounded.length <= 1 ? endAt : Math.round(startAt + ((endAt - startAt) * index) / (bounded.length - 1)),
+    text: entry.text,
+    kind: entry.kind,
+    ...(entry.state !== undefined ? { state: entry.state } : {}),
+    agentId,
+    agentLabel,
+  }));
+}
+
+function inspectWorkAgent(host: WorkRouteHost | undefined, agentId: string): WorkAgentInspection | undefined {
+  const inspected = host?.inspectAgent?.(agentId);
+  const node = inspected?.node ?? host?.fleetNode?.(agentId);
+  if (inspected) return node && inspected.node === undefined ? { ...inspected, node } : inspected;
+  if (node && node.kind === 'agent' && node.raw !== null && typeof node.raw === 'object') {
+    const candidate = node.raw as Partial<AgentRecord>;
+    if (typeof candidate.id === 'string' && typeof candidate.status === 'string' && typeof candidate.startedAt === 'number') {
+      return { record: candidate as AgentRecord, node };
+    }
+  }
+  return undefined;
+}
+
+function buildChildSummary(
+  inspected: WorkAgentInspection,
+  options: { readonly label: string; readonly role?: string | undefined; readonly unit?: ContractUnitView | undefined; readonly now: number },
+): DelegatedWorkChildSummary {
+  const { record, snapshot, node } = inspected;
+  const { label, role, unit, now } = options;
+  const state = node?.state ?? record.status;
+  const model = record.model ?? node?.model ?? unit?.route?.model;
+  const activity = node?.currentActivity?.text?.trim()
+    || (record.activeCall ? formatToolCallText(record.activeCall) : undefined)
+    || record.progress?.trim()
+    || undefined;
+  const elapsedMs = node?.elapsedMs ?? Math.max(0, (record.completedAt ?? now) - record.startedAt);
+  const startedAt = record.startedAt;
+  const lastActivityAt = node?.currentActivity?.at ?? record.completedAt ?? unit?.heardAt ?? record.startedAt;
+  const contractUnitId = unit?.id ?? record.contractUnitId;
+  const toolCalls = record.toolCallCount ?? node?.usage?.toolCallCount;
+  const turnCount = record.usage?.turnCount ?? node?.usage?.turnCount;
+  const inputTokens = record.usage?.inputTokens ?? node?.usage?.inputTokens;
+  const outputTokens = record.usage?.outputTokens ?? node?.usage?.outputTokens;
+  const cacheReadTokens = record.usage?.cacheReadTokens ?? node?.usage?.cacheReadTokens;
+  const filesRead = record.filesRead ?? node?.progress?.filesRead;
+  const filesChanged = record.filesChanged ?? node?.progress?.filesChanged;
+  const recentActivity = extractChildRecentActivity(record.id, label, record, snapshot, lastActivityAt);
+  return {
+    id: record.id,
+    label,
+    ...(role !== undefined ? { role } : {}),
+    ...(model !== undefined ? { model } : {}),
+    state,
+    ...(activity !== undefined ? { activity: clipText(activity) } : {}),
+    elapsedMs,
+    startedAt,
+    lastActivityAt,
+    ...(contractUnitId !== undefined ? { contractUnitId } : {}),
+    ...(toolCalls !== undefined ? { toolCalls } : {}),
+    ...(turnCount !== undefined ? { turnCount } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(filesRead !== undefined ? { filesRead } : {}),
+    ...(filesChanged !== undefined ? { filesChanged } : {}),
+    ...(recentActivity.length > 0 ? { recentActivity } : {}),
+  };
+}
+
+function enrichPlanningStatusLine(base: string, planner: DelegatedWorkChildSummary | undefined): string {
+  if (!planner) return base;
+  const telemetry: string[] = [];
+  if (planner.model && !base.includes(planner.model)) telemetry.push(planner.model);
+  if (planner.toolCalls !== undefined && planner.toolCalls > 0) {
+    telemetry.push(`${planner.toolCalls} ${planner.toolCalls === 1 ? 'tool' : 'tools'}`);
+  }
+  const totalTokens = (planner.inputTokens ?? 0) + (planner.outputTokens ?? 0);
+  if (totalTokens > 0) telemetry.push(formatCompactTokens(totalTokens));
+  if (telemetry.length === 0) return base;
+  if (base.endsWith(')')) return `${base.slice(0, -1)} · ${telemetry.join(' · ')})`;
+  return `${base} (${telemetry.join(' · ')})`;
+}
+
+function runOf(contract: ContractView, deadAfterRestart = false, host?: WorkRouteHost): WorkRunView {
   const terminal = deadAfterRestart || isTerminalContractStatus(contract.status);
+  const planningPhase = !terminal ? contract.planningPhase?.trim() || undefined : undefined;
+  const now = Date.now();
+  const activeChildren: DelegatedWorkChildSummary[] = [];
+  const seenChildIds = new Set<string>();
+  const childByUnitId = new Map<string, DelegatedWorkChildSummary>();
+  let latestPlannerChild: DelegatedWorkChildSummary | undefined;
+
+  const isLiveUnitStatus = (status: ContractUnitView['status']): boolean => (
+    status === 'running' || status === 'nudged' || status === 'checking' || status === 'held' || status === 'fixing'
+  );
+
+  if (!terminal && (host?.inspectAgent || host?.fleetNode)) {
+    // Planner agents run with outsideContract=true and do not set record.contractId; inspect by ID.
+    let foundLivePlanner = false;
+    for (const plannerId of contract.plannerAgentIds) {
+      if (seenChildIds.has(plannerId)) continue;
+      const inspected = inspectWorkAgent(host, plannerId);
+      if (!inspected) continue;
+      const live = inspected.record.status === 'running' || inspected.record.status === 'pending';
+      if (!live) continue;
+      foundLivePlanner = true;
+      seenChildIds.add(plannerId);
+      const summary = buildChildSummary(inspected, { label: 'Planner', role: 'planner', now });
+      activeChildren.push(summary);
+      latestPlannerChild = summary;
+    }
+    if (!foundLivePlanner && contract.units.length === 0 && contract.plannerAgentIds.length > 0) {
+      const lastPlannerId = contract.plannerAgentIds[contract.plannerAgentIds.length - 1]!;
+      if (!seenChildIds.has(lastPlannerId)) {
+        const inspected = inspectWorkAgent(host, lastPlannerId);
+        if (inspected) {
+          seenChildIds.add(lastPlannerId);
+          const summary = buildChildSummary(inspected, { label: 'Planner', role: 'planner', now });
+          activeChildren.push(summary);
+          latestPlannerChild = summary;
+        }
+      }
+    }
+    for (const unit of allContractUnits(contract)) {
+      const activeUnit = isLiveUnitStatus(unit.status);
+      const candidateId = unit.activeAgentId ?? (activeUnit && unit.agentIds.length > 0 ? unit.agentIds[unit.agentIds.length - 1] : undefined);
+      if (!candidateId) continue;
+      const inspected = inspectWorkAgent(host, candidateId);
+      if (!inspected) continue;
+      const live = inspected.record.status === 'running' || inspected.record.status === 'pending';
+      if (!live && !activeUnit && unit.activeAgentId !== inspected.record.id) continue;
+      const label = clipText(unit.title || unit.brief || unit.id, 64);
+      const summary = buildChildSummary(inspected, { label, role: unit.role, unit, now });
+      childByUnitId.set(unit.id, summary);
+      if (!seenChildIds.has(summary.id)) {
+        seenChildIds.add(summary.id);
+        activeChildren.push(summary);
+      }
+    }
+  }
+
+  const steps: WorkStepView[] = contract.units.map((unit) => {
+    const isLiveStep = !terminal && isLiveUnitStatus(unit.status);
+    const unitChild = childByUnitId.get(unit.id);
+    const agentId = isLiveStep ? (unit.activeAgentId ?? unitChild?.id) : undefined;
+    const model = unitChild?.model ?? unit.route?.model;
+    const activity = isLiveStep ? unitChild?.activity : undefined;
+    const heardAt = unit.heardAt !== undefined && !terminal && (unit.status === 'running' || unit.status === 'nudged')
+      ? unit.heardAt
+      : undefined;
+    return {
+      id: unit.id,
+      title: unit.title || unit.brief || unit.id,
+      status: unit.status,
+      role: unit.role,
+      dependsOn: [...unit.dependsOn],
+      ...(agentId !== undefined ? { agentId } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(activity !== undefined ? { activity } : {}),
+      ...(unit.dropped !== undefined ? { dropped: unit.dropped } : {}),
+      ...(heardAt !== undefined ? { heardAt } : {}),
+    };
+  });
+
+  const mergedActivity: DelegatedWorkActivityEntry[] = [];
+  for (const child of activeChildren) {
+    if (child.recentActivity && child.recentActivity.length > 0) {
+      mergedActivity.push(...child.recentActivity);
+    } else if (child.activity) {
+      mergedActivity.push({
+        at: child.lastActivityAt ?? child.startedAt ?? contract.createdAt,
+        text: clipText(child.activity),
+        kind: 'phase',
+        state: child.state,
+        agentId: child.id,
+        agentLabel: child.label,
+      });
+    }
+  }
+  mergedActivity.sort((a, b) => a.at - b.at);
+  const recentActivity = mergedActivity.slice(-MAX_RUN_RECENT_ACTIVITY);
+
+  let lastActivityAt: number | undefined;
+  const noteActivityAt = (at: number | undefined): void => {
+    if (typeof at === 'number' && Number.isFinite(at) && (lastActivityAt === undefined || at > lastActivityAt)) {
+      lastActivityAt = at;
+    }
+  };
+  for (const child of activeChildren) noteActivityAt(child.lastActivityAt);
+  for (const step of steps) noteActivityAt(step.heardAt);
+
+  const baseLiveStatusLine = liveContractStatusLine(contract);
+  const enrichedLiveStatusLine = baseLiveStatusLine && contract.units.length === 0
+    ? enrichPlanningStatusLine(baseLiveStatusLine, latestPlannerChild)
+    : baseLiveStatusLine;
   const statusLine = deadAfterRestart
     ? 'The work failed: it could not resume after the daemon stopped.'
-    : (contract.statusLine ? settledLine(contract) : liveContractStatusLine(contract));
+    : (contract.statusLine ? settledLine(contract) : enrichedLiveStatusLine);
+
+  const rawPartial = contract.status === 'failed'
+    ? (host?.inspectAgent?.(contract.ownerAgentId)?.record.fullOutput || renderContractAnswer(contract as Contract))
+    : '';
+  const partialOutput = rawPartial.trim() ? rawPartial : undefined;
+
   return {
     contractId: contract.id,
     status: deadAfterRestart ? 'failed' : contract.status,
     ...(statusLine ? { statusLine } : {}),
+    ...(planningPhase ? { planningPhase } : {}),
+    ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
     // What last held a step's change back, while the work is live or after it failed: in words, with what to do.
     ...(contract.heldChange && contract.status !== 'passed' && contract.status !== 'cancelled' ? { held: contract.heldChange.said } : {}),
     ...(contract.status === 'passed' && contract.answer ? { answer: contract.answer } : {}),
-    steps: contract.units.map((unit) => ({ id: unit.id, title: unit.title || unit.brief || unit.id, status: unit.status, role: unit.role, dependsOn: [...unit.dependsOn],
-      ...(unit.dropped !== undefined ? { dropped: unit.dropped } : {}),
-      ...(unit.heardAt !== undefined && !terminal && (unit.status === 'running' || unit.status === 'nudged') ? { heardAt: unit.heardAt } : {}) })),
+    ...(partialOutput !== undefined ? { partialOutput } : {}),
+    steps,
+    ...(activeChildren.length > 0 ? { activeChildren } : {}),
+    ...(recentActivity.length > 0 ? { recentActivity } : {}),
     results: contract.criteria.map((criterion) => ({ text: criterion.text, status: String((criterion as { status?: unknown }).status ?? 'unshown') })),
     // Only live work waits on a question: one left open when the run ended (or died across a restart) is history, and
     // the work is not said to ask anything.
@@ -309,7 +608,7 @@ async function works(host: WorkRouteHost, invocation: GatewayMethodInvocation): 
       verification: { state: view.verification.state, reason: view.verification.reason },
       attention: view.attention.map((entry) => entry.reason),
       attempt: view.attempt ? { id: view.attempt.id, state: view.attempt.state, report: view.attempt.report, blocker: view.attempt.blocker } : null,
-      run: contract ? runOf(contract, isDeadUnresumable(observed)) : null,
+      run: contract ? runOf(contract, isDeadUnresumable(observed), host) : null,
       plan,
       createdAt: work.createdAt, updatedAt: work.updatedAt,
     });

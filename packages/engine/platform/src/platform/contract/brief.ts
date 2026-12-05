@@ -101,6 +101,9 @@ export function buildUnitBrief(
       ...others.map((other) => `- ${other.id} "${other.title}": ${other.answer?.trim() || '(no answer recorded)'}`),
     ].join('\n'));
   }
+  if (contract.inputSnapshot?.dirty === true) {
+    sections.push(`Working tree note: this isolated worktree's HEAD is a synthetic snapshot of the user's uncommitted changes atop ${contract.inputSnapshot.ownerHead}; run \`git diff ${contract.inputSnapshot.ownerHead}..HEAD\` to inspect the dirty delta.`);
+  }
   sections.push(readOnly ? READ_ONLY_LINE : WRITE_LINE, BRIEF_CHECKED_PARAGRAPH,
     'For a completed user delivery, put internal pending-check diagnostics in the completion report\'s "summary" or "issues", never in "finalAnswer". Write "finalAnswer" (the complete user-facing answer, set only by the unit that delivers it) for the point when the host releases the approved delivery, without claiming approval in advance. Keep substantive unresolved requirements and relevant evidence limits accurate.');
   // All spawn paths rebuild this brief, including restart recovery and fresh

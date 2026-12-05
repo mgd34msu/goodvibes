@@ -9,8 +9,8 @@ import type { OperatorMethodId } from './operator-method-ids.js';
  * webui keeps its ergonomic wrappers (route interpolation, per-family typed
  * call sites) hand-written on top of these generated primitives.
  *
- * Contract product version: 3.9.1
- * Methods: 687 total, 550 REST-routed, 137 ws-only invoke.
+ * Contract product version: 3.9.2
+ * Methods: 688 total, 550 REST-routed, 138 ws-only invoke.
  */
 
 export type WebuiHttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE';
@@ -2310,6 +2310,7 @@ export const WEBUI_WS_INVOKE_METHOD_IDS: readonly string[] = [
   "fleet.observed.steer",
   "fleet.resume",
   "fleet.snapshot",
+  "fleet.steer",
   "fleet.stop",
   "fleet.unarchive",
   "ops.doctor",
@@ -2642,6 +2643,7 @@ export const WEBUI_METHOD_DISPOSITION: Readonly<Record<string, WebuiMethodDispos
   "fleet.observed.steer": "ws-invoke",
   "fleet.resume": "ws-invoke",
   "fleet.snapshot": "ws-invoke",
+  "fleet.steer": "ws-invoke",
   "fleet.stop": "ws-invoke",
   "fleet.unarchive": "ws-invoke",
   "health.snapshot": "rest",
@@ -11940,6 +11942,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "parentAgentId": "sample",
         "projectRoot": "sample",
         "isolation": "worktree",
+        "requestedIsolation": "auto",
         "branch": "sample",
         "worktreePath": "sample",
         "baseBranch": "sample",
@@ -12930,6 +12933,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "agentUsage": {},
         "answer": "sample",
         "statusLine": "sample",
+        "planningPhase": "sample",
         "commit": {
           "status": "committed",
           "hash": "sample",
@@ -13204,6 +13208,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
       "parentAgentId": "sample",
       "projectRoot": "sample",
       "isolation": "worktree",
+      "requestedIsolation": "auto",
       "branch": "sample",
       "worktreePath": "sample",
       "baseBranch": "sample",
@@ -14194,6 +14199,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
       "agentUsage": {},
       "answer": "sample",
       "statusLine": "sample",
+      "planningPhase": "sample",
       "commit": {
         "status": "committed",
         "hash": "sample",
@@ -14467,6 +14473,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "parentAgentId": "sample",
           "projectRoot": "sample",
           "isolation": "worktree",
+          "requestedIsolation": "auto",
           "branch": "sample",
           "worktreePath": "sample",
           "baseBranch": "sample",
@@ -15457,6 +15464,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "agentUsage": {},
           "answer": "sample",
           "statusLine": "sample",
+          "planningPhase": "sample",
           "commit": {
             "status": "committed",
             "hash": "sample",
@@ -15766,6 +15774,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "parentAgentId": "sample",
         "projectRoot": "sample",
         "isolation": "worktree",
+        "requestedIsolation": "auto",
         "branch": "sample",
         "worktreePath": "sample",
         "baseBranch": "sample",
@@ -16756,6 +16765,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "agentUsage": {},
         "answer": "sample",
         "statusLine": "sample",
+        "planningPhase": "sample",
         "commit": {
           "status": "committed",
           "hash": "sample",
@@ -18863,6 +18873,18 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
       ],
       "truncated": false,
       "totalCount": 0
+    }
+  },
+  "fleet.steer": {
+    "input": {
+      "id": "sample",
+      "text": "sample"
+    },
+    "output": {
+      "queued": false,
+      "messageId": "sample",
+      "woke": false,
+      "reason": "sample"
     }
   },
   "fleet.stop": {

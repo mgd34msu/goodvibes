@@ -3143,6 +3143,14 @@
         "shared"
       ]
     },
+    "requestedIsolation": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "worktree",
+        "shared"
+      ]
+    },
     "branch": {
       "type": "string"
     },
@@ -8187,6 +8195,9 @@
       "type": "string"
     },
     "statusLine": {
+      "type": "string"
+    },
+    "planningPhase": {
       "type": "string"
     },
     "commit": {

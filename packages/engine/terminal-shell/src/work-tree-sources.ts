@@ -12,7 +12,12 @@
 import type { ContractView } from '@goodvibes/engine/platform/platform/contract';
 import type { ConversationMessageSnapshot } from '@goodvibes/engine/platform/platform/core';
 import type { ProcessNode } from '@goodvibes/engine/platform/platform/runtime/fleet';
-import type { DelegatedWorkRunView } from '@goodvibes/engine/platform/platform/tools';
+import type {
+    DelegatedWorkActivityEntry,
+    DelegatedWorkChildSummary,
+    DelegatedWorkRunView,
+} from '@goodvibes/engine/platform/platform/tools';
+export type { DelegatedWorkActivityEntry };
 type Message = ConversationMessageSnapshot;
 export interface CallTiming {
     /** Epoch ms the call started executing. */
@@ -72,6 +77,12 @@ export interface AgentLaneInfo {
     readonly delegatedRun?: DelegatedWorkRunView | undefined;
     /** Live daemon child agent ProcessNodes executing steps of this agent's delegated contract. */
     readonly daemonChildren?: readonly ProcessNode[] | undefined;
+    /** When rendering a daemon child agent directly, its live fleet ProcessNode. */
+    readonly daemonNode?: ProcessNode | undefined;
+    /** When rendering a daemon child agent directly, its delegated run summary. */
+    readonly daemonChildSummary?: DelegatedWorkChildSummary | undefined;
+    /** Rolling chronological activity feed for a daemon child agent. */
+    readonly activityFeed?: readonly DelegatedWorkActivityEntry[] | undefined;
     /** The harness name for an agent run by a hosted harness ("Claude Code"): it names the lane. */
     readonly hostedLabel?: string | undefined;
 }
@@ -115,6 +126,68 @@ export function resolveDaemonContractChildren(fleetNodes: readonly ProcessNode[]
             children.push(node);
     }
     return children;
+}
+
+const ACTIVE_FLEET_AGENT_STATES: ReadonlySet<string> = new Set([
+    'thinking',
+    'executing-tool',
+    'streaming',
+    'stalled',
+    'retrying',
+    'queued',
+    'awaiting-approval',
+]);
+
+const TERMINAL_CHILD_STATES: ReadonlySet<string> = new Set([
+    'done',
+    'completed',
+    'passed',
+    'failed',
+    'killed',
+    'cancelled',
+    'stopped',
+    'interrupted',
+    'idle',
+]);
+
+export interface ActiveAgentCountInput {
+    readonly localAgents: ReadonlyArray<{ readonly id: string; readonly delegatedRun?: DelegatedWorkRunView | undefined }>;
+    readonly runtimeAgents: ReadonlyArray<{ readonly id: string }>;
+    readonly fleetNodes: readonly ProcessNode[];
+}
+
+export interface ActiveAgentCounts {
+    readonly activeCount: number;
+    readonly stalledCount: number;
+}
+
+/** Count unique active agents across local, runtime, daemon fleet nodes, and delegated children, plus genuinely stalled ones. */
+export function countActiveAgentsAndStalled(input: ActiveAgentCountInput): ActiveAgentCounts {
+    const activeIds = new Set<string>();
+    const stalledIds = new Set<string>();
+    for (const agent of input.localAgents) {
+        activeIds.add(agent.id);
+        for (const child of agent.delegatedRun?.activeChildren ?? []) {
+            if (!TERMINAL_CHILD_STATES.has(child.state))
+                activeIds.add(child.id);
+        }
+    }
+    for (const agent of input.runtimeAgents) {
+        activeIds.add(agent.id);
+    }
+    for (const node of input.fleetNodes) {
+        if (node.kind !== 'agent')
+            continue;
+        const raw = typeof node.raw === 'object' && node.raw !== null ? node.raw as Record<string, unknown> : undefined;
+        if (raw?.['contractRole'] === 'owner')
+            continue;
+        if (ACTIVE_FLEET_AGENT_STATES.has(node.state)) {
+            activeIds.add(node.id);
+            if (node.state === 'stalled' || node.stall !== undefined)
+                stalledIds.add(node.id);
+        }
+    }
+    return { activeCount: activeIds.size, stalledCount: stalledIds.size };
 }
 export interface WorkTreeSources {
     /** Lightweight owner lookup; does not clone an agent transcript. */

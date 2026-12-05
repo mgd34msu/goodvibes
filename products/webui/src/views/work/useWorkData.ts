@@ -12,8 +12,9 @@
  */
 import { useCallback, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { client as platformClient } from '../../lib/goodvibes';
+import { client as platformClient, hasSignInSync, invokeOwnerMethod } from '../../lib/goodvibes';
 import type { FleetAttemptGroup } from '../../lib/goodvibes';
+import { parseWorkListRuns, type WorkRunLiveSummary } from './WorkLiveActivity';
 import { NO_EVENT_LIST_FRESHNESS, queryKeys } from '../../lib/queries';
 import { formatError, isMethodUnavailableError } from '../../lib/errors';
 import { sortApprovalsNewestFirst } from '../../lib/approvals';
@@ -28,7 +29,8 @@ const OLDER_SESSIONS_PAGE = 100;
 import { useEventStreamState } from '../../lib/event-stream';
 import { useContractList } from '../../hooks/useContracts';
 import { readSessionList } from '../../hooks/useSessionLifecycle';
-import type { ClientLifetime } from '../../lib/client-lifetime';
+import { isClientLifetimeCurrent, type ClientLifetime } from '../../lib/client-lifetime';
+import { usePlaceProjects } from '../../lib/place-project';
 import type { CiWatch } from './work-items';
 
 const FLEET_FALLBACK_POLL_MS = 15_000;
@@ -119,6 +121,36 @@ export function useWorkData({ contractScope, subscriptionActive, archived, inclu
     ...NO_EVENT_LIST_FRESHNESS,
   });
 
+  const placeProjects = usePlaceProjects();
+  const reachableProjects = useMemo(
+    () => placeProjects.projects.filter((root) => !placeProjects.unreachable.includes(root)),
+    [placeProjects.projects, placeProjects.unreachable],
+  );
+  const workList = useQuery({
+    queryKey: [...queryKeys.workList, contractScope.revision, ...reachableProjects],
+    queryFn: async ({ signal }): Promise<readonly WorkRunLiveSummary[]> => {
+      if (!isClientLifetimeCurrent(contractScope) || reachableProjects.length === 0) return [];
+      const results = await Promise.allSettled(
+        reachableProjects.map(async (root) => parseWorkListRuns(
+          await invokeOwnerMethod('capabilities.run', { id: 'work.list', inputs: {}, workingDirectory: root }, signal),
+        )),
+      );
+      if (!isClientLifetimeCurrent(contractScope)) return [];
+      const byKey = new Map<string, WorkRunLiveSummary>();
+      for (const result of results) {
+        if (result.status !== 'fulfilled') continue;
+        for (const run of result.value) {
+          const key = run.contractId ?? run.workId;
+          if (!byKey.has(key)) byKey.set(key, run);
+        }
+      }
+      return [...byKey.values()];
+    },
+    enabled: !archived && hasSignInSync() && isClientLifetimeCurrent(contractScope) && reachableProjects.length > 0,
+    refetchInterval: pollInterval,
+    retry: false,
+  });
+
   const contractRecords = useMemo(() => archived || contracts.isError ? [] : contracts.data?.contracts ?? [], [archived, contracts.isError, contracts.data]);
   const attemptGroups: readonly FleetAttemptGroup[] = useMemo(
     () => (attempts.isError ? [] : attempts.data?.groups ?? []),
@@ -168,6 +200,7 @@ export function useWorkData({ contractScope, subscriptionActive, archived, inclu
   );
   const taskRecords = useMemo(() => tasks.data?.tasks ?? [], [tasks.data]);
   const watchRecords: readonly CiWatch[] = useMemo(() => ciWatches.data?.watches ?? [], [ciWatches.data]);
+  const workRuns: readonly WorkRunLiveSummary[] = useMemo(() => (archived ? [] : workList.data ?? []), [archived, workList.data]);
 
   /** Sources that failed for a reason other than a missing verb, for one quiet notice each. */
   const failures = [
@@ -207,6 +240,7 @@ export function useWorkData({ contractScope, subscriptionActive, archived, inclu
     hostedRecords,
     taskRecords,
     watchRecords,
+    workRuns,
     failures,
     hostedUnreadable,
     firstLoad,

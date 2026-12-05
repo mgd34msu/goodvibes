@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ClientLifetime } from '../../lib/client-lifetime';
+import type { FleetProcessNode } from '../../lib/goodvibes';
 import { useContractCancellation } from '../../hooks/useContractCancellation';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
 import { useContractDetail } from '../../hooks/useContracts';
@@ -8,13 +9,18 @@ import { errorCode, formatError, isMethodUnavailableError } from '../../lib/erro
 import { DetailPane, SkeletonRows } from '../../components/data-view/DataView';
 import { Button } from '../../components/ui/Button';
 import { ContractTree } from './ContractTree';
+import { collectContractAgentIds, selectChildAgentNodes, type WorkRunLiveSummary } from './WorkLiveActivity';
 
-export function ContractDetail({ id, lifetime, live, onClose, onOpenProcess }: {
+export function ContractDetail({ id, lifetime, live, onClose, onOpenProcess, allFleetNodes, childNodes, workRun, onOpenItem }: {
   id: string;
   lifetime: ClientLifetime;
   live: boolean;
   onClose: () => void;
   onOpenProcess?: () => void;
+  allFleetNodes?: readonly FleetProcessNode[];
+  childNodes?: readonly FleetProcessNode[];
+  workRun?: WorkRunLiveSummary;
+  onOpenItem?: (key: string) => void;
 }) {
   // The tree is read without an older receipt's per-file input list until it is asked for.
   const [showInputFiles, setShowInputFiles] = useState(false);
@@ -24,6 +30,9 @@ export function ContractDetail({ id, lifetime, live, onClose, onOpenProcess }: {
   // Errors take precedence over a previously cached tree. Failed refreshes must
   // not make stale evidence look like the daemon's current judgment.
   const contract = query.isError ? undefined : query.data?.contract;
+  const resolvedChildNodes = allFleetNodes
+    ? selectChildAgentNodes(allFleetNodes, { contractId: id, agentIds: collectContractAgentIds(contract, workRun) })
+    : childNodes;
   const cancellable = contract && !['passed', 'failed', 'cancelled'].includes(contract.status);
   // A failed read or a newly terminal record withdraws an unsubmitted intent.
   const { dismiss } = cancellation;
@@ -71,7 +80,7 @@ export function ContractDetail({ id, lifetime, live, onClose, onOpenProcess }: {
             {' '}<Button size="sm" variant="ghost" onClick={() => void refresh()}>Retry contract</Button>
           </p>
         )}
-        {contract && <ContractTree contract={contract} onShowInputFiles={() => setShowInputFiles(true)} />}
+        {contract && <ContractTree contract={contract} childNodes={resolvedChildNodes} workRun={workRun} onOpenItem={onOpenItem} onShowInputFiles={() => setShowInputFiles(true)} />}
       </DetailPane>
     </>
   );

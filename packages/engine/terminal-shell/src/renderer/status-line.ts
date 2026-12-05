@@ -126,6 +126,10 @@ export interface StatusBackgroundState {
     readonly focused: boolean;
     /** Optional one-line progress of the running agents. */
     readonly progress?: string | undefined;
+    /** Count of running agents currently stalled. */
+    readonly stalledAgents?: number | undefined;
+    /** The key that opens the agents panel, as bound ("f2" / "ctrl+g a"). */
+    readonly agentsKey?: string | undefined;
 }
 export interface StatusContextState {
     readonly available?: boolean | undefined;
@@ -320,6 +324,21 @@ function backgroundSummary(bg: StatusBackgroundState): string {
         return 'no background work';
     return parts.join(' · ');
 }
+function agentPillRuns(bg: StatusBackgroundState, withKey: boolean): Run[] {
+    const t = activeTokens();
+    const stalled = Math.max(0, bg.stalledAgents ?? 0);
+    const fg = stalled > 0 ? t.warning : t.brand;
+    const countLabel = stalled > 0
+        ? `agents (${bg.agents} · ${stalled} stalled)`
+        : `agents (${bg.agents})`;
+    const procSuffix = bg.processes > 0
+        ? ` · ${bg.processes} proc${bg.processes === 1 ? '' : 's'}`
+        : '';
+    if (withKey && bg.agentsKey) {
+        return [keycapRun(bg.agentsKey), { text: ` ${countLabel}${procSuffix}`, fg, bold: true }];
+    }
+    return [{ text: `◐ ${countLabel}${procSuffix}`, fg, bold: true }];
+}
 function backgroundHints(bg: StatusBackgroundState): KitHint[] {
     return bg.focused
         ? (bg.agents + bg.processes > 0 ? [['⏎', 'open'], ['esc', 'back']] : [['esc', 'back']])
@@ -337,6 +356,8 @@ interface Plan {
     /** The branch drops its state word (`, changed`). */
     branchShort: boolean;
     summary: boolean;
+    /** The agents pill keeps its keycap (`f2` / `ctrl+g a`); dropped first on narrow terminals. */
+    summaryKey: boolean;
     cost: boolean;
     context: boolean;
     branch: boolean;
@@ -373,6 +394,8 @@ export function renderStatusLine(options: StatusLineOptions): Line {
     const cost = options.cost ?? null;
     const menuHints: readonly KitHint[] = options.menu?.hints ?? MENU;
     const menuTarget: StatusTarget = options.menu?.target ?? 'commands';
+    const agentPill = bg !== null && !bg.focused && bg.agents > 0;
+    const stalledAgents = agentPill ? Math.max(0, bg.stalledAgents ?? 0) : 0;
     const plan: Plan = {
         asks: { choice: 'full', because: 'full', key: true },
         chips: [...chips],
@@ -381,6 +404,7 @@ export function renderStatusLine(options: StatusLineOptions): Line {
         noticesSubject: notices?.subject !== undefined,
         branchShort: false,
         summary: bg !== null,
+        summaryKey: agentPill && Boolean(bg.agentsKey),
         cost: cost !== null,
         context: ctx !== null,
         branch: branch !== null,
@@ -410,8 +434,8 @@ export function renderStatusLine(options: StatusLineOptions): Line {
             widths.push(leadW);
         if (escHints)
             widths.push(keycapHintsWidth(escHints));
-        if (p.summary)
-            widths.push(summaryNeed);
+        if (p.summary && bg)
+            widths.push(agentPill ? runsWidth(agentPillRuns(bg, p.summaryKey)) : summaryNeed);
         return widths;
     };
     const rightWidths = (p: Plan): number[] => {
@@ -452,15 +476,17 @@ export function renderStatusLine(options: StatusLineOptions): Line {
         // The choice shortens first (it is never dropped); a failure is kept to the last.
         ...(asks?.inForce ? [() => { plan.asks = { ...plan.asks, choice: 'short' as const }; }] : []),
         () => { plan.noticesKey = false; },
+        () => { plan.summaryKey = false; },
         () => { plan.branchShort = true; },
         () => { plan.context = false; },
         () => { plan.branch = false; },
         // The newest notice's subject stays while the row has room once the background facts above have gone.
         () => { plan.noticesSubject = false; },
         ...(failureReason ? [() => { plan.asks = { ...plan.asks, because: 'short' }; }] : []),
-        () => { if (!bg?.focused) plan.summary = false; },
+        ...(stalledAgents === 0 ? [() => { if (!bg?.focused) plan.summary = false; }] : []),
         () => { plan.model = false; },
         () => { plan.notices = false; },
+        ...(stalledAgents > 0 ? [() => { if (!bg?.focused) plan.summary = false; }] : []),
         () => { plan.asks = { ...plan.asks, key: false }; },
         ...(failureReason ? [() => { plan.asks = { ...plan.asks, because: 'none' }; }] : []),
         // A product's own keycap (the Agent's `ctrl+g workspace`) is how a person finds that
@@ -477,11 +503,20 @@ export function renderStatusLine(options: StatusLineOptions): Line {
     // A later step can free more room than an earlier drop needed (the reason
     // going): give the dropped segments back, most important first, until one does not fit.
     const restoreMenu: [() => boolean, () => void, () => void] = [() => !plan.menu, () => { plan.menu = true; }, () => { plan.menu = false; }];
+    const restoreSummary: [() => boolean, () => void, () => void] = [() => bg !== null && !plan.summary, () => { plan.summary = true; }, () => { plan.summary = false; }];
+    const restoreSummaryKey: [() => boolean, () => void, () => void] = [
+        () => agentPill && Boolean(bg?.agentsKey) && plan.summary && !plan.summaryKey,
+        () => { plan.summaryKey = true; },
+        () => { plan.summaryKey = false; },
+    ];
     const restores: Array<[() => boolean, () => void, () => void]> = [
         ...(options.menu ? [restoreMenu] : []),
+        ...(stalledAgents > 0 ? [restoreSummary] : []),
         [() => model !== null && !plan.model, () => { plan.model = true; }, () => { plan.model = false; }],
+        ...(stalledAgents === 0 ? [restoreSummary] : []),
         [() => ctx !== null && !plan.context, () => { plan.context = true; }, () => { plan.context = false; }],
         [() => branch !== null && !plan.branch, () => { plan.branch = true; }, () => { plan.branch = false; }],
+        restoreSummaryKey,
         [() => cost !== null && !plan.cost, () => { plan.cost = true; }, () => { plan.cost = false; }],
         ...(options.menu ? [] : [restoreMenu]),
         [() => plan.asks.choice === 'name', () => { plan.asks = { ...plan.asks, choice: 'short' }; }, () => { plan.asks = { ...plan.asks, choice: 'name' }; }],
@@ -589,6 +624,18 @@ export function renderStatusLine(options: StatusLineOptions): Line {
             const text = truncateDisplay(`▸ ${summaryText}`, Math.max(0, end - start - keycapHintsWidth(hints) - GAP));
             x = putText(line, start, end, { text, fg: t.text, bold: true, bg: t.backgroundSelected });
             x = paintKeycapHints(line, x + GAP, end, hints, { fg: t.textFaint });
+        }
+        else if (agentPill) {
+            const runs = agentPillRuns(bg, plan.summaryKey);
+            const room = Math.max(0, end - start);
+            if (runsWidth(runs) <= room) {
+                x = putRuns(line, start, end, runs);
+            }
+            else {
+                const fallbackRuns = agentPillRuns(bg, false);
+                const fallback = fallbackRuns[0]!;
+                x = putText(line, start, end, { ...fallback, text: truncateDisplay(fallback.text, room) });
+            }
         }
         else {
             const text = truncateDisplay(`◐ ${summaryText}`, Math.max(0, end - start));

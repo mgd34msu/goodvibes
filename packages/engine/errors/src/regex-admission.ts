@@ -102,6 +102,8 @@ function receive(message, send) {
 interface WorkerPort {
   post(value: unknown): void;
   stop(): void;
+  /** Keeps the process alive while an operation is in flight; a no-op where the host has no such call. */
+  attach(): void;
   /** Lets the process exit while this worker is idle; a no-op where the host has no such call. */
   detach(): void;
 }
@@ -121,12 +123,36 @@ async function createWorker(receive: (value: unknown) => void, failed: () => voi
     const url = URL.createObjectURL(new Blob([PROGRAM, '\nonmessage = event => receive(event.data, value => postMessage(value));'], { type: 'text/javascript' }));
     try {
       const worker = new Worker(url);
-      worker.onmessage = event => receive(event.data);
-      worker.onerror = failed;
-      worker.onmessageerror = failed;
       let stopped = false;
-      return { post: value => worker.postMessage(value), stop: () => { if (stopped) return; stopped = true; URL.revokeObjectURL(url); worker.terminate(); },
-        detach: () => { (worker as unknown as { unref?: () => void }).unref?.(); } };
+      let notified = false;
+      const onFailed = () => {
+        if (stopped || notified) return;
+        notified = true;
+        failed();
+      };
+      worker.onmessage = event => { if (!stopped) receive(event.data); };
+      worker.onerror = onFailed;
+      worker.onmessageerror = onFailed;
+      // In Bun, a Web Worker that exits cleanly or fails startup can emit 'close' without 'error'.
+      worker.addEventListener?.('close', onFailed);
+      return {
+        post: value => {
+          if (stopped) throw new Error('isolated worker stopped');
+          worker.postMessage(value);
+        },
+        stop: () => {
+          if (stopped) return;
+          stopped = true;
+          worker.onmessage = null;
+          worker.onerror = null;
+          worker.onmessageerror = null;
+          worker.removeEventListener?.('close', onFailed);
+          URL.revokeObjectURL(url);
+          worker.terminate();
+        },
+        attach: () => { (worker as unknown as { ref?: () => void }).ref?.(); },
+        detach: () => { (worker as unknown as { unref?: () => void }).unref?.(); },
+      };
     } catch (error) { URL.revokeObjectURL(url); throw error; }
   }
   if (typeof window !== 'undefined' || 'WorkerGlobalScope' in globalThis) throw new Error('Isolated regex workers are unavailable in this browser');
@@ -136,10 +162,30 @@ async function createWorker(receive: (value: unknown) => void, failed: () => voi
   const worker = new NodeWorker(PROGRAM + '\nconst { parentPort } = require("node:worker_threads"); parentPort.on("message", message => receive(message, value => parentPort.postMessage(value)));', {
     eval: true,
   });
-  worker.on('message', receive); worker.on('error', failed); worker.on('messageerror', failed); worker.on('exit', failed);
   let stopped = false;
-  return { post: value => worker.postMessage(value), stop: () => { if (stopped) return; stopped = true; void worker.terminate(); },
-    detach: () => { (worker as unknown as { unref?: () => void }).unref?.(); } };
+  let notified = false;
+  const onFailed = () => {
+    if (stopped || notified) return;
+    notified = true;
+    failed();
+  };
+  worker.on('message', value => { if (!stopped) receive(value); });
+  worker.on('error', onFailed);
+  worker.on('messageerror', onFailed);
+  worker.on('exit', onFailed);
+  return {
+    post: value => {
+      if (stopped) throw new Error('isolated worker stopped');
+      worker.postMessage(value);
+    },
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      void worker.terminate();
+    },
+    attach: () => { (worker as unknown as { ref?: () => void }).ref?.(); },
+    detach: () => { (worker as unknown as { unref?: () => void }).unref?.(); },
+  };
 }
 
 /** A long-lived isolated tester for many patterns, owned by one long-lived holder (a tool registry, the permission rules). */
@@ -171,15 +217,22 @@ export function createSharedRegexTester(options: {
   const reset = (reason: string) => {
     const current = worker;
     worker = undefined;
-    void current?.then(port => port.stop(), () => {});
+    void current?.then(port => { port.detach(); port.stop(); }, () => {});
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new RegexAdmissionError(operation, reason)); }
     pending.clear();
+  };
+  const detachIfIdle = () => {
+    const current = worker;
+    if (pending.size === 0 && current) {
+      void current.then(started => { if (pending.size === 0 && worker === current) started.detach(); }, () => {});
+    }
   };
   const receive = (value: unknown) => {
     const response = value as { id?: number; result?: unknown; error?: boolean } | null;
     const item = response && typeof response.id === 'number' ? pending.get(response.id) : undefined;
     if (!item) return;
     pending.delete(response!.id!); clearTimeout(item.timer);
+    detachIfIdle();
     if (response!.error) item.reject(new RegexAdmissionError(operation, 'the pattern could not run'));
     else item.resolve(response!.result === true);
   };
@@ -187,8 +240,13 @@ export function createSharedRegexTester(options: {
   // replaced worker's late 'exit' must not stop its successor's tests.
   const port = (): Promise<WorkerPort> => {
     if (worker) return worker;
-    const created: Promise<WorkerPort> = createWorker(receive, () => { if (worker === created) reset('isolated worker stopped'); })
-      .then(started => { started.detach(); return started; });
+    let created: Promise<WorkerPort>;
+    created = createWorker(receive, () => { if (worker === created) reset('isolated worker stopped'); })
+      .then(started => {
+        if (worker !== created) { started.stop(); throw new Error('isolated worker stopped'); }
+        started.detach();
+        return started;
+      });
     worker = created;
     return created;
   };
@@ -198,19 +256,46 @@ export function createSharedRegexTester(options: {
       signal?.throwIfAborted();
       const key = `${flags}/${source}`;
       if (!checked.has(key)) { syntax(source, flags, { operation, maxPatternChars }); checked.add(key); }
+      const currentWorker = port();
       let started: WorkerPort;
-      try { started = await port(); } catch { worker = undefined; throw new RegexAdmissionError(operation, 'isolated worker startup is unavailable'); }
+      try { started = await currentWorker; } catch {
+        if (worker === currentWorker) worker = undefined;
+        throw new RegexAdmissionError(operation, 'isolated worker startup is unavailable');
+      }
+      if (disposed) throw new RegexAdmissionError(operation, 'executor is closed');
       signal?.throwIfAborted();
+      if (worker !== currentWorker) throw new RegexAdmissionError(operation, 'isolated worker stopped');
       const id = ++sequence;
       return new Promise<boolean>((resolve, reject) => {
         // A cancelled test is refused on its own; the worker keeps serving the others.
-        const onAbort = () => { const item = pending.get(id); if (!item) return; pending.delete(id); clearTimeout(item.timer); item.reject(new RegexAdmissionError(operation, 'cancelled')); };
+        const onAbort = () => {
+          const item = pending.get(id);
+          if (!item) return;
+          pending.delete(id);
+          clearTimeout(item.timer);
+          detachIfIdle();
+          item.reject(new RegexAdmissionError(operation, 'cancelled'));
+        };
         const settle = { resolve: (value: boolean) => { signal?.removeEventListener('abort', onAbort); resolve(value); },
           reject: (error: Error) => { signal?.removeEventListener('abort', onAbort); reject(error); },
           timer: timeoutMs > 0 ? setTimeout(() => reset(`exceeded its ${timeoutMs} ms deadline`), timeoutMs) : undefined };
         pending.set(id, settle);
         signal?.addEventListener('abort', onAbort, { once: true });
-        started.post({ id, source, flags, operation: 'test', input, lastIndex: 0, replacement: '' });
+        try {
+          started.attach();
+          started.post({ id, source, flags, operation: 'test', input, lastIndex: 0, replacement: '' });
+        } catch {
+          if (worker === currentWorker) reset('isolated worker stopped');
+          else {
+            const item = pending.get(id);
+            if (item) {
+              pending.delete(id);
+              clearTimeout(item.timer);
+              detachIfIdle();
+              item.reject(new RegexAdmissionError(operation, 'isolated worker stopped'));
+            }
+          }
+        }
       });
     },
     async [Symbol.asyncDispose]() { disposed = true; reset('executor closed'); },
@@ -240,15 +325,16 @@ export async function admitRegex(source: string, flags: string, options: RegexAd
   const pump = () => {
     if (retired || activeId !== undefined) return;
     const next = pending.entries().next();
-    if (next.done) return;
+    if (next.done) { worker?.detach(); return; }
     const [id, item] = next.value;
     activeId = id;
+    worker?.attach();
     if (timeoutMs > 0) item.timer = setTimeout(stop, timeoutMs);
     try { owner.assertCurrent(); worker!.post(item.request); } catch { stop(); }
   };
   const stop = () => {
     if (retired) return;
-    retired = true; owner.signal.removeEventListener('abort', stop); worker?.stop();
+    retired = true; activeId = undefined; owner.signal.removeEventListener('abort', stop); worker?.detach(); worker?.stop();
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new RegexAdmissionError(operation, 'executor retired, cancelled or exceeded its deadline')); }
     pending.clear();
   };
@@ -266,6 +352,7 @@ export async function admitRegex(source: string, flags: string, options: RegexAd
         activeId = undefined; pump();
       } catch { stop(); }
     }, stop);
+    worker.detach();
     owner.assertCurrent();
     if (retired) { worker.stop(); throw new RegexAdmissionError(operation, 'executor retired'); }
   } catch { worker?.stop(); stop(); throw new RegexAdmissionError(operation, 'isolated worker startup is unavailable'); }

@@ -21,6 +21,7 @@ import { getSharedModeFlash, type ModeWordsSource } from '@goodvibes/engine/term
 import { highestUnreadNoticeLevel, newestUnreadNoticeTitle } from '@goodvibes/engine/terminal-shell/shell-footer';
 import { readShellFrameFacts, readUiFrame, type createUiEventPublisher } from '@goodvibes/engine/terminal-shell/shell-frame-facts';
 import { keycapLabel } from '@goodvibes/engine/terminal-shell/status-line';
+import { countActiveAgentsAndStalled } from '@goodvibes/engine/terminal-shell/work-tree-sources';
 import type { stringToLine } from '@goodvibes/engine/terminal-shell/string-to-line';
 import { evaluateSessionMaintenance } from '@/runtime/index.ts';
 import type { ActivityAnimation } from '../core/activity-animation.ts';
@@ -213,9 +214,15 @@ export function createTuiFrameRenderer(deps: {
         ),
       resumeArgv: ['goodvibes', '--working-dir', workingDir, '--resume', runtime.sessionId],
     });
-    // This program runs no contracts: its running agents are its own (work runs on the daemon).
+    // This program runs no contracts: its running agents include local wrappers + live daemon child agents.
     const runningAgentSummary = summarizeRunningAgents(managerAgents, runtimeAgents, []);
-    const runningAgentCount = runningAgentSummary.count;
+    const activeAgentCounts = countActiveAgentsAndStalled({
+      localAgents: managerAgents,
+      runtimeAgents,
+      fleetNodes: currentFleet,
+    });
+    const runningAgentCount = Math.max(runningAgentSummary.count, activeAgentCounts.activeCount);
+    const stalledAgentCount = activeAgentCounts.stalledCount;
     const oldestAgentStartedAt = (() => {
       let oldest: number | undefined;
       for (const a of managerAgents) {
@@ -350,6 +357,8 @@ export function createTuiFrameRenderer(deps: {
       contextUsageAvailable: isConversationContextAvailable(orchestrator),
       commandArgsHint,
       runningAgentCount,
+      stalledAgentCount,
+      agentsKey: keycapLabel(ctx.services.keybindingsManager.getComboLabel('open-agents')),
       runningProcessCount,
       // Always-visible "sleep disabled" chip, topology-aware: the DAEMON's state in adopted-external mode, the in-process manager otherwise (power-chip-source.ts).
       powerKeepAwake: keepAwakeHolding(powerChipSource.get()),

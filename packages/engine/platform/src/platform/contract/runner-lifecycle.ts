@@ -10,6 +10,7 @@ import { getContractActionSignal } from '../tools/agent/contract-binding.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
 import type { CloseReport } from '../utils/owned-work.js';
+import { renderContractAnswer } from './answer.js';
 import { wentOnWithout, type GroupRunner } from './group-runner.js';
 import { contractInputPath } from './input-snapshot.js';
 import { claimContractLease } from './lease.js';
@@ -252,6 +253,7 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
     }
     const { contract } = run;
     if (!isTerminalContractStatus(contract.status) || run.ownerSettled) return;
+    contract.planningPhase = undefined;
     run.ownerSettled = true;
     // settleWork writes the terminal state after all admitted work has drained,
     // before releasing the execution lease. join reports executor drainage.
@@ -277,6 +279,8 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
       } else if (contract.status === 'failed') {
         owner.status = 'failed';
         owner.error = contract.error ?? 'the contract failed';
+        const drafted = contract.answer || renderContractAnswer(contract);
+        if (drafted.length > 0) owner.fullOutput = drafted;
         emitAgentFailed(deps.runtimeBus, ctx, { agentId: owner.id, durationMs, error: owner.error });
       } else {
         owner.status = 'cancelled';
@@ -308,6 +312,7 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
   function fail(run: ContractRun, kind: ContractFailureKind, reason: string, settled?: boolean): void {
     if (run.terminal) return;
     const { contract } = run;
+    contract.planningPhase = undefined;
     contract.failureKind = kind;
     contract.error = reason;
     contract.completedAt = state.now();
@@ -338,6 +343,7 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
   function cancelRun(run: ContractRun, reason: string): boolean {
     if (run.terminal) return false;
     const { contract } = run;
+    contract.planningPhase = undefined;
     contract.error = reason;
     contract.completedAt = state.now();
     closeOpenEscalations(contract, contract.completedAt);
@@ -365,6 +371,7 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
     const unmet = contract.units.filter((unit) => unit.status !== 'passed' && !wentOnWithout(contract, unit));
     if (unmet.length > 0) throw new Error(`the work cannot be done while steps ${unmet.map((unit) => `"${unit.title || unit.id}"`).join(', ')} are not done`);
     contract.answer = result.answer;
+    contract.planningPhase = undefined;
     contract.statusLine = result.statusLine;
     contract.completedAt = state.now();
     run.moveContract('passed');

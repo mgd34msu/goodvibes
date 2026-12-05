@@ -18,6 +18,7 @@ import {
   wrapDelegatedAgentAskCallback,
 } from '@goodvibes/engine/terminal-shell/interactive-wiring';
 import { createShellSubmissionPorts, createUiEventPublisher } from '@goodvibes/engine/terminal-shell/shell-frame-facts';
+import { createDaemonFleetActions } from '@goodvibes/engine/terminal-shell/session-views';
 import { keycapLabel } from '@goodvibes/engine/terminal-shell/status-line';
 import { listAutomationRunsSince } from './agent/automation-runs-source.ts';
 import { agentRuntimeProfileName } from './agent/runtime-profile.ts';
@@ -193,13 +194,22 @@ async function main(prepared: PreparedShellCliRuntime) {
   const getPromptContentWidth = () => Math.max(1, getTerminalSize(stdout).width - 9);
   let voiceCaptureStatus: () => VoiceCaptureIndicatorState | null = () => null;
 
+  const sessionFleetActions = createDaemonFleetActions({
+    hasLocalAgent: (id) => Boolean(agentManager.getStatus(id)),
+    hasLocalNode: (id) => Boolean(ctx.services.processRegistry.getNode(id)),
+    localSteer: (id, text) => ctx.services.processRegistry.steer(id, text),
+    localKill: (id, opts) => ctx.services.processRegistry.kill(id, opts),
+    fleetNodes: () => ctx.services.fleetUnion.nodes(),
+    daemonVerbs: ctx.services.daemonVerbs,
+  });
+
   const sessionViews = new SessionViews({
     conversation,
     agentManager,
     processManager,
     fleetNodes: () => ctx.services.fleetUnion.nodes(),
-    steer: (id, text) => ctx.services.processRegistry.steer(id, text),
-    killAgent: (id) => ctx.services.processRegistry.kill(id, { cascade: true }),
+    steer: (id, text) => sessionFleetActions.steer(id, text),
+    killAgent: (id) => sessionFleetActions.kill(id, { cascade: true }),
     mainBusy: mainTurnBusy,
     mainModel: () => providerRegistry.getCurrentModel().id,
     promptText: () => inputRef!.prompt,

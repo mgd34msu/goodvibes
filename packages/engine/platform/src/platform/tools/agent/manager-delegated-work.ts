@@ -1,5 +1,6 @@
 import type { RuntimeEventBus } from '../../runtime/events/index.js';
 import {
+  emitAgentAwaitingMessage,
   emitAgentCancelled,
   emitAgentCompleted,
   emitAgentFailed,
@@ -48,8 +49,11 @@ export function startDelegatedAgentWork(
       if (record.status !== 'running') return;
       if (update.run !== undefined) record.delegatedRun = update.run;
       // Set before the progress is announced, so whoever reads the record on that event sees it waiting.
-      record.delegatedWorkWaiting = update.waiting === true ? update.line : undefined;
+      record.delegatedWorkWaiting = update.waiting === true ? (update.line.trim() ? update.line : 'Waiting for you') : undefined;
       say(update.line);
+      if (update.waiting === true && runtimeBus) {
+        emitAgentAwaitingMessage(runtimeBus, ctx, { agentId: record.id });
+      }
       return;
     }
     if (record.status !== 'running') return;
@@ -73,6 +77,9 @@ export function startDelegatedAgentWork(
     } else if (update.kind === 'failed') {
       record.status = 'failed';
       record.error = update.error;
+      if (update.partialOutput !== undefined && update.partialOutput.trim().length > 0) {
+        record.fullOutput = update.partialOutput;
+      }
       say(`Failed: ${update.error}`);
       if (runtimeBus) emitAgentFailed(runtimeBus, ctx, { agentId: record.id, durationMs, error: update.error });
     } else {

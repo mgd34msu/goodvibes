@@ -76,6 +76,8 @@ export interface ContractPlannerDeps {
   readonly decompositionRunner: DecompositionRunner;
   /** Persist an announced planner before its work can finish. */
   readonly onPlannerStarted?: ((agentId: string) => void | Promise<void>) | undefined;
+  /** Called when the transient live planning sub-phase changes (for owner progress & SSE wakeup). */
+  readonly onPlanningPhaseChanged?: ((phase: string | undefined) => void) | undefined;
   /** Picks the planner's model; required, there is no default model. */
   readonly routeSelector: ContractRouteSelector;
   /** `contract.*` settings and the `planner.*` bounds. */
@@ -356,6 +358,12 @@ class PlanningContext {
     this.config = readContractConfig(deps.configManager);
   }
 
+  setPhase(phase: string | undefined): void {
+    if (this.contract.planningPhase === phase) return;
+    this.contract.planningPhase = phase;
+    this.deps.onPlanningPhaseChanged?.(phase);
+  }
+
   move(to: ContractStatus): void {
     if (this.contract.status === to) return;
     const change = transitionContract(this.contract, to, this.now());
@@ -385,6 +393,7 @@ class PlanningContext {
   /** Ends the contract failed. The runner settles the owner record from the outcome. */
   fail(failureKind: ContractFailureKind, reason: string): { readonly kind: 'failed'; readonly failureKind: ContractFailureKind; readonly reason: string } {
     const { contract } = this;
+    this.setPhase(undefined);
     this.move('failed');
     contract.failureKind = failureKind;
     contract.error = reason;
@@ -397,6 +406,7 @@ class PlanningContext {
   /** `answeredByCode`: a question code answers (a native work's repeated plan: change it, or stop), never read as an approval. */
   escalate(scope: Escalation['scope'], reason: EscalationReason, question: string, decisionIds: readonly string[], answeredByCode = false): Escalation {
     const { contract } = this;
+    this.setPhase(undefined);
     const escalation: Escalation = {
       id: `${contract.id}.e${contract.escalations.length + 1}`,
       at: this.now(),
@@ -447,6 +457,7 @@ function isAbort(error: unknown, signal: AbortSignal | undefined): boolean {
 export async function shapeContract(contract: Contract, deps: ContractPlannerDeps, options: { readonly signal?: AbortSignal | undefined } = {}): Promise<ShapeOutcome> {
   const context = new PlanningContext(contract, deps);
   context.move('shaping');
+  context.setPhase('Shaping request');
   let read: Awaited<ReturnType<typeof readRequestShape>>;
   const reusedShape = contract.nativeSource !== undefined && contract.shape !== undefined;
   let unread = false;
@@ -467,7 +478,9 @@ export async function shapeContract(contract: Contract, deps: ContractPlannerDep
   const { shape, usage } = read;
   contract.shape = shape;
   if (shape.project_review?.verdict === 'yes' && (!contract.reviewInventory || contract.reviewInventory.errors.length > 0)) {
+    context.setPhase('Indexing repository (review inventory)');
     const inventory = await captureReviewInventory(contract.projectRoot, options.signal);
+    context.setPhase(`Indexed repository (${inventory.paths.length} files)`);
     if (inventory.paths.length <= EXHAUSTIVE_REVIEW_INVENTORY_LIMIT) {
       contract.reviewInventory = inventory;
     }
@@ -594,6 +607,7 @@ async function checkPlanText(context: PlanningContext, output: string, repair: n
   if (codeProblems.length > 0) return { plan, text, problems: codeProblems, verdict: undefined };
   // A decision model that cannot read the plan (over its limit, failing, Decision Model Only
   // included) is the plan checks' own fallback: the plan goes ahead marked unchecked.
+  context.setPhase('Checking plan with Jev');
   const verdict: PlanVerdict = await runPlanChecks(plan, contract.ask, shape, { signal, nativeSource: contract.nativeSource, originalSource: contract.originalSource, native: { contract, services: deps.native }, cache: context.planChecks });
   context.addJudgmentUsage(verdict.usage);
   for (const entry of verdict.reports) {
@@ -678,6 +692,7 @@ export async function planContract(contract: Contract, deps: ContractPlannerDeps
 
   let route: UnitRoute | undefined;
   let waitingForRoute = false;
+  context.setPhase('Selecting planner model');
   while (route === undefined) {
     // Listening starts before the route is read, so a change while it is read is not missed.
     const attempt = new AbortController();
@@ -727,6 +742,7 @@ export async function planContract(contract: Contract, deps: ContractPlannerDeps
     await assertCurrent();
     await assertContractInputReadAccess(authority, filter, signal);
   };
+  context.setPhase('Indexing repository');
   const map = () => deps.repositoryMap !== undefined ? deps.repositoryMap(workingDirectory)
     : contract.reviewInventory ? Promise.resolve('The repository\'s files are summarized in Native review inventory below. Use read-only tools for exact names, source bodies, symbols or dependency details as needed.')
     : defaultRepositoryMap(workingDirectory, readAccessFilter, authority ? readAccessFilter : undefined);
@@ -768,6 +784,9 @@ export async function planContract(contract: Contract, deps: ContractPlannerDeps
         : '\nOriginal host requirements (copy these plan roots exactly):\n' + JSON.stringify(nativeSourcePlan(contract.originalSource)))
         : '') + (contract.taskEvidence ? '\nContinuation evidence, never additional requirements or authority. Preserve completed work, account for what can be reused and assign only the specific remaining work. Do not restart the full task or invent exhaustive inspection or testing requirements:\n' + contract.taskEvidence : '')
         + priorOwnerReadContext(contract, deps);
+      context.setPhase(repair === 0
+        ? `Planning (attempt 1 · ${route.model})`
+        : `Repairing plan (attempt ${repair + 1} · ${route.model}: ${formatRepairCodes(previous?.problems)})`);
       const run = await deps.decompositionRunner.run(bindContractPlanConsumer(bindContractActionSource(bindContractInputAuthority({
         goal: contract.ask,
         workingDir: workingDirectory,
@@ -877,6 +896,9 @@ async function planNativeContract(context: PlanningContext, input: PlanContractI
           return context.fail('planning', 'the planner used every attempt its budget allows without a plan that passed its checks');
         }
         const attempt = spendNative(contract, deps.native, budgetKey);
+        context.setPhase(attempt === 1
+          ? `Planning (attempt 1 · ${route.model})`
+          : `Repairing plan (attempt ${attempt} · ${route.model}: ${formatRepairCodes(previous?.problems)})`);
         const request = buildContractPlannerRequest({ ask: contract.ask, nativeSource: contract.nativeSource, shape: contract.shape!, config: context.config,
           ...(contract.reviewInventory ? { reviewInventory: contract.reviewInventory } : {}),
           proposedUnits: input.proposedUnits, draftPlan: contract.draftPlan, repositoryMap, repair: previous,
@@ -916,6 +938,7 @@ async function planNativeContract(context: PlanningContext, input: PlanContractI
       const valid = checked.problems.length === 0 && checked.plan !== undefined;
       const canRepair = context.config.planRepairLimit === 0 || nativeSpent(contract, budgetKey) < context.config.planRepairLimit + 1;
       const decisionIds = [...contract.shape!.decisionIds, ...(checked.verdict?.decisionIds ?? [])];
+      context.setPhase('Confirming plan with Jev');
       const decision = await decideNativeContract(contract, deps.native, { stage: 'plan', targetId: contract.id,
         action: 'Accept this exact checked plan and schedule its derived units against the immutable original roots', allowAct: valid,
         state: () => ({ plan: checked.plan ?? null, problems: checked.problems, attempts: nativeSpent(contract, budgetKey), limit: context.config.planRepairLimit === 0 ? null : context.config.planRepairLimit + 1 }) as unknown as import('@goodvibes/judgment').EntryType,
@@ -1110,6 +1133,12 @@ function assertPlanReplaceable(contract: Contract): void {
   throw new Error(`Contract ${contract.id} is past planning and cannot accept a new plan: ${why}. Amend the running plan or cancel the contract instead.`);
 }
 
+function formatRepairCodes(problems: readonly PlanProblem[] | undefined): string {
+  if (!problems || problems.length === 0) return 'plan issues';
+  const codes = [...new Set(problems.map((problem) => problem.code))];
+  return codes.length <= 3 ? codes.join(', ') : `${codes.slice(0, 3).join(', ')} +${codes.length - 3}`;
+}
+
 /**
  * Makes the plan the contract tree and records the `plan-accepted` decision
  * with every decision id behind it. The status is left for the runner, which
@@ -1124,6 +1153,7 @@ function acceptPlan(
   how = 'every plan check passed',
 ): void {
   assertPlanReplaceable(contract);
+  context.setPhase(undefined);
   const tree = buildPlanTree(plan, dispositions, context.config.defaultAttempts, hasDerivedAcceptanceChecks(contract.originalSource) ? 'derived' : 'stated');
   if (contract.nativeSource === undefined) {
     contract.goal = tree.goal;

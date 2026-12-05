@@ -274,7 +274,7 @@ export function summarizeContract(contract: ContractView, hold: ContractHold | n
   let unitsPassed = 0, unitsFailed = 0;
   // Units and groups move without a decision (an agent starts, a check lands):
   // their marks join the revision, not the summary.
-  const marks: (string | number)[] = [contract.checks.length, contract.fixRounds];
+  const marks: (string | number)[] = [contract.checks.length, contract.fixRounds, contract.planningPhase ?? ''];
   for (const unit of contract.units) {
     if (unit.status === 'passed') unitsPassed += 1;
     else if (unit.status === 'failed') unitsFailed += 1;

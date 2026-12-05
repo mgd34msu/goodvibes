@@ -60,8 +60,10 @@ export interface SessionViewControls {
     searchNext(): void;
     copyOutput(): void;
     restart(): void;
-    /** A key the process view does not take (the composer is off there). */
+    /** A key the view does not take (the composer is off there). */
     refuseText(): void;
+    /** Whether the composer is disabled in the current view (process view or delegated summary without direct reply). */
+    inputDisabled(): boolean;
     /** Esc in a view: close the search, else go back up one level. */
     escape(): void;
 }
@@ -130,6 +132,11 @@ export function handleSessionViewToken(state: SessionViewRouteState, token: Inpu
         if (c.kind === 'process')
             return handleProcessKey(state, c, token, name);
         return false;
+    }
+    if (token.type === 'text' && c.kind === 'agent' && c.inputDisabled()) {
+        c.refuseText();
+        state.requestRender();
+        return true;
     }
     if (token.type === 'text' && c.kind === 'process') {
         if (c.searchEditing) {

@@ -374,6 +374,11 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
     settlePublishedBranch,
   });
 
+  function clearLivePhase(run: ContractRun): void {
+    if (context.setLivePhase) context.setLivePhase(run, undefined);
+    else run.contract.planningPhase = undefined;
+  }
+
   /** A verifier failure stops after the port's configured fallback chain.
    * Checked work that could not be published is put to the owner at once, never retried on a clock. */
   function verify(run: ContractRun, targetId: string, what: string, step: () => Promise<void>): Promise<void> {
@@ -391,6 +396,7 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
           const publicationPending = error instanceof PublicationPending;
           const failure = failureFromError(error);
           if (!publicationPending) {
+            clearLivePhase(run);
             run.control.fail(failure.kind, `${what}: ${failure.reason}`);
             return;
           }
@@ -406,6 +412,7 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
           // asked at once through the escalation path (every surface that shows owner questions shows it); the reply
           // "retry", or a resume, publishes again.
           if (run.contract.status === 'committing') run.moveContract('judging');
+          clearLivePhase(run);
           correction.publicationPaused(run, { note, ...(run.contract.isolation === 'worktree' && run.contract.branch !== undefined ? { branch: run.contract.branch } : {}) });
           return;
         }
@@ -465,11 +472,16 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
       })),
       trigger,
     });
-    if (reading === null) return;
+    if (reading === null) {
+      clearLivePhase(run);
+      return;
+    }
     if (reading.passed) {
+      clearLivePhase(run);
       run.control.passGroup(group.id);
       return;
     }
+    clearLivePhase(run);
     await correction.groupFailed(run, group.id, finding(reading));
   }
 
@@ -478,6 +490,7 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
     if (group === undefined || run.terminal) return;
     // A fix group's own check is its target's re-check; a group with no criteria has nothing to judge.
     if (group.kind === 'fix' || judged(group.criteria).length === 0) {
+      clearLivePhase(run);
       run.control.passGroup(group.id);
       return;
     }
@@ -519,8 +532,12 @@ export function createCompletion(context: StepContext, correction: Pick<Correcti
         trigger,
       });
       // No decision model checked it: the owner was asked to accept it, and the answer publishes it or stops the contract.
-      if (reading === null || reading.awaitingOwner === true) return;
+      if (reading === null || reading.awaitingOwner === true) {
+        clearLivePhase(run);
+        return;
+      }
       if (!reading.passed) {
+        clearLivePhase(run);
         await correction.deliverableFailed(run, finding(reading));
         return;
       }

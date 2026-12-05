@@ -184,6 +184,7 @@ export function createBootstrapShell(options: BootstrapShellOptions): BootstrapS
     // Memory modal reads via the spine client, not the raw registry.
     memoryRegistry: services.memorySpine,
     pluginManager: services.pluginManager,
+    daemonVerbs: services.daemonVerbs,
     hookDispatcher: services.hookDispatcher,
     hookActivityTracker: services.hookActivityTracker,
     hookWorkbench: services.hookWorkbench,

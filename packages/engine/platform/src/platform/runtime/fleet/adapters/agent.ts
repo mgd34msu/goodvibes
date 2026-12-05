@@ -46,6 +46,8 @@ export interface AgentAdapterContext {
   readonly contractIds: ReadonlySet<string>;
   /** Unit node ids (`contractUnitNodeId`) present in this snapshot, attempt units included. */
   readonly unitNodeIds: ReadonlySet<string>;
+  /** Planner agent id → owning contract id (planners run outsideContract without record.contractId). */
+  readonly plannerContractByAgentId?: ReadonlyMap<string, string> | undefined;
   /** orchestrationNodeId → owning agentId, for parentNodeId edge resolution. */
   readonly agentIdByOrchestrationNodeId: ReadonlyMap<string, string>;
   /** All agent ids present in this snapshot. */
@@ -59,6 +61,8 @@ export interface AgentAdapterContext {
    * agent (even a live one) honestly reports steerable=false.
    */
   readonly messageBusPresent: boolean;
+  /** Optional per-agent message-bus availability (for attached per-project native fleet sources). */
+  readonly messageBusForAgent?: ((agentId: string) => boolean) | undefined;
 }
 
 /** AgentRecord.usage + toolCallCount → ProcessUsage. */
@@ -89,8 +93,9 @@ function resolveParentId(record: AgentRecord, ctx: AgentAdapterContext): string 
     const unitNodeId = contractUnitNodeId(record.contractId, record.contractUnitId);
     if (ctx.unitNodeIds.has(unitNodeId)) return unitNodeId;
   }
-  if (record.contractId && ctx.contractIds.has(record.contractId)) {
-    return contractNodeId(record.contractId);
+  const contractId = record.contractId ?? ctx.plannerContractByAgentId?.get(record.id);
+  if (contractId && ctx.contractIds.has(contractId)) {
+    return contractNodeId(contractId);
   }
   if (record.parentNodeId) {
     const owner = ctx.agentIdByOrchestrationNodeId.get(record.parentNodeId);
@@ -101,6 +106,10 @@ function resolveParentId(record: AgentRecord, ctx: AgentAdapterContext): string 
   }
   return undefined;
 }
+
+const TERMINAL_CHILD_STATES: ReadonlySet<string> = new Set([
+  'done', 'failed', 'killed', 'interrupted', 'completed', 'cancelled',
+]);
 
 function deriveAgentState(
   record: AgentRecord,
@@ -126,6 +135,7 @@ function deriveAgentState(
   }
   // running, fine-grained derivation.
   if (
+    Boolean(record.delegatedWorkWaiting) ||
     ctx.pendingApprovalAgentIds.has(record.id) ||
     (sessionId !== undefined && ctx.pendingApprovalSessionIds.has(sessionId))
   ) {
@@ -142,9 +152,41 @@ function deriveAgentState(
   // line also reads as 'executing-tool' but says nothing about a tool running,
   // so silence after one may stall.
   // Waiting for the person's answer is not silence either.
+  //
+  // For a delegated wrapper agent (`record.delegatedWorkId !== undefined`), the
+  // real work runs on the daemon. Do not trip the local 20s silence threshold
+  // while `record.delegatedRun?.state` is 'running' | 'starting' unless either
+  // all live daemon children are themselves 'stalled', or daemon activity has
+  // been truly silent beyond the extended watchdog (at least 2 minutes).
   if (ctx.liveness && !entry?.toolInFlight && entry?.state !== 'awaiting-approval') {
-    const lastActivityAt = entry?.at ?? record.startedAt;
-    if (ctx.now - lastActivityAt > ctx.stalledThresholdMs) return 'stalled';
+    if (record.delegatedWorkId !== undefined) {
+      const delegatedRun = record.delegatedRun;
+      if (delegatedRun?.state === 'running' || delegatedRun?.state === 'starting') {
+        const activeChildren = delegatedRun.activeChildren ?? [];
+        const liveChildren = activeChildren.filter((child) => !TERMINAL_CHILD_STATES.has(child.state));
+        if (liveChildren.length > 0 && liveChildren.every((child) => child.state === 'stalled')) {
+          return 'stalled';
+        }
+        let maxChildActivityAt = 0;
+        for (const child of activeChildren) {
+          if (typeof child.lastActivityAt === 'number' && child.lastActivityAt > maxChildActivityAt) {
+            maxChildActivityAt = child.lastActivityAt;
+          }
+        }
+        const daemonActivityAt = Math.max(delegatedRun.lastActivityAt ?? 0, maxChildActivityAt);
+        const extendedWatchdogMs = Math.max(ctx.stalledThresholdMs * 6, 120_000);
+        const lastProgressAt = daemonActivityAt > 0
+          ? daemonActivityAt
+          : (entry?.at ?? record.startedAt);
+        if (ctx.now - lastProgressAt > extendedWatchdogMs) return 'stalled';
+      } else {
+        const lastActivityAt = entry?.at ?? record.startedAt;
+        if (ctx.now - lastActivityAt > ctx.stalledThresholdMs) return 'stalled';
+      }
+    } else {
+      const lastActivityAt = entry?.at ?? record.startedAt;
+      if (ctx.now - lastActivityAt > ctx.stalledThresholdMs) return 'stalled';
+    }
   }
   if (entry && entry.state !== 'done' && entry.state !== 'failed') return entry.state;
   return 'executing-tool';
@@ -223,10 +265,20 @@ export function adaptAgent(record: AgentRecord, ctx: AgentAdapterContext): Proce
     }
   }
 
+  const plannerContractId = ctx.plannerContractByAgentId?.get(record.id);
+  const effectiveRaw: AgentRecord = plannerContractId !== undefined
+    ? {
+      ...record,
+      ...(record.contractId === undefined ? { contractId: plannerContractId } : {}),
+      ...(record.contractRole === undefined ? { contractRole: 'planner' } : {}),
+      template: record.template && record.template !== 'general' ? record.template : 'planner',
+    }
+    : record;
+
   // A cohort is how a team of agents is formed, so the fleet names it on each member.
   // The archetype's display name ("Helper agent"), never its id ("general").
-  const name = archetypeDisplayName(record.template);
-  const role = record.contractRole ? `${name} (${record.contractRole})` : name;
+  const name = archetypeDisplayName(effectiveRaw.template);
+  const role = effectiveRaw.contractRole ? `${name} (${effectiveRaw.contractRole})` : name;
   const label = record.cohort ? `${role} · ${record.cohort}` : role;
   const elapsedMs = Math.max(0, (record.completedAt ?? ctx.now) - record.startedAt);
 
@@ -260,9 +312,9 @@ export function adaptAgent(record: AgentRecord, ctx: AgentAdapterContext): Proce
     ...(costSource !== undefined ? { costSource } : {}),
     ...(pricingAsOf !== undefined ? { pricingAsOf } : {}),
     currentActivity,
-    capabilities: { interruptible: active, killable: active, pausable: false, resumable: false, steerable: active && ctx.messageBusPresent },
+    capabilities: { interruptible: active, killable: active, pausable: false, resumable: false, steerable: active && (ctx.messageBusForAgent ? ctx.messageBusForAgent(record.id) : ctx.messageBusPresent) },
     ...(deriveNeedsAttention(state) ? { needsAttention: deriveNeedsAttention(state) } : {}),
     sessionRef: { sessionId, agentId: record.id },
-    raw: record,
+    raw: effectiveRaw,
   };
 }

@@ -99,6 +99,8 @@ export interface ShellFooterBuildOptions {
   readonly contextUsageAvailable?: boolean;
   readonly commandArgsHint?: string;
   readonly runningAgentCount: number;
+  readonly stalledAgentCount?: number;
+  readonly agentsKey?: string;
   readonly runningProcessCount: number;
   readonly indicatorFocused: boolean;
   readonly runningAgentProgress?: string;

@@ -11,12 +11,24 @@
  */
 import type { AgentRecord } from './record.js';
 
+/** One bounded activity entry observed for a delegated work run or one of its child agents. */
+export interface DelegatedWorkActivityEntry {
+  readonly at: number;
+  readonly text: string;
+  readonly kind?: 'phase' | 'tool' | 'message' | 'check' | undefined;
+  readonly state?: string | undefined;
+  readonly agentId?: string | undefined;
+  readonly agentLabel?: string | undefined;
+}
+
 /** One step of a piece of work delegated to the daemon. */
 export interface DelegatedWorkStep {
   readonly id: string;
   readonly title: string;
   readonly status: string;
   readonly role?: string | undefined;
+  readonly agentId?: string | undefined;
+  readonly model?: string | undefined;
   readonly activity?: string | undefined;
   readonly heardAt?: number | undefined;
 }
@@ -31,19 +43,31 @@ export interface DelegatedWorkChildSummary {
   readonly activity?: string | undefined;
   readonly elapsedMs?: number | undefined;
   readonly startedAt?: number | undefined;
+  readonly lastActivityAt?: number | undefined;
   readonly contractUnitId?: string | undefined;
+  readonly toolCalls?: number | undefined;
+  readonly turnCount?: number | undefined;
+  readonly inputTokens?: number | undefined;
+  readonly outputTokens?: number | undefined;
+  readonly cacheReadTokens?: number | undefined;
+  readonly filesRead?: number | undefined;
+  readonly filesChanged?: number | undefined;
+  readonly recentActivity?: readonly DelegatedWorkActivityEntry[] | undefined;
 }
 
 /** Structured live view of a delegated work run on the daemon. */
 export interface DelegatedWorkRunView {
-  readonly workId?: string | undefined;
+  readonly workId: string;
   readonly contractId?: string | undefined;
   readonly state?: string | undefined;
   readonly status: string;
   readonly statusLine?: string | undefined;
+  readonly planningPhase?: string | undefined;
   readonly held?: string | undefined;
+  readonly lastActivityAt?: number | undefined;
   readonly steps: readonly DelegatedWorkStep[];
   readonly activeChildren?: readonly DelegatedWorkChildSummary[] | undefined;
+  readonly recentActivity?: readonly DelegatedWorkActivityEntry[] | undefined;
 }
 
 /** What following a piece of work tells the record that follows it. */
@@ -59,7 +83,7 @@ export type DelegatedWorkUpdate =
   /** It is done: its result, as the conversation reads it. */
   | { readonly kind: 'done'; readonly output: string; readonly contractId?: string | undefined; readonly run?: DelegatedWorkRunView | undefined }
   /** It failed: why, in words, with where to act on it. */
-  | { readonly kind: 'failed'; readonly error: string; readonly contractId?: string | undefined; readonly run?: DelegatedWorkRunView | undefined }
+  | { readonly kind: 'failed'; readonly error: string; readonly partialOutput?: string | undefined; readonly contractId?: string | undefined; readonly run?: DelegatedWorkRunView | undefined }
   /** It was stopped (in Work, by a script, or by this conversation). */
   | { readonly kind: 'stopped'; readonly reason: string; readonly contractId?: string | undefined; readonly run?: DelegatedWorkRunView | undefined };
 

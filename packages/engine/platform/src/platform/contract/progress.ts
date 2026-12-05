@@ -100,7 +100,8 @@ export interface StallLimits {
 export type StallReason =
   | { readonly kind: 'no-progress'; readonly checks: number }
   | { readonly kind: 'double-regression'; readonly criterionIds: readonly string[] }
-  | { readonly kind: 'nudge-limit'; readonly nudges: number };
+  | { readonly kind: 'nudge-limit'; readonly nudges: number }
+  | { readonly kind: 'judgment-budget'; readonly calls: number; readonly budget: number };
 
 /**
  * Whether a unit has stalled once `current` is counted. `current` is the
@@ -126,14 +127,46 @@ export function detectStall(
     .map(check => standingOf(unit, check));
   if (current.trigger !== 'turn-end') settled.push(current);
   let run = 0;
-  for (let index = settled.length - 1; index >= 0; index -= 1) {
+  if (settled.length > 0) {
     // An explicit amendment or a prior stall (which handed off to a fresh worker)
     // starts a new correction round so the replacement worker receives its own
     // nudges instead of instant-stalling on its very first check.
-    if (settled[index]!.trigger === 'owner-amend'
-      || (index > 0 && settled[index - 1]!.result === 'stall')
-      || madeProgress(settled[index]!, settled[index - 1])) break;
-    run += 1;
+    let roundStart = 0;
+    for (let index = settled.length - 1; index > 0; index -= 1) {
+      if (settled[index]!.trigger === 'owner-amend' || settled[index - 1]!.result === 'stall') {
+        roundStart = index;
+        break;
+      }
+    }
+    const first = settled[roundStart]!;
+    let bestMet = new Set(first.met);
+    let minFailingGates = first.failingGates;
+    let minQualityProblems = first.qualityProblems;
+    let everClaimsClean = !first.claimsFailed;
+    // Count a check as progress only when it strictly improves over this round's
+    // high-water standing, so oscillating values (e.g. qualityProblems 1 -> 0 -> 1 -> 0)
+    // cannot infinitely reset the consecutive non-progress streak.
+    for (let index = roundStart + 1; index < settled.length; index += 1) {
+      const standing = settled[index]!;
+      let improved = false;
+      if (isStrictSuperset(standing.met, bestMet)) {
+        bestMet = new Set(standing.met);
+        improved = true;
+      }
+      if (standing.failingGates < minFailingGates) {
+        minFailingGates = standing.failingGates;
+        improved = true;
+      }
+      if (standing.qualityProblems < minQualityProblems) {
+        minQualityProblems = standing.qualityProblems;
+        improved = true;
+      }
+      if (!everClaimsClean && !standing.claimsFailed) {
+        everClaimsClean = true;
+        improved = true;
+      }
+      run = improved ? 0 : run + 1;
+    }
   }
   return limits.stallLimit > 0 && run >= limits.stallLimit ? { kind: 'no-progress', checks: run } : null;
 }
@@ -142,6 +175,7 @@ export function detectStall(
 export function describeStall(reason: StallReason): string {
   if (reason.kind === 'double-regression') return `criteria regressed twice: ${reason.criterionIds.join(', ')}`;
   if (reason.kind === 'nudge-limit') return `${reason.nudges} nudges sent, the most a unit may receive`;
+  if (reason.kind === 'judgment-budget') return `judgment call budget exhausted (${reason.calls} of ${reason.budget} calls)`;
   return `${reason.checks} consecutive checks without progress`;
 }
 

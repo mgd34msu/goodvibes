@@ -108,7 +108,7 @@ const DECLARED: Readonly<Record<string, MethodRisk>> = {
   'fleet.archive': N, 'fleet.unarchive': N, 'fleet.archiveFinished': N, 'fleet.attempts.pick': N, 'fleet.attempts.judge': N,
   'fleet.observed.steer': N, 'fleet.conflicts.resolve': N, 'fleet.conflicts.retry': N,
   'checkpoints.create': N, 'checkpoints.restore': N, 'checkpoints.revertHunk': N,
-  'fleet.stop': N, 'fleet.interrupt': N, 'fleet.resume': N,
+  'fleet.stop': N, 'fleet.interrupt': N, 'fleet.resume': N, 'fleet.steer': N,
   'contracts.start': N, 'contracts.dispatch': N, 'contracts.cancel': N, 'contracts.reply': A, 'contracts.remove': U,
   // A contract's budget raised is a spending limit raised: the owner's own act.
   'contracts.retryUnit': N, 'contracts.budget': O,

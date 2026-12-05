@@ -1,6 +1,6 @@
 # GoodVibes — Compact Agent Reference (`llms-compact.txt`)
 
-> **Retrieval contract:** Read this file or `docs/llms.txt` first. Never load `docs/llms-full.txt` whole (3133395 bytes / ~783349 tokens). Fetch individual parts from `docs/llms/`, seek byte ranges via `docs/llms-index.json`, or run `goodvibes docs <topic> --limit-tokens 4000`.
+> **Retrieval contract:** Read this file or `docs/llms.txt` first. Never load `docs/llms-full.txt` whole (3133865 bytes / ~783467 tokens). Fetch individual parts from `docs/llms/`, seek byte ranges via `docs/llms-index.json`, or run `goodvibes docs <topic> --limit-tokens 4000`.
 
 ## Quick Retrieval Commands
 
@@ -359,7 +359,7 @@ _(truncated; see docs/llms/00-overview.md)_
   - `the-mcp-bridge` — The MCP bridge [normative] (~50 tok, bytes 1747190..1747388)
   - `sdk-entry-points` — SDK entry points [normative] (~1668 tok, bytes 1747388..1754058)
   - `method-and-event-reference` — Method and event reference [normative] (~113 tok, bytes 1754058..1754509)
-- `reference` — Reference [normative] (~344722 tok, bytes 1754509..3133395)
+- `reference` — Reference [normative] (~344839 tok, bytes 1754509..3133865)
   - `settings` — Settings [normative] (~91124 tok, bytes 1754843..2119338)
   - `command-line-goodvibes` — Command line: `goodvibes` [normative] (~5505 tok, bytes 2119338..2141356)
   - `command-line-goodvibes-agent` — Command line: `goodvibes-agent` [normative] (~9357 tok, bytes 2141356..2178781)
@@ -383,8 +383,8 @@ _(truncated; see docs/llms/00-overview.md)_
   - `key-bindings-terminal-app` — Key bindings: terminal app [normative] (~1126 tok, bytes 2605284..2609787)
   - `key-bindings-agent` — Key bindings: Agent [normative] (~867 tok, bytes 2609787..2613255)
   - `hooks-2` — Hooks [normative] (~3053 tok, bytes 2613255..2625467)
-  - `operator-api-methods` — Operator API methods [normative] (~89371 tok, bytes 2625467..2982949)
-  - `operator-scopes` — Operator scopes [normative] (~1821 tok, bytes 2982949..2990231)
-  - `events` — Events [normative] (~18555 tok, bytes 2990231..3064451)
-  - `errors` — Errors [normative] (~14885 tok, bytes 3064451..3123991)
-  - `providers` — Providers [normative] (~2351 tok, bytes 3123991..3133395)
+  - `operator-api-methods` — Operator API methods [normative] (~89488 tok, bytes 2625467..2983419)
+  - `operator-scopes` — Operator scopes [normative] (~1821 tok, bytes 2983419..2990701)
+  - `events` — Events [normative] (~18555 tok, bytes 2990701..3064921)
+  - `errors` — Errors [normative] (~14885 tok, bytes 3064921..3124461)
+  - `providers` — Providers [normative] (~2351 tok, bytes 3124461..3133865)

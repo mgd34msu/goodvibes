@@ -604,6 +604,8 @@ export function createEscalations(context: StepContext, rejudge: Rejudge): Escal
       run.moveContract('awaiting-owner');
       contract.statusBeforeOwner = before;
     }
+    if (context.setLivePhase) context.setLivePhase(run, undefined);
+    else contract.planningPhase = undefined;
     if (input.scope === 'unit') {
       const unit = run.unit(input.targetId);
       if (unit !== undefined) {
@@ -658,6 +660,8 @@ export function createEscalations(context: StepContext, rejudge: Rejudge): Escal
       if (before !== 'awaiting-owner') { run.moveContract(before); contract.statusBeforeOwner = undefined; }
       throw error;
     }
+    if (context.setLivePhase) context.setLivePhase(run, undefined);
+    else contract.planningPhase = undefined;
     const question = buildFailurePauseQuestion(contract, unit, input);
     const escalation: Escalation = {
       id: `${contract.id}.e${contract.escalations.length + 1}`,

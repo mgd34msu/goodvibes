@@ -1027,6 +1027,7 @@ const ROUTE_CODE_MEANINGS: Readonly<Record<string, string>> = {
   CLOUDFLARE_ERROR: 'A Cloudflare operation failed; the message names the step, what was done before it, and that nothing was rolled back',
   COMPANION_CHAT_CLIENT_RATE_LIMIT: 'This client already has its limit of companion chat messages waiting to be answered across its chats; send again once one is answered',
   COMPANION_CHAT_SESSION_RATE_LIMIT: 'This chat already has its limit of messages waiting to be answered; send again once one is answered, or stop its turn',
+  COMPACTION_RESTORE_FAILED: 'Restoring the pre-compaction conversation snapshot failed (for example the snapshot was missing, belonged to another session, or a turn was in flight); nothing was changed',
   EMAIL_CREDENTIALS_UNREADABLE: 'The secret store on this computer could not be read, so the mail password could not be read; nothing is read from or sent through the mailbox until it can be, and nothing already given is asked for again',
   EMAIL_DELIVERY_UNCONFIRMED:'The mail server did not confirm it took the message, so it may have been sent; the same clientSendId answers this again instead of mailing twice',
   EMAIL_MAILBOX_UNAVAILABLE: 'The mail server reported the mailbox unavailable; nothing was sent',

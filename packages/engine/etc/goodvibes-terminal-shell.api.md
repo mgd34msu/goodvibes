@@ -84,7 +84,7 @@ export type ArchivableProcessRegistry = ProcessRegistry & FleetArchiveView;
 export function assertEveryDescriptorHasHandler(catalog: GatewayCatalogConformanceView, options?: ConformanceOptions): void;
 
 // @public
-export function attachInteractiveSshTools(options: InteractiveSshAttachOptions): Promise<void>;
+export function attachInteractiveSshTools(options: InteractiveSshAttachOptions): Promise<InteractiveSshAttachHandle>;
 
 // Warning: (ae-forgotten-export) The symbol "GatewayMethodCatalog" needs to be exported by the entry point index.d.ts
 //
@@ -627,6 +627,8 @@ export interface GatewayVerbGroupDeps extends FleetCheckpointsSearchGatewayDeps,
     readonly emailLog?: EmailCompositionDeps['emailLog'];
     // Warning: (ae-forgotten-export) The symbol "EmailCompositionDeps" needs to be exported by the entry point index.d.ts
     readonly emailServiceDeps?: EmailCompositionDeps['emailServiceDeps'];
+    // Warning: (ae-forgotten-export) The symbol "HostedHarnessManager" needs to be exported by the entry point index.d.ts
+    readonly hostedHarnesses?: Pick<HostedHarnessManager, 'discover'> | undefined;
     // Warning: (ae-forgotten-export) The symbol "CheckinContractView" needs to be exported by the entry point index.d.ts
     readonly listContracts?: (() => readonly CheckinContractView[]) | undefined;
     readonly longWaits?: {
@@ -985,9 +987,25 @@ export function installTerminalExitGuards(lifecycle: Pick<TerminalLifecycle, 're
 export function installTerminalOutputGuard(options: TerminalOutputGuardOptions): TerminalOutputGuard;
 
 // @public (undocumented)
-export interface InteractiveSshAttachOptions {
+export interface InteractiveSshAttachHandle {
+    // (undocumented)
+    readonly overridden: readonly string[];
+    // Warning: (ae-forgotten-export) The symbol "SshRemoteToolClient" needs to be exported by the entry point index.d.ts
+    //
+    // (undocumented)
+    readonly sshClient: SshRemoteToolClient;
     // Warning: (ae-forgotten-export) The symbol "SshRemoteTarget" needs to be exported by the entry point index.d.ts
     //
+    // (undocumented)
+    readonly target: SshRemoteTarget;
+    // Warning: (ae-forgotten-export) The symbol "SshStdioTransport" needs to be exported by the entry point index.d.ts
+    //
+    // (undocumented)
+    readonly transport: SshStdioTransport;
+}
+
+// @public (undocumented)
+export interface InteractiveSshAttachOptions {
     // (undocumented)
     readonly afterOverride?: ((target: SshRemoteTarget, overridden: readonly string[]) => void) | undefined;
     // (undocumented)
@@ -1327,6 +1345,7 @@ export interface ProcessRegistryDeps {
     readonly contractRunner?: (Pick<ContractRunner, 'list' | 'cancel'> & {
         readonly fleetControls?: ContractRunner['fleetControls'] | undefined;
     }) | undefined;
+    readonly hostedHarnesses?: Pick<HostedHarnessManager, 'list' | 'steer' | 'interrupt' | 'stop'> | undefined;
     // Warning: (ae-forgotten-export) The symbol "AgentMessageBus" needs to be exported by the entry point index.d.ts
     readonly messageBus?: Pick<AgentMessageBus, 'send'> | undefined;
     // (undocumented)
@@ -1935,17 +1954,17 @@ export function writeTreeStatusMarker(line: Line, glyph: string | null, fg: stri
 
 // Warnings were encountered during analysis:
 //
-// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:306:30 - (ae-forgotten-export) The symbol "CheckinSessionView" needs to be exported by the entry point index.d.ts
-// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:388:5 - (ae-forgotten-export) The symbol "CredentialWriteConfig" needs to be exported by the entry point index.d.ts
-// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:389:5 - (ae-forgotten-export) The symbol "CredentialWriteSecrets" needs to be exported by the entry point index.d.ts
-// platform/src/platform/runtime/fleet/registry.ts:144:5 - (ae-forgotten-export) The symbol "WorkflowManager" needs to be exported by the entry point index.d.ts
-// platform/src/platform/runtime/fleet/registry.ts:146:5 - (ae-forgotten-export) The symbol "HookActionManager" needs to be exported by the entry point index.d.ts
-// platform/src/platform/runtime/fleet/registry.ts:147:5 - (ae-forgotten-export) The symbol "ScheduleManager" needs to be exported by the entry point index.d.ts
+// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:310:30 - (ae-forgotten-export) The symbol "CheckinSessionView" needs to be exported by the entry point index.d.ts
+// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:392:5 - (ae-forgotten-export) The symbol "CredentialWriteConfig" needs to be exported by the entry point index.d.ts
+// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:393:5 - (ae-forgotten-export) The symbol "CredentialWriteSecrets" needs to be exported by the entry point index.d.ts
+// platform/src/platform/runtime/fleet/registry.ts:153:5 - (ae-forgotten-export) The symbol "WorkflowManager" needs to be exported by the entry point index.d.ts
+// platform/src/platform/runtime/fleet/registry.ts:155:5 - (ae-forgotten-export) The symbol "HookActionManager" needs to be exported by the entry point index.d.ts
+// platform/src/platform/runtime/fleet/registry.ts:156:5 - (ae-forgotten-export) The symbol "ScheduleManager" needs to be exported by the entry point index.d.ts
 // platform/src/platform/support/service-posture.ts:482:103 - (ae-forgotten-export) The symbol "GoodVibesConfig" needs to be exported by the entry point index.d.ts
 // terminal-shell/src/language-server-install.ts:18:30 - (ae-forgotten-export) The symbol "LanguageServerInstallOutcome" needs to be exported by the entry point index.d.ts
 // terminal-shell/src/login-command.ts:18:5 - (ae-forgotten-export) The symbol "SecretsManager" needs to be exported by the entry point index.d.ts
 // terminal-shell/src/login-command.ts:22:5 - (ae-forgotten-export) The symbol "SubscriptionManager" needs to be exported by the entry point index.d.ts
-// terminal-shell/src/terminal-output-guard.ts:74:3 - (ae-forgotten-export) The symbol "WritableStreamLike" needs to be exported by the entry point index.d.ts
+// terminal-shell/src/terminal-output-guard.ts:75:3 - (ae-forgotten-export) The symbol "WritableStreamLike" needs to be exported by the entry point index.d.ts
 
 // (No @packageDocumentation comment for this package)
 

@@ -3177,6 +3177,7 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
                 "isNoneOf": [
                   "provider.reasoningEffort",
                   "provider.model",
+                  "provider.harness",
                   "provider.optimizerMode",
                   "provider.optimizerPinnedModel",
                   "behavior.budgetAlertUsd",
@@ -3696,6 +3697,7 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
                 "isNoneOf": [
                   "provider.reasoningEffort",
                   "provider.model",
+                  "provider.harness",
                   "provider.optimizerMode",
                   "provider.optimizerPinnedModel",
                   "behavior.budgetAlertUsd",
@@ -4203,6 +4205,7 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
                 "isNoneOf": [
                   "provider.reasoningEffort",
                   "provider.model",
+                  "provider.harness",
                   "provider.optimizerMode",
                   "provider.optimizerPinnedModel",
                   "behavior.budgetAlertUsd",

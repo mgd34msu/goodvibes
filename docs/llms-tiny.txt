@@ -1,7 +1,7 @@
-# GoodVibes v3.8.0 — Tiny Orientation Sheet
+# GoodVibes v3.9.0 — Tiny Orientation Sheet
 
 Fast (~1.5k token) map of the GoodVibes platform for agents and scripts.
-Full reference: docs/llms-full.txt (3048 KB) · Compact sheet: docs/llms-compact.txt · Byte-offset index: docs/llms-index.json
+Full reference: docs/llms-full.txt (3059 KB) · Compact sheet: docs/llms-compact.txt · Byte-offset index: docs/llms-index.json
 
 ## Core Programs & Entry Points
 - `goodvibes` — Interactive coding TUI (`goodvibes run --output json|stream-json` for headless automation)

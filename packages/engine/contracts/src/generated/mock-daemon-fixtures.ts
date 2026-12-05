@@ -125,6 +125,37 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
       "started": false
     }
   },
+  "harnesses.list": {
+    "methodId": "harnesses.list",
+    "http": null,
+    "status": 200,
+    "body": {
+      "harnesses": [
+        {
+          "id": "native",
+          "title": "sample",
+          "transport": "native",
+          "available": false,
+          "binaryPath": "sample",
+          "setupNote": "sample"
+        }
+      ],
+      "activeHarness": "native",
+      "sessionId": "sample"
+    }
+  },
+  "harnesses.select": {
+    "methodId": "harnesses.select",
+    "http": null,
+    "status": 200,
+    "body": {
+      "sessionId": "sample",
+      "harness": "native",
+      "previousHarness": "native",
+      "available": false,
+      "binaryPath": "sample"
+    }
+  },
   "approvals.approve": {
     "methodId": "approvals.approve",
     "http": {
@@ -29119,6 +29150,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -29174,6 +29206,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -29212,6 +29245,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -29250,6 +29284,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -29304,6 +29339,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -29343,6 +29379,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "sample"
           ],
           "permissionMode": "ask-me",
+          "harness": "native",
           "contractIds": [
             "sample"
           ],
@@ -29382,6 +29419,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -29424,6 +29462,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],

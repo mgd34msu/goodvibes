@@ -239,6 +239,8 @@ export const OPERATOR_METHOD_IDS = [
   "fleet.snapshot",
   "fleet.stop",
   "fleet.unarchive",
+  "harnesses.list",
+  "harnesses.select",
   "health.snapshot",
   "homeassistant.conversation.cancel",
   "homeassistant.conversation.health",

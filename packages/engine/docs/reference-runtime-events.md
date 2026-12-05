@@ -2750,6 +2750,17 @@ Schema blocks below are emitted directly from the synced contract JSON and may c
             "plan"
           ]
         },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
+          ]
+        },
         "contractIds": {
           "type": "array",
           "items": {

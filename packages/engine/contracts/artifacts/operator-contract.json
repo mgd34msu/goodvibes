@@ -3,7 +3,7 @@
   "product": {
     "id": "goodvibes",
     "surface": "operator",
-    "version": "3.8.0"
+    "version": "3.9.0"
   },
   "auth": {
     "modes": [
@@ -776,6 +776,222 @@
         },
         "repeat": "keyed",
         "idempotent": true
+      },
+      {
+        "id": "harnesses.list",
+        "title": "List Hosted CLI Harnesses",
+        "description": "Read-only discovery of all supported interactive session harnesses (GoodVibes Native, Claude Code, Codex, Antigravity agy, OpenCode, ACP) with availability, resolved binary paths, and the active harness selected for an optional sessionId. Never executes vendor binaries, never reads vendor credentials, and makes zero network requests.",
+        "category": "acp",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "read:sessions"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "harnesses": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "enum": [
+                      "native",
+                      "claude-code",
+                      "codex",
+                      "antigravity",
+                      "opencode",
+                      "acp"
+                    ]
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "transport": {
+                    "type": "string",
+                    "enum": [
+                      "native",
+                      "claude-agent-sdk",
+                      "codex-app-server",
+                      "opencode-http",
+                      "acp"
+                    ]
+                  },
+                  "available": {
+                    "type": "boolean"
+                  },
+                  "binaryPath": {
+                    "type": "string"
+                  },
+                  "setupNote": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "title",
+                  "transport",
+                  "available"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "activeHarness": {
+              "type": "string",
+              "enum": [
+                "native",
+                "claude-code",
+                "codex",
+                "antigravity",
+                "opencode",
+                "acp"
+              ]
+            },
+            "sessionId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harnesses",
+            "activeHarness"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.select",
+        "title": "Select Hosted CLI Harness for a Session",
+        "description": "Set or clear the active hosted CLI harness for a session (`native` restores GoodVibes Native; `claude-code`, `codex`, `antigravity`, `opencode`, or `acp` routes subsequent session turns through HostedHarnessManager with approvals bridged to the daemon approval broker).",
+        "category": "acp",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:sessions"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "enum": [
+                "native",
+                "claude-code",
+                "codex",
+                "antigravity",
+                "opencode",
+                "acp"
+              ]
+            }
+          },
+          "required": [
+            "sessionId",
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "enum": [
+                "native",
+                "claude-code",
+                "codex",
+                "antigravity",
+                "opencode",
+                "acp"
+              ]
+            },
+            "previousHarness": {
+              "type": "string",
+              "enum": [
+                "native",
+                "claude-code",
+                "codex",
+                "antigravity",
+                "opencode",
+                "acp"
+              ]
+            },
+            "available": {
+              "type": "boolean"
+            },
+            "binaryPath": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionId",
+            "harness",
+            "previousHarness",
+            "available"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true,
+        "errorCodes": [
+          {
+            "code": "INVALID_ARGUMENT",
+            "status": 400,
+            "meaning": "sessionId or harness is missing or not one of the supported harness ids."
+          },
+          {
+            "code": "HARNESS_NOT_AVAILABLE",
+            "status": 404,
+            "meaning": "The requested CLI harness binary is not installed in PATH or known install directories."
+          },
+          {
+            "code": "SESSION_NOT_FOUND",
+            "status": 404,
+            "meaning": "The named session does not exist."
+          },
+          {
+            "code": "SESSION_BUSY",
+            "status": 409,
+            "meaning": "The named session currently has a turn in flight and cannot switch harness until it finishes."
+          },
+          {
+            "code": "SESSION_CLOSED",
+            "status": 409,
+            "meaning": "The named chat session is closed and cannot change harness."
+          },
+          {
+            "code": "SESSION_TERMINATED",
+            "status": 409,
+            "meaning": "The named hosted session has already ended and cannot change harness."
+          }
+        ]
       },
       {
         "id": "approvals.approve",
@@ -162139,6 +162355,17 @@
                     "plan"
                   ]
                 },
+                "harness": {
+                  "type": "string",
+                  "enum": [
+                    "native",
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "acp"
+                  ]
+                },
                 "contractIds": {
                   "type": "array",
                   "items": {
@@ -162393,6 +162620,17 @@
                     "plan"
                   ]
                 },
+                "harness": {
+                  "type": "string",
+                  "enum": [
+                    "native",
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "acp"
+                  ]
+                },
                 "contractIds": {
                   "type": "array",
                   "items": {
@@ -162608,6 +162846,17 @@
                     "plan"
                   ]
                 },
+                "harness": {
+                  "type": "string",
+                  "enum": [
+                    "native",
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "acp"
+                  ]
+                },
                 "contractIds": {
                   "type": "array",
                   "items": {
@@ -162772,6 +163021,17 @@
                     "just-vibes",
                     "yolo",
                     "plan"
+                  ]
+                },
+                "harness": {
+                  "type": "string",
+                  "enum": [
+                    "native",
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "acp"
                   ]
                 },
                 "contractIds": {
@@ -163015,6 +163275,17 @@
                     "plan"
                   ]
                 },
+                "harness": {
+                  "type": "string",
+                  "enum": [
+                    "native",
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "acp"
+                  ]
+                },
                 "contractIds": {
                   "type": "array",
                   "items": {
@@ -163179,6 +163450,17 @@
                       "just-vibes",
                       "yolo",
                       "plan"
+                    ]
+                  },
+                  "harness": {
+                    "type": "string",
+                    "enum": [
+                      "native",
+                      "claude-code",
+                      "codex",
+                      "antigravity",
+                      "opencode",
+                      "acp"
                     ]
                   },
                   "contractIds": {
@@ -163350,6 +163632,17 @@
                     "just-vibes",
                     "yolo",
                     "plan"
+                  ]
+                },
+                "harness": {
+                  "type": "string",
+                  "enum": [
+                    "native",
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "acp"
                   ]
                 },
                 "contractIds": {
@@ -163551,6 +163844,17 @@
                     "just-vibes",
                     "yolo",
                     "plan"
+                  ]
+                },
+                "harness": {
+                  "type": "string",
+                  "enum": [
+                    "native",
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "acp"
                   ]
                 },
                 "contractIds": {
@@ -199884,6 +200188,17 @@
                     "plan"
                   ]
                 },
+                "harness": {
+                  "type": "string",
+                  "enum": [
+                    "native",
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "opencode",
+                    "acp"
+                  ]
+                },
                 "contractIds": {
                   "type": "array",
                   "items": {
@@ -201061,10 +201376,10 @@
       }
     ],
     "schemaCoverage": {
-      "methods": 681,
-      "typedInputs": 676,
+      "methods": 683,
+      "typedInputs": 678,
       "genericInputs": 5,
-      "typedOutputs": 679,
+      "typedOutputs": 681,
       "genericOutputs": 2
     },
     "eventCoverage": {
@@ -201073,8 +201388,8 @@
       "withWireEvents": 36
     },
     "validationCoverage": {
-      "methods": 681,
-      "validated": 674,
+      "methods": 683,
+      "validated": 676,
       "skippedGeneric": 0,
       "skippedUntyped": 7
     }

@@ -1,6 +1,6 @@
 # GoodVibes: overview, terms, architecture and where everything is stored
 
-This file describes GoodVibes release 3.8.0 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
+This file describes GoodVibes release 3.9.0 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
 
 How to read this file:
 
@@ -481,7 +481,7 @@ Terms used here:
 - The install directory is the directory that holds the programs. It is `~/.local/bin` unless an option changes it.
 - A release is a tagged GoodVibes version such as `v3.6.0`, published at `https://github.com/mgd34msu/goodvibes/releases`.
 
-This part describes release 3.8.0.
+This part describes release 3.9.0.
 
 ## Choosing an installation method
 
@@ -2586,7 +2586,7 @@ How each option behaves:
 | `--non-interactive` | Disables every interactive prompt and implies `--yes`. |
 | `--strict` | `doctor` only: also fail on advisory findings. Any other command ignores it. |
 | `-h, --help` | Prints help: first `Most used:` (start the app, `run "<prompt>"`, `pair`, `status`, `goodvibes-daemon update --check`; the Agent adds `setup`), then every command, the options and examples. `goodvibes help <command>` prints one command's help. |
-| `-v, --version` | Prints `goodvibes 3.8.0`. |
+| `-v, --version` | Prints `goodvibes 3.9.0`. |
 
 Only one of `--continue`, `--resume` and `--fork` may be given on one launch.
 
@@ -3143,7 +3143,7 @@ goodvibes completion fish > ~/.config/fish/completions/goodvibes.fish
 ### `goodvibes help` and `goodvibes version`
 
 `goodvibes help` prints the overview; `goodvibes help <command>` prints one command's usage and examples.
-`goodvibes version` prints `goodvibes 3.8.0`.
+`goodvibes version` prints `goodvibes 3.9.0`.
 `goodvibes help version` has no detailed help and prints the overview.
 
 ## The interface
@@ -4042,6 +4042,7 @@ To make failover possible, give keys for several free providers, for example `GR
 | `provider.decisionRouter` | object | `{"categories":{"lookup-navigation":{"label":"Lookup / navigation","description":"Find a definition, locate a file or setting, or answer a narrow question about existing work.","target":null},"coding-implementation":{"label":"Coding / implementation","description":"Implement, modify or refactor code and configuration.","target":null},"analysis-decisions":{"label":"Analysis / decisions","description":"Reason through a problem, compare options, plan an approach or make a decision.","target":null},"documentation-writing":{"label":"Documentation / writing","description":"Write or edit documentation, explanations and other prose.","target":null},"summarization-extraction":{"label":"Summarization / extraction","description":"Summarize supplied material or extract its facts into a requested form.","target":null},"general":{"label":"General","description":"Catch-all for conversation and requests that do not fit a more specific category.","target":null},"debugging-diagnosis":{"label":"Debugging / diagnosis","description":"Identify the cause of an error, failing test, crash or unexpected behavior.","target":null},"review-verification":{"label":"Review / verification","description":"Review a change or verify claims, correctness, behavior or test evidence.","target":null},"research":{"label":"Research","description":"Find and synthesize information from external sources.","target":null},"data-analysis":{"label":"Data analysis","description":"Analyze datasets, calculate metrics, or interpret quantitative results.","target":null}},"initialContextChars":3000,"expandedContextChars":10000}` |  | shared file | Which model answers which kind of decision, and how hard it thinks. Used only when decision-router:auto is selected. Empty categories use the required General target. Contains no credentials. |
 | `provider.embeddingProvider` | string | `"hashed-local"` |  | each program | The provider that turns memories into a form GoodVibes can search. |
 | `provider.fallbackModels` | array | `[]` | list of provider-qualified model ids, for example ["anthropic:claude-sonnet-5"] | daemon file | Your fallback order: the models a turn moves to, in order, when the selected model fails on every sign-in of its provider (OpenAI tries the same model through the API key after the subscription first). Empty (default): the turn stops and says so; no other model is chosen for you. Applies from the next failure, in every program that runs a turn: the terminal app, `goodvibes run`, the Agent, the daemon's hosted sessions and its agents. The model that answers instead is named in a [Failover] line, and the next turn starts on the selected model again. A provider may be named by its id or display name. |
+| `provider.harness` | enum | `"native"` | `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp` | daemon file | Which harness runs interactive sessions by default. 'native' uses GoodVibes's built-in orchestrator, while 'claude-code', 'codex', 'antigravity', 'opencode', and 'acp' delegate interactive sessions to your locally installed CLI harness using your own sign-in. |
 | `provider.localContextIngestion` | boolean | `true` |  | each program | Uses the context size a local model's server reports, so the conversation is shortened at the right point for that model. Turn off to use only explicitly configured or static limits. |
 | `provider.model` | string | `"openrouter:openrouter/free"` |  | daemon file | The model new conversations use, written as provider:model. |
 | `provider.optimizerMode` | enum | `"off"` | `off`, `manual`, `auto`, `pinned` | daemon file | How GoodVibes picks a provider for each request: off (the default), manual (it compares but never switches), auto (it picks the best provider that can do the request), or pinned (always the one model named in the next setting). Applies at once from any settings path; the Routing tab of Models and providers writes this setting. |
@@ -9592,7 +9593,7 @@ goodvibes-daemon completion fish > ~/.config/fish/completions/goodvibes-daemon.f
 
 `check-install-reader <installed-executable>` is run by the release installer: it checks whether this release can read an installation's saved data without loading settings or changing files. `--describe` lists the readers compiled in. A person does not need to run it.
 
-`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.8.0`.
+`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.9.0`.
 
 ## Network exposure
 
@@ -12085,7 +12086,7 @@ The client sends the token as `Authorization: Bearer <token>`, which is what the
 
 ## SDK entry points
 
-The package `@goodvibes/engine` (version 3.8.0) contains typed clients for this API. It does not call model providers itself; the daemon does.
+The package `@goodvibes/engine` (version 3.9.0) contains typed clients for this API. It does not call model providers itself; the daemon does.
 
 How it is published: two packages of the repository are publishable, `@goodvibes/engine` (`packages/engine`) and `@goodvibes/judgment` (`packages/judgment`); the products (`goodvibes`, `goodvibes-agent`, the daemon, the web UI) are private and never published. The release workflow publishes the two packages to `https://registry.npmjs.org` with provenance only when a release runs from a version tag and the repository variable `PUBLISH_NPM` is `true`; otherwise a release produces the native GitHub release and its installer assets and publishes nothing to npm. The repository does not record that variable's value, so whether a given version is on npm is answered by the registry, not by the source:
 
@@ -12096,8 +12097,8 @@ npm view @goodvibes/engine versions --json
 When the version you need is there, install it like any package:
 
 ```sh
-bun add @goodvibes/engine@3.8.0
-npm install @goodvibes/engine@3.8.0
+bun add @goodvibes/engine@3.9.0
+npm install @goodvibes/engine@3.9.0
 ```
 
 When it is not, use it from a source checkout of the same version, inside that checkout's workspace:
@@ -12105,7 +12106,7 @@ When it is not, use it from a source checkout of the same version, inside that c
 ```sh
 git clone https://github.com/mgd34msu/goodvibes.git
 cd goodvibes
-git checkout v3.8.0
+git checkout v3.9.0
 bun install
 bun run build                 # produces the dist/ directories the package's exports name
 mkdir -p products/my-client
@@ -12179,7 +12180,7 @@ Every operator method (id, REST route or invoke-only, scopes) is listed in "Oper
 
 # Reference
 
-This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.8.0 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
+This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.9.0 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
 
 ## Settings
 
@@ -12482,7 +12483,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - A project file may not set it.
 
 - `cache.stableTtl`: Cache TTL for stable content (system prompt + tools): 5m or 1h. On Anthropic a 1h write is billed at 2x the input rate (5m: 1.25x) and session cost prices it that way; 1h pays off when a session pauses more than five minutes between requests.
-  - type `enum`; default `"1h"`; allowed: `5m`, `1h`.
+  - type `enum`; default `"5m"`; allowed: `5m`, `1h`.
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may not set it.
 
@@ -14076,6 +14077,11 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - type `array`; default `[]`; allowed: list of provider-qualified model ids, for example ["anthropic:claude-sonnet-5"].
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
+
+- `provider.harness`: Which harness runs interactive sessions by default. 'native' uses GoodVibes's built-in orchestrator, while 'claude-code', 'codex', 'antigravity', 'opencode', and 'acp' delegate interactive sessions to your locally installed CLI harness using your own sign-in.
+  - type `enum`; default `"native"`; allowed: `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp`.
+  - Stored in the daemon file (one value, which all three programs read).
+  - A project file may not set it.
 
 - `provider.localContextIngestion`: Uses the context size a local model's server reports, so the conversation is shortened at the right point for that model. Turn off to use only explicitly configured or static limits.
   - type `boolean`; default `true`.
@@ -15902,7 +15908,7 @@ Commands:
   listener                   Test HTTP listener/webhook readiness
   control-plane              Inspect daemon auth, local admin, tokens, and ports
   support-bundle             Move a support snapshot (config + diagnostics + posture)
-  remote|bridge              Inspect or discover remote SSH/Tailscale nodes
+  remote|bridge              Inspect or discover remote SSH/Tailscale/cluster nodes
   hooks                      Validate hooks.json against the hook loader schema
   plugin                     Scaffold, validate or trust a plugin, or manage SHA-256-pinned capability bundles
   acp                        Run as an Agent Client Protocol agent over stdio (for editors)
@@ -16015,7 +16021,7 @@ Also answers to: `goodvibes bridge`.
 ```
 GoodVibes remote
 
-Inspect remote runner/node posture, discover SSH/Tailscale nodes, and check bridge readiness.
+Inspect remote runner/node posture, discover SSH (~/.ssh/config), Tailscale, and cluster/daemon peer nodes, and check bridge readiness.
 
 Usage:
   goodvibes remote
@@ -16550,7 +16556,8 @@ Scriptable mirrors:
   run|exec [prompt]          Run non-interactively with text/json/stream-json output
   status                     Print config, provider, auth, and setup posture
   doctor                     Print status plus setup warnings
-  setup|onboarding [status]  Open the Agent on System, Setup, or print setup status
+  setup|onboarding [status|preflight]
+                             Open the Agent on System, Setup, or print setup status/preflight
   models [provider]          List/use/pin selectable models and recent model history
   providers                  List/inspect/use provider config/auth posture
   profiles                   Manage isolated Agent profile homes
@@ -16563,7 +16570,7 @@ Scriptable mirrors:
   workspaces                 Manage which workspaces get automatic checkpoints
   browser                    Drive a real browser from the shell (status|provision|open <url>|read <url>)
   plugin bundles ...         Browse/install/uninstall/list SHA-256-pinned capability bundles
-  remote discover [--json]   Discover SSH (~/.ssh/config) and Tailscale remote nodes
+  remote discover [--json]   Discover SSH (~/.ssh/config), Tailscale, and cluster/daemon peers
   relay                      Show the connected host's relay registration and pairing (status|pair)
   fleet                      Review and resolve the connected host's best-of-N attempt groups
   auth                       Inspect Agent auth posture and connection token state
@@ -17161,7 +17168,7 @@ Examples:
 ```
 GoodVibes Agent remote
 
-Discover SSH (~/.ssh/config) and Tailscale remote nodes reachable with --ssh <target>.
+Discover SSH (~/.ssh/config), Tailscale, and cluster/daemon peer nodes reachable with --ssh <target>.
 
 Usage:
   goodvibes-agent remote discover [--json]
@@ -17252,21 +17259,25 @@ Examples:
 ```
 GoodVibes Agent setup
 
-Start the Agent on the Setup tab of System, or inspect whether setup has already been applied for this user.
+Start the Agent on the Setup tab of System, run unified setup preflight checks, or inspect whether setup has already been applied for this user.
 
 Usage:
   goodvibes-agent setup
   goodvibes-agent setup status
+  goodvibes-agent setup preflight
   goodvibes-agent setup pair [--name <device-name>] --with-code   (your own device: type the sign-in code your signed-in web UI shows)
   goodvibes-agent setup unpair
   goodvibes-agent onboarding
   goodvibes-agent onboarding status
+  goodvibes-agent onboarding preflight
 
 Examples:
   goodvibes-agent setup
   goodvibes-agent setup status
+  goodvibes-agent setup preflight
   goodvibes-agent setup pair --with-code
   goodvibes-agent onboarding status
+  goodvibes-agent onboarding preflight
 ```
 
 ### `goodvibes-agent skills`
@@ -18577,7 +18588,7 @@ Every tool the model can call. A tool is called by the model, not typed by a per
 
 ### Tools of the terminal app, the daemon's hosted sessions and helper agents
 
-These 29 tools are the platform's own. Each line under a tool names one input: its type, whether it is required, and what it means. Nested inputs are indented under their parent.
+These 30 tools are the platform's own. Each line under a tool names one input: its type, whether it is required, and what it means. Nested inputs are indented under their parent.
 Not in Agent: `contract_self_check`, `work_plan`.
 
 ### `agent`
@@ -18707,6 +18718,17 @@ Inputs:
 - `code` (string, required): TypeScript (or JavaScript) source code to run inside the isolated QuickJS-WASM sandbox. Top-level `await` and `return` are supported.
 - `timeout_ms` (number, optional): Optional execution timeout in milliseconds (clamped to the configured ceiling).
 - `max_output_tokens` (number, optional): Optional inline output token budget before spilling full output to a temp file.
+
+### `codemode_classify`
+
+Classify a prompt against candidate labels via Jev on behalf of a codemode script.
+
+Permission category `delegate`; side effects: `network`.
+
+Inputs:
+
+- `prompt` (string, required): Prompt or text snippet to classify.
+- `labels` (array of string, required): Candidate classification labels.
 
 ### `context_accounting`
 
@@ -19281,7 +19303,7 @@ Inputs:
 
 ### Tools only Agent has
 
-Agent has the platform tools above (except those listed as not in Agent) and these 58 more.
+Agent has the platform tools above (except those listed as not in Agent) and these 59 more.
 
 ### `accounts`
 
@@ -20041,6 +20063,20 @@ Inputs:
 - `includeParameters` (boolean, optional): Include route detail and safe config-key names.
 - `limit` (number, optional): Maximum triage, delivery, or channel rows.
 
+### `codemode_generate_images`
+
+Generate images via a configured media provider on behalf of a codemode script.
+
+Permission category `delegate`; side effects: `network`.
+
+Inputs:
+
+- `prompt` (string, required): Image generation prompt.
+- `providerId` (string, optional): Optional media provider identifier.
+- `modelId` (string, optional): Optional media model identifier.
+- `size` (string, optional): Optional requested image size.
+- `aspectRatio` (string, optional): Optional requested image aspect ratio.
+
 ### `computer`
 
 Inspect/open browser, desktop, and computer-use routes.
@@ -20263,7 +20299,7 @@ Inputs:
 
 ### `occasions`
 
-Occasions/trips: raise, answer yes/no/later, gift interview, capture.
+Occasions and dated plans: answer reminders, run gift interviews, and capture dates or trips. Upcoming prompts: say the daemon-provided wording verbatim (it names the occasion and person, never the date or day count); relay the owner's yes/no/later with action:"answer" ("later" is its own answer, never "no"). Gift interview: on "yes", ask returned questions one at a time, record each with action:"interview_answer", and close with action:"interview_record" naming what the owner settled on (do not recommend for them). Reminder acknowledgements: when the owner signals they have a reminded date in hand ("I know", "on it", "already sorted", "stop telling me"), record immediately via action:"answer" with answer:"acknowledged" without asking permission, and confirm in one clause that the date remains saved for next year. Annual/one-off dates (birthdays, anniversaries): never use profile action:"append"; call action:"propose", put its confirmation line verbatim to ask date and kind together (never pick kind for them), then call action:"confirm" with their chosen kind, authority:"owner-direct", and verbatim said. Trips/dated plans: record owner-stated plans immediately via action:"plan_confirm" (from/to YYYY-MM-DD, away:true when away from home, destination, full details — confirmation numbers, flights/times, travellers, reason — with authority:"owner-direct" and verbatim said); use action:"plan_propose" first only when dates are uncertain or when found in external content (use true authority: email, calendar-event, document, web-page; if refused, propose with found details plus sender/subject so one word finishes via plan_confirm/confirm). Fold implied facts and calendar/plan collisions into the answer and offer useful follow-ups once. action:"list" answers the owner directly and dates never go into outbound messages.
 
 Permission category `delegate`; side effects: `network`, `state`.
 
@@ -20550,7 +20586,7 @@ Inputs:
 
 ### `settings`
 
-List, inspect, change or reset settings, or give the Agent the settings the terminal app has (import: the capability settings.copy-from-terminal-app).
+List, inspect, change, reset, or import settings across Agent and daemon configuration stores. When the owner supplies a concrete value (bot username, chat id, host, port, model, path), apply it in the same turn and report the key plus the `persistedTo` store; if the key is ambiguous, ask one short question and never guess. Routing: reads and writes go to the owning runtime — daemon-owned settings (`surfaces.*`, control-plane binding, watchers/triggers, device pairing, provisioning, retention) live in the daemon config, Agent-owned settings in the Agent config; report the store each value came from, and if the daemon is unreachable say so for daemon-owned keys rather than reporting unset or presenting a default as current. Change only what the owner asked this turn (`confirm`/`explicitUserRequest` never grant authority); owner-only settings (payment card details, credential destination URL, cross-owner secret references) are refused with key and reason so the owner can change them directly. action:"import" runs settings.copy-from-terminal-app (looser protections require security:"yes").
 
 Permission category `delegate`; side effects: `state`.
 
@@ -20752,6 +20788,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `AI_GATEWAY_API_KEY` | every program | A sign-in value (key, token, profile or project) the `vercel-ai-gateway` provider reads; read before a secret of the same name in the secret store. |
 | `ALL_PROXY` | every program | Default proxy URL; set inside sandboxed commands when `sandbox.egressDomains` routes outbound traffic through the host-side egress proxy. Set by GoodVibes itself; do not set it by hand. |
 | `ANTHROPIC_API_KEY` | every program | A sign-in value (key, token, profile or project) the `anthropic` provider reads; read before a secret of the same name in the secret store. |
+| `ANTHROPIC_BASE_URL` | every program | Custom Anthropic API base URL; stripped from hosted Claude Code / ACP CLI harness child environments to preserve ToS-safe direct vendor authentication. Set by GoodVibes itself; do not set it by hand. |
 | `ANTHROPIC_VERTEX_BASE_URL` | every program | The Vertex AI address for the `anthropic-vertex` provider, in place of the one built from the region. |
 | `ANTHROPIC_VERTEX_PROJECT_ID` | every program | A sign-in value (key, token, profile or project) the `anthropic-vertex` provider reads; read before a secret of the same name in the secret store. |
 | `ANTHROPIC_VERTEX_USE_GCP_METADATA` | every program | `1` lets the `anthropic-vertex` provider authenticate with the Google Cloud metadata server (on a Google Cloud machine). |
@@ -20774,7 +20811,21 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `BW_SESSION` | every program | The unlocked Bitwarden session passed to the Bitwarden CLI when a `bitwarden` or `vaultwarden` secret reference is read and `storage.secretProviders.bitwarden.sessionEnv` names no other variable. |
 | `BYTEPLUS_API_KEY` | every program | A sign-in value (key, token, profile or project) the `byteplus` provider reads; read before a secret of the same name in the secret store. |
 | `CEREBRAS_API_KEY` | every program | A sign-in value (key, token, profile or project) the `cerebras` provider reads; read before a secret of the same name in the secret store. |
+| `CLAUDECODE` | every program | Claude Code nested-session marker; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_AGENT_SDK_VERSION` | every program | Inherited Claude Agent SDK version variable; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `anthropic` provider reads; read before a secret of the same name in the secret store. |
+| `CLAUDE_CODE_CHILD_SESSION` | every program | Inherited Claude Code child-session marker; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_DESKTOP_APP_VERSION` | every program | Inherited Claude Desktop app version variable; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_ENTRYPOINT` | every program | Identifies the caller launching Claude Code (`goodvibes` when started by GoodVibes hosted CLI harness hosting). Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_EXECPATH` | every program | Inherited Claude Code executable path; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_HOST_SESSION_ID` | every program | Inherited Claude Code host session identifier; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_MESSAGING_SOCKET` | every program | Inherited Claude Code messaging socket path; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_MESSAGING_TOKEN` | every program | Inherited Claude Code messaging token; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_SESSION_ATTENDED` | every program | Inherited Claude Code attended-session flag; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_SESSION_ID` | every program | Inherited Claude Code session identifier; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CONFIG_DIR` | every program | Optional directory holding the user's Claude Code configuration; forwarded unchanged when launching the hosted Claude Code harness so the user's own CLI sign-in works. |
+| `CLAUDE_EFFORT` | every program | Inherited Claude Code effort override; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_PID` | every program | Inherited Claude Code parent process id; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLOUDFLARE_AI_GATEWAY_API_KEY` | every program | A sign-in value (key, token, profile or project) the `cloudflare-ai-gateway` provider reads; read before a secret of the same name in the secret store. |
 | `CLOUDFLARE_API_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon provisions and re-provisions its own tunnel and worker with it. Written at user scope by the provisioning flow and at project scope by the onboarding wizard, so which copy the daemon found depended on its working directory. |
 | `CLOUDSDK_CONFIG` | every program | The Google Cloud CLI configuration directory, where `anthropic-vertex` looks for the credentials `gcloud auth application-default login` wrote. |
@@ -20800,9 +20851,13 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `DISCORD_PUBLIC_KEY` | every program | A credential, read before a stored secret of the same name. The daemon verifies inbound Discord interactions with it. |
 | `DISCORD_WEBHOOK_URL` | every program | A credential, read before a stored secret of the same name. The daemon posts to this Discord webhook; the URL is the credential. |
 | `DISPLAY` | every program | An X display; with `WAYLAND_DISPLAY` it decides whether a graphical browser or image viewer can be opened, and which clipboard command is used. |
+| `DYLD_FALLBACK_LIBRARY_PATH` | every program | macOS fallback dynamic library search path prepended with bundled Piper/whisper library directories when running managed local voice binaries. Set by GoodVibes itself; do not set it by hand. |
+| `DYLD_LIBRARY_PATH` | every program | macOS dynamic library search path prepended with bundled Piper/whisper library directories when running managed local voice binaries. Set by GoodVibes itself; do not set it by hand. |
 | `EDITOR` | terminal apps | The editor the apps open when `VISUAL` is not set. |
+| `ELECTRON_RUN_AS_NODE` | every program | Inherited Electron runtime flag; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `ELEVENLABS_API_KEY` | every program | A sign-in value (key, token, profile or project) the `elevenlabs` provider reads; read before a secret of the same name in the secret store. |
 | `ELEVENLABS_BASE_URL` | every program | The ElevenLabs API address for voice. |
+| `ESPEAK_DATA_PATH` | every program | Path to bundled `espeak-ng-data` set when running managed local Piper TTS binaries. Set by GoodVibes itself; do not set it by hand. |
 | `EXA_API_KEY` | every program | The Exa key for web search; read before an `exa` service entry. |
 | `FAL_API_KEY` | every program | A sign-in value (key, token, profile or project) the `fal` provider reads; read before a secret of the same name in the secret store. |
 | `FAL_KEY` | every program | A sign-in value (key, token, profile or project) the `fal` provider reads; read before a secret of the same name in the secret store. |
@@ -20939,6 +20994,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `LANG` | terminal apps | The locale, read after `LC_ALL` and `LC_CTYPE`: a non-UTF-8 locale (`C`, `POSIX`) makes the work tree draw with plain ASCII. |
 | `LC_ALL` | terminal apps | The locale, read first; see `LANG`. |
 | `LC_CTYPE` | terminal apps | The locale, read after `LC_ALL`; see `LANG`. |
+| `LD_LIBRARY_PATH` | every program | Linux dynamic library search path prepended with bundled Piper/whisper library directories when running managed local voice binaries. Set by GoodVibes itself; do not set it by hand. |
 | `LINES` | goodvibes-agent | The terminal height when the terminal does not report one. |
 | `LITELLM_API_KEY` | every program | A sign-in value (key, token, profile or project) the `litellm` provider reads; read before a secret of the same name in the secret store. |
 | `LLM7_API_KEY` | every program | A sign-in value (key, token, profile or project) the `llm7` provider reads; read before a secret of the same name in the secret store. |
@@ -20988,6 +21044,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `OPENAI_KEY` | every program | A sign-in value (key, token, profile or project) the `openai` provider reads; read before a secret of the same name in the secret store. |
 | `OPENCODE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-zen`, `opencode-go` providers read; read before a secret of the same name in the secret store. |
 | `OPENCODE_GO_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-go` provider reads; read before a secret of the same name in the secret store. |
+| `OPENCODE_SERVER_URL` | every program | Optional external OpenCode server URL noted during read-only harness discovery (origin only, credentials stripped) and stripped from managed `opencode serve` child environments. |
 | `OPENCODE_ZEN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `opencode-zen` provider reads; read before a secret of the same name in the secret store. |
 | `OPENROUTER_API_KEY` | every program | A sign-in value (key, token, profile or project) the `openrouter` provider reads; read before a secret of the same name in the secret store. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | every program | The user-owned collector base address; overrides `telemetry.otlpEndpoint` when set. Traces go to `<value>/v1/traces`, metrics to `<value>/v1/metrics`, and (when `telemetry.otlpLogsEnabled` is true) redacted logs to `<value>/v1/logs`. |
@@ -21912,7 +21969,7 @@ Each row is one settings domain: how its keys are classed, and every key that is
 | `power.*` | 1 | node-local | no ruling has been made about this domain, so it stays local | none |
 | `pricing.*` | 1 | node-local | no ruling has been made about this domain, so it stays local | none |
 | `profile.*` | 10 | replicated | the group should agree on this | `profile.path` node-local (this switch is a property of this installation) |
-| `provider.*` | 5 | node-local | no ruling has been made about this domain, so it stays local | none |
+| `provider.*` | 6 | node-local | no ruling has been made about this domain, so it stays local | none |
 | `push.*` | 3 | node-local | this domain describes one machine, not the group | none |
 | `relay.*` | 5 | node-local | this domain describes one machine, not the group | none |
 | `sandbox.*` | 2 | node-local | no ruling has been made about this domain, so it stays local | none |
@@ -22146,6 +22203,8 @@ A method with no HTTP route is called with `POST /api/control-plane/methods/{met
 | --- | --- | --- | --- | --- | --- | --- |
 | `acp.agents.list` | invoke only | authenticated | `read:fleet` | read | safe to repeat | READ-ONLY discovery of installed ACP-capable third-party coding agents (Claude Code, Codex CLI, opencode): existence checks over $PATH and known install directories, no process is ever executed, no registration ceremony. Returns only what is present (id, title, resolved binary path, ACP launch args); absence is a quiet empty list, never a nag. |
 | `acp.sessions.create` | invoke only | authenticated | `write:fleet` | write | safe with the header `Idempotency-Key` | Spawn a discovered third-party agent into a working directory as a hosted daemon session in ONE act: the binary is launched in ACP stdio mode, the handshake and session creation run under a bound timeout, and the result is the hosted record, which appears as a steerable/stoppable fleet row (kind acp-agent). Its permission asks are decided by the autonomous admission of the daemon against the current policy, never by a person, so a row is never waiting on a human; an ask that times out or cannot be decided is refused and shown as `lastRefusal`. A binary that fails the handshake returns the SAME record with state "failed" and a structured error (which binary, which stage, what happened), an honest outcome, never a hung row and never a bare string. An optional initial prompt starts the first turn. |
+| `harnesses.list` | invoke only | authenticated | `read:sessions` | read | safe to repeat | Read-only discovery of all supported interactive session harnesses (GoodVibes Native, Claude Code, Codex, Antigravity agy, OpenCode, ACP) with availability, resolved binary paths, and the active harness selected for an optional sessionId. Never executes vendor binaries, never reads vendor credentials, and makes zero network requests. |
+| `harnesses.select` | invoke only | authenticated | `write:sessions` | write | safe to repeat | Set or clear the active hosted CLI harness for a session (`native` restores GoodVibes Native; `claude-code`, `codex`, `antigravity`, `opencode`, or `acp` routes subsequent session turns through HostedHarnessManager with approvals bridged to the daemon approval broker). |
 
 ### approvals
 
@@ -23226,8 +23285,8 @@ A token or user carries scopes; a method or event stream needs every scope it li
 | routes | `write:routes` | no | 3 | 0 | routes |
 | services | `read:services` | yes | 1 | 0 | services |
 | services | `write:services` | no | 5 | 0 | services |
-| sessions | `read:sessions` | yes | 5 | 2 | channels, sessions, work-ledger |
-| sessions | `write:sessions` | no | 50 | 0 | channels, companion, remote, rewind, sessions, work-ledger |
+| sessions | `read:sessions` | yes | 6 | 2 | acp, channels, sessions, work-ledger |
+| sessions | `write:sessions` | no | 51 | 0 | acp, channels, companion, remote, rewind, sessions, work-ledger |
 | settings | `read:settings` | yes | 2 | 0 | settings |
 | skill-content | `read:skill-content` | no | 1 | 0 | skills |
 | skills | `read:skills` | yes | 1 | 0 | skills |
@@ -23345,7 +23404,7 @@ Domain `compaction` (access: authenticated):
 - `COMPACTION_FAILED` { sessionId: string, strategy: string, error: string }: Compaction failed.
 - `COMPACTION_MICROCOMPACT` { sessionId: string, turnCount: number, tokensBefore: number, tokensAfter: number }: Micro-compaction: lightweight summary of recent turns only.
 - `COMPACTION_REACTIVE` { sessionId: string, tokenCount: number, limit: number }: Reactive compaction: triggered by an imminent context overflow.
-- `COMPACTION_RECEIPT` { sessionId: string, trigger: "auto"|"manual", strategy: string, tokensBefore: number, tokensAfter: number, messagesBefore: number, messagesAfter: number, qualityScore: number, qualityGrade: string, lowQuality: boolean, instructionsReinjected: boolean, validationPassed: boolean, sectionsIncluded: string[], requestedStrategy?: string, strategyFallbackReason?: string, outcome: "applied"|"failed"|"kept-original", detail?: string }: Mandatory post-compaction receipt: emitted after every automatic (and the manual) compaction path so a compaction is never silent. Carries what was compacted, token/message counts before and after, the strategy, the quality score/grade the guard computed, whether the standing instruction chain was re-injected, and the outcome, `applied` (compacted context committed), `kept-original` (quality guard rejected it, conversation retained), or `failed` (compaction threw before producing a usable result).
+- `COMPACTION_RECEIPT` { sessionId: string, trigger: "auto"|"manual", strategy: string, tokensBefore: number, tokensAfter: number, messagesBefore: number, messagesAfter: number, qualityScore: number, qualityGrade: string, lowQuality: boolean, instructionsReinjected: boolean, validationPassed: boolean, sectionsIncluded: string[], requestedStrategy?: string, strategyFallbackReason?: string, outcome: "applied"|"failed"|"kept-original", detail?: string, snapshotId?: string }: Mandatory post-compaction receipt: emitted after every automatic (and the manual) compaction path so a compaction is never silent. Carries what was compacted, token/message counts before and after, the strategy, the quality score/grade the guard computed, whether the standing instruction chain was re-injected, and the outcome, `applied` (compacted context committed), `kept-original` (quality guard rejected it, conversation retained), or `failed` (compaction threw before producing a usable result).
 
 Domain `config` (access: admin):
 
@@ -23670,7 +23729,7 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `ALREADY_ANSWERED` | 409 | `bad_request` | The item was already answered; the message says by whom and with what, and the first answer stands. | after the state changes |
 | `ALREADY_REPORTED` | 409 | `bad_request` | This answer was already reported <value>. | after the state changes |
 | `ANSWER_NOT_APPLIED` | 409 | `bad_request` | still open. | after the state changes |
-| `ANSWER_NOT_RECORDED` | in an answer | none | The answer was not recorded: <value>. | as the answer says |
+| `ANSWER_NOT_RECORDED` | set where it is relayed | none | The answer was not recorded: <value>. | as the answer says |
 | `APPROVAL_ANSWER_REFUSED` | 403 | `authorization` | The <surface> button press did not say who pressed it, so it cannot answer an approval. | no: change the request |
 | `APPROVAL_SETTLED` | set where it is relayed | none | It is <status>, which is final. | as the answer says |
 | `APPROVAL_WRITE_IN_APPROVED_CHANGE` | 500 | `service` | An approved change's handler tried to raise, answer or change an approval while its own approval was being applied; that write was refused and nothing was written; the message names the handler and the approval. | yes, after a wait |
@@ -23713,6 +23772,7 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `CLIENT_SEND_ID_REUSED` | 409 | `bad_request` | This clientSendId was already used for a different message, so nothing was sent. Use a new id for a new message. | after the state changes |
 | `CLOUDFLARE_ERROR` | 500 | `service` | A Cloudflare operation failed; the message names the step, what was done before it, and that nothing was rolled back. | yes, after a wait |
 | `CLUSTER_SHARING_OFF` | set where it is relayed | none | A machine-group action was refused because sharing inbound work with the group is switched off on this machine; nothing was changed; send it again with turnOnSharing true (the owner's yes), and it is kept and finishes when the daemon restarts. | as the answer says |
+| `COMPACTION_RESTORE_FAILED` | 409 | `bad_request` | Restoring the pre-compaction conversation snapshot failed (for example the snapshot was missing, belonged to another session, or a turn was in flight); nothing was changed. | after the state changes |
 | `COMPANION_CHAT_CLIENT_RATE_LIMIT` | set where it is relayed | `rate_limit` | This client already has its limit of companion chat messages waiting to be answered across its chats; send again once one is answered. | yes, after a wait |
 | `COMPANION_CHAT_SESSION_RATE_LIMIT` | set where it is relayed | `rate_limit` | This chat already has its limit of messages waiting to be answered; send again once one is answered, or stop its turn. | yes, after a wait |
 | `CONFIG_MANAGED` | 403 | `authorization` | nothing was saved. | no: change the request |
@@ -23917,6 +23977,7 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `ESCALATION_NOT_OPEN` | 409 | `bad_request` | The escalation is already answered, or another reply to it is being read. | after the state changes | `contracts.reply` |
 | `GRAPHQL_MUTATION_NOT_ALLOWED` | 400 | `bad_request` | The operation is a mutation; send it to knowledge.graphql.mutate. Nothing ran. | no: change the request | `knowledge.graphql.query` |
 | `GRAPHQL_QUERY_NOT_ALLOWED` | 400 | `bad_request` | The operation is a query; send it to knowledge.graphql.query. Nothing ran. | no: change the request | `knowledge.graphql.mutate` |
+| `HARNESS_NOT_AVAILABLE` | 404 | `not_found` | The requested CLI harness binary is not installed in PATH or known install directories. | no: change the request | `harnesses.select` |
 | `HOSTED_SESSION_LAST_OWNER` | 409 | `bad_request` | That principal is the session's only owner; nothing was changed. | after the state changes | `sessions.hosted.unshare` |
 | `HOSTED_SESSION_LIMIT_REACHED` | 429 | `rate_limit` | hostedSessions.maxSessions live sessions already exist; end one or raise the setting. | yes, after a wait | `sessions.hosted.create` |
 | `HOSTED_SESSION_NOT_OWNED` | 403 | `authorization` | The session was not created by this credential or shared with it; ask an owner to share it, or read it with an admin credential. | no: change the request | `sessions.hosted.history` |
@@ -23927,7 +23988,7 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `IDEMPOTENCY_KEY_REUSED` | 409 | `bad_request` | This Idempotency-Key was already used for a different request; use a new key. | after the state changes | `contracts.start` |
 | `INPUT_NOT_CLAIMABLE` | 409 | `bad_request` | Another surface holds the input or it has ended; the body returns the input. Nothing was changed. | after the state changes | `sessions.inputs.deliver` |
 | `INPUT_NOT_DELIVERABLE` | 409 | `bad_request` | The input is not in a state a surface may report on; the body returns the input and its state. | after the state changes | `sessions.inputs.deliver` |
-| `INVALID_ARGUMENT` | 400 | `bad_request` | A field is missing or not in its documented shape (the body names it in `field`); nothing was changed. | no: change the request | `approvals.approve`, `approvals.deny`, `capabilities.run`, `contracts.budget`, `contracts.dispatch`, `contracts.reply`, `contracts.start`, `sessions.hosted.create`, `tasks.create` |
+| `INVALID_ARGUMENT` | 400 | `bad_request` | sessionId or harness is missing or not one of the supported harness ids. | no: change the request | `approvals.approve`, `approvals.deny`, `capabilities.run`, `contracts.budget`, `contracts.dispatch`, `contracts.reply`, `contracts.start`, `harnesses.select`, `sessions.hosted.create`, `tasks.create` |
 | `INVALID_JSON` | 400 | `bad_request` | The body is not JSON; nothing was started. | no: change the request | `tasks.create` |
 | `INVALID_KIND` | 400 | `bad_request` | Unknown message kind (task, message or followup); nothing was changed. | no: change the request | `sessions.messages.create` |
 | `INVALID_MESSAGE_ID` | 400 | `bad_request` | messageId is not 1 to 255 letters, digits, ".", "_", ":" or "-"; nothing was changed. | no: change the request | `sessions.followUp`, `sessions.messages.create`, `sessions.steer` |
@@ -23959,10 +24020,12 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `SECURE_ADDRESS_UNAVAILABLE` | 409 | `bad_request` | There is no certificate GoodVibes can issue here now: the https address is off, or it serves a certificate the person made (they renew it themselves); nothing changed. | after the state changes | `secureAddress.reissue`, `secureAddress.replaceAuthority`, `secureAddress.serve` |
 | `SESSION_ACTIVE` | 409 | `bad_request` | The session is still active; close it, then delete it. | after the state changes | `sessions.delete` |
 | `SESSION_AGENT_BIND_FAILED` | 500 | `service` | The input was accepted but the agent started for it could not be bound; the input was released to the queue. | yes, after a wait | `sessions.followUp`, `sessions.messages.create`, `sessions.steer`, `tasks.create` |
-| `SESSION_CLOSED` | 409 | `bad_request` | The session is closed; reopen it (sessions.reopen) before sending to it. | after the state changes | `sessions.followUp`, `sessions.messages.create`, `sessions.steer`, `tasks.create` |
-| `SESSION_NOT_FOUND` | 404 | `not_found` | No shared session has that id. | no: change the request | `sessions.checkpoints.changed`, `sessions.close`, `sessions.delete`, `sessions.detach`, `sessions.followUp`, `sessions.get`, `sessions.hosted.history`, `sessions.hosted.share`, `sessions.hosted.unshare`, `sessions.inputs.list`, `sessions.messages.create`, `sessions.messages.list`, `sessions.reopen`, `sessions.steer`, `tasks.create` |
+| `SESSION_BUSY` | 409 | `bad_request` | The named session currently has a turn in flight and cannot switch harness until it finishes. | after the state changes | `harnesses.select` |
+| `SESSION_CLOSED` | 409 | `bad_request` | The named chat session is closed and cannot change harness. | after the state changes | `harnesses.select`, `sessions.followUp`, `sessions.messages.create`, `sessions.steer`, `tasks.create` |
+| `SESSION_NOT_FOUND` | 404 | `not_found` | The named session does not exist. | no: change the request | `harnesses.select`, `sessions.checkpoints.changed`, `sessions.close`, `sessions.delete`, `sessions.detach`, `sessions.followUp`, `sessions.get`, `sessions.hosted.history`, `sessions.hosted.share`, `sessions.hosted.unshare`, `sessions.inputs.list`, `sessions.messages.create`, `sessions.messages.list`, `sessions.reopen`, `sessions.steer`, `tasks.create` |
 | `SESSION_NOT_LIVE` | 409 | `bad_request` | sessionId names a hosted session that is no longer live. | after the state changes | `contracts.start` |
 | `SESSION_NOT_OWNED` | 403 | `authorization` | The session belongs to another caller. | no: change the request | `contracts.start` |
+| `SESSION_TERMINATED` | 409 | `bad_request` | The named hosted session has already ended and cannot change harness. | after the state changes | `harnesses.select` |
 | `STEP_UP_CHALLENGES_FULL` | 429 | `rate_limit` | Too many step-up challenges are open; answer one or let it expire, then ask again. | yes, after a wait | `stepup.challenge.mint` |
 | `SUBSCRIPTION_NOT_FOUND` | 404 | `not_found` | No push subscription of this operator has that id; list them with push.subscriptions.list and use an id it shows. | no: change the request | `push.subscriptions.delete`, `push.subscriptions.verify` |
 | `TASK_NOT_FOUND` | 404 | `not_found` | No runtime task has that id. | no: change the request | `tasks.cancel`, `tasks.get`, `tasks.retry` |

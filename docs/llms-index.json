@@ -2,8 +2,8 @@
   "version": 1,
   "fullFile": "docs/llms-full.txt",
   "compactFile": "docs/llms-compact.txt",
-  "fullBytes": 3121433,
-  "estTotalTokens": 780359,
+  "fullBytes": 3131968,
+  "estTotalTokens": 782992,
   "guidance": "Read docs/llms.txt or docs/llms-compact.txt first. Seek exact byte ranges in docs/llms-full.txt using this index (or run `goodvibes docs <topic> --limit-tokens 4000`). Never load docs/llms-full.txt whole into a context window.",
   "sections": [
     {
@@ -277,10 +277,10 @@
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
       "lineStart": 2495,
-      "lineEnd": 5351,
+      "lineEnd": 5352,
       "byteStart": 297518,
-      "byteEnd": 698843,
-      "estTokens": 100332
+      "byteEnd": 699231,
+      "estTokens": 100429
     },
     {
       "id": "what-the-terminal-app-is",
@@ -361,10 +361,10 @@
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
       "lineStart": 3814,
-      "lineEnd": 4066,
+      "lineEnd": 4067,
       "byteStart": 502835,
-      "byteEnd": 534011,
-      "estTokens": 7794
+      "byteEnd": 534399,
+      "estTokens": 7891
     },
     {
       "id": "tools",
@@ -372,10 +372,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4067,
-      "lineEnd": 4117,
-      "byteStart": 534011,
-      "byteEnd": 540068,
+      "lineStart": 4068,
+      "lineEnd": 4118,
+      "byteStart": 534399,
+      "byteEnd": 540456,
       "estTokens": 1515
     },
     {
@@ -384,10 +384,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4118,
-      "lineEnd": 4257,
-      "byteStart": 540068,
-      "byteEnd": 559686,
+      "lineStart": 4119,
+      "lineEnd": 4258,
+      "byteStart": 540456,
+      "byteEnd": 560074,
       "estTokens": 4905
     },
     {
@@ -396,10 +396,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4258,
-      "lineEnd": 4315,
-      "byteStart": 559686,
-      "byteEnd": 576674,
+      "lineStart": 4259,
+      "lineEnd": 4316,
+      "byteStart": 560074,
+      "byteEnd": 577062,
       "estTokens": 4247
     },
     {
@@ -408,10 +408,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4316,
-      "lineEnd": 4390,
-      "byteStart": 576674,
-      "byteEnd": 591234,
+      "lineStart": 4317,
+      "lineEnd": 4391,
+      "byteStart": 577062,
+      "byteEnd": 591622,
       "estTokens": 3640
     },
     {
@@ -420,10 +420,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4391,
-      "lineEnd": 4546,
-      "byteStart": 591234,
-      "byteEnd": 608938,
+      "lineStart": 4392,
+      "lineEnd": 4547,
+      "byteStart": 591622,
+      "byteEnd": 609326,
       "estTokens": 4426
     },
     {
@@ -432,10 +432,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4547,
-      "lineEnd": 4658,
-      "byteStart": 608938,
-      "byteEnd": 618553,
+      "lineStart": 4548,
+      "lineEnd": 4659,
+      "byteStart": 609326,
+      "byteEnd": 618941,
       "estTokens": 2404
     },
     {
@@ -444,10 +444,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4659,
-      "lineEnd": 4686,
-      "byteStart": 618553,
-      "byteEnd": 621066,
+      "lineStart": 4660,
+      "lineEnd": 4687,
+      "byteStart": 618941,
+      "byteEnd": 621454,
       "estTokens": 629
     },
     {
@@ -456,10 +456,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4687,
-      "lineEnd": 4698,
-      "byteStart": 621066,
-      "byteEnd": 623356,
+      "lineStart": 4688,
+      "lineEnd": 4699,
+      "byteStart": 621454,
+      "byteEnd": 623744,
       "estTokens": 573
     },
     {
@@ -468,10 +468,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4699,
-      "lineEnd": 4961,
-      "byteStart": 623356,
-      "byteEnd": 645153,
+      "lineStart": 4700,
+      "lineEnd": 4962,
+      "byteStart": 623744,
+      "byteEnd": 645541,
       "estTokens": 5450
     },
     {
@@ -480,10 +480,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": true,
-      "lineStart": 4962,
-      "lineEnd": 4969,
-      "byteStart": 645153,
-      "byteEnd": 647585,
+      "lineStart": 4963,
+      "lineEnd": 4970,
+      "byteStart": 645541,
+      "byteEnd": 647973,
       "estTokens": 608
     },
     {
@@ -492,10 +492,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 4970,
-      "lineEnd": 5211,
-      "byteStart": 647585,
-      "byteEnd": 675075,
+      "lineStart": 4971,
+      "lineEnd": 5212,
+      "byteStart": 647973,
+      "byteEnd": 675463,
       "estTokens": 6873
     },
     {
@@ -504,10 +504,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 5212,
-      "lineEnd": 5230,
-      "byteStart": 675075,
-      "byteEnd": 676851,
+      "lineStart": 5213,
+      "lineEnd": 5231,
+      "byteStart": 675463,
+      "byteEnd": 677239,
       "estTokens": 444
     },
     {
@@ -516,10 +516,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 5231,
-      "lineEnd": 5244,
-      "byteStart": 676851,
-      "byteEnd": 677946,
+      "lineStart": 5232,
+      "lineEnd": 5245,
+      "byteStart": 677239,
+      "byteEnd": 678334,
       "estTokens": 274
     },
     {
@@ -528,10 +528,10 @@
       "level": 2,
       "partTitle": "The terminal app (`goodvibes`)",
       "normative": false,
-      "lineStart": 5245,
-      "lineEnd": 5351,
-      "byteStart": 677946,
-      "byteEnd": 698843,
+      "lineStart": 5246,
+      "lineEnd": 5352,
+      "byteStart": 678334,
+      "byteEnd": 699231,
       "estTokens": 5225
     },
     {
@@ -540,10 +540,10 @@
       "level": 1,
       "partTitle": "The Agent (`goodvibes-agent`)",
       "normative": false,
-      "lineStart": 5352,
-      "lineEnd": 6182,
-      "byteStart": 698843,
-      "byteEnd": 826948,
+      "lineStart": 5353,
+      "lineEnd": 6183,
+      "byteStart": 699231,
+      "byteEnd": 827336,
       "estTokens": 32027
     },
     {
@@ -552,10 +552,10 @@
       "level": 2,
       "partTitle": "The Agent (`goodvibes-agent`)",
       "normative": false,
-      "lineStart": 5358,
-      "lineEnd": 5381,
-      "byteStart": 699361,
-      "byteEnd": 701920,
+      "lineStart": 5359,
+      "lineEnd": 5382,
+      "byteStart": 699749,
+      "byteEnd": 702308,
       "estTokens": 640
     },
     {
@@ -564,10 +564,10 @@
       "level": 2,
       "partTitle": "The Agent (`goodvibes-agent`)",
       "normative": false,
-      "lineStart": 5382,
-      "lineEnd": 5660,
-      "byteStart": 701920,
-      "byteEnd": 746278,
+      "lineStart": 5383,
+      "lineEnd": 5661,
+      "byteStart": 702308,
+      "byteEnd": 746666,
       "estTokens": 11090
     },
     {
@@ -576,10 +576,10 @@
       "level": 2,
       "partTitle": "The Agent (`goodvibes-agent`)",
       "normative": true,
-      "lineStart": 5661,
-      "lineEnd": 5921,
-      "byteStart": 746278,
-      "byteEnd": 772281,
+      "lineStart": 5662,
+      "lineEnd": 5922,
+      "byteStart": 746666,
+      "byteEnd": 772669,
       "estTokens": 6501
     },
     {
@@ -588,10 +588,10 @@
       "level": 2,
       "partTitle": "The Agent (`goodvibes-agent`)",
       "normative": false,
-      "lineStart": 5922,
-      "lineEnd": 5956,
-      "byteStart": 772281,
-      "byteEnd": 780117,
+      "lineStart": 5923,
+      "lineEnd": 5957,
+      "byteStart": 772669,
+      "byteEnd": 780505,
       "estTokens": 1959
     },
     {
@@ -600,10 +600,10 @@
       "level": 2,
       "partTitle": "The Agent (`goodvibes-agent`)",
       "normative": false,
-      "lineStart": 5957,
-      "lineEnd": 6038,
-      "byteStart": 780117,
-      "byteEnd": 799797,
+      "lineStart": 5958,
+      "lineEnd": 6039,
+      "byteStart": 780505,
+      "byteEnd": 800185,
       "estTokens": 4920
     },
     {
@@ -612,10 +612,10 @@
       "level": 2,
       "partTitle": "The Agent (`goodvibes-agent`)",
       "normative": false,
-      "lineStart": 6039,
-      "lineEnd": 6108,
-      "byteStart": 799797,
-      "byteEnd": 807561,
+      "lineStart": 6040,
+      "lineEnd": 6109,
+      "byteStart": 800185,
+      "byteEnd": 807949,
       "estTokens": 1941
     },
     {
@@ -624,10 +624,10 @@
       "level": 2,
       "partTitle": "The Agent (`goodvibes-agent`)",
       "normative": false,
-      "lineStart": 6109,
-      "lineEnd": 6182,
-      "byteStart": 807561,
-      "byteEnd": 826948,
+      "lineStart": 6110,
+      "lineEnd": 6183,
+      "byteStart": 807949,
+      "byteEnd": 827336,
       "estTokens": 4847
     },
     {
@@ -636,10 +636,10 @@
       "level": 1,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6183,
-      "lineEnd": 7410,
-      "byteStart": 826948,
-      "byteEnd": 1065051,
+      "lineStart": 6184,
+      "lineEnd": 7411,
+      "byteStart": 827336,
+      "byteEnd": 1065439,
       "estTokens": 59526
     },
     {
@@ -648,10 +648,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6187,
-      "lineEnd": 6204,
-      "byteStart": 827262,
-      "byteEnd": 829554,
+      "lineStart": 6188,
+      "lineEnd": 6205,
+      "byteStart": 827650,
+      "byteEnd": 829942,
       "estTokens": 573
     },
     {
@@ -660,10 +660,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": true,
-      "lineStart": 6205,
-      "lineEnd": 6242,
-      "byteStart": 829554,
-      "byteEnd": 837390,
+      "lineStart": 6206,
+      "lineEnd": 6243,
+      "byteStart": 829942,
+      "byteEnd": 837778,
       "estTokens": 1959
     },
     {
@@ -672,10 +672,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": true,
-      "lineStart": 6243,
-      "lineEnd": 6373,
-      "byteStart": 837390,
-      "byteEnd": 856771,
+      "lineStart": 6244,
+      "lineEnd": 6374,
+      "byteStart": 837778,
+      "byteEnd": 857159,
       "estTokens": 4846
     },
     {
@@ -684,10 +684,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6374,
-      "lineEnd": 6531,
-      "byteStart": 856771,
-      "byteEnd": 929920,
+      "lineStart": 6375,
+      "lineEnd": 6532,
+      "byteStart": 857159,
+      "byteEnd": 930308,
       "estTokens": 18288
     },
     {
@@ -696,10 +696,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6532,
-      "lineEnd": 6559,
-      "byteStart": 929920,
-      "byteEnd": 936019,
+      "lineStart": 6533,
+      "lineEnd": 6560,
+      "byteStart": 930308,
+      "byteEnd": 936407,
       "estTokens": 1525
     },
     {
@@ -708,10 +708,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6560,
-      "lineEnd": 6713,
-      "byteStart": 936019,
-      "byteEnd": 959739,
+      "lineStart": 6561,
+      "lineEnd": 6714,
+      "byteStart": 936407,
+      "byteEnd": 960127,
       "estTokens": 5930
     },
     {
@@ -720,10 +720,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6714,
-      "lineEnd": 6758,
-      "byteStart": 959739,
-      "byteEnd": 965707,
+      "lineStart": 6715,
+      "lineEnd": 6759,
+      "byteStart": 960127,
+      "byteEnd": 966095,
       "estTokens": 1492
     },
     {
@@ -732,10 +732,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6759,
-      "lineEnd": 6771,
-      "byteStart": 965707,
-      "byteEnd": 968038,
+      "lineStart": 6760,
+      "lineEnd": 6772,
+      "byteStart": 966095,
+      "byteEnd": 968426,
       "estTokens": 583
     },
     {
@@ -744,10 +744,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6772,
-      "lineEnd": 6781,
-      "byteStart": 968038,
-      "byteEnd": 970115,
+      "lineStart": 6773,
+      "lineEnd": 6782,
+      "byteStart": 968426,
+      "byteEnd": 970503,
       "estTokens": 520
     },
     {
@@ -756,10 +756,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 6782,
-      "lineEnd": 6795,
-      "byteStart": 970115,
-      "byteEnd": 972149,
+      "lineStart": 6783,
+      "lineEnd": 6796,
+      "byteStart": 970503,
+      "byteEnd": 972537,
       "estTokens": 509
     },
     {
@@ -768,10 +768,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": true,
-      "lineStart": 6796,
-      "lineEnd": 6807,
-      "byteStart": 972149,
-      "byteEnd": 974153,
+      "lineStart": 6797,
+      "lineEnd": 6808,
+      "byteStart": 972537,
+      "byteEnd": 974541,
       "estTokens": 501
     },
     {
@@ -780,10 +780,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": true,
-      "lineStart": 6808,
-      "lineEnd": 6939,
-      "byteStart": 974153,
-      "byteEnd": 991841,
+      "lineStart": 6809,
+      "lineEnd": 6940,
+      "byteStart": 974541,
+      "byteEnd": 992229,
       "estTokens": 4422
     },
     {
@@ -792,10 +792,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": true,
-      "lineStart": 6940,
-      "lineEnd": 7015,
-      "byteStart": 991841,
-      "byteEnd": 999396,
+      "lineStart": 6941,
+      "lineEnd": 7016,
+      "byteStart": 992229,
+      "byteEnd": 999784,
       "estTokens": 1889
     },
     {
@@ -804,10 +804,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7016,
-      "lineEnd": 7065,
-      "byteStart": 999396,
-      "byteEnd": 1009687,
+      "lineStart": 7017,
+      "lineEnd": 7066,
+      "byteStart": 999784,
+      "byteEnd": 1010075,
       "estTokens": 2573
     },
     {
@@ -816,10 +816,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7066,
-      "lineEnd": 7104,
-      "byteStart": 1009687,
-      "byteEnd": 1019757,
+      "lineStart": 7067,
+      "lineEnd": 7105,
+      "byteStart": 1010075,
+      "byteEnd": 1020145,
       "estTokens": 2518
     },
     {
@@ -828,10 +828,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7105,
-      "lineEnd": 7204,
-      "byteStart": 1019757,
-      "byteEnd": 1026421,
+      "lineStart": 7106,
+      "lineEnd": 7205,
+      "byteStart": 1020145,
+      "byteEnd": 1026809,
       "estTokens": 1666
     },
     {
@@ -840,10 +840,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7205,
-      "lineEnd": 7229,
-      "byteStart": 1026421,
-      "byteEnd": 1029428,
+      "lineStart": 7206,
+      "lineEnd": 7230,
+      "byteStart": 1026809,
+      "byteEnd": 1029816,
       "estTokens": 752
     },
     {
@@ -852,10 +852,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7230,
-      "lineEnd": 7251,
-      "byteStart": 1029428,
-      "byteEnd": 1030991,
+      "lineStart": 7231,
+      "lineEnd": 7252,
+      "byteStart": 1029816,
+      "byteEnd": 1031379,
       "estTokens": 391
     },
     {
@@ -864,10 +864,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7252,
-      "lineEnd": 7259,
-      "byteStart": 1030991,
-      "byteEnd": 1032092,
+      "lineStart": 7253,
+      "lineEnd": 7260,
+      "byteStart": 1031379,
+      "byteEnd": 1032480,
       "estTokens": 276
     },
     {
@@ -876,10 +876,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": true,
-      "lineStart": 7260,
-      "lineEnd": 7272,
-      "byteStart": 1032092,
-      "byteEnd": 1033634,
+      "lineStart": 7261,
+      "lineEnd": 7273,
+      "byteStart": 1032480,
+      "byteEnd": 1034022,
       "estTokens": 386
     },
     {
@@ -888,10 +888,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7273,
-      "lineEnd": 7280,
-      "byteStart": 1033634,
-      "byteEnd": 1034491,
+      "lineStart": 7274,
+      "lineEnd": 7281,
+      "byteStart": 1034022,
+      "byteEnd": 1034879,
       "estTokens": 215
     },
     {
@@ -900,10 +900,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7281,
-      "lineEnd": 7289,
-      "byteStart": 1034491,
-      "byteEnd": 1035883,
+      "lineStart": 7282,
+      "lineEnd": 7290,
+      "byteStart": 1034879,
+      "byteEnd": 1036271,
       "estTokens": 348
     },
     {
@@ -912,10 +912,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7290,
-      "lineEnd": 7293,
-      "byteStart": 1035883,
-      "byteEnd": 1037503,
+      "lineStart": 7291,
+      "lineEnd": 7294,
+      "byteStart": 1036271,
+      "byteEnd": 1037891,
       "estTokens": 405
     },
     {
@@ -924,10 +924,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": false,
-      "lineStart": 7294,
-      "lineEnd": 7311,
-      "byteStart": 1037503,
-      "byteEnd": 1040155,
+      "lineStart": 7295,
+      "lineEnd": 7312,
+      "byteStart": 1037891,
+      "byteEnd": 1040543,
       "estTokens": 663
     },
     {
@@ -936,10 +936,10 @@
       "level": 2,
       "partTitle": "Permissions, decisions and safety",
       "normative": true,
-      "lineStart": 7312,
-      "lineEnd": 7410,
-      "byteStart": 1040155,
-      "byteEnd": 1065051,
+      "lineStart": 7313,
+      "lineEnd": 7411,
+      "byteStart": 1040543,
+      "byteEnd": 1065439,
       "estTokens": 6224
     },
     {
@@ -948,10 +948,10 @@
       "level": 1,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7411,
-      "lineEnd": 9070,
-      "byteStart": 1065051,
-      "byteEnd": 1339365,
+      "lineStart": 7412,
+      "lineEnd": 9071,
+      "byteStart": 1065439,
+      "byteEnd": 1339753,
       "estTokens": 68579
     },
     {
@@ -960,10 +960,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7415,
-      "lineEnd": 7437,
-      "byteStart": 1065437,
-      "byteEnd": 1068171,
+      "lineStart": 7416,
+      "lineEnd": 7438,
+      "byteStart": 1065825,
+      "byteEnd": 1068559,
       "estTokens": 684
     },
     {
@@ -972,10 +972,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7438,
-      "lineEnd": 7568,
-      "byteStart": 1068171,
-      "byteEnd": 1085698,
+      "lineStart": 7439,
+      "lineEnd": 7569,
+      "byteStart": 1068559,
+      "byteEnd": 1086086,
       "estTokens": 4382
     },
     {
@@ -984,10 +984,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7569,
-      "lineEnd": 7683,
-      "byteStart": 1085698,
-      "byteEnd": 1096895,
+      "lineStart": 7570,
+      "lineEnd": 7684,
+      "byteStart": 1086086,
+      "byteEnd": 1097283,
       "estTokens": 2800
     },
     {
@@ -996,10 +996,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7684,
-      "lineEnd": 7729,
-      "byteStart": 1096895,
-      "byteEnd": 1101465,
+      "lineStart": 7685,
+      "lineEnd": 7730,
+      "byteStart": 1097283,
+      "byteEnd": 1101853,
       "estTokens": 1143
     },
     {
@@ -1008,10 +1008,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7730,
-      "lineEnd": 7746,
-      "byteStart": 1101465,
-      "byteEnd": 1105121,
+      "lineStart": 7731,
+      "lineEnd": 7747,
+      "byteStart": 1101853,
+      "byteEnd": 1105509,
       "estTokens": 914
     },
     {
@@ -1020,10 +1020,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7747,
-      "lineEnd": 7761,
-      "byteStart": 1105121,
-      "byteEnd": 1110511,
+      "lineStart": 7748,
+      "lineEnd": 7762,
+      "byteStart": 1105509,
+      "byteEnd": 1110899,
       "estTokens": 1348
     },
     {
@@ -1032,10 +1032,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7762,
-      "lineEnd": 7892,
-      "byteStart": 1110511,
-      "byteEnd": 1125351,
+      "lineStart": 7763,
+      "lineEnd": 7893,
+      "byteStart": 1110899,
+      "byteEnd": 1125739,
       "estTokens": 3710
     },
     {
@@ -1044,10 +1044,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7893,
-      "lineEnd": 7935,
-      "byteStart": 1125351,
-      "byteEnd": 1134076,
+      "lineStart": 7894,
+      "lineEnd": 7936,
+      "byteStart": 1125739,
+      "byteEnd": 1134464,
       "estTokens": 2182
     },
     {
@@ -1056,10 +1056,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 7936,
-      "lineEnd": 8015,
-      "byteStart": 1134076,
-      "byteEnd": 1144450,
+      "lineStart": 7937,
+      "lineEnd": 8016,
+      "byteStart": 1134464,
+      "byteEnd": 1144838,
       "estTokens": 2594
     },
     {
@@ -1068,10 +1068,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 8016,
-      "lineEnd": 8295,
-      "byteStart": 1144450,
-      "byteEnd": 1190960,
+      "lineStart": 8017,
+      "lineEnd": 8296,
+      "byteStart": 1144838,
+      "byteEnd": 1191348,
       "estTokens": 11628
     },
     {
@@ -1080,10 +1080,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 8296,
-      "lineEnd": 8392,
-      "byteStart": 1190960,
-      "byteEnd": 1201121,
+      "lineStart": 8297,
+      "lineEnd": 8393,
+      "byteStart": 1191348,
+      "byteEnd": 1201509,
       "estTokens": 2541
     },
     {
@@ -1092,10 +1092,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 8393,
-      "lineEnd": 8419,
-      "byteStart": 1201121,
-      "byteEnd": 1202488,
+      "lineStart": 8394,
+      "lineEnd": 8420,
+      "byteStart": 1201509,
+      "byteEnd": 1202876,
       "estTokens": 342
     },
     {
@@ -1104,10 +1104,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 8420,
-      "lineEnd": 8554,
-      "byteStart": 1202488,
-      "byteEnd": 1223431,
+      "lineStart": 8421,
+      "lineEnd": 8555,
+      "byteStart": 1202876,
+      "byteEnd": 1223819,
       "estTokens": 5236
     },
     {
@@ -1116,10 +1116,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 8555,
-      "lineEnd": 8588,
-      "byteStart": 1223431,
-      "byteEnd": 1226117,
+      "lineStart": 8556,
+      "lineEnd": 8589,
+      "byteStart": 1223819,
+      "byteEnd": 1226505,
       "estTokens": 672
     },
     {
@@ -1128,10 +1128,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 8589,
-      "lineEnd": 8674,
-      "byteStart": 1226117,
-      "byteEnd": 1235067,
+      "lineStart": 8590,
+      "lineEnd": 8675,
+      "byteStart": 1226505,
+      "byteEnd": 1235455,
       "estTokens": 2238
     },
     {
@@ -1140,10 +1140,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": false,
-      "lineStart": 8675,
-      "lineEnd": 8705,
-      "byteStart": 1235067,
-      "byteEnd": 1240887,
+      "lineStart": 8676,
+      "lineEnd": 8706,
+      "byteStart": 1235455,
+      "byteEnd": 1241275,
       "estTokens": 1455
     },
     {
@@ -1152,10 +1152,10 @@
       "level": 2,
       "partTitle": "Automation and services",
       "normative": true,
-      "lineStart": 8706,
-      "lineEnd": 9070,
-      "byteStart": 1240887,
-      "byteEnd": 1339365,
+      "lineStart": 8707,
+      "lineEnd": 9071,
+      "byteStart": 1241275,
+      "byteEnd": 1339753,
       "estTokens": 24620
     },
     {
@@ -1164,10 +1164,10 @@
       "level": 1,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9071,
-      "lineEnd": 10940,
-      "byteStart": 1339365,
-      "byteEnd": 1598618,
+      "lineStart": 9072,
+      "lineEnd": 10941,
+      "byteStart": 1339753,
+      "byteEnd": 1599006,
       "estTokens": 64814
     },
     {
@@ -1176,10 +1176,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9075,
-      "lineEnd": 9091,
-      "byteStart": 1339982,
-      "byteEnd": 1341775,
+      "lineStart": 9076,
+      "lineEnd": 9092,
+      "byteStart": 1340370,
+      "byteEnd": 1342163,
       "estTokens": 449
     },
     {
@@ -1188,10 +1188,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9092,
-      "lineEnd": 9105,
-      "byteStart": 1341775,
-      "byteEnd": 1342693,
+      "lineStart": 9093,
+      "lineEnd": 9106,
+      "byteStart": 1342163,
+      "byteEnd": 1343081,
       "estTokens": 230
     },
     {
@@ -1200,10 +1200,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9106,
-      "lineEnd": 9139,
-      "byteStart": 1342693,
-      "byteEnd": 1348038,
+      "lineStart": 9107,
+      "lineEnd": 9140,
+      "byteStart": 1343081,
+      "byteEnd": 1348426,
       "estTokens": 1337
     },
     {
@@ -1212,10 +1212,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9140,
-      "lineEnd": 9151,
-      "byteStart": 1348038,
-      "byteEnd": 1349306,
+      "lineStart": 9141,
+      "lineEnd": 9152,
+      "byteStart": 1348426,
+      "byteEnd": 1349694,
       "estTokens": 317
     },
     {
@@ -1224,10 +1224,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9152,
-      "lineEnd": 9259,
-      "byteStart": 1349306,
-      "byteEnd": 1360230,
+      "lineStart": 9153,
+      "lineEnd": 9260,
+      "byteStart": 1349694,
+      "byteEnd": 1360618,
       "estTokens": 2731
     },
     {
@@ -1236,10 +1236,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9260,
-      "lineEnd": 9596,
-      "byteStart": 1360230,
-      "byteEnd": 1390439,
+      "lineStart": 9261,
+      "lineEnd": 9597,
+      "byteStart": 1360618,
+      "byteEnd": 1390827,
       "estTokens": 7553
     },
     {
@@ -1248,10 +1248,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9597,
-      "lineEnd": 9830,
-      "byteStart": 1390439,
-      "byteEnd": 1424450,
+      "lineStart": 9598,
+      "lineEnd": 9831,
+      "byteStart": 1390827,
+      "byteEnd": 1424838,
       "estTokens": 8503
     },
     {
@@ -1260,10 +1260,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9831,
-      "lineEnd": 9946,
-      "byteStart": 1424450,
-      "byteEnd": 1451430,
+      "lineStart": 9832,
+      "lineEnd": 9947,
+      "byteStart": 1424838,
+      "byteEnd": 1451818,
       "estTokens": 6745
     },
     {
@@ -1272,10 +1272,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 9947,
-      "lineEnd": 10077,
-      "byteStart": 1451430,
-      "byteEnd": 1471813,
+      "lineStart": 9948,
+      "lineEnd": 10078,
+      "byteStart": 1451818,
+      "byteEnd": 1472201,
       "estTokens": 5096
     },
     {
@@ -1284,10 +1284,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10078,
-      "lineEnd": 10093,
-      "byteStart": 1471813,
-      "byteEnd": 1473282,
+      "lineStart": 10079,
+      "lineEnd": 10094,
+      "byteStart": 1472201,
+      "byteEnd": 1473670,
       "estTokens": 368
     },
     {
@@ -1296,10 +1296,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10094,
-      "lineEnd": 10127,
-      "byteStart": 1473282,
-      "byteEnd": 1478553,
+      "lineStart": 10095,
+      "lineEnd": 10128,
+      "byteStart": 1473670,
+      "byteEnd": 1478941,
       "estTokens": 1318
     },
     {
@@ -1308,10 +1308,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10128,
-      "lineEnd": 10303,
-      "byteStart": 1478553,
-      "byteEnd": 1510349,
+      "lineStart": 10129,
+      "lineEnd": 10304,
+      "byteStart": 1478941,
+      "byteEnd": 1510737,
       "estTokens": 7949
     },
     {
@@ -1320,10 +1320,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10304,
-      "lineEnd": 10749,
-      "byteStart": 1510349,
-      "byteEnd": 1568165,
+      "lineStart": 10305,
+      "lineEnd": 10750,
+      "byteStart": 1510737,
+      "byteEnd": 1568553,
       "estTokens": 14454
     },
     {
@@ -1332,10 +1332,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10750,
-      "lineEnd": 10787,
-      "byteStart": 1568165,
-      "byteEnd": 1574576,
+      "lineStart": 10751,
+      "lineEnd": 10788,
+      "byteStart": 1568553,
+      "byteEnd": 1574964,
       "estTokens": 1603
     },
     {
@@ -1344,10 +1344,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10788,
-      "lineEnd": 10812,
-      "byteStart": 1574576,
-      "byteEnd": 1579774,
+      "lineStart": 10789,
+      "lineEnd": 10813,
+      "byteStart": 1574964,
+      "byteEnd": 1580162,
       "estTokens": 1300
     },
     {
@@ -1356,10 +1356,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10813,
-      "lineEnd": 10838,
-      "byteStart": 1579774,
-      "byteEnd": 1584310,
+      "lineStart": 10814,
+      "lineEnd": 10839,
+      "byteStart": 1580162,
+      "byteEnd": 1584698,
       "estTokens": 1134
     },
     {
@@ -1368,10 +1368,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10839,
-      "lineEnd": 10852,
-      "byteStart": 1584310,
-      "byteEnd": 1587430,
+      "lineStart": 10840,
+      "lineEnd": 10853,
+      "byteStart": 1584698,
+      "byteEnd": 1587818,
       "estTokens": 780
     },
     {
@@ -1380,10 +1380,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10853,
-      "lineEnd": 10901,
-      "byteStart": 1587430,
-      "byteEnd": 1591369,
+      "lineStart": 10854,
+      "lineEnd": 10902,
+      "byteStart": 1587818,
+      "byteEnd": 1591757,
       "estTokens": 985
     },
     {
@@ -1392,10 +1392,10 @@
       "level": 2,
       "partTitle": "The daemon, the web UI and networking",
       "normative": true,
-      "lineStart": 10902,
-      "lineEnd": 10940,
-      "byteStart": 1591369,
-      "byteEnd": 1598618,
+      "lineStart": 10903,
+      "lineEnd": 10941,
+      "byteStart": 1591757,
+      "byteEnd": 1599006,
       "estTokens": 1813
     },
     {
@@ -1404,10 +1404,10 @@
       "level": 1,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 10941,
-      "lineEnd": 12179,
-      "byteStart": 1598618,
-      "byteEnd": 1754049,
+      "lineStart": 10942,
+      "lineEnd": 12180,
+      "byteStart": 1599006,
+      "byteEnd": 1754437,
       "estTokens": 38858
     },
     {
@@ -1416,10 +1416,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 10945,
-      "lineEnd": 10958,
-      "byteStart": 1599255,
-      "byteEnd": 1600419,
+      "lineStart": 10946,
+      "lineEnd": 10959,
+      "byteStart": 1599643,
+      "byteEnd": 1600807,
       "estTokens": 291
     },
     {
@@ -1428,10 +1428,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 10959,
-      "lineEnd": 10996,
-      "byteStart": 1600419,
-      "byteEnd": 1604410,
+      "lineStart": 10960,
+      "lineEnd": 10997,
+      "byteStart": 1600807,
+      "byteEnd": 1604798,
       "estTokens": 998
     },
     {
@@ -1440,10 +1440,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 10997,
-      "lineEnd": 11103,
-      "byteStart": 1604410,
-      "byteEnd": 1613544,
+      "lineStart": 10998,
+      "lineEnd": 11104,
+      "byteStart": 1604798,
+      "byteEnd": 1613932,
       "estTokens": 2284
     },
     {
@@ -1452,10 +1452,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11104,
-      "lineEnd": 11134,
-      "byteStart": 1613544,
-      "byteEnd": 1618523,
+      "lineStart": 11105,
+      "lineEnd": 11135,
+      "byteStart": 1613932,
+      "byteEnd": 1618911,
       "estTokens": 1245
     },
     {
@@ -1464,10 +1464,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11135,
-      "lineEnd": 11258,
-      "byteStart": 1618523,
-      "byteEnd": 1634440,
+      "lineStart": 11136,
+      "lineEnd": 11259,
+      "byteStart": 1618911,
+      "byteEnd": 1634828,
       "estTokens": 3980
     },
     {
@@ -1476,10 +1476,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11259,
-      "lineEnd": 11320,
-      "byteStart": 1634440,
-      "byteEnd": 1642932,
+      "lineStart": 11260,
+      "lineEnd": 11321,
+      "byteStart": 1634828,
+      "byteEnd": 1643320,
       "estTokens": 2123
     },
     {
@@ -1488,10 +1488,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11321,
-      "lineEnd": 11416,
-      "byteStart": 1642932,
-      "byteEnd": 1660913,
+      "lineStart": 11322,
+      "lineEnd": 11417,
+      "byteStart": 1643320,
+      "byteEnd": 1661301,
       "estTokens": 4496
     },
     {
@@ -1500,10 +1500,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11417,
-      "lineEnd": 11461,
-      "byteStart": 1660913,
-      "byteEnd": 1673447,
+      "lineStart": 11418,
+      "lineEnd": 11462,
+      "byteStart": 1661301,
+      "byteEnd": 1673835,
       "estTokens": 3134
     },
     {
@@ -1512,10 +1512,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11462,
-      "lineEnd": 11488,
-      "byteStart": 1673447,
-      "byteEnd": 1678209,
+      "lineStart": 11463,
+      "lineEnd": 11489,
+      "byteStart": 1673835,
+      "byteEnd": 1678597,
       "estTokens": 1191
     },
     {
@@ -1524,10 +1524,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11489,
-      "lineEnd": 11668,
-      "byteStart": 1678209,
-      "byteEnd": 1695466,
+      "lineStart": 11490,
+      "lineEnd": 11669,
+      "byteStart": 1678597,
+      "byteEnd": 1695854,
       "estTokens": 4315
     },
     {
@@ -1536,10 +1536,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11669,
-      "lineEnd": 11740,
-      "byteStart": 1695466,
-      "byteEnd": 1710174,
+      "lineStart": 11670,
+      "lineEnd": 11741,
+      "byteStart": 1695854,
+      "byteEnd": 1710562,
       "estTokens": 3677
     },
     {
@@ -1548,10 +1548,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11741,
-      "lineEnd": 11794,
-      "byteStart": 1710174,
-      "byteEnd": 1717721,
+      "lineStart": 11742,
+      "lineEnd": 11795,
+      "byteStart": 1710562,
+      "byteEnd": 1718109,
       "estTokens": 1887
     },
     {
@@ -1560,10 +1560,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11795,
-      "lineEnd": 11890,
-      "byteStart": 1717721,
-      "byteEnd": 1728640,
+      "lineStart": 11796,
+      "lineEnd": 11891,
+      "byteStart": 1718109,
+      "byteEnd": 1729028,
       "estTokens": 2730
     },
     {
@@ -1572,10 +1572,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11891,
-      "lineEnd": 11985,
-      "byteStart": 1728640,
-      "byteEnd": 1738925,
+      "lineStart": 11892,
+      "lineEnd": 11986,
+      "byteStart": 1729028,
+      "byteEnd": 1739313,
       "estTokens": 2572
     },
     {
@@ -1584,10 +1584,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11986,
-      "lineEnd": 11995,
-      "byteStart": 1738925,
-      "byteEnd": 1739535,
+      "lineStart": 11987,
+      "lineEnd": 11996,
+      "byteStart": 1739313,
+      "byteEnd": 1739923,
       "estTokens": 153
     },
     {
@@ -1596,10 +1596,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 11996,
-      "lineEnd": 12081,
-      "byteStart": 1739535,
-      "byteEnd": 1746730,
+      "lineStart": 11997,
+      "lineEnd": 12082,
+      "byteStart": 1739923,
+      "byteEnd": 1747118,
       "estTokens": 1799
     },
     {
@@ -1608,10 +1608,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 12082,
-      "lineEnd": 12085,
-      "byteStart": 1746730,
-      "byteEnd": 1746928,
+      "lineStart": 12083,
+      "lineEnd": 12086,
+      "byteStart": 1747118,
+      "byteEnd": 1747316,
       "estTokens": 50
     },
     {
@@ -1620,10 +1620,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 12086,
-      "lineEnd": 12175,
-      "byteStart": 1746928,
-      "byteEnd": 1753598,
+      "lineStart": 12087,
+      "lineEnd": 12176,
+      "byteStart": 1747316,
+      "byteEnd": 1753986,
       "estTokens": 1668
     },
     {
@@ -1632,10 +1632,10 @@
       "level": 2,
       "partTitle": "The operator HTTP API",
       "normative": true,
-      "lineStart": 12176,
-      "lineEnd": 12179,
-      "byteStart": 1753598,
-      "byteEnd": 1754049,
+      "lineStart": 12177,
+      "lineEnd": 12180,
+      "byteStart": 1753986,
+      "byteEnd": 1754437,
       "estTokens": 113
     },
     {
@@ -1644,11 +1644,11 @@
       "level": 1,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 12180,
-      "lineEnd": 24047,
-      "byteStart": 1754049,
-      "byteEnd": 3121433,
-      "estTokens": 341846
+      "lineStart": 12181,
+      "lineEnd": 24110,
+      "byteStart": 1754437,
+      "byteEnd": 3131968,
+      "estTokens": 344383
     },
     {
       "id": "settings",
@@ -1656,11 +1656,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 12184,
-      "lineEnd": 15864,
-      "byteStart": 1754383,
-      "byteEnd": 2118300,
-      "estTokens": 90980
+      "lineStart": 12185,
+      "lineEnd": 15870,
+      "byteStart": 1754771,
+      "byteEnd": 2119194,
+      "estTokens": 91106
     },
     {
       "id": "command-line-goodvibes",
@@ -1668,11 +1668,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 15865,
-      "lineEnd": 16518,
-      "byteStart": 2118300,
-      "byteEnd": 2140268,
-      "estTokens": 5492
+      "lineStart": 15871,
+      "lineEnd": 16524,
+      "byteStart": 2119194,
+      "byteEnd": 2141212,
+      "estTokens": 5505
     },
     {
       "id": "command-line-goodvibes-agent",
@@ -1680,11 +1680,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 16519,
-      "lineEnd": 17384,
-      "byteStart": 2140268,
-      "byteEnd": 2177438,
-      "estTokens": 9293
+      "lineStart": 16525,
+      "lineEnd": 17395,
+      "byteStart": 2141212,
+      "byteEnd": 2178637,
+      "estTokens": 9357
     },
     {
       "id": "command-line-goodvibes-daemon",
@@ -1692,10 +1692,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 17385,
-      "lineEnd": 18223,
-      "byteStart": 2177438,
-      "byteEnd": 2227897,
+      "lineStart": 17396,
+      "lineEnd": 18234,
+      "byteStart": 2178637,
+      "byteEnd": 2229096,
       "estTokens": 12615
     },
     {
@@ -1704,10 +1704,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 18224,
-      "lineEnd": 18398,
-      "byteStart": 2227897,
-      "byteEnd": 2245245,
+      "lineStart": 18235,
+      "lineEnd": 18409,
+      "byteStart": 2229096,
+      "byteEnd": 2246444,
       "estTokens": 4337
     },
     {
@@ -1716,10 +1716,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 18399,
-      "lineEnd": 18573,
-      "byteStart": 2245245,
-      "byteEnd": 2261629,
+      "lineStart": 18410,
+      "lineEnd": 18584,
+      "byteStart": 2246444,
+      "byteEnd": 2262828,
       "estTokens": 4096
     },
     {
@@ -1728,11 +1728,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 18574,
-      "lineEnd": 20651,
-      "byteStart": 2261629,
-      "byteEnd": 2459303,
-      "estTokens": 49419
+      "lineStart": 18585,
+      "lineEnd": 20687,
+      "byteStart": 2262828,
+      "byteEnd": 2464058,
+      "estTokens": 50308
     },
     {
       "id": "exit-codes",
@@ -1740,10 +1740,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 20652,
-      "lineEnd": 20743,
-      "byteStart": 2459303,
-      "byteEnd": 2470564,
+      "lineStart": 20688,
+      "lineEnd": 20779,
+      "byteStart": 2464058,
+      "byteEnd": 2475319,
       "estTokens": 2816
     },
     {
@@ -1752,11 +1752,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 20744,
-      "lineEnd": 21073,
-      "byteStart": 2470564,
-      "byteEnd": 2527864,
-      "estTokens": 14325
+      "lineStart": 20780,
+      "lineEnd": 21130,
+      "byteStart": 2475319,
+      "byteEnd": 2536748,
+      "estTokens": 15358
     },
     {
       "id": "installer-options",
@@ -1764,10 +1764,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21074,
-      "lineEnd": 21114,
-      "byteStart": 2527864,
-      "byteEnd": 2531236,
+      "lineStart": 21131,
+      "lineEnd": 21171,
+      "byteStart": 2536748,
+      "byteEnd": 2540120,
       "estTokens": 843
     },
     {
@@ -1776,10 +1776,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21115,
-      "lineEnd": 21323,
-      "byteStart": 2531236,
-      "byteEnd": 2552820,
+      "lineStart": 21172,
+      "lineEnd": 21380,
+      "byteStart": 2540120,
+      "byteEnd": 2561704,
       "estTokens": 5396
     },
     {
@@ -1788,10 +1788,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21324,
-      "lineEnd": 21351,
-      "byteStart": 2552820,
-      "byteEnd": 2556734,
+      "lineStart": 21381,
+      "lineEnd": 21408,
+      "byteStart": 2561704,
+      "byteEnd": 2565618,
       "estTokens": 979
     },
     {
@@ -1800,10 +1800,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21352,
-      "lineEnd": 21370,
-      "byteStart": 2556734,
-      "byteEnd": 2557893,
+      "lineStart": 21409,
+      "lineEnd": 21427,
+      "byteStart": 2565618,
+      "byteEnd": 2566777,
       "estTokens": 290
     },
     {
@@ -1812,10 +1812,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21371,
-      "lineEnd": 21400,
-      "byteStart": 2557893,
-      "byteEnd": 2560499,
+      "lineStart": 21428,
+      "lineEnd": 21457,
+      "byteStart": 2566777,
+      "byteEnd": 2569383,
       "estTokens": 652
     },
     {
@@ -1824,10 +1824,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21401,
-      "lineEnd": 21414,
-      "byteStart": 2560499,
-      "byteEnd": 2561529,
+      "lineStart": 21458,
+      "lineEnd": 21471,
+      "byteStart": 2569383,
+      "byteEnd": 2570413,
       "estTokens": 258
     },
     {
@@ -1836,10 +1836,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21415,
-      "lineEnd": 21431,
-      "byteStart": 2561529,
-      "byteEnd": 2562303,
+      "lineStart": 21472,
+      "lineEnd": 21488,
+      "byteStart": 2570413,
+      "byteEnd": 2571187,
       "estTokens": 194
     },
     {
@@ -1848,10 +1848,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21432,
-      "lineEnd": 21832,
-      "byteStart": 2562303,
-      "byteEnd": 2587617,
+      "lineStart": 21489,
+      "lineEnd": 21889,
+      "byteStart": 2571187,
+      "byteEnd": 2596501,
       "estTokens": 6329
     },
     {
@@ -1860,10 +1860,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21833,
-      "lineEnd": 21854,
-      "byteStart": 2587617,
-      "byteEnd": 2588611,
+      "lineStart": 21890,
+      "lineEnd": 21911,
+      "byteStart": 2596501,
+      "byteEnd": 2597495,
       "estTokens": 249
     },
     {
@@ -1872,10 +1872,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21855,
-      "lineEnd": 21878,
-      "byteStart": 2588611,
-      "byteEnd": 2591350,
+      "lineStart": 21912,
+      "lineEnd": 21935,
+      "byteStart": 2597495,
+      "byteEnd": 2600234,
       "estTokens": 685
     },
     {
@@ -1884,10 +1884,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21879,
-      "lineEnd": 21928,
-      "byteStart": 2591350,
-      "byteEnd": 2596256,
+      "lineStart": 21936,
+      "lineEnd": 21985,
+      "byteStart": 2600234,
+      "byteEnd": 2605140,
       "estTokens": 1227
     },
     {
@@ -1896,10 +1896,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21929,
-      "lineEnd": 21987,
-      "byteStart": 2596256,
-      "byteEnd": 2600759,
+      "lineStart": 21986,
+      "lineEnd": 22044,
+      "byteStart": 2605140,
+      "byteEnd": 2609643,
       "estTokens": 1126
     },
     {
@@ -1908,10 +1908,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 21988,
-      "lineEnd": 22035,
-      "byteStart": 2600759,
-      "byteEnd": 2604227,
+      "lineStart": 22045,
+      "lineEnd": 22092,
+      "byteStart": 2609643,
+      "byteEnd": 2613111,
       "estTokens": 867
     },
     {
@@ -1920,10 +1920,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 22036,
-      "lineEnd": 22130,
-      "byteStart": 2604227,
-      "byteEnd": 2616439,
+      "lineStart": 22093,
+      "lineEnd": 22187,
+      "byteStart": 2613111,
+      "byteEnd": 2625323,
       "estTokens": 3053
     },
     {
@@ -1932,11 +1932,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 22131,
-      "lineEnd": 23142,
-      "byteStart": 2616439,
-      "byteEnd": 2971838,
-      "estTokens": 88850
+      "lineStart": 22188,
+      "lineEnd": 23201,
+      "byteStart": 2625323,
+      "byteEnd": 2981522,
+      "estTokens": 89050
     },
     {
       "id": "operator-scopes",
@@ -1944,11 +1944,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 23143,
-      "lineEnd": 23254,
-      "byteStart": 2971838,
-      "byteEnd": 2979110,
-      "estTokens": 1818
+      "lineStart": 23202,
+      "lineEnd": 23313,
+      "byteStart": 2981522,
+      "byteEnd": 2988804,
+      "estTokens": 1821
     },
     {
       "id": "events",
@@ -1956,11 +1956,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 23255,
-      "lineEnd": 23610,
-      "byteStart": 2979110,
-      "byteEnd": 3053309,
-      "estTokens": 18550
+      "lineStart": 23314,
+      "lineEnd": 23669,
+      "byteStart": 2988804,
+      "byteEnd": 3063024,
+      "estTokens": 18555
     },
     {
       "id": "errors",
@@ -1968,11 +1968,11 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 23611,
-      "lineEnd": 23981,
-      "byteStart": 3053309,
-      "byteEnd": 3112029,
-      "estTokens": 14680
+      "lineStart": 23670,
+      "lineEnd": 24044,
+      "byteStart": 3063024,
+      "byteEnd": 3122564,
+      "estTokens": 14885
     },
     {
       "id": "providers",
@@ -1980,10 +1980,10 @@
       "level": 2,
       "partTitle": "Reference",
       "normative": true,
-      "lineStart": 23982,
-      "lineEnd": 24047,
-      "byteStart": 3112029,
-      "byteEnd": 3121433,
+      "lineStart": 24045,
+      "lineEnd": 24110,
+      "byteStart": 3122564,
+      "byteEnd": 3131968,
       "estTokens": 2351
     }
   ]

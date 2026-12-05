@@ -9,8 +9,8 @@ import type { OperatorMethodId } from './operator-method-ids.js';
  * webui keeps its ergonomic wrappers (route interpolation, per-family typed
  * call sites) hand-written on top of these generated primitives.
  *
- * Contract product version: 3.8.0
- * Methods: 681 total, 546 REST-routed, 135 ws-only invoke.
+ * Contract product version: 3.9.0
+ * Methods: 683 total, 546 REST-routed, 137 ws-only invoke.
  */
 
 export type WebuiHttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE';
@@ -2230,6 +2230,8 @@ export const WEBUI_METHOD_ROUTES: Readonly<Record<string, WebuiRouteDefinition>>
 export const WEBUI_WS_INVOKE_METHOD_IDS: readonly string[] = [
   "acp.agents.list",
   "acp.sessions.create",
+  "harnesses.list",
+  "harnesses.select",
   "approvals.raise",
   "inbox.answer",
   "inbox.delivery",
@@ -2370,6 +2372,8 @@ export const WEBUI_METHOD_DISPOSITION: Readonly<Record<string, WebuiMethodDispos
   "accounts.snapshot": "rest",
   "acp.agents.list": "ws-invoke",
   "acp.sessions.create": "ws-invoke",
+  "harnesses.list": "ws-invoke",
+  "harnesses.select": "ws-invoke",
   "approvals.approve": "rest",
   "approvals.cancel": "rest",
   "approvals.claim": "rest",
@@ -3166,6 +3170,38 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "promptCount": 0
       },
       "started": false
+    }
+  },
+  "harnesses.list": {
+    "input": {
+      "sessionId": "sample"
+    },
+    "output": {
+      "harnesses": [
+        {
+          "id": "native",
+          "title": "sample",
+          "transport": "native",
+          "available": false,
+          "binaryPath": "sample",
+          "setupNote": "sample"
+        }
+      ],
+      "activeHarness": "native",
+      "sessionId": "sample"
+    }
+  },
+  "harnesses.select": {
+    "input": {
+      "sessionId": "sample",
+      "harness": "native"
+    },
+    "output": {
+      "sessionId": "sample",
+      "harness": "native",
+      "previousHarness": "native",
+      "available": false,
+      "binaryPath": "sample"
     }
   },
   "approvals.approve": {
@@ -32617,6 +32653,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -32678,6 +32715,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -32717,6 +32755,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -32755,6 +32794,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -32809,6 +32849,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -32848,6 +32889,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "sample"
           ],
           "permissionMode": "ask-me",
+          "harness": "native",
           "contractIds": [
             "sample"
           ],
@@ -32888,6 +32930,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],
@@ -32931,6 +32974,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "sample"
         ],
         "permissionMode": "ask-me",
+        "harness": "native",
         "contractIds": [
           "sample"
         ],

@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "GoodVibes Operator API",
-    "version": "3.8.0",
-    "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 681 cataloged methods: 546 with dedicated REST bindings, 135 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
+    "version": "3.9.0",
+    "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 683 cataloged methods: 546 with dedicated REST bindings, 137 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
   },
   "servers": [
     {
@@ -172389,6 +172389,8 @@
           "fleet.snapshot",
           "fleet.stop",
           "fleet.unarchive",
+          "harnesses.list",
+          "harnesses.select",
           "hooks.trace.post",
           "inbox.answer",
           "inbox.delivery",
@@ -172566,6 +172568,7 @@
               "ESCALATION_NOT_OPEN",
               "GRAPHQL_MUTATION_NOT_ALLOWED",
               "GRAPHQL_QUERY_NOT_ALLOWED",
+              "HARNESS_NOT_AVAILABLE",
               "HOSTED_SESSION_LAST_OWNER",
               "HOSTED_SESSION_LIMIT_REACHED",
               "HOSTED_SESSION_NOT_OWNED",
@@ -172620,10 +172623,12 @@
               "SERVICE_UNAVAILABLE",
               "SESSION_ACTIVE",
               "SESSION_AGENT_BIND_FAILED",
+              "SESSION_BUSY",
               "SESSION_CLOSED",
               "SESSION_NOT_FOUND",
               "SESSION_NOT_LIVE",
               "SESSION_NOT_OWNED",
+              "SESSION_TERMINATED",
               "STEP_UP_CHALLENGES_FULL",
               "STEP_UP_REQUIRED",
               "SUBSCRIPTION_NOT_FOUND",
@@ -172912,6 +172917,22 @@
     },
     {
       "id": "acp.sessions.create",
+      "category": "acp",
+      "access": "authenticated",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.list",
+      "category": "acp",
+      "access": "authenticated",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.select",
       "category": "acp",
       "access": "authenticated",
       "rest": null,

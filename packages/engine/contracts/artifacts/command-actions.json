@@ -3173,6 +3173,7 @@
                 "isNoneOf": [
                   "provider.reasoningEffort",
                   "provider.model",
+                  "provider.harness",
                   "provider.optimizerMode",
                   "provider.optimizerPinnedModel",
                   "behavior.budgetAlertUsd",
@@ -3692,6 +3693,7 @@
                 "isNoneOf": [
                   "provider.reasoningEffort",
                   "provider.model",
+                  "provider.harness",
                   "provider.optimizerMode",
                   "provider.optimizerPinnedModel",
                   "behavior.budgetAlertUsd",
@@ -4199,6 +4201,7 @@
                 "isNoneOf": [
                   "provider.reasoningEffort",
                   "provider.model",
+                  "provider.harness",
                   "provider.optimizerMode",
                   "provider.optimizerPinnedModel",
                   "behavior.budgetAlertUsd",

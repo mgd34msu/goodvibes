@@ -4,7 +4,7 @@ Generated from the synced GoodVibes operator contract artifact.
 
 ## Summary
 
-- Methods: `681`
+- Methods: `683`
 - Events: `37`
 - Auth modes: `shared-bearer`, `session-login`
 - HTTP status path: `/status`
@@ -533,6 +533,202 @@ Spawn a discovered third-party agent into a working directory as a hosted daemon
   "required": [
     "hosted",
     "started"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `harnesses.list`
+
+Read-only discovery of all supported interactive session harnesses (GoodVibes Native, Claude Code, Codex, Antigravity agy, OpenCode, ACP) with availability, resolved binary paths, and the active harness selected for an optional sessionId. Never executes vendor binaries, never reads vendor credentials, and makes zero network requests.
+
+- Title: `List Hosted CLI Harnesses`
+- Source: `builtin`
+- Access: `authenticated`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `read:sessions`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "sessionId": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harnesses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "native",
+              "claude-code",
+              "codex",
+              "antigravity",
+              "opencode",
+              "acp"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "native",
+              "claude-agent-sdk",
+              "codex-app-server",
+              "opencode-http",
+              "acp"
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "binaryPath": {
+            "type": "string"
+          },
+          "setupNote": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "transport",
+          "available"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "activeHarness": {
+      "type": "string",
+      "enum": [
+        "native",
+        "claude-code",
+        "codex",
+        "antigravity",
+        "opencode",
+        "acp"
+      ]
+    },
+    "sessionId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "harnesses",
+    "activeHarness"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `harnesses.select`
+
+Set or clear the active hosted CLI harness for a session (`native` restores GoodVibes Native; `claude-code`, `codex`, `antigravity`, `opencode`, or `acp` routes subsequent session turns through HostedHarnessManager with approvals bridged to the daemon approval broker).
+
+- Title: `Select Hosted CLI Harness for a Session`
+- Source: `builtin`
+- Access: `authenticated`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `write:sessions`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "sessionId": {
+      "type": "string"
+    },
+    "harness": {
+      "type": "string",
+      "enum": [
+        "native",
+        "claude-code",
+        "codex",
+        "antigravity",
+        "opencode",
+        "acp"
+      ]
+    }
+  },
+  "required": [
+    "sessionId",
+    "harness"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "sessionId": {
+      "type": "string"
+    },
+    "harness": {
+      "type": "string",
+      "enum": [
+        "native",
+        "claude-code",
+        "codex",
+        "antigravity",
+        "opencode",
+        "acp"
+      ]
+    },
+    "previousHarness": {
+      "type": "string",
+      "enum": [
+        "native",
+        "claude-code",
+        "codex",
+        "antigravity",
+        "opencode",
+        "acp"
+      ]
+    },
+    "available": {
+      "type": "boolean"
+    },
+    "binaryPath": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "sessionId",
+    "harness",
+    "previousHarness",
+    "available"
   ],
   "additionalProperties": false
 }
@@ -161856,6 +162052,17 @@ Join a hosted session and receive its transcript so far, so a client that was ne
             "plan"
           ]
         },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
+          ]
+        },
         "contractIds": {
           "type": "array",
           "items": {
@@ -162112,6 +162319,17 @@ Compose a full conversation loop INSIDE the daemon for a workspace: the same orc
             "plan"
           ]
         },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
+          ]
+        },
         "contractIds": {
           "type": "array",
           "items": {
@@ -162288,6 +162506,17 @@ Leave a hosted session. When other clients are still attached, nothing else happ
             "plan"
           ]
         },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
+          ]
+        },
         "contractIds": {
           "type": "array",
           "items": {
@@ -162458,6 +162687,17 @@ Return a hosted session's record and its transcript, live or ended, without atta
             "just-vibes",
             "yolo",
             "plan"
+          ]
+        },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
           ]
         },
         "contractIds": {
@@ -162691,6 +162931,17 @@ End a hosted session regardless of who is attached or what its detach policy say
             "plan"
           ]
         },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
+          ]
+        },
         "contractIds": {
           "type": "array",
           "items": {
@@ -162860,6 +163111,17 @@ Every session this daemon hosts, most recently updated first. Terminated session
               "just-vibes",
               "yolo",
               "plan"
+            ]
+          },
+          "harness": {
+            "type": "string",
+            "enum": [
+              "native",
+              "claude-code",
+              "codex",
+              "antigravity",
+              "opencode",
+              "acp"
             ]
           },
           "contractIds": {
@@ -163037,6 +163299,17 @@ Add a principal (a user name, or `pairing:<id>` for a paired device) to a hosted
             "just-vibes",
             "yolo",
             "plan"
+          ]
+        },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
           ]
         },
         "contractIds": {
@@ -163224,6 +163497,17 @@ Remove a principal from a hosted session's owners: it can no longer attach, read
             "just-vibes",
             "yolo",
             "plan"
+          ]
+        },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
           ]
         },
         "contractIds": {
@@ -198981,6 +199265,17 @@ Every lifecycle transition of a session whose loop runs INSIDE the daemon: creat
             "just-vibes",
             "yolo",
             "plan"
+          ]
+        },
+        "harness": {
+          "type": "string",
+          "enum": [
+            "native",
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "acp"
           ]
         },
         "contractIds": {

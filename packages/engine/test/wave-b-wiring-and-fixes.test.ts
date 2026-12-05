@@ -54,6 +54,8 @@ import { createInlineFrameController } from '../terminal-shell/src/interactive-s
 import { formatPluginUpdateChangelog, parseGitPluginSpec } from '../terminal-shell/src/plugin-git-install.js';
 import { createTerminalPluginUIHost } from '../terminal-shell/src/plugin-ui-host.js';
 import { Compositor } from '../terminal-shell/src/renderer/compositor.js';
+import { DiffEngine } from '../terminal-shell/src/renderer/diff.js';
+import { TerminalBuffer } from '../terminal-shell/src/renderer/buffer.js';
 import { CURSOR_MARKER, InlineViewportRenderer } from '../terminal-shell/src/renderer/inline-renderer.js';
 import {
   activeTheme,
@@ -844,6 +846,98 @@ describe('Wave B: Session DAG, compaction, and live surface wiring', () => {
 
     const themesDir = mkdtempSync(join(tmpdir(), 'gv-wave-b-themes-'));
     try {
+      // Inline mode preserves SGR colors/bold and OSC 8 hyperlinks across both history and footer,
+      // rejects malformed/injected color strings & control chars in cell.char, degrades cleanly on
+      // non-TTY stdout, and strips all styling in accessible mode even on a truecolor TTY.
+      const styledHistoryLine: Line = [
+        { char: 'H', fg: '#ff0000', bg: '', bold: true, dim: false, underline: false, italic: false, strikethrough: false, link: 'https://example.com' },
+        { char: 'i', fg: '#ff0000', bg: '', bold: true, dim: false, underline: false, italic: false, strikethrough: false, link: 'https://example.com' },
+        { char: ' ', fg: '', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false },
+      ];
+      const hostileFooterLine: Line = [
+        { char: 'X', fg: '1m\x1b]8;;javascript:alert(1)\x1b\\\x1b[8', bg: 'red', bold: false, dim: false, underline: false, italic: false, strikethrough: false, link: 'https://safe.example' },
+        { char: '\x90', fg: '#00ff00', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false, link: 'https://safe.example' },
+        { char: 'Y', fg: '#00ff00', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false, link: 'https://safe.example' },
+        { char: '\n', fg: '', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false },
+      ];
+      const styledChunks: string[] = [];
+      const styledStdout = {
+        getColorDepth: () => 24,
+        write: (chunk: string | Uint8Array) => {
+          styledChunks.push(String(chunk));
+          return true;
+        },
+      } as unknown as NodeJS.WriteStream;
+      const styledController = createInlineFrameController(styledStdout);
+      styledController.renderFrame({
+        totalHistoryLines: 1,
+        immutableHistoryLines: 1,
+        streamingActive: false,
+        readHistorySlice: () => [styledHistoryLine],
+        footerLines: [hostileFooterLine],
+      });
+      const styledOut = styledChunks.join('');
+      // Exact coalesced SGR + OSC 8 + trimmed trailing space on history line
+      expect(styledOut).toContain('\x1b[1m\x1b[38;2;255;0;0m\x1b]8;;https://example.com\x1b\\Hi\x1b]8;;\x1b\\\x1b[0m\n');
+      // Hostile color payload rejected (no javascript: URL, no SGR 8, no 'edm' garbage), and \x90 cannot swallow closing OSC 8 or SGR reset
+      expect(styledOut).not.toContain('javascript:');
+      expect(styledOut).not.toContain('\x1b[8m');
+      expect(styledOut).not.toContain('edm');
+      expect(styledOut).toContain('\x1b]8;;https://safe.example\x1b\\X\x1b[38;2;0;255;0mY\x1b]8;;\x1b\\\x1b[0m\n');
+
+      // Non-TTY stdout (no getColorDepth) degrades to plain text without ANSI/DEC 2026
+      const pipedChunks: string[] = [];
+      const pipedController = createInlineFrameController({
+        write: (chunk: string | Uint8Array) => {
+          pipedChunks.push(String(chunk));
+          return true;
+        },
+      });
+      pipedController.renderFrame({
+        totalHistoryLines: 1,
+        immutableHistoryLines: 1,
+        streamingActive: false,
+        readHistorySlice: () => [styledHistoryLine],
+        footerLines: [hostileFooterLine],
+      });
+      const pipedOut = pipedChunks.join('');
+      expect(pipedOut).toContain('Hi\n');
+      expect(pipedOut).toContain('XY\n');
+      expect(pipedOut).not.toContain('\x1b[');
+      expect(pipedOut).not.toContain('\x1b]8;');
+
+      // Accessible mode strips styling even on a truecolor TTY
+      const accessibleChunks: string[] = [];
+      const accessibleStdout = {
+        getColorDepth: () => 24,
+        write: (chunk: string | Uint8Array) => {
+          accessibleChunks.push(String(chunk));
+          return true;
+        },
+      } as unknown as NodeJS.WriteStream;
+      const accessibleController = createInlineFrameController(accessibleStdout, { accessible: true });
+      accessibleController.renderFrame({
+        totalHistoryLines: 1,
+        immutableHistoryLines: 1,
+        streamingActive: false,
+        readHistorySlice: () => [styledHistoryLine],
+        footerLines: [hostileFooterLine],
+      });
+      const accessibleOut = accessibleChunks.join('');
+      expect(accessibleOut).toContain('Hi\n');
+      expect(accessibleOut).toContain('XY\n');
+      expect(accessibleOut).not.toContain('\x1b[');
+      expect(accessibleOut).not.toContain('\x1b]8;');
+
+      // DiffEngine handles #rgb 3-digit hex identically to inline mode and rejects trailing-garbage hex
+      const diffBuf = new TerminalBuffer(2, 1);
+      diffBuf.setCell(0, 0, { char: 'A', fg: '#f0a' });
+      diffBuf.setCell(1, 0, { char: 'B', fg: '#ff0000extra' });
+      const diffOut = new DiffEngine({ capability: 'truecolor', syncedOutput: false }).diff(null, diffBuf);
+      expect(diffOut).toContain('\x1b[38;2;255;0;170mA');
+      expect(diffOut).not.toContain('\x1b[38;2;255;0;0mB');
+      expect(diffOut).toContain('B');
+
       const compWrites: string[] = [];
       const fakeStdout = {
         getColorDepth: () => 24,

@@ -58,10 +58,17 @@ export function scanTestSource(file: string, text: string): ScanFinding[] {
       if (ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
       else for (const element of bindings.elements) aliases.set(element.name.text, (element.propertyName ?? element.name).text);
     }
-    if (TIMER_PROMISE_MODULES.has(from) && bindings && ts.isNamedImports(bindings)) {
-      for (const element of bindings.elements) {
-        const imported = (element.propertyName ?? element.name).text;
-        if (imported === 'setTimeout' || imported === 'scheduler') report(element, `${imported} from ${from} (a promise resolved by a timer)`);
+    if (TIMER_PROMISE_MODULES.has(from)) {
+      if (statement.importClause?.name) {
+        report(statement.importClause.name, `default import from ${from} (use named non-timer imports only)`);
+      }
+      if (bindings && ts.isNamespaceImport(bindings)) {
+        report(bindings, `namespace import from ${from} (use named non-timer imports only)`);
+      } else if (bindings && ts.isNamedImports(bindings)) {
+        for (const element of bindings.elements) {
+          const imported = (element.propertyName ?? element.name).text;
+          if (imported === 'setTimeout' || imported === 'scheduler') report(element, `${imported} from ${from} (a promise resolved by a timer)`);
+        }
       }
     }
   }

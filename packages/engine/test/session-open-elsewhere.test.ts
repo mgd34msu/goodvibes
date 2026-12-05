@@ -2,7 +2,7 @@
 // Red when: The session lock check stops seeing a session another process holds, so a second terminal opens or claims it, or the lock sweep removes a held lock; or the session store lets a second process open, save over or delete a session file another process holds.
 
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSessionSurface } from '../platform/src/platform/runtime/session-surface.ts';
@@ -77,6 +77,9 @@ test('the session file another process has open is not opened, saved over or del
     reader.releaseLock();
     const file = join(sessionsDir, 'one.jsonl');
     const written = readFileSync(file, 'utf-8');
+    if (process.platform !== 'win32') {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    }
 
     // The second terminal, over the same sessions folder.
     const here = new SessionManager(root, { sessionsDir });

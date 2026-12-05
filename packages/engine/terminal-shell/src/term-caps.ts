@@ -109,36 +109,51 @@ export { probeUnicodeSupport } from './renderer/lane-graph-glyphs.js';
 // Color parsing helpers
 // ---------------------------------------------------------------------------
 
-/** Parse "#rrggbb" → [r, g, b]. Returns null for invalid input. */
+const STRICT_HEX6_RE = /^#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})$/;
+const STRICT_HEX3_RE = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/;
+const STRICT_RGB_RE = /^(\d{1,3});(\d{1,3});(\d{1,3})$/;
+const STRICT_PALETTE_INDEX_RE = /^\d{1,3}$/;
+
+/** Parse strict "#rrggbb" or "#rgb" → [r, g, b]. Returns null for invalid input. */
 function parseHex(hex: string): [number, number, number] | null {
-  if (hex.length === 7 && hex[0] === '#') {
-    const r = parseInt(hex.slice(1, 3), 16);
-    const g = parseInt(hex.slice(3, 5), 16);
-    const b = parseInt(hex.slice(5, 7), 16);
-    if (!isNaN(r) && !isNaN(g) && !isNaN(b)) return [r, g, b];
+  const m6 = STRICT_HEX6_RE.exec(hex);
+  if (m6) {
+    return [parseInt(m6[1]!, 16), parseInt(m6[2]!, 16), parseInt(m6[3]!, 16)];
+  }
+  const m3 = STRICT_HEX3_RE.exec(hex);
+  if (m3) {
+    return [
+      parseInt(m3[1]! + m3[1]!, 16),
+      parseInt(m3[2]! + m3[2]!, 16),
+      parseInt(m3[3]! + m3[3]!, 16),
+    ];
   }
   return null;
 }
 
 /**
- * Parse a sanitized color string in one of two forms:
- *   - "#rrggbb"  → RGB tuple
- *   - "r;g;b"    → RGB tuple (already decomposed by sanitizeColor)
- *   - "N"        → null (already a palette index, pass through)
- * Returns [r, g, b] or null (non-RGB / palette index).
+ * Parse a color string in one of two strict RGB forms:
+ *   - "#rrggbb" / "#rgb" → RGB tuple
+ *   - "r;g;b" (0..255)   → RGB tuple
+ * Returns [r, g, b] or null for palette indices and invalid strings.
  */
 function parseRgbString(color: string): [number, number, number] | null {
   if (color.startsWith('#')) return parseHex(color);
-  if (color.includes(';')) {
-    const parts = color.split(';');
-    if (parts.length === 3) {
-      const r = parseInt(parts[0]!, 10);
-      const g = parseInt(parts[1]!, 10);
-      const b = parseInt(parts[2]!, 10);
-      if (!isNaN(r) && !isNaN(g) && !isNaN(b)) return [r, g, b];
-    }
+  const match = STRICT_RGB_RE.exec(color);
+  if (match) {
+    const r = Number(match[1]);
+    const g = Number(match[2]);
+    const b = Number(match[3]);
+    if (r <= 255 && g <= 255 && b <= 255) return [r, g, b];
   }
   return null;
+}
+
+/** Parse a strict xterm-256 palette index ("0".."255"). Returns canonical decimal string or null. */
+function parsePaletteIndex(color: string): string | null {
+  if (!STRICT_PALETTE_INDEX_RE.test(color)) return null;
+  const idx = Number(color);
+  return idx >= 0 && idx <= 255 ? String(idx) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,18 +318,19 @@ export function downsampleColor(
   if (caps.capability === 'none') return null;
 
   const rgb = parseRgbString(rawColor);
+  const paletteIdx = rgb ? null : parsePaletteIndex(rawColor);
 
   if (caps.capability === 'truecolor') {
     // Pass hex through as r;g;b decomposed, pass r;g;b through as-is
     if (rgb) return `${rgb[0]};${rgb[1]};${rgb[2]}`;
-    // Already a palette index, emit as 256-color
-    return rawColor; // caller will use 38;5;N or 48;5;N
+    // Validated 0..255 palette index, emit as 256-color; reject invalid strings
+    return paletteIdx;
   }
 
   if (caps.capability === 'ansi256') {
     if (rgb) return String(nearestAnsi256(rgb[0], rgb[1], rgb[2]));
-    // Already a palette index, pass through
-    return rawColor;
+    // Validated 0..255 palette index; reject invalid strings
+    return paletteIdx;
   }
 
   // basic16

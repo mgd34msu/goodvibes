@@ -1,4 +1,5 @@
-import { existsSync, fstatSync, mkdirSync, readFileSync, readSync, readdirSync, statSync, writeFileSync, unlinkSync, renameSync, openSync, fsyncSync, closeSync } from 'fs';
+import { constants, existsSync, fchmodSync, fstatSync, mkdirSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, renameSync, openSync, fsyncSync, closeSync, writeSync } from 'fs';
+import { randomUUID } from 'node:crypto';
 import { basename, join } from 'path';
 import { logger } from '../utils/logger.js';
 import type { OwnerStamp } from '../utils/owner-stamp.js';
@@ -382,28 +383,63 @@ export class SessionManager {
    * (atomicWriteSecretFile), which performs both fsyncs.
    */
   private _atomicWrite(filePath: string, content: string, bless: boolean): void {
-    const tmpPath = join(this.sessionsDir, `.tmp-${process.pid}-${Date.now()}`);
-    writeFileSync(tmpPath, content, 'utf-8');
-    // fsync the file to flush data buffers before rename
-    const fileFd = openSync(tmpPath, 'r+');
-    let written: string;
+    const tmpPath = join(this.sessionsDir, `.tmp-${process.pid}-${Date.now()}-${randomUUID()}`);
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    const bytes = Buffer.from(content, 'utf-8');
+    let fileFd: number | undefined;
+    let created = false;
+    let renamed = false;
     try {
+      fileFd = openSync(tmpPath, flags, 0o600);
+      created = true;
+      if (process.platform !== 'win32') {
+        fchmodSync(fileFd, 0o600);
+      }
+      let offset = 0;
+      while (offset < bytes.byteLength) {
+        const writtenBytes = writeSync(fileFd, bytes, offset, bytes.byteLength - offset);
+        if (writtenBytes <= 0) {
+          throw new Error(`Short write while saving session file ${filePath}`);
+        }
+        offset += writtenBytes;
+      }
       fsyncSync(fileFd);
       // The rename keeps the inode, size and time: this is the file's identity once published.
-      written = fileIdentityOf(fileFd);
-    } finally {
-      closeSync(fileFd);
+      const written = fileIdentityOf(fileFd);
+      const fdToClose = fileFd;
+      fileFd = undefined;
+      closeSync(fdToClose);
+
+      renameSync(tmpPath, filePath);
+      renamed = true;
+      // What this process now knows the file to be; a write that did not start from a current copy leaves the old
+      // (now stale) identity, so a later save of an older copy is still refused.
+      if (bless) knownSessionFiles.set(filePath, written);
+    } catch (err) {
+      if (fileFd !== undefined) {
+        try { closeSync(fileFd); } catch { /* best-effort cleanup */ }
+      }
+      if (created && !renamed) {
+        try { unlinkSync(tmpPath); } catch { /* best-effort cleanup */ }
+      }
+      throw err;
     }
-    renameSync(tmpPath, filePath);
-    // What this process now knows the file to be; a write that did not start from a current copy leaves the old
-    // (now stale) identity, so a later save of an older copy is still refused.
-    if (bless) knownSessionFiles.set(filePath, written);
-    // fsync the directory to flush the directory entry (makes rename durable)
-    const dirFd = openSync(this.sessionsDir, 'r');
+
+    // Best-effort directory fsync after publication: on platforms/mounts where opening or
+    // fsyncing a directory is unsupported (e.g., Windows, certain FUSE/network filesystems),
+    // the rename already succeeded and must not unwind locks or report a false write failure.
     try {
-      fsyncSync(dirFd);
-    } finally {
-      closeSync(dirFd);
+      const dirFd = openSync(this.sessionsDir, 'r');
+      try {
+        fsyncSync(dirFd);
+      } finally {
+        closeSync(dirFd);
+      }
+    } catch (err) {
+      logger.warn('Failed to fsync sessions directory after atomic write', {
+        sessionsDir: this.sessionsDir,
+        error: summarizeError(err),
+      });
     }
   }
 
@@ -520,7 +556,7 @@ export class SessionManager {
     options: SessionSaveOptions = {},
   ): { filePath: string; sanitizedName: string } {
     if (!name || !name.trim()) throw new Error('Session name cannot be empty');
-    mkdirSync(this.sessionsDir, { recursive: true });
+    mkdirSync(this.sessionsDir, { recursive: true, mode: 0o700 });
     const sanitizedName = this.sanitizeName(name);
     const filePath = join(this.sessionsDir, `${sanitizedName}.jsonl`);
     // A session is written by the one terminal that has it open. Saving the one
@@ -666,7 +702,7 @@ export class SessionManager {
    */
   openForWriting(name: string): void {
     if (!name || !name.trim()) throw new Error('Session name cannot be empty');
-    mkdirSync(this.sessionsDir, { recursive: true });
+    mkdirSync(this.sessionsDir, { recursive: true, mode: 0o700 });
     const filePath = this._resolveSessionFile(name) ?? join(this.sessionsDir, `${this.sanitizeName(name)}.jsonl`);
     this.#holdOpen(filePath, basename(filePath).replace(/\.jsonl$/, ''));
   }

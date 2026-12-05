@@ -213,7 +213,7 @@ export function httpMethodLabel(method: string): string {
 // ── LLM metrics ──────────────────────────────────────────────────────────────
 
 /** Counter: total LLM requests started by provider, model (emitted on entry, before the call). */
-export const llmRequestsStarted = platformMeter.counter('llm.requests.started');
+export const llmRequestsStarted = rolledUpCounter(platformMeter.counter('llm.requests.started'));
 /** Counter: total LLM requests by provider, model, status (success/error). */
 export const llmRequestsTotal = rolledUpCounter(platformMeter.counter('llm.requests.total'));
 /** Histogram: LLM request latency in ms by provider, model. */
@@ -287,7 +287,7 @@ export const listenerErrorsTotal = rolledUpCounter(platformMeter.counter('listen
 
 // ── Jev judgment, sandbox, egress, codemode, MCP HTTP & rewind metrics ──────
 
-/** Counter: total Jev judgment evaluations by decision_site and outcome (judged/fallback/cached/error). */
+/** Counter: total Jev judgment evaluations by decision_site and outcome (model/cache/fallback/error). */
 export const jevDecisionsTotal = rolledUpCounter(platformMeter.counter('jev.decisions.total'));
 /** Histogram: Jev judgment latency in ms by decision_site. */
 export const jevDecisionDurationMs = rolledUpHistogram(platformMeter.histogram('jev.decision.duration_ms'));
@@ -325,7 +325,7 @@ export interface RuntimeMetricsBucket {
 export interface RuntimeMetricsSnapshot {
   readonly counters: {
     readonly http: { readonly requests: { readonly total: RuntimeMetricsBucket } };
-    readonly llm: { readonly requests: { readonly total: RuntimeMetricsBucket } };
+    readonly llm: { readonly requests: { readonly started: number; readonly total: RuntimeMetricsBucket } };
     readonly auth: { readonly success: { readonly total: number }; readonly failure: { readonly total: number } };
     readonly transport: { readonly retries_total: number };
     readonly [flatKey: string]: unknown;
@@ -341,6 +341,8 @@ export interface RuntimeMetricsSnapshot {
     readonly 'llm.request.duration_ms': HistogramSnapshot;
     readonly 'llm.tokens.input': HistogramSnapshot;
     readonly 'llm.tokens.output': HistogramSnapshot;
+    readonly 'jev.decision.duration_ms': HistogramSnapshot;
+    readonly 'codemode.duration_ms': HistogramSnapshot;
   };
   /** Per-model edit-failure + declared-exec-expectation-miss counts (see tool-format-telemetry.ts). */
   readonly toolFormat: {
@@ -373,6 +375,50 @@ export function snapshotMetrics(): RuntimeMetricsSnapshot {
     success: llmRequestsTotal.total({ status: 'success' }),
     error: llmRequestsTotal.total({ status: 'error' }),
   };
+  const llmRequestsStartedTotal = llmRequestsStarted.total();
+  const jevDecisionsSnapshot = {
+    model: jevDecisionsTotal.total({ outcome: 'model' }),
+    cache: jevDecisionsTotal.total({ outcome: 'cache' }),
+    fallback: jevDecisionsTotal.total({ outcome: 'fallback' }),
+    error: jevDecisionsTotal.total({ outcome: 'error' }),
+    total: jevDecisionsTotal.total(),
+  };
+  const jevTruthNotesSnapshot = {
+    owner: jevTruthNotesTotal.total({ truth_kind: 'owner' }),
+    outcome: jevTruthNotesTotal.total({ truth_kind: 'outcome' }),
+    total: jevTruthNotesTotal.total(),
+  };
+  const sandboxExecutionsSnapshot = {
+    ok: sandboxExecutionsTotal.total({ outcome: 'ok' }),
+    nonzero: sandboxExecutionsTotal.total({ outcome: 'nonzero' }),
+    aborted: sandboxExecutionsTotal.total({ outcome: 'aborted' }),
+    refused: sandboxExecutionsTotal.total({ outcome: 'refused' }),
+    error: sandboxExecutionsTotal.total({ outcome: 'error' }),
+    total: sandboxExecutionsTotal.total(),
+  };
+  const sandboxEgressSnapshot = {
+    allow: sandboxEgressTotal.total({ egress_action: 'allow' }),
+    deny: sandboxEgressTotal.total({ egress_action: 'deny' }),
+    dns_error: sandboxEgressTotal.total({ egress_action: 'dns_error' }),
+  };
+  const codemodeRunsSnapshot = {
+    success: codemodeRunsTotal.total({ outcome: 'success' }),
+    error: codemodeRunsTotal.total({ outcome: 'error' }),
+  };
+  const mcpHttpRequestsSnapshot = {
+    '2xx': mcpHttpRequestsTotal.total({ status_class: '2xx' }),
+    '4xx': mcpHttpRequestsTotal.total({ status_class: '4xx' }),
+    '5xx': mcpHttpRequestsTotal.total({ status_class: '5xx' }),
+  };
+  const rewindOperationsSnapshot = {
+    plan: rewindOperationsTotal.total({ operation: 'plan' }),
+    apply: rewindOperationsTotal.total({ operation: 'apply' }),
+    undo: rewindOperationsTotal.total({ operation: 'undo' }),
+    success: rewindOperationsTotal.total({ outcome: 'success' }),
+    refused: rewindOperationsTotal.total({ outcome: 'refused' }),
+    error: rewindOperationsTotal.total({ outcome: 'error' }),
+    total: rewindOperationsTotal.total(),
+  };
   return {
     counters: {
       http: {
@@ -382,6 +428,7 @@ export function snapshotMetrics(): RuntimeMetricsSnapshot {
       },
       llm: {
         requests: {
+          started: llmRequestsStartedTotal,
           total: llmRequestsSnapshot,
         },
       },
@@ -393,11 +440,19 @@ export function snapshotMetrics(): RuntimeMetricsSnapshot {
         retries_total: transportRetriesTotal.total(),
       },
       'http.requests.total': httpRequestsSnapshot,
+      'llm.requests.started': llmRequestsStartedTotal,
       'llm.requests.total': llmRequestsSnapshot,
       'auth.success.total': authSuccessTotal.value(),
       'auth.failure.total': authFailureTotal.value(),
       'transport.retries_total': transportRetriesTotal.total(),
       'listener_errors_total': listenerErrorsTotal.total(),
+      'jev.decisions.total': jevDecisionsSnapshot,
+      'jev.truth_notes.total': jevTruthNotesSnapshot,
+      'sandbox.executions.total': sandboxExecutionsSnapshot,
+      'sandbox.egress.total': sandboxEgressSnapshot,
+      'codemode.runs.total': codemodeRunsSnapshot,
+      'mcp.http.requests.total': mcpHttpRequestsSnapshot,
+      'rewind.operations.total': rewindOperationsSnapshot,
     },
     gauges: {
       sessions: {
@@ -420,6 +475,8 @@ export function snapshotMetrics(): RuntimeMetricsSnapshot {
       'llm.request.duration_ms': llmRequestDurationMs.merged(),
       'llm.tokens.input': llmTokensInput.merged(),
       'llm.tokens.output': llmTokensOutput.merged(),
+      'jev.decision.duration_ms': jevDecisionDurationMs.merged(),
+      'codemode.duration_ms': codemodeDurationMs.merged(),
     },
     // Per-model edit-failure + declared-exec-expectation-miss counts. Measurement
     // only: keyed by model id and failure class so tool-format regressions surface

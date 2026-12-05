@@ -288,12 +288,12 @@ export class InlineViewportRenderer {
   commitLines(lines: readonly string[]): void {
     if (lines.length === 0) return;
     if (this.accessible) {
-      const plain = lines.map((line) => sanitizeTerminalPlainText(line));
+      const plain = lines.map((line) => sanitizeTerminalPlainText(line).replace(/\n/g, ' '));
       allowTerminalWrite(() => this.stdout.write(`${plain.join('\n')}\n`));
       this.committedCount += plain.length;
       return;
     }
-    const sanitized = lines.map((line) => sanitizeTerminalOutput(stripCursorMarker(line)));
+    const sanitized = lines.map((line) => sanitizeTerminalOutput(stripCursorMarker(line)).replace(/\n/g, ' '));
     let out = this.clearPreviousInlineSequence();
     out += `${sanitized.join('\n')}\n`;
     if (this.previousLines.length > 0) {

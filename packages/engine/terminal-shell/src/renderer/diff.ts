@@ -16,8 +16,8 @@ import {
  * synchronized-output markers when supported.
  */
 export class DiffEngine {
-  private lastFg = '';
-  private lastBg = '';
+  private lastFg: string | null = null;
+  private lastBg: string | null = null;
   private lastBold = false;
   private lastDim = false;
   private lastUnderline = false;
@@ -39,8 +39,8 @@ export class DiffEngine {
   }
 
   public reset(): void {
-    this.lastFg = '';
-    this.lastBg = '';
+    this.lastFg = null;
+    this.lastBg = null;
     this.lastBold = false;
     this.lastDim = false;
     this.lastUnderline = false;
@@ -104,30 +104,15 @@ export class DiffEngine {
       (a.link ?? '') !== (b.link ?? '');
   }
 
-  /**
-   * Convert a raw color string (hex or r;g;b) to the "r;g;b" form expected
-   * by applyStyles.  For non-RGB palette indices the value is returned as-is.
-   * This mirrors the original sanitizeColor contract but is now capability-aware
-   * only in the sense of normalizing hex → "r;g;b", downsampling happens in
-   * applyStyles via downsampleColor.
-   */
-  private sanitizeColor(color: string): string {
-    if (color.startsWith('#')) {
-      const r = parseInt(color.slice(1, 3), 16);
-      const g = parseInt(color.slice(3, 5), 16);
-      const b = parseInt(color.slice(5, 7), 16);
-      return `${r};${g};${b}`;
-    }
-    return color;
-  }
-
   private applyStyles(cell: Cell): string {
-    // Normalize hex → r;g;b (for change-detection against lastFg/lastBg)
-    const fg = this.sanitizeColor(cell.fg);
-    const bg = this.sanitizeColor(cell.bg);
+    // Resolve and validate fg/bg via capability-aware downsampleColor so #rrggbb,
+    // #rgb, r;g;b, and 0..255 palette indices behave identically across fullscreen
+    // and inline renderers and malformed strings never emit broken SGR.
+    const fgOut = downsampleColor(cell.fg, this.caps, 'fg');
+    const bgOut = downsampleColor(cell.bg, this.caps, 'bg');
     const link = safeTerminalLink(cell.link) ?? '';
 
-    const changed = fg !== this.lastFg || bg !== this.lastBg ||
+    const changed = fgOut !== this.lastFg || bgOut !== this.lastBg ||
       cell.bold !== this.lastBold || cell.dim !== this.lastDim ||
       cell.underline !== this.lastUnderline || cell.italic !== this.lastItalic ||
       cell.strikethrough !== this.lastStrikethrough;
@@ -150,7 +135,6 @@ export class DiffEngine {
       }
 
       // Foreground color, capability-downsampled
-      const fgOut = downsampleColor(fg, this.caps, 'fg');
       if (fgOut !== null) {
         if (this.caps.capability === 'basic16') {
           // fgOut is already the numeric SGR code (e.g. "31", "92")
@@ -162,7 +146,6 @@ export class DiffEngine {
       }
 
       // Background color, capability-downsampled
-      const bgOut = downsampleColor(bg, this.caps, 'bg');
       if (bgOut !== null) {
         if (this.caps.capability === 'basic16') {
           // bgOut is already the numeric SGR code (e.g. "41", "102")
@@ -173,8 +156,8 @@ export class DiffEngine {
         }
       }
 
-      this.lastFg = fg;
-      this.lastBg = bg;
+      this.lastFg = fgOut;
+      this.lastBg = bgOut;
       this.lastBold = cell.bold;
       this.lastDim = cell.dim;
       this.lastUnderline = cell.underline;

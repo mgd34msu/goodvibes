@@ -16,6 +16,7 @@ import { ReviewTokenStore } from '../control-plane/review-tokens.js';
 import { TargetChangedError, targetRef, type TargetRef } from '../utils/target-ref.js';
 import { discardTurnAnchorsAfter, dropAnchorsAgainFor, restoreAnchorsDroppedBy } from './turn-anchors.js';
 import type { SessionSurface } from '../runtime/session-surface.js';
+import { rewindOperationsTotal } from '../runtime/metrics.js';
 import type {
   RewindAnchor,
   RewindApplyResult,
@@ -98,10 +99,26 @@ function conversationRevision(preview: { readonly messagesToDrop: number; readon
  * and scope, the workspace checkpoint it restores, and the conversation's
  * revision when it was counted (null when no conversation was counted).
  */
-function rewindTarget(anchor: RewindAnchor, scope: RewindScope, checkpointId: string | null, conversation: string | null): TargetRef<'rewind'> {
+function normalizeProject(project?: string): string | undefined {
+  if (project === undefined) return undefined;
+  const trimmed = project.trim();
+  if (trimmed.length === 0) return undefined;
+  // Strip trailing slashes except POSIX root "/" or Windows drive root "C:\" / "C:/".
+  if (/^([A-Za-z]:)?[/\\]+$/.test(trimmed)) return trimmed;
+  return trimmed.replace(/[/\\]+$/, '');
+}
+
+function rewindTarget(
+  anchor: RewindAnchor,
+  scope: RewindScope,
+  checkpointId: string | null,
+  conversation: string | null,
+  project?: string,
+): TargetRef<'rewind'> {
+  const boundProject = wants(scope, 'files') ? (normalizeProject(project) ?? null) : null;
   return targetRef('rewind', `${anchor.sessionId}:${anchor.turnId ?? 'latest'}:${scope}`,
-    { checkpoint: checkpointId, conversation },
-    { checkpoint: checkpointId ?? 'none', conversation: conversation ?? 'not counted' },
+    { project: boundProject, checkpoint: checkpointId, conversation },
+    { project: boundProject ?? 'default', checkpoint: checkpointId ?? 'none', conversation: conversation ?? 'not counted' },
     anchor.sessionId);
 }
 
@@ -150,17 +167,26 @@ export class UnifiedRewindService {
 
   /** Dry-run preview of a rewind + a single-use confirm token authorizing it. */
   async plan(anchor: RewindAnchor, scope: RewindScope, opts?: { readonly project?: string | undefined }): Promise<RewindPlan> {
-    const turnId = anchor.turnId ?? null;
-    const warnings: string[] = [];
-    const resolved = wants(scope, 'files') ? await this.resolveFiles(anchor, opts?.project) : null;
-    const files = resolved ? await this.planFiles(resolved, warnings) : null;
-    const counted = wants(scope, 'conversation') ? await this.planConversation(anchor, warnings) : null;
-    const conversation = counted?.plan ?? null;
-    if (scope === 'both' && resolved?.unmatchedTurn) warnings.push(unmatchedTurnReason(resolved.unmatchedTurn));
+    try {
+      const turnId = anchor.turnId ?? null;
+      const warnings: string[] = [];
+      const project = normalizeProject(opts?.project);
+      const resolved = wants(scope, 'files') ? await this.resolveFiles(anchor, project) : null;
+      const files = resolved ? await this.planFiles(resolved, warnings) : null;
+      const counted = wants(scope, 'conversation') ? await this.planConversation(anchor, warnings) : null;
+      const conversation = counted?.plan ?? null;
+      if (scope === 'both' && resolved?.unmatchedTurn) warnings.push(unmatchedTurnReason(resolved.unmatchedTurn));
 
-    const { token, expiresAt } = this.tokens.issue(rewindTarget(anchor, scope, resolved?.checkpoint?.id ?? null, counted?.revision ?? null));
-    this.emitEvent({ type: 'REWIND_PLANNED', sessionId: anchor.sessionId, turnId, scope }, anchor.sessionId);
-    return { sessionId: anchor.sessionId, turnId, scope, token, expiresAt, files, conversation, warnings };
+      const { token, expiresAt } = this.tokens.issue(
+        rewindTarget(anchor, scope, resolved?.checkpoint?.id ?? null, counted?.revision ?? null, project),
+      );
+      rewindOperationsTotal.add(1, { operation: 'plan', outcome: 'success' });
+      this.emitEvent({ type: 'REWIND_PLANNED', sessionId: anchor.sessionId, turnId, scope }, anchor.sessionId);
+      return { sessionId: anchor.sessionId, turnId, scope, token, expiresAt, files, conversation, warnings };
+    } catch (error) {
+      rewindOperationsTotal.add(1, { operation: 'plan', outcome: 'error' });
+      throw error;
+    }
   }
 
   /** Apply a planned rewind. No token → a non-error refusal naming the plan; bad token → RewindTokenError. */
@@ -169,6 +195,7 @@ export class UnifiedRewindService {
     // and truncate over each other and interleave their undo points. The
     // second is refused before it can spend a confirm token.
     if (this.applying.has(anchor.sessionId)) {
+      rewindOperationsTotal.add(1, { operation: 'apply', outcome: 'refused' });
       return {
         receipt: null,
         refused: true,
@@ -182,7 +209,15 @@ export class UnifiedRewindService {
     }
     this.applying.add(anchor.sessionId);
     try {
-      return await this.applyNow(anchor, scope, opts);
+      const result = await this.applyNow(anchor, scope, opts);
+      rewindOperationsTotal.add(1, { operation: 'apply', outcome: result.refused ? 'refused' : 'success' });
+      return result;
+    } catch (error) {
+      rewindOperationsTotal.add(1, {
+        operation: 'apply',
+        outcome: error instanceof TargetChangedError || error instanceof RewindTokenError ? 'refused' : 'error',
+      });
+      throw error;
     } finally {
       this.applying.delete(anchor.sessionId);
     }
@@ -206,12 +241,13 @@ export class UnifiedRewindService {
         },
       };
     }
-    const resolved = wants(scope, 'files') ? await this.resolveFiles(anchor) : null;
+    const project = normalizeProject(opts.project);
+    const resolved = wants(scope, 'files') ? await this.resolveFiles(anchor, project) : null;
     // The conversation is counted again now: a message that arrived after the
     // plan would otherwise be cut by a rewind that never showed it.
     const preview = wants(scope, 'conversation') && this.conversation ? await this.previewNow(anchor) : null;
     const spent = this.tokens.consume(opts.confirmToken,
-      rewindTarget(anchor, scope, resolved?.checkpoint?.id ?? null, preview?.revision ?? null));
+      rewindTarget(anchor, scope, resolved?.checkpoint?.id ?? null, preview?.revision ?? null, project));
     if (!spent.ok && spent.reason === 'changed' && spent.reviewed) {
       throw new TargetChangedError(spent.reviewed, spent.changes ?? [],
         `rewind.plan with sessionId ${anchor.sessionId}${turnId ? `, turnId ${turnId}` : ''} and scope ${scope}`);

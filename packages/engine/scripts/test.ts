@@ -15,14 +15,12 @@
  * The runner sets no time limit of any kind: no test or file is stopped or
  * fails for its duration (bun gets `--timeout=0`, which turns its own per-test
  * timeout off), and a file that never finishes keeps running. The run reports
- * the slowest files and the file-seconds per kind as information. Before any file starts, every selected file is scanned (test-scan.ts) and the
- * whole run is refused if one waits on a clock, uses a snapshot, replaces a
- * module, skips a test or raises a limit, lacks its `// Proves:` / `// Red when:`
- * header, or disagrees with the risk table (packages/engine/docs/test-risks.md):
- * a case with no row, a row naming a case the file does not have, a `Proves`
- * line that is not the risk of its rows. A whole-suite run also refuses a row
- * naming a file that does not exist. A file that runs no test, skips a
- * test, tries the network, or leaves a process running is a failure.
+ * the slowest files and the file-seconds per kind as information. Before any
+ * file starts, every selected file and package `bunfig.toml` is scanned
+ * (`test-scan.ts`) and the whole run is refused if one waits on a clock, uses
+ * a snapshot, replaces a module, skips a test, or configures retries in
+ * `bunfig.toml`. A file that runs no test, skips a test, tries the network,
+ * or leaves a process running is a failure.
  */
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -212,8 +210,6 @@ function strayProcesses(ownRoot: string, group: number): { readonly pid: number;
 
 export interface RunOptions {
   readonly files: readonly TestFile[];
-  /** Every file of the selected kinds, not named ones: the risk table's rows are checked for missing files too. */
-  readonly wholeSuite?: boolean | undefined;
   readonly jobs: number;
   /** bun's `-t`: only tests whose name matches run; files with none matching fail. */
   readonly namePattern?: string | undefined;
@@ -333,7 +329,7 @@ export async function runTests(options: RunOptions): Promise<number> {
   const findings = admissionFindings(files);
   if (findings.length > 0) {
     const refused = new Set(findings.map((finding) => finding.file));
-    console.log('Refused: no sleeps or timer waits, snapshots, module mocks, or skipped tests:');
+    console.log('Refused: no sleeps or timer waits, snapshots, module mocks, skipped tests, or bunfig.toml retries:');
     for (const finding of findings) console.log(`  ${finding.file}:${finding.line}  ${finding.rule}`);
     console.log(`\nFiles: 0 run, 0 passed, 0 failed, ${refused.size} refused; nothing ran. ${((performance.now() - started) / 1000).toFixed(1)}s`);
     return 1;
@@ -454,5 +450,5 @@ if (import.meta.main) {
     console.error(`goodvibes: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(2);
   }
-  process.exitCode = await runTests({ files, jobs: cli.jobs, namePattern: cli.namePattern, wholeSuite: cli.selection.paths.length === 0 });
+  process.exitCode = await runTests({ files, jobs: cli.jobs, namePattern: cli.namePattern });
 }

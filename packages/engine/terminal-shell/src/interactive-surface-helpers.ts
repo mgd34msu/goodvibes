@@ -30,6 +30,8 @@ import {
   InlineViewportRenderer,
   type HardwareCursorPosition,
 } from './renderer/inline-renderer.js';
+import { safeTerminalLink } from './ansi-sanitize.js';
+import { downsampleColor, probeTermCaps, type TermColorCaps } from './term-caps.js';
 import { allowTerminalWrite } from './terminal-write.js';
 
 /** Default directories scanned for custom JSON theme files (project overrides global). */
@@ -208,6 +210,15 @@ export function createBugDiagnosticsCollector(deps: {
   };
 }
 
+const CELL_CTRL_WHITESPACE_RE = /[\t\n\r]/g;
+const CELL_CTRL_STRIP_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
+/** Sanitize a single grid cell's character payload so it cannot smuggle terminal escapes, newlines, or cursor markers. */
+function sanitizeCellChar(char: string): string {
+  const raw = char || ' ';
+  return raw.replace(CELL_CTRL_WHITESPACE_RE, ' ').replace(CELL_CTRL_STRIP_RE, '');
+}
+
 /**
  * Convert a `Line` cell array into a trimmed plain string for inline/accessible rendering.
  */
@@ -215,9 +226,123 @@ export function gridLineToPlainString(line: Line): string {
   let out = '';
   for (const cell of line) {
     if (cell.char === '') continue;
-    out += cell.char || ' ';
+    out += sanitizeCellChar(cell.char);
   }
   return out.replace(/\s+$/g, '');
+}
+
+/**
+ * Convert a `Line` cell array into a styled ANSI string (SGR attributes, capability-
+ * downsampled colors, and sanitized OSC 8 hyperlinks) for `--inline` rendering.
+ * Trailing unstyled whitespace is trimmed while styled trailing cells (e.g. tinted
+ * bars or underlined blanks) are preserved, and open styles/links are always reset.
+ */
+function gridLineToStyledString(line: Line, caps: TermColorCaps): string {
+  let lastContentIdx = -1;
+  for (let i = line.length - 1; i >= 0; i--) {
+    const cell = line[i]!;
+    if (cell.char === '') continue;
+    const ch = sanitizeCellChar(cell.char);
+    const resolvedBg = downsampleColor(cell.bg, caps, 'bg');
+    if (
+      (ch !== '' && ch !== ' ')
+      || resolvedBg !== null
+      || cell.underline
+      || cell.strikethrough
+      || Boolean(safeTerminalLink(cell.link))
+    ) {
+      lastContentIdx = i;
+      break;
+    }
+  }
+  if (lastContentIdx < 0) return '';
+
+  let out = '';
+  let lastFgOut: string | null = null;
+  let lastBgOut: string | null = null;
+  let lastBold = false;
+  let lastDim = false;
+  let lastUnderline = false;
+  let lastItalic = false;
+  let lastStrikethrough = false;
+  let lastLink = '';
+  let hasActiveSgr = false;
+
+  for (let i = 0; i <= lastContentIdx; i++) {
+    const cell = line[i]!;
+    if (cell.char === '') continue;
+
+    const fgOut = downsampleColor(cell.fg, caps, 'fg');
+    const bgOut = downsampleColor(cell.bg, caps, 'bg');
+    const link = safeTerminalLink(cell.link) ?? '';
+
+    const styleChanged =
+      fgOut !== lastFgOut
+      || bgOut !== lastBgOut
+      || cell.bold !== lastBold
+      || cell.dim !== lastDim
+      || cell.underline !== lastUnderline
+      || cell.italic !== lastItalic
+      || cell.strikethrough !== lastStrikethrough;
+
+    if (styleChanged) {
+      let sgr = '';
+      if (cell.bold) sgr += '\x1b[1m';
+      if (cell.dim) sgr += '\x1b[2m';
+      if (cell.italic) sgr += '\x1b[3m';
+      if (cell.underline) sgr += '\x1b[4m';
+      if (cell.strikethrough) sgr += '\x1b[9m';
+
+      if (fgOut !== null) {
+        if (caps.capability === 'basic16') {
+          sgr += `\x1b[${fgOut}m`;
+        } else {
+          sgr += fgOut.includes(';') ? `\x1b[38;2;${fgOut}m` : `\x1b[38;5;${fgOut}m`;
+        }
+      }
+
+      if (bgOut !== null) {
+        if (caps.capability === 'basic16') {
+          sgr += `\x1b[${bgOut}m`;
+        } else {
+          sgr += bgOut.includes(';') ? `\x1b[48;2;${bgOut}m` : `\x1b[48;5;${bgOut}m`;
+        }
+      }
+
+      if (hasActiveSgr) {
+        out += '\x1b[0m';
+      }
+      if (sgr !== '') {
+        out += sgr;
+        hasActiveSgr = true;
+      } else {
+        hasActiveSgr = false;
+      }
+
+      lastFgOut = fgOut;
+      lastBgOut = bgOut;
+      lastBold = cell.bold;
+      lastDim = cell.dim;
+      lastUnderline = cell.underline;
+      lastItalic = cell.italic;
+      lastStrikethrough = cell.strikethrough;
+    }
+
+    if (link !== lastLink) {
+      out += link ? `\x1b]8;;${link}\x1b\\` : '\x1b]8;;\x1b\\';
+      lastLink = link;
+    }
+
+    out += sanitizeCellChar(cell.char);
+  }
+
+  if (lastLink) {
+    out += '\x1b]8;;\x1b\\';
+  }
+  if (hasActiveSgr) {
+    out += '\x1b[0m';
+  }
+  return out;
 }
 
 /**
@@ -353,7 +478,14 @@ export function createInlineFrameController(
   options: { readonly accessible?: boolean | undefined } = {},
 ): InlineFrameController {
   const accessible = options.accessible === true;
-  const renderer = new InlineViewportRenderer(stdout, { accessible });
+  const caps: TermColorCaps = probeTermCaps(stdout as NodeJS.WriteStream);
+  const renderer = new InlineViewportRenderer(stdout, {
+    accessible,
+    synchronizedOutput: !accessible && caps.syncedOutput,
+  });
+  const formatLine = accessible || caps.capability === 'none'
+    ? gridLineToPlainString
+    : (line: Line) => gridLineToStyledString(line, caps);
   let committedHistoryLines = 0;
   let overlayAltScreenActive = false;
   let syncCommittedAfterResize = false;
@@ -404,17 +536,17 @@ export function createInlineFrameController(
       }
       if (finalizedLimit > committedHistoryLines) {
         const deltaCount = finalizedLimit - committedHistoryLines;
-        const delta = readHistorySlice(committedHistoryLines, deltaCount).map(gridLineToPlainString);
+        const delta = readHistorySlice(committedHistoryLines, deltaCount).map(formatLine);
         renderer.commitLines(delta);
         committedHistoryLines = finalizedLimit;
       }
 
       const mutableTailCount = Math.max(0, totalHistoryLines - committedHistoryLines);
       const mutableTailStrings = !accessible && mutableTailCount > 0
-        ? readHistorySlice(committedHistoryLines, mutableTailCount).map(gridLineToPlainString)
+        ? readHistorySlice(committedHistoryLines, mutableTailCount).map(formatLine)
         : [];
-      const extraStrings = (extraInlineLines ?? []).map(gridLineToPlainString);
-      const footerStrings = footerLines.map(gridLineToPlainString);
+      const extraStrings = (extraInlineLines ?? []).map(formatLine);
+      const footerStrings = footerLines.map(formatLine);
       const inlineLines = [...mutableTailStrings, ...extraStrings, ...footerStrings];
       const prefixRowCount = mutableTailStrings.length + extraStrings.length;
       const adjustedCursor = cursor

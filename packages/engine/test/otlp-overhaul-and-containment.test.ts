@@ -23,12 +23,22 @@ import {
   withActiveTraceContext,
 } from '../platform/src/platform/runtime/telemetry/index.js';
 import {
+  codemodeDurationMs,
   codemodeRunsTotal,
+  jevDecisionDurationMs,
   jevDecisionsTotal,
+  jevTruthNotesTotal,
+  llmRequestsStarted,
   mcpHttpRequestsTotal,
   resetMetrics,
   sandboxEgressTotal,
+  sandboxExecutionsTotal,
+  snapshotMetrics,
 } from '../platform/src/platform/runtime/metrics.js';
+import { RewindTokenError, UnifiedRewindService } from '../platform/src/platform/rewind/service.js';
+import { TargetChangedError } from '../platform/src/platform/utils/target-ref.js';
+import { createRewindUndoHandler } from '../platform/src/platform/control-plane/routes/rewind.js';
+import { scanTestSource } from '../scripts/test-scan.js';
 import { injectTraceparent, injectTraceparentAsync } from '../transport-core/src/otel.js';
 import { logger } from '../platform/src/platform/utils/logger.js';
 import { syntheticCredential } from '../platform/src/platform/utils/fixture-credentials.js';
@@ -815,5 +825,127 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     );
     expect(storeLimitRes.success).toBe(false);
     expect(storeLimitRes.error).toContain('256');
+
+    // UnifiedRewindService binds opts.project into confirm tokens (blocking cross-project replay),
+    // records TargetChangedError as refused, wires rewind.operations.total across plan/apply/undo,
+    // and snapshotMetrics() exposes all v3.8 platformMeter counters & histograms + llm.requests.started.
+    resetMetrics();
+    const resolvedProjects: Array<string | undefined> = [];
+    const restoredIds: string[] = [];
+    const projectWorkspace = {
+      async list() {
+        return [{ id: 'cp-shared-id', turnId: 'turn-1', createdAt: 100, label: 'shared cp' }];
+      },
+      async diff() {
+        return { files: ['a.ts'] };
+      },
+      async restore(id: string) {
+        restoredIds.push(id);
+        return { checkpointId: id, safetyCheckpointId: 'cp-safety', restoredFiles: ['a.ts'], removedFiles: [] };
+      },
+    };
+    const rewindService = new UnifiedRewindService({
+      workspaceFor: (_sessionId, project) => {
+        resolvedProjects.push(project);
+        return project === '/repo/proj-a' || project === '/repo/proj-b' ? projectWorkspace : null;
+      },
+    });
+    const planA = await rewindService.plan({ sessionId: 'sess-proj', turnId: 'turn-1' }, 'files', { project: '/repo/proj-a' });
+    expect(planA.files?.checkpointId).toBe('cp-shared-id');
+    // Replaying Project A's token against Project B must throw TargetChangedError even with identical checkpoint IDs,
+    // and record as refused (not error).
+    await expect(
+      rewindService.apply({ sessionId: 'sess-proj', turnId: 'turn-1' }, 'files', { confirmToken: planA.token, project: '/repo/proj-b' }),
+    ).rejects.toBeInstanceOf(TargetChangedError);
+    expect(restoredIds).toEqual([]);
+
+    // Trailing slash on opts.project normalizes identically between plan() and apply().
+    const plan = await rewindService.plan({ sessionId: 'sess-proj', turnId: 'turn-1' }, 'files', { project: '/repo/proj-b/' });
+    expect(plan.files?.checkpointId).toBe('cp-shared-id');
+    const refusedApply = await rewindService.apply({ sessionId: 'sess-proj', turnId: 'turn-1' }, 'files', { project: '/repo/proj-b' });
+    expect(refusedApply.refused).toBe(true);
+    // Unknown/invalid confirmToken throws RewindTokenError and records as refused (not error).
+    await expect(
+      rewindService.apply({ sessionId: 'sess-proj', turnId: 'turn-1' }, 'files', { confirmToken: 'unknown-token', project: '/repo/proj-b' }),
+    ).rejects.toBeInstanceOf(RewindTokenError);
+    const applied = await rewindService.apply(
+      { sessionId: 'sess-proj', turnId: 'turn-1' },
+      'files',
+      { confirmToken: plan.token, project: '/repo/proj-b' },
+    );
+    expect(applied.refused).toBe(false);
+    expect(restoredIds).toEqual(['cp-shared-id']);
+    expect(resolvedProjects).toEqual(['/repo/proj-a', '/repo/proj-b', '/repo/proj-b', '/repo/proj-b', '/repo/proj-b']);
+
+    // Verify rewind.undo records both refused and success outcomes.
+    const undoHandler = createRewindUndoHandler(
+      rewindService,
+      {
+        local: {
+          messagesSinceRewind: (id: string) => (id === 'snap-ok' ? 0 : null),
+          restoreBefore: (id: string) => id === 'snap-ok',
+        },
+      },
+      () => ['owner-1'],
+    );
+    const undoInvocation = (undoSnapshotId: string) => ({
+      methodId: 'rewind.undo',
+      body: { sessionId: 'sess-proj', undoSnapshotId },
+      context: { principal: 'owner-1', role: 'owner', scopes: ['session.steer'], surface: 'webui' },
+    }) as unknown as Parameters<typeof undoHandler>[0];
+    const undoRefused = await undoHandler(undoInvocation('snap-missing')) as { undone: boolean };
+    expect(undoRefused.undone).toBe(false);
+    const undoOk = await undoHandler(undoInvocation('snap-ok')) as { undone: boolean };
+    expect(undoOk.undone).toBe(true);
+
+    llmRequestsStarted.add(1, { provider: 'test', model: 'm1' });
+    jevDecisionsTotal.add(1, { decision_site: 'gate', outcome: 'model' });
+    jevDecisionsTotal.add(1, { decision_site: 'gate', outcome: 'cache' });
+    jevDecisionDurationMs.record(12, { decision_site: 'gate' });
+    jevTruthNotesTotal.add(1, { truth_kind: 'owner' });
+    sandboxExecutionsTotal.add(1, { sandbox_backend: 'bubblewrap', outcome: 'ok' });
+    sandboxEgressTotal.add(1, { egress_action: 'allow' });
+    codemodeRunsTotal.add(1, { outcome: 'success' });
+    codemodeDurationMs.record(25, { outcome: 'success' });
+    mcpHttpRequestsTotal.add(1, { mcp_method: 'POST', status_class: '2xx' });
+    const snap = snapshotMetrics();
+    expect(snap.counters['llm.requests.started']).toBe(1);
+    expect(snap.counters['jev.decisions.total']).toEqual({
+      model: 1,
+      cache: 1,
+      fallback: 0,
+      error: 0,
+      total: 2,
+    });
+    expect((snap.counters['jev.truth_notes.total'] as Record<string, number>)['owner']).toBe(1);
+    expect((snap.counters['sandbox.executions.total'] as Record<string, number>)['ok']).toBe(1);
+    expect((snap.counters['sandbox.egress.total'] as Record<string, number>)['allow']).toBe(1);
+    expect((snap.counters['codemode.runs.total'] as Record<string, number>)['success']).toBe(1);
+    expect((snap.counters['mcp.http.requests.total'] as Record<string, number>)['2xx']).toBe(1);
+    expect(snap.counters['rewind.operations.total']).toEqual({
+      plan: 2,
+      apply: 4,
+      undo: 2,
+      success: 4,
+      refused: 4,
+      error: 0,
+      total: 8,
+    });
+    expect(snap.histograms['jev.decision.duration_ms'].count).toBe(1);
+    expect(snap.histograms['codemode.duration_ms'].count).toBe(1);
+
+    // test-scan catches namespace and default imports of timers/promises (closing destructuring/aliasing/bracket bypasses).
+    const nsScan = scanTestSource(
+      'synthetic.test.ts',
+      "import * as tp from 'node:timers/promises';\nconst { setTimeout: delay } = tp;\nasync function f() { await delay(1); }\n",
+    );
+    expect(nsScan.length).toBe(1);
+    expect(nsScan[0]!.rule).toContain('namespace import from node:timers/promises');
+    const defScan = scanTestSource(
+      'synthetic-default.test.ts',
+      "import tp from 'timers/promises';\nasync function f() { await tp['setTimeout'](1); }\n",
+    );
+    expect(defScan.length).toBe(1);
+    expect(defScan[0]!.rule).toContain('default import from timers/promises');
   });
 });

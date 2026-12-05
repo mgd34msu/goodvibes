@@ -1,8 +1,7 @@
-import { writeJsonFileAtomic } from '@goodvibes/engine/platform/platform/state/durable-file-io';
+import { AtomicWriteDurabilityError, writeFileAtomic, writeJsonFileAtomic } from '@goodvibes/engine/platform/platform/state/durable-file-io';
 import { getSharedNotificationFeed } from '../../views/notifications-feed.ts';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { writeFile } from 'node:fs/promises';
 import type { CommandContext } from '../command-registry.ts';
 import {
   type ExportMessage,
@@ -149,24 +148,58 @@ export async function shareConversation(ctx: CommandContext, input: ShareInput):
       }
 
       if (!current()) return;
-      const { mkdirSync } = await import('node:fs');
+      const { closeSync, fsyncSync, mkdirSync, openSync } = await import('node:fs');
       const { dirname, basename } = await import('node:path');
       if (!current()) return;
-      try {
-        mkdirSync(dirname(outputPath), { recursive: true });
-      } catch (mkdirErr) {
-        logger.warn(
-          `[share] mkdir failed for ${dirname(outputPath)}:`,
-          mkdirErr instanceof Error ? { message: mkdirErr.message } : undefined,
-        );
+      let createdDirRoot: string | undefined;
+      if (pathArgs.length === 0) {
+        // Default ~/goodvibes-exports directory is created owner-private (0700).
+        try {
+          createdDirRoot = mkdirSync(dirname(outputPath), { recursive: true, mode: 0o700 });
+        } catch (mkdirErr) {
+          logger.warn(
+            `[share] mkdir failed for ${dirname(outputPath)}:`,
+            mkdirErr instanceof Error ? { message: mkdirErr.message } : undefined,
+          );
+        }
       }
 
       try {
-        await writeFile(outputPath, outputContent, { encoding: 'utf-8', signal: sourceSignal });
+        writeFileAtomic(outputPath, outputContent, {
+          mode: 0o600,
+          durable: true,
+          assertCurrent: () => {
+            if (!current()) throw new Error('Export cancelled');
+          },
+        });
       } catch (err) {
         if (!current()) return;
-        ctx.print(`Failed to write export: ${summarizeError(err)}`);
-        return;
+        if (err instanceof AtomicWriteDurabilityError && err.phase === 'published-indeterminate') {
+          // The file is already atomically published at outputPath with mode 0o600;
+          // only post-rename directory fsync failed (e.g. unsupported filesystem).
+          logger.warn('[share] export published, directory fsync indeterminate:', {
+            outputPath,
+            error: summarizeError(err.cause ?? err),
+          });
+        } else {
+          const underlying = err instanceof AtomicWriteDurabilityError ? (err.cause ?? err) : err;
+          ctx.print(`Failed to write export: ${summarizeError(underlying)}`);
+          return;
+        }
+      }
+
+      if (createdDirRoot) {
+        // Best-effort sync of the parent holding the newly created ~/goodvibes-exports directory.
+        try {
+          const parentFd = openSync(dirname(createdDirRoot), 'r');
+          try {
+            fsyncSync(parentFd);
+          } finally {
+            closeSync(parentFd);
+          }
+        } catch {
+          // Best-effort durability only; export is already published.
+        }
       }
 
       if (!current()) return;

@@ -3,27 +3,37 @@
  * resolution, isolation restarts, graceful disconnects, drop handling, and
  * lifecycle-managed reconnects.
  */
+import { createHash } from 'node:crypto';
 import { prepareExternalExecution } from '../permissions/external-execution.js';
 import { executePolicyCheck } from '../gate/execute-policy-check.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
+import {
+  hostIsApproved,
+  parseApprovedHosts,
+  PRIVATE_DELIVERY_HOSTS_SETTING,
+} from '../runtime/network/destination.js';
 import { McpClient } from './client.js';
 import type { McpProcessSpec } from './client.js';
 import { parseElicitationParams } from './elicitation.js';
+import type { McpHttpAuthError } from './http-connection.js';
 import {
   buildMcpOAuthPkceAuthorization,
   discoverMcpOAuth,
   exchangeMcpOAuthCode,
   loadMcpOAuthTokens,
   oauthTokenMatchesServerUrl,
+  refreshMcpOAuthTokens,
   registerMcpOAuthClient,
   storeMcpOAuthTokens,
+  validateClientIdMetadataUrl,
   type McpOAuthDiscoveryOptions,
   type McpOAuthDiscoveryResult,
+  type McpOAuthTokenEndpointAuthMethod,
   type McpOAuthTokenRecord,
 } from './oauth-discovery.js';
 import { createOAuthLocalListener } from '../config/oauth-local-listener.js';
-import { createOAuthState } from '../runtime/auth/oauth-core.js';
+import { createOAuthState, parseOAuthScopes } from '../runtime/auth/oauth-core.js';
 import type { McpServerConfig } from './config.js';
 import type { HookEvent } from '../hooks/types.js';
 import { emitMcpConfigured, emitMcpDisconnected } from '../runtime/emitters/mcp.js';
@@ -42,9 +52,197 @@ import {
 import type { McpRegistryState, McpSecretsStore, PendingMcpConnection } from './registry-types.js';
 import { invalidatePolicyLifetime, policyProfile, toolOverridesFor } from './registry-policy.js';
 
+const MAX_OAUTH_STEP_UP_ATTEMPTS = 2;
+const OAUTH_REFRESH_LEEWAY_MS = 60_000;
+
 function hasAuthorizationHeader(headers: Readonly<Record<string, string>> | undefined): boolean {
   if (!headers) return false;
   return Object.keys(headers).some((key) => key.toLowerCase() === 'authorization');
+}
+
+function privateDeliveryHostsOf(state: McpRegistryState): readonly string[] {
+  return parseApprovedHosts(state.sandboxConfigManager?.get(PRIVATE_DELIVERY_HOSTS_SETTING));
+}
+
+function mergeApprovedHosts(
+  first: readonly string[] | undefined,
+  second: readonly string[] | undefined,
+): readonly string[] {
+  const merged = new Set<string>();
+  for (const h of first ?? []) if (h.trim()) merged.add(h.trim());
+  for (const h of second ?? []) if (h.trim()) merged.add(h.trim());
+  return [...merged];
+}
+
+function mergeScopes(...lists: ReadonlyArray<readonly string[] | undefined>): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    if (!list) continue;
+    for (const scope of list) {
+      const trimmed = scope.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+/** True when an HTTP 403 carries an RFC 6750 / RFC 9728 `Bearer error="insufficient_scope"` step-up challenge. */
+export function isInsufficientScopeAuthError(auth: McpHttpAuthError): boolean {
+  return auth.status === 403 && auth.oauthChallenge?.error === 'insufficient_scope';
+}
+
+function allowHttpForApprovedTarget(targetUrl: string, approvedHosts: readonly string[]): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    return parsed.protocol === 'http:' && hostIsApproved(parsed.hostname, approvedHosts);
+  } catch {
+    return false;
+  }
+}
+
+/** Options for proactive or reactive mid-session OAuth token refresh. */
+export interface RefreshServerOAuthHeaderOptions {
+  /** Force a refresh-token exchange even when the stored access token is not yet within expiry leeway (e.g. reactive 401). */
+  readonly force?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+  /** Optional connected client whose live `Authorization` header is updated in place. */
+  readonly client?: McpClient | undefined;
+}
+
+/**
+ * Load stored OAuth tokens for an HTTP/SSE MCP server, refresh via
+ * `refreshMcpOAuthTokens()` when near expiry (or when `force` is true on a
+ * mid-session 401), persist the updated tokens to `SecretStore`, and apply
+ * the refreshed `Authorization` header to `options.client` if provided.
+ */
+export async function refreshServerOAuthHeader(
+  state: McpRegistryState,
+  serverName: string,
+  serverConfig: McpServerConfig,
+  options: RefreshServerOAuthHeaderOptions = {},
+): Promise<{ readonly authorizationHeader: string; readonly tokens: McpOAuthTokenRecord } | null> {
+  if (!serverConfig.url || !state.secretsManager || hasAuthorizationHeader(serverConfig.headers)) {
+    return null;
+  }
+  const approvedPrivateHosts = privateDeliveryHostsOf(state);
+  try {
+    const storedTokens = await loadMcpOAuthTokens(state.secretsManager, serverName);
+    if (!storedTokens?.accessToken) return null;
+    if (!storedTokens.resource || !oauthTokenMatchesServerUrl(storedTokens.resource, serverConfig.url)) {
+      return null;
+    }
+    const isNearExpiry = storedTokens.expiresAt !== undefined
+      && storedTokens.expiresAt <= Date.now() + OAUTH_REFRESH_LEEWAY_MS;
+    if (!options.force && !isNearExpiry) return null;
+    if (!storedTokens.refreshToken || !storedTokens.tokenEndpoint) return null;
+
+    const refreshed = await refreshMcpOAuthTokens(storedTokens, {
+      secrets: state.secretsManager,
+      serverName,
+      serverUrl: serverConfig.url,
+      expectedIssuer: storedTokens.issuer,
+      ...(approvedPrivateHosts.length > 0 ? { approvedPrivateHosts } : {}),
+      ...(allowHttpForApprovedTarget(storedTokens.tokenEndpoint, approvedPrivateHosts) ? { allowHttp: true } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const authorizationHeader = `${refreshed.tokenType || 'Bearer'} ${refreshed.accessToken}`;
+    options.client?.setAuthorizationHeader(authorizationHeader);
+    return { authorizationHeader, tokens: refreshed };
+  } catch (refreshErr) {
+    logger.debug('McpRegistry: mid-session OAuth token refresh failed', {
+      server: serverName,
+      force: options.force === true,
+      err: summarizeError(refreshErr),
+    });
+    return null;
+  }
+}
+
+/**
+ * Record OAuth discovery metadata (and union step-up scopes) when an HTTP MCP
+ * server returns 401 or 403 `error="insufficient_scope"`.
+ */
+export async function recordOAuthAuthChallenge(
+  state: McpRegistryState,
+  serverName: string,
+  serverConfig: McpServerConfig,
+  auth: McpHttpAuthError,
+): Promise<McpOAuthDiscoveryResult | null> {
+  if (!serverConfig.url) return null;
+  const isStepUp = isInsufficientScopeAuthError(auth);
+  if (auth.status !== 401 && !isStepUp) return null;
+
+  if (auth.oauthChallenge && state.serverConfigs.get(serverName) === serverConfig) {
+    state.oauthChallengeByServer.set(serverName, auth.oauthChallenge);
+  }
+
+  const cached = state.oauthDiscoveryByServer.get(serverName);
+  let storedScopes: readonly string[] | undefined;
+  if (state.secretsManager) {
+    try {
+      const stored = await loadMcpOAuthTokens(state.secretsManager, serverName);
+      if (stored && oauthTokenMatchesServerUrl(stored.resource, serverConfig.url)) {
+        storedScopes = stored.scopes;
+      }
+    } catch {
+      // Best-effort scope lookup.
+    }
+  }
+
+  const challengeScopes = parseOAuthScopes(auth.oauthChallenge?.scope);
+
+  const approvedHosts = privateDeliveryHostsOf(state);
+  const resourceTarget = auth.resourceUrl ?? serverConfig.url;
+  try {
+    const discovered = await discoverMcpOAuth(resourceTarget, auth.challenge, {
+      timeoutMs: 5_000,
+      ...(approvedHosts.length > 0 ? { approvedPrivateHosts: approvedHosts } : {}),
+      ...(allowHttpForApprovedTarget(auth.oauthChallenge?.resourceMetadataUrl ?? resourceTarget, approvedHosts)
+        ? { allowHttp: true }
+        : {}),
+    });
+    const mergedScopes = isStepUp
+      ? mergeScopes(storedScopes, cached?.scopes, discovered.scopes, challengeScopes)
+      : mergeScopes(discovered.scopes, challengeScopes);
+    const enriched: McpOAuthDiscoveryResult = {
+      ...discovered,
+      ...(auth.oauthChallenge ? { challenge: auth.oauthChallenge } : {}),
+      scopes: mergedScopes,
+    };
+    if (state.serverConfigs.get(serverName) === serverConfig) {
+      state.oauthDiscoveryByServer.set(serverName, enriched);
+      logger.info('McpRegistry: discovered OAuth metadata for MCP server auth challenge', {
+        server: serverName,
+        status: auth.status,
+        stepUp: isStepUp,
+        issuer: enriched.authorizationServer.issuer,
+        authorizationEndpoint: enriched.authorizationServer.authorization_endpoint,
+        supportsDcr: enriched.supportsDynamicClientRegistration,
+      });
+    }
+    return enriched;
+  } catch (discoveryErr) {
+    if (isStepUp && cached && state.serverConfigs.get(serverName) === serverConfig) {
+      const mergedScopes = mergeScopes(storedScopes, cached.scopes, challengeScopes);
+      const updated: McpOAuthDiscoveryResult = {
+        ...cached,
+        ...(auth.oauthChallenge ? { challenge: auth.oauthChallenge } : {}),
+        scopes: mergedScopes,
+      };
+      state.oauthDiscoveryByServer.set(serverName, updated);
+      return updated;
+    }
+    logger.debug('McpRegistry: OAuth metadata discovery unavailable for MCP server auth challenge', {
+      server: serverName,
+      status: auth.status,
+      err: summarizeError(discoveryErr),
+    });
+    return null;
+  }
 }
 
 function isServerSandboxOptedOut(config: McpServerConfig): boolean {
@@ -70,7 +268,7 @@ export function applyMcpIsolation(state: McpRegistryState): void {
   const restarted: string[] = [];
   const afterCall: string[] = [];
   for (const [name, config] of state.serverConfigs) {
-    if (!config.command) continue;
+    if (!config.command || state.remoteStdioSpawner !== null) continue;
     const optedOut = isServerSandboxOptedOut(config);
     const requiresContainment = serverRequiresContainment(config);
     const wantsContained = !optedOut && (requiresContainment || mode === 'contained' || (mode === 'auto' && hostHasBoundary));
@@ -157,6 +355,8 @@ export function forgetServer(state: McpRegistryState, name: string): void {
   state.policyLifetimes.delete(name);
   state.failedForIsolation.delete(name);
   state.oauthDiscoveryByServer.delete(name);
+  state.oauthChallengeByServer.delete(name);
+  state.oauthStepUpAttemptsByServer.delete(name);
   state.driftedToolsByServer.delete(name);
 }
 
@@ -303,73 +503,76 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
     let sandboxSessionId: string | null = null;
     let processSpec: McpProcessSpec | undefined;
     let assertExecutionCurrent: (() => void) | undefined;
-    const serverSandboxOptOut = isServerSandboxOptedOut(serverConfig);
-    const requiresContainment = serverRequiresContainment(serverConfig);
-    const mcpIsolationMode = state.sandboxConfigManager
-      ? getSandboxConfigSnapshot(state.sandboxConfigManager).mcpIsolation
-      : 'disabled';
-    const hostHasBoundary = probeSandboxBackends().resolvedBackend !== 'host';
-    // Only mark as isolated when containment will actually apply (per-server requirement, strict 'contained', or 'auto' on a sandbox-capable host).
-    const isolated = !!serverConfig.command && !serverSandboxOptOut
-      && (requiresContainment || mcpIsolationMode === 'contained' || (mcpIsolationMode === 'auto' && hostHasBoundary));
-    // A server from the person's own files in their home folder (not contained) starts there, in their home context: it is
-    // not the workspace's, so the workspace's trust does not decide whether it starts (a daemon serving a restricted
-    // folder still starts a server added for all your projects). Its tool calls are gated as every call is.
-    const home = state.startedRoots?.homeDirectory;
-    const userContext = !!serverConfig.command && !isolated && state.userContextServers.has(serverConfig.name) && !!home;
-    // A project's server starts in the workspace its files were read from (a daemon serves many projects from one
-    // process, so its own working folder is no project's); a program's workspace is its own folder, as before.
-    const processCwd = userContext ? home! : host && isolated ? state.sandboxSessions.getWorkspaceRoot() : state.startedRoots?.workingDirectory ?? process.cwd();
-    if (userContext) processSpec = { command: serverConfig.command!, args: [...(serverConfig.args ?? [])], cwd: processCwd };
-    // A host process started for a workspace that is not this process's folder starts in that workspace.
-    else if (serverConfig.command && !isolated && processCwd !== process.cwd()) processSpec = { command: serverConfig.command, args: [...(serverConfig.args ?? [])], cwd: processCwd };
-    if (host && serverConfig.command && !userContext) {
-      assertExecutionCurrent = await prepareExternalExecution(host, processCwd, signal);
-      assertHostCurrent();
-      assertExecutionCurrent();
-    }
-    if (state.sandboxConfigManager || (serverConfig.command && !serverSandboxOptOut && requiresContainment)) {
-      let resolved: { sessionId: string; processSpec: McpProcessSpec } | null;
-      try { resolved = await resolveSandboxProcessSpec(state, serverConfig, assertExecutionCurrent); }
-      catch (error) {
-        // A server that asked for a boundary this host cannot give is not started; say so where its status is read.
-        if (state.serverConfigs.get(name) === serverConfig) {
-          state.failedForIsolation.add(name);
-          state.freshness.markFailed(name, summarizeError(error));
-          state.connectFailures.set(name, summarizeError(error));
-          if (stillWanted()) state.lifecycle.failed(name, summarizeError(error));
-        }
-        throw error;
-      }
-      sandboxSessionId = resolved?.sessionId ?? null;
-      processSpec = resolved?.processSpec ?? processSpec;
-      // If auto mode fell back to host execution (no sandbox session), ensure host CWD is preserved.
-      if (serverConfig.command && sandboxSessionId === null && !processSpec) {
-        const fallbackUserContext = state.userContextServers.has(serverConfig.name) && !!home;
-        const fallbackCwd = fallbackUserContext ? home! : state.startedRoots?.workingDirectory ?? process.cwd();
-        if (fallbackUserContext || fallbackCwd !== process.cwd()) {
-          processSpec = { command: serverConfig.command, args: [...(serverConfig.args ?? [])], cwd: fallbackCwd };
-        }
-      }
-      try { assertHostCurrent(); }
-      catch (error) {
-        if (sandboxSessionId) {
-          try { state.sandboxSessions.stop(sandboxSessionId); }
-          catch (cleanupError) { pending.cleanupErrors.push(cleanupError); }
-        }
-        throw error;
-      }
-    }
-    if (host && serverConfig.command && processSpec?.cwd && processSpec.cwd !== processCwd) {
-      try {
-        assertExecutionCurrent = await prepareExternalExecution(host, processSpec.cwd, signal);
+    const isRemoteStdio = state.remoteStdioSpawner !== null && Boolean(serverConfig.command);
+    if (!isRemoteStdio) {
+      const serverSandboxOptOut = isServerSandboxOptedOut(serverConfig);
+      const requiresContainment = serverRequiresContainment(serverConfig);
+      const mcpIsolationMode = state.sandboxConfigManager
+        ? getSandboxConfigSnapshot(state.sandboxConfigManager).mcpIsolation
+        : 'disabled';
+      const hostHasBoundary = probeSandboxBackends().resolvedBackend !== 'host';
+      // Only mark as isolated when containment will actually apply (per-server requirement, strict 'contained', or 'auto' on a sandbox-capable host).
+      const isolated = !!serverConfig.command && !serverSandboxOptOut
+        && (requiresContainment || mcpIsolationMode === 'contained' || (mcpIsolationMode === 'auto' && hostHasBoundary));
+      // A server from the person's own files in their home folder (not contained) starts there, in their home context: it is
+      // not the workspace's, so the workspace's trust does not decide whether it starts (a daemon serving a restricted
+      // folder still starts a server added for all your projects). Its tool calls are gated as every call is.
+      const home = state.startedRoots?.homeDirectory;
+      const userContext = !!serverConfig.command && !isolated && state.userContextServers.has(serverConfig.name) && !!home;
+      // A project's server starts in the workspace its files were read from (a daemon serves many projects from one
+      // process, so its own working folder is no project's); a program's workspace is its own folder, as before.
+      const processCwd = userContext ? home! : host && isolated ? state.sandboxSessions.getWorkspaceRoot() : state.startedRoots?.workingDirectory ?? process.cwd();
+      if (userContext) processSpec = { command: serverConfig.command!, args: [...(serverConfig.args ?? [])], cwd: processCwd };
+      // A host process started for a workspace that is not this process's folder starts in that workspace.
+      else if (serverConfig.command && !isolated && processCwd !== process.cwd()) processSpec = { command: serverConfig.command, args: [...(serverConfig.args ?? [])], cwd: processCwd };
+      if (host && serverConfig.command && !userContext) {
+        assertExecutionCurrent = await prepareExternalExecution(host, processCwd, signal);
         assertHostCurrent();
-      } catch (error) {
-        if (sandboxSessionId) {
-          try { state.sandboxSessions.stop(sandboxSessionId); }
-          catch (cleanupError) { pending.cleanupErrors.push(cleanupError); }
+        assertExecutionCurrent();
+      }
+      if (state.sandboxConfigManager || (serverConfig.command && !serverSandboxOptOut && requiresContainment)) {
+        let resolved: { sessionId: string; processSpec: McpProcessSpec } | null;
+        try { resolved = await resolveSandboxProcessSpec(state, serverConfig, assertExecutionCurrent); }
+        catch (error) {
+          // A server that asked for a boundary this host cannot give is not started; say so where its status is read.
+          if (state.serverConfigs.get(name) === serverConfig) {
+            state.failedForIsolation.add(name);
+            state.freshness.markFailed(name, summarizeError(error));
+            state.connectFailures.set(name, summarizeError(error));
+            if (stillWanted()) state.lifecycle.failed(name, summarizeError(error));
+          }
+          throw error;
         }
-        throw error;
+        sandboxSessionId = resolved?.sessionId ?? null;
+        processSpec = resolved?.processSpec ?? processSpec;
+        // If auto mode fell back to host execution (no sandbox session), ensure host CWD is preserved.
+        if (serverConfig.command && sandboxSessionId === null && !processSpec) {
+          const fallbackUserContext = state.userContextServers.has(serverConfig.name) && !!home;
+          const fallbackCwd = fallbackUserContext ? home! : state.startedRoots?.workingDirectory ?? process.cwd();
+          if (fallbackUserContext || fallbackCwd !== process.cwd()) {
+            processSpec = { command: serverConfig.command, args: [...(serverConfig.args ?? [])], cwd: fallbackCwd };
+          }
+        }
+        try { assertHostCurrent(); }
+        catch (error) {
+          if (sandboxSessionId) {
+            try { state.sandboxSessions.stop(sandboxSessionId); }
+            catch (cleanupError) { pending.cleanupErrors.push(cleanupError); }
+          }
+          throw error;
+        }
+      }
+      if (host && serverConfig.command && processSpec?.cwd && processSpec.cwd !== processCwd) {
+        try {
+          assertExecutionCurrent = await prepareExternalExecution(host, processSpec.cwd, signal);
+          assertHostCurrent();
+        } catch (error) {
+          if (sandboxSessionId) {
+            try { state.sandboxSessions.stop(sandboxSessionId); }
+            catch (cleanupError) { pending.cleanupErrors.push(cleanupError); }
+          }
+          throw error;
+        }
       }
     }
     const assertProcessCurrent = () => {
@@ -380,12 +583,37 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
       }
     };
     let effectiveServerConfig = serverConfig;
+    let activeStoredTokens: McpOAuthTokenRecord | null = null;
+    const approvedPrivateHosts = privateDeliveryHostsOf(state);
     if (serverConfig.url && state.secretsManager && !hasAuthorizationHeader(serverConfig.headers)) {
       try {
-        const storedTokens = await loadMcpOAuthTokens(state.secretsManager, name);
+        let storedTokens = await loadMcpOAuthTokens(state.secretsManager, name);
         assertHostCurrent();
         if (storedTokens?.accessToken) {
           if (storedTokens.resource && oauthTokenMatchesServerUrl(storedTokens.resource, serverConfig.url)) {
+            const isNearExpiry = storedTokens.expiresAt !== undefined
+              && storedTokens.expiresAt <= Date.now() + OAUTH_REFRESH_LEEWAY_MS;
+            if (isNearExpiry && storedTokens.refreshToken && storedTokens.tokenEndpoint) {
+              try {
+                storedTokens = await refreshMcpOAuthTokens(storedTokens, {
+                  secrets: state.secretsManager,
+                  serverName: name,
+                  serverUrl: serverConfig.url,
+                  expectedIssuer: storedTokens.issuer,
+                  ...(approvedPrivateHosts.length > 0 ? { approvedPrivateHosts } : {}),
+                  ...(allowHttpForApprovedTarget(storedTokens.tokenEndpoint, approvedPrivateHosts) ? { allowHttp: true } : {}),
+                  signal,
+                });
+                assertHostCurrent();
+              } catch (refreshErr) {
+                assertHostCurrent();
+                logger.debug('McpRegistry: proactive OAuth token refresh failed before connect', {
+                  server: name,
+                  err: summarizeError(refreshErr),
+                });
+              }
+            }
+            activeStoredTokens = storedTokens;
             const scheme = storedTokens.tokenType || 'Bearer';
             effectiveServerConfig = {
               ...serverConfig,
@@ -409,40 +637,93 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
       }
     }
     const elicitationHandler = state.elicitationHandler;
-    const client: McpClient = new McpClient(effectiveServerConfig, {
-      ...(processSpec ? { processSpec } : {}),
-      onUnexpectedExit: (reason) => handleClientDropped(state, name, client, reason),
-      ...(host && serverConfig.command ? { beforeProcessStart: assertProcessCurrent } : {}),
-      onNotification: (notification) => handleClientNotification(state.hookDispatcher, notification),
-      onServerRequest: (request) => handleClientServerRequest(state.hookDispatcher, request),
-      onUnhandledResponse: (response) => handleClientUnhandledResponse(state.hookDispatcher, response),
-      ...(elicitationHandler
-        ? {
-            onElicitation: (input) => {
-              const currentHandler = state.elicitationHandler;
-              if (!currentHandler) return Promise.resolve({ action: 'cancel' as const });
-              const scope = input.context?.scope;
-              const context = scope && input.context
-                ? {
-                    ...input.context,
-                    scope: {
-                      ...scope,
-                      assertCurrent: () => {
-                        scope.assertCurrent();
-                        if (state.elicitationHandler !== currentHandler) throw new Error('MCP input resolver changed');
+    const createClientForConfig = (cfg: McpServerConfig): McpClient => {
+      const nextClient: McpClient = new McpClient(cfg, {
+        ...(processSpec ? { processSpec } : {}),
+        ...(state.remoteStdioSpawner && cfg.command ? { remoteStdioSpawn: state.remoteStdioSpawner } : {}),
+        ...(approvedPrivateHosts.length > 0 ? { approvedPrivateHosts } : {}),
+        onUnexpectedExit: (reason) => handleClientDropped(state, name, nextClient, reason),
+        ...(host && serverConfig.command ? { beforeProcessStart: assertProcessCurrent } : {}),
+        onNotification: (notification) => handleClientNotification(state.hookDispatcher, notification),
+        onServerRequest: (request) => handleClientServerRequest(state.hookDispatcher, request),
+        onUnhandledResponse: (response) => handleClientUnhandledResponse(state.hookDispatcher, response),
+        ...(elicitationHandler
+          ? {
+              onElicitation: (input) => {
+                const currentHandler = state.elicitationHandler;
+                if (!currentHandler) return Promise.resolve({ action: 'cancel' as const });
+                const scope = input.context?.scope;
+                const context = scope && input.context
+                  ? {
+                      ...input.context,
+                      scope: {
+                        ...scope,
+                        assertCurrent: () => {
+                          scope.assertCurrent();
+                          if (state.elicitationHandler !== currentHandler) throw new Error('MCP input resolver changed');
+                        },
                       },
-                    },
-                  }
-                : input.context;
-              return currentHandler(parseElicitationParams(input.serverName, input.params, input.id), context);
-            },
-          }
-        : {}),
-    });
+                    }
+                  : input.context;
+                return currentHandler(parseElicitationParams(input.serverName, input.params, input.id), context);
+              },
+            }
+          : {}),
+      });
+      return nextClient;
+    };
+    let client: McpClient = createClientForConfig(effectiveServerConfig);
     state.freshness.registerServer(name);
     try {
       assertHostCurrent();
-      await executePolicyCheck(() => client.connect(), signal);
+      try {
+        await executePolicyCheck(() => client.connect(), signal);
+      } catch (firstErr) {
+        const firstAuth = mcpAuthRefusal(firstErr);
+        if (
+          firstAuth?.status === 401
+          && serverConfig.url
+          && state.secretsManager
+          && !hasAuthorizationHeader(serverConfig.headers)
+          && activeStoredTokens?.refreshToken
+          && activeStoredTokens.tokenEndpoint
+        ) {
+          let refreshed: McpOAuthTokenRecord | null = null;
+          try {
+            refreshed = await refreshMcpOAuthTokens(activeStoredTokens, {
+              secrets: state.secretsManager,
+              serverName: name,
+              serverUrl: serverConfig.url,
+              expectedIssuer: activeStoredTokens.issuer,
+              ...(approvedPrivateHosts.length > 0 ? { approvedPrivateHosts } : {}),
+              ...(allowHttpForApprovedTarget(activeStoredTokens.tokenEndpoint, approvedPrivateHosts) ? { allowHttp: true } : {}),
+              signal,
+            });
+          } catch (refreshErr) {
+            logger.debug('McpRegistry: OAuth token refresh after 401 failed', {
+              server: name,
+              err: summarizeError(refreshErr),
+            });
+          }
+          if (refreshed) {
+            await client.disconnect().catch(() => undefined);
+            assertHostCurrent();
+            const scheme = refreshed.tokenType || 'Bearer';
+            client = createClientForConfig({
+              ...serverConfig,
+              headers: {
+                ...(serverConfig.headers ?? {}),
+                Authorization: `${scheme} ${refreshed.accessToken}`,
+              },
+            });
+            await executePolicyCheck(() => client.connect(), signal);
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
       assertHostCurrent();
       assertProcessCurrent();
       state.permissions.registerServer(name, policyProfile(state, name, serverConfig));
@@ -455,6 +736,7 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
       state.failedForIsolation.delete(name);
       state.connectFailures.delete(name);
       state.oauthDiscoveryByServer.delete(name);
+      state.oauthChallengeByServer.delete(name);
       established = true;
       releaseConfiguration();
       releaseConfiguration = () => {};
@@ -521,24 +803,8 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
           // A credential refusal is not retried: the same connect would be refused again.
           const auth = mcpAuthRefusal(err);
           if (auth) {
-            if (auth.status === 401 && serverConfig.url) {
-              try {
-                const discovery = await discoverMcpOAuth(auth.resourceUrl ?? serverConfig.url, auth.challenge, { timeoutMs: 5_000 });
-                if (state.serverConfigs.get(name) === serverConfig) {
-                  state.oauthDiscoveryByServer.set(name, discovery);
-                  logger.info('McpRegistry: discovered OAuth metadata for 401 MCP server', {
-                    server: name,
-                    issuer: discovery.authorizationServer.issuer,
-                    authorizationEndpoint: discovery.authorizationServer.authorization_endpoint,
-                    supportsDcr: discovery.supportsDynamicClientRegistration,
-                  });
-                }
-              } catch (discoveryErr) {
-                logger.debug('McpRegistry: OAuth metadata discovery unavailable for 401 MCP server', {
-                  server: name,
-                  err: summarizeError(discoveryErr),
-                });
-              }
+            if (serverConfig.url && (auth.status === 401 || isInsufficientScopeAuthError(auth))) {
+              await recordOAuthAuthChallenge(state, name, serverConfig, auth);
             }
             state.lifecycle.authRequired(name, summarizeError(err), auth.authType);
           } else {
@@ -648,6 +914,8 @@ export interface McpOAuthAuthenticateOptions {
   readonly clientId?: string | undefined;
   /** Optional pre-registered OAuth client_secret paired with `clientId`. */
   readonly clientSecret?: string | undefined;
+  /** Optional MCP 2025-11-25+ Client ID Metadata Document (CIMD) HTTPS URL. */
+  readonly clientMetadataUrl?: string | undefined;
   /** Client display name sent during RFC 7591 Dynamic Client Registration (defaults to `'GoodVibes'`). */
   readonly clientName?: string | undefined;
   /** Optional explicit OAuth scopes overriding discovered scopes. */
@@ -656,7 +924,7 @@ export interface McpOAuthAuthenticateOptions {
   readonly callbackHost?: string | undefined;
   /** Optional local loopback callback port (defaults to ephemeral port `0`). */
   readonly callbackPort?: number | undefined;
-  /** Local loopback callback path (defaults to `'/callback'`). */
+  /** Local loopback callback path (defaults to a per-server RFC 9700 §4.4.2.2 path `/callback/<hash>`). */
   readonly callbackPath?: string | undefined;
   /** Timeout in milliseconds waiting for the browser OAuth callback (defaults to 180_000). */
   readonly timeoutMs?: number | undefined;
@@ -697,6 +965,7 @@ export async function authenticateServerOAuth(
   }
   const configured = state.serverConfigs.get(serverName);
   const cachedDiscovery = state.oauthDiscoveryByServer.get(serverName);
+  const latestChallenge = state.oauthChallengeByServer.get(serverName) ?? cachedDiscovery?.challenge;
   const serverUrl = options.serverUrl ?? configured?.url ?? cachedDiscovery?.resourceUrl;
   if (!serverUrl) {
     throw new Error(
@@ -704,16 +973,69 @@ export async function authenticateServerOAuth(
     );
   }
 
-  let discovery = cachedDiscovery;
-  if (!discovery) {
-    try {
-      discovery = await discoverMcpOAuth(serverUrl, null, options.discoveryOptions ?? { timeoutMs: 10_000 });
-    } catch (error) {
+  const isStepUpChallenge = latestChallenge?.error === 'insufficient_scope';
+  const stepUpAttempts = state.oauthStepUpAttemptsByServer.get(serverName) ?? 0;
+  if (isStepUpChallenge) {
+    if (stepUpAttempts >= MAX_OAUTH_STEP_UP_ATTEMPTS) {
       throw new Error(
-        `OAuth discovery failed for MCP server '${serverName}' (${serverUrl}): ${summarizeError(error)}. `
-        + 'Ensure the server advertises RFC 9728 /.well-known/oauth-protected-resource metadata or configure an explicit Authorization header.',
-        { cause: error },
+        `Cannot complete OAuth step-up for MCP server '${serverName}': exceeded maximum step-up retry limit (${MAX_OAUTH_STEP_UP_ATTEMPTS}).`,
       );
+    }
+    state.oauthStepUpAttemptsByServer.set(serverName, stepUpAttempts + 1);
+  }
+
+  const effectiveApprovedHosts = mergeApprovedHosts(
+    privateDeliveryHostsOf(state),
+    options.discoveryOptions?.approvedPrivateHosts,
+  );
+  const discoveryOptions: McpOAuthDiscoveryOptions = {
+    timeoutMs: 10_000,
+    ...(allowHttpForApprovedTarget(serverUrl, effectiveApprovedHosts) ? { allowHttp: true } : {}),
+    ...(options.discoveryOptions ?? {}),
+    ...(effectiveApprovedHosts.length > 0 ? { approvedPrivateHosts: effectiveApprovedHosts } : {}),
+  };
+
+  let storedScopes: readonly string[] | undefined;
+  try {
+    const prior = await loadMcpOAuthTokens(secrets, serverName);
+    if (prior && oauthTokenMatchesServerUrl(prior.resource, serverUrl)) {
+      storedScopes = prior.scopes;
+    }
+  } catch {
+    // Best-effort existing scope lookup for step-up scope union.
+  }
+
+  const cachedStepUpScopes = parseOAuthScopes(latestChallenge?.scope);
+  let discovery = cachedDiscovery;
+  if (!discovery || isStepUpChallenge) {
+    try {
+      const fresh = await discoverMcpOAuth(
+        serverUrl,
+        latestChallenge?.raw ?? null,
+        discoveryOptions,
+      );
+      const merged = isStepUpChallenge
+        ? mergeScopes(storedScopes, cachedDiscovery?.scopes, fresh.scopes, cachedStepUpScopes)
+        : mergeScopes(fresh.scopes, cachedStepUpScopes);
+      discovery = {
+        ...fresh,
+        ...(latestChallenge ? { challenge: latestChallenge } : {}),
+        scopes: merged,
+      };
+    } catch (error) {
+      if (!discovery) {
+        throw new Error(
+          `OAuth discovery failed for MCP server '${serverName}' (${serverUrl}): ${summarizeError(error)}. `
+          + 'Ensure the server advertises RFC 9728 /.well-known/oauth-protected-resource metadata or configure an explicit Authorization header.',
+          { cause: error },
+        );
+      }
+      // Keep existing discovery enriched with step-up scope union.
+      discovery = {
+        ...discovery,
+        ...(latestChallenge ? { challenge: latestChallenge } : {}),
+        scopes: mergeScopes(storedScopes, discovery.scopes, cachedStepUpScopes),
+      };
     }
     state.oauthDiscoveryByServer.set(serverName, discovery);
   }
@@ -724,13 +1046,26 @@ export async function authenticateServerOAuth(
     );
   }
 
+  const effectiveScopes = options.scopes
+    ? (isStepUpChallenge ? mergeScopes(storedScopes, options.scopes, cachedStepUpScopes) : [...options.scopes])
+    : mergeScopes(storedScopes, discovery.scopes, cachedStepUpScopes);
+
+  const serverCallbackSuffix = createHash('sha256')
+    .update(`${serverName}|${discovery.authorizationServer.issuer}`)
+    .digest('hex')
+    .slice(0, 16);
+  const callbackPath = options.callbackPath ?? `/callback/${serverCallbackSuffix}`;
+  const requireIssuer = discovery.authorizationServer.authorization_response_iss_parameter_supported === true;
+
   const stateToken = createOAuthState();
   const listener = await createOAuthLocalListener({
     expectedState: stateToken,
     expectedIssuer: discovery.authorizationServer.issuer,
+    requireIssuer,
+    exactIssuer: true,
     host: options.callbackHost ?? '127.0.0.1',
     ...(options.callbackPort !== undefined ? { port: options.callbackPort } : {}),
-    path: options.callbackPath ?? '/callback',
+    path: callbackPath,
     timeoutMs: options.timeoutMs ?? 180_000,
     deferResponse: true,
   });
@@ -738,13 +1073,32 @@ export async function authenticateServerOAuth(
   let tokens: McpOAuthTokenRecord;
   let secretKey: string;
   try {
+    // MCP 2025-11-25 client registration precedence:
+    // 1. Pre-registered clientId -> 2. CIMD (when advertised) -> 3. RFC 7591 DCR -> 4. Fail.
     let clientId = options.clientId?.trim() || undefined;
     let clientSecret = options.clientSecret?.trim() || undefined;
+    let clientSecretExpiresAt: number | undefined;
+    let tokenEndpointAuthMethod: McpOAuthTokenEndpointAuthMethod | undefined = clientSecret
+      ? 'client_secret_basic'
+      : 'none';
+
+    const effectiveClientMetadataUrl = options.clientMetadataUrl?.trim() || configured?.clientMetadataUrl?.trim() || undefined;
+    if (!clientId && effectiveClientMetadataUrl) {
+      const validatedCimd = validateClientIdMetadataUrl(effectiveClientMetadataUrl);
+      if (discovery.authorizationServer.client_id_metadata_document_supported === true) {
+        clientId = validatedCimd;
+        clientSecret = undefined;
+        tokenEndpointAuthMethod = 'none';
+      }
+    }
+
     if (!clientId) {
       if (!discovery.supportsDynamicClientRegistration) {
         throw new Error(
-          `MCP server '${serverName}' (${discovery.authorizationServer.issuer}) does not support RFC 7591 Dynamic Client Registration. `
-          + 'Provide a pre-registered clientId or configure an Authorization header.',
+          `MCP server '${serverName}' (${discovery.authorizationServer.issuer}) does not support RFC 7591 Dynamic Client Registration`
+          + (discovery.authorizationServer.client_id_metadata_document_supported
+            ? ' (it advertises CIMD: provide clientMetadataUrl or a pre-registered clientId).'
+            : '. Provide a pre-registered clientId or configure an Authorization header.'),
         );
       }
       const registration = await registerMcpOAuthClient(
@@ -754,20 +1108,21 @@ export async function authenticateServerOAuth(
           redirect_uris: [listener.redirectUri],
           grant_types: ['authorization_code', 'refresh_token'],
           response_types: ['code'],
-          token_endpoint_auth_method: 'none',
-          ...(discovery.scopes.length > 0 ? { scope: discovery.scopes.join(' ') } : {}),
+          ...(effectiveScopes.length > 0 ? { scope: effectiveScopes.join(' ') } : {}),
         },
-        options.discoveryOptions,
+        discoveryOptions,
       );
       clientId = registration.client_id;
       clientSecret = registration.client_secret;
+      clientSecretExpiresAt = registration.client_secret_expires_at;
+      tokenEndpointAuthMethod = registration.token_endpoint_auth_method;
     }
 
     const pkce = await buildMcpOAuthPkceAuthorization(discovery, {
       clientId,
       redirectUri: listener.redirectUri,
       state: stateToken,
-      ...(options.scopes ? { scopes: options.scopes } : {}),
+      ...(effectiveScopes.length > 0 ? { scopes: effectiveScopes } : {}),
     });
 
     await options.onAuthorizationUrl?.(pkce.authorizationUrl, discovery);
@@ -778,12 +1133,14 @@ export async function authenticateServerOAuth(
         {
           clientId,
           ...(clientSecret ? { clientSecret } : {}),
+          ...(clientSecretExpiresAt !== undefined ? { clientSecretExpiresAt } : {}),
+          ...(tokenEndpointAuthMethod ? { tokenEndpointAuthMethod } : {}),
           code: callback.code,
           verifier: pkce.verifier,
           redirectUri: listener.redirectUri,
           ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
         },
-        options.discoveryOptions,
+        discoveryOptions,
       );
       secretKey = await storeMcpOAuthTokens(secrets, serverName, tokens);
       callback.respond({ ok: true, message: `Signed in to MCP server ${serverName}.` });

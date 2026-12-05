@@ -9,12 +9,17 @@
   };
 
   outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachSystem [
-      "x86_64-linux"
-      "aarch64-linux"
-      "x86_64-darwin"
-      "aarch64-darwin"
-    ] (system:
+    let
+      # Pinned `pkgs.bun` in nixpkgs-unstable supports Linux (x86_64/aarch64) and
+      # Apple Silicon macOS (aarch64-darwin); Intel macOS (`x86_64-darwin`) is no
+      # longer supported by pinned Bun releases.
+      supportedSystems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+    in
+    flake-utils.lib.eachSystem supportedSystems (system:
       let
         pkgs = import nixpkgs { inherit system; };
         lib = pkgs.lib;
@@ -83,7 +88,7 @@
         #     '';
         #     installPhase = ''
         #       mkdir -p "$out"
-        #       cp -r node_modules "$out/node_modules"
+        #       cp -a node_modules "$out/node_modules"
         #     '';
         #   };
         #
@@ -114,17 +119,15 @@
               done
 
               # Attach offline dependencies deterministically when supplied via FOD
-              # (`bunDeps`) or present in a pre-vendored source tree.
+              # (`bunDeps`). Preserve symlinks (`cp -a`) so Bun workspace links under
+              # `node_modules/.bun` stay intact.
               ${lib.optionalString (bunDeps != null) ''
                 if [ -d "${bunDeps}/node_modules" ]; then
-                  cp -r "${bunDeps}/node_modules" $out/share/goodvibes/node_modules
+                  cp -a "${bunDeps}/node_modules" $out/share/goodvibes/node_modules
                 else
-                  cp -r "${bunDeps}" $out/share/goodvibes/node_modules
+                  cp -a "${bunDeps}" $out/share/goodvibes/node_modules
                 fi
               ''}
-              if [ ! -d "$out/share/goodvibes/node_modules" ] && [ -d vendor/node_modules ]; then
-                cp -r vendor/node_modules $out/share/goodvibes/node_modules
-              fi
 
               cat > $out/libexec/goodvibes/launch.sh <<'LAUNCHER'
 #!/usr/bin/env bash
@@ -288,17 +291,38 @@ LAUNCHER
               runHook postInstall
             '';
 
+            doInstallCheck = true;
+            installCheckPhase = ''
+              runHook preInstallCheck
+              for bin in goodvibes goodvibes-agent goodvibes-daemon; do
+                test -x "$out/bin/$bin" || {
+                  echo "Missing or non-executable binary: $out/bin/$bin" >&2
+                  exit 1
+                }
+              done
+              test -x "$out/libexec/goodvibes/launch.sh" || {
+                echo "Missing or non-executable launcher: $out/libexec/goodvibes/launch.sh" >&2
+                exit 1
+              }
+              for placeholder in "@OUT@" "@BUN@" "@VERSION@"; do
+                if grep -Fq "$placeholder" \
+                  "$out/libexec/goodvibes/launch.sh" \
+                  "$out/bin/goodvibes" \
+                  "$out/bin/goodvibes-agent" \
+                  "$out/bin/goodvibes-daemon"; then
+                  echo "Unreplaced placeholder $placeholder found in installed artifacts" >&2
+                  exit 1
+                fi
+              done
+              runHook postInstallCheck
+            '';
+
             meta = with lib; {
               description = "GoodVibes multi-surface AI platform with Jev judgment";
               homepage = "https://github.com/mgd34msu/goodvibes";
               license = licenses.mit;
               mainProgram = "goodvibes";
-              platforms = [
-                "x86_64-linux"
-                "aarch64-linux"
-                "x86_64-darwin"
-                "aarch64-darwin"
-              ];
+              platforms = supportedSystems;
             };
           });
 

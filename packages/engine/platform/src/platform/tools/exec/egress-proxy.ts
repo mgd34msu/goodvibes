@@ -615,17 +615,17 @@ if __name__ == "__main__":
 
 let cachedSandboxPython3Path: string | null | undefined;
 
-const BWRAP_MOUNTED_SYSTEM_PREFIXES = ['/usr/', '/bin/', '/lib/', '/lib64/'] as const;
+const BWRAP_MOUNTED_SYSTEM_PREFIXES = ['/usr/', '/bin/', '/lib/', '/lib64/', '/nix/store/'] as const;
 
 /**
  * Locate an executable `python3` whose canonical `realpath` resides inside the
- * read-only system trees mounted by bubblewrap (`/usr`, `/bin`, `/lib`, `/lib64`),
+ * read-only system trees mounted by bubblewrap (`/usr`, `/bin`, `/lib`, `/lib64`, `/nix/store`),
  * skipping pyenv/mise/conda/venv shims earlier on PATH.
  */
 export function resolveSandboxPython3Path(env: NodeJS.ProcessEnv = process.env): string | null {
   if (env === process.env && cachedSandboxPython3Path !== undefined) return cachedSandboxPython3Path;
   const pathDirs = (env['PATH'] ?? '').split(delimiter).filter(Boolean);
-  const searchDirs = [...new Set([...pathDirs, '/usr/bin', '/bin'])];
+  const searchDirs = [...new Set([...pathDirs, '/usr/bin', '/bin', '/run/current-system/sw/bin'])];
   let found: string | null = null;
   for (const dir of searchDirs) {
     const candidate = join(dir, 'python3');

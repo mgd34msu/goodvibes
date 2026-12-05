@@ -210,7 +210,12 @@ export class UnifiedRewindService {
     this.applying.add(anchor.sessionId);
     try {
       const result = await this.applyNow(anchor, scope, opts);
-      rewindOperationsTotal.add(1, { operation: 'apply', outcome: result.refused ? 'refused' : 'success' });
+      const outcome = result.refused
+        ? 'refused'
+        : scope === 'both' && (!result.receipt?.files?.restored || !result.receipt?.conversation?.rewound)
+          ? 'error'
+          : 'success';
+      rewindOperationsTotal.add(1, { operation: 'apply', outcome });
       return result;
     } catch (error) {
       rewindOperationsTotal.add(1, {
@@ -258,17 +263,35 @@ export class UnifiedRewindService {
       );
     }
 
-    if (scope === 'both' && resolved?.unmatchedTurn) {
+    if (scope === 'both' && (!resolved?.workspace || !resolved?.checkpoint)) {
       // Truncating the conversation while later file edits stay on disk would
       // leave the two describing different points in time.
+      const reason = resolved?.unmatchedTurn
+        ? unmatchedTurnReason(resolved.unmatchedTurn)
+        : !resolved?.workspace
+          ? 'No workspace checkpoint store is wired on this runtime, so the files cannot be rewound, and rewinding only the conversation would leave later file edits in place. Nothing was changed. Rewind with scope "conversation" to keep the files as they are.'
+          : 'No workspace checkpoint was found for this anchor, so the files cannot be rewound, and rewinding only the conversation would leave later file edits in place. Nothing was changed. Rewind with scope "conversation" to keep the files as they are.';
       return {
         receipt: null,
         refused: true,
         refusal: {
-          reason: unmatchedTurnReason(resolved.unmatchedTurn),
+          reason,
           confirmField: 'scope',
           planMethod: 'rewind.plan',
           options: ['conversation'],
+        },
+      };
+    }
+
+    if (scope === 'both' && !this.conversation) {
+      return {
+        receipt: null,
+        refused: true,
+        refusal: {
+          reason: 'No conversation store is wired on this runtime, so the conversation cannot be rewound, and rewinding only the files would leave the two at different points in time. Nothing was changed. Rewind with scope "files" to restore the files alone.',
+          confirmField: 'scope',
+          planMethod: 'rewind.plan',
+          options: ['files'],
         },
       };
     }
@@ -293,23 +316,70 @@ export class UnifiedRewindService {
     }
 
     const warnings: string[] = [];
-    const { files, undoFiles } = resolved
-      ? await this.applyFiles(resolved, warnings)
-      : { files: null as RewindReceiptFiles | null, undoFiles: null as RewindUndo['files'] };
+    let files: RewindReceiptFiles | null = null;
+    let undoFiles: RewindUndo['files'] = null;
+    if (resolved) {
+      ({ files, undoFiles } = await this.applyFiles(resolved, warnings));
+    }
     let conversation: RewindReceiptConversation | null = null;
     let undoConversation: RewindUndo['conversation'] = null;
     if (wants(scope, 'conversation')) {
-      try {
-        // The cut is checked against the revision this apply was confirmed against, after the file restore awaited.
-        const expected = preview !== null && 'expected' in preview ? preview.expected : undefined;
-        ({ conversation, undoConversation } = await this.applyConversation(anchor, warnings, expected));
-      } catch (error) {
-        // Only the conversation half failed. When the files were already
-        // restored, the receipt that names their undo point must still be
-        // returned; otherwise the caller never learns where to undo to.
-        if (undoFiles === null) throw error;
-        warnings.push(`conversation rewind failed after the files were restored: ${error instanceof Error ? error.message : String(error)}. The conversation was not changed; restore checkpoint ${undoFiles.restoreCheckpointId} to undo the file restore.`);
+      if (scope === 'both' && files && !files.restored) {
+        warnings.push('conversation rewind skipped because the workspace files restore did not complete cleanly.');
         conversation = { rewound: false, droppedMessages: 0, undoSnapshotId: null };
+      } else {
+        let conversationFailureReason: string | null = null;
+        let conversationError: unknown = undefined;
+        try {
+          // The cut is checked against the revision this apply was confirmed against, after the file restore awaited.
+          const expected = preview !== null && 'expected' in preview ? preview.expected : undefined;
+          ({ conversation, undoConversation } = await this.applyConversation(anchor, warnings, expected));
+          if (scope === 'both' && files?.restored && !conversation.rewound) {
+            conversationFailureReason = 'conversation rewind did not complete';
+          }
+        } catch (error) {
+          conversationError = error;
+          conversationFailureReason = error instanceof Error ? error.message : String(error);
+          conversation = { rewound: false, droppedMessages: 0, undoSnapshotId: null };
+        }
+
+        if (conversationFailureReason !== null) {
+          if (!files?.restored) {
+            if (conversationError !== undefined) throw conversationError;
+          } else if (undoFiles !== null && resolved?.workspace) {
+            // Automatically roll back workspace files so disk and conversation stay coherent.
+            const rollbackCheckpointId = undoFiles.restoreCheckpointId;
+            try {
+              const rollback = await resolved.workspace.restore(rollbackCheckpointId, { safetyCheckpoint: false });
+              const rollbackFailed = rollback.failedPaths ?? [];
+              if (rollbackFailed.length === 0) {
+                warnings.push(
+                  `conversation rewind failed after the files were restored (${conversationFailureReason}); workspace files were automatically rolled back to pre-rewind checkpoint ${rollbackCheckpointId}.`,
+                );
+                files = {
+                  restored: false,
+                  checkpointId: null,
+                  safetyCheckpointId: null,
+                  restoredFileCount: 0,
+                  removedFileCount: 0,
+                };
+                undoFiles = null;
+              } else {
+                warnings.push(
+                  `conversation rewind failed after the files were restored (${conversationFailureReason}); automatic file rollback to checkpoint ${rollbackCheckpointId} only partly succeeded (${rollbackFailed.length} path(s) failed: ${rollbackFailed.map((f) => `${f.path}: ${f.reason}`).join('; ')}). Restore checkpoint ${rollbackCheckpointId} manually to undo the file restore.`,
+                );
+              }
+            } catch (rollbackError) {
+              warnings.push(
+                `conversation rewind failed after the files were restored (${conversationFailureReason}); automatic file rollback to checkpoint ${rollbackCheckpointId} also failed (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}). Restore checkpoint ${rollbackCheckpointId} manually to undo the file restore.`,
+              );
+            }
+          } else {
+            warnings.push(
+              `conversation rewind failed after the files were restored (${conversationFailureReason}), and no pre-rewind safety checkpoint was recorded to roll back the files automatically.`,
+            );
+          }
+        }
       }
     }
     // Turns after the anchor are gone from the conversation; their anchors
@@ -355,7 +425,7 @@ export class UnifiedRewindService {
     const workspace = this.workspacePortFor(anchor.sessionId, project);
     if (!workspace) return { workspace: null, checkpoint: null, unmatchedTurn: null };
     const list = await workspace.list({ sessionId: anchor.sessionId });
-    if (list.length === 0) return { workspace, checkpoint: null, unmatchedTurn: null };
+    if (list.length === 0) return { workspace, checkpoint: null, unmatchedTurn: anchor.turnId ?? null };
     if (anchor.turnId !== undefined) {
       const checkpoint = list.find((c) => c.turnId === anchor.turnId) ?? null;
       return { workspace, checkpoint, unmatchedTurn: checkpoint ? null : anchor.turnId };

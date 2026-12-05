@@ -257,12 +257,12 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): Disposab
     }
 
     const isMcpUniversalServerRoute =
-      (url.pathname === '/mcp' && (req.method === 'POST' || req.method === 'DELETE' || req.method === 'GET'))
-      || (url.pathname === '/api/mcp' && (req.method === 'POST' || req.method === 'DELETE' || req.method === 'GET'))
-      || (url.pathname === '/mcp/sse' && req.method === 'GET')
-      || (url.pathname === '/api/mcp/sse' && req.method === 'GET')
-      || (url.pathname === '/mcp/messages' && req.method === 'POST')
-      || (url.pathname === '/api/mcp/messages' && req.method === 'POST');
+      url.pathname === '/mcp'
+      || url.pathname === '/api/mcp'
+      || url.pathname === '/mcp/sse'
+      || url.pathname === '/api/mcp/sse'
+      || url.pathname === '/mcp/messages'
+      || url.pathname === '/api/mcp/messages';
 
     if (isMcpUniversalServerRoute) {
       const activeTrace = getActiveTraceContext();

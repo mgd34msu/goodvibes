@@ -77,6 +77,12 @@ export interface ConversationRewindPort extends RewindConversationPort {
   messagesSinceRewind(undoSnapshotId: string): number | null;
   /** The session a rewind's undo snapshot belongs to; null when the snapshot is unknown. */
   snapshotSession(undoSnapshotId: string): string | null;
+  /**
+   * Refresh the post-rewind snapshot baseline after the surface appends its own
+   * operational `[Rewind]` receipt notice so an immediate `/undo rewind` is not
+   * falsely refused as a newer conversation message.
+   */
+  syncAfterSnapshot?(undoSnapshotId: string): Promise<void> | void;
 }
 
 /** How many rewinds stay reversible per port; older ones are forgotten so a long-lived process does not keep every closed conversation alive. */
@@ -327,6 +333,26 @@ export function createConversationRewindPort(
 
     snapshotSession(undoSnapshotId: string): string | null {
       return snapshotFor(undoSnapshotId)?.sessionId ?? null;
+    },
+
+    async syncAfterSnapshot(undoSnapshotId: string): Promise<void> {
+      const snapshot = snapshotFor(undoSnapshotId);
+      if (!snapshot) return;
+      const after = snapshot.conv.toJSON() as ConversationJson;
+      const updated: SnapshotPair = {
+        ...snapshot,
+        after,
+        afterCount: snapshot.conv.getMessageCount(),
+        afterSerialized: JSON.stringify(after),
+      };
+      remember(undoSnapshotId, snapshot.sessionId, updated);
+      const notSaved = await save(snapshot.conv);
+      if (notSaved) {
+        logger.warn('post-rewind conversation receipt could not be saved; a restart may not match the synced undo snapshot', {
+          undoSnapshotId,
+          error: notSaved,
+        });
+      }
     },
   };
 }

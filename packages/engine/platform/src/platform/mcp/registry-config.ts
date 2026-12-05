@@ -44,6 +44,7 @@ export async function connectServer(state: McpRegistryState, serverConfig: McpSe
   state.revision++;
   syncToolRules(state, serverConfig.name);
   if (previous && !sameServerConfig(previous, serverConfig)) {
+    state.oauthStepUpAttemptsByServer.delete(serverConfig.name);
     await disconnectServer(state, serverConfig.name, 'config-changed');
   }
   await connectServerAttempt(state, serverConfig);
@@ -183,6 +184,7 @@ export async function applyConfig(state: McpRegistryState, entries: readonly Mcp
   const disconnecting: Promise<boolean>[] = [];
   for (const [name, previous] of previousConfigs) {
     if (!sameServerConfig(previous, next.get(name))) {
+      state.oauthStepUpAttemptsByServer.delete(name);
       disconnecting.push(disconnectServer(state, name, next.has(name) ? 'config-changed' : 'config-removed'));
     }
   }

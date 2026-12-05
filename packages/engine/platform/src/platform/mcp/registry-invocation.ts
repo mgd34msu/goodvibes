@@ -26,6 +26,7 @@ import {
 import {
   DEFAULT_TOOL_CALL_DEADLINE_MS,
   isAbortLike,
+  mcpAuthRefusal,
   parseQualifiedMcpToolName,
   schemaChangedMessage,
 } from './registry-types.js';
@@ -36,7 +37,12 @@ import {
   policyLifetime,
   quarantineMessage,
 } from './registry-policy.js';
-import { restartUnderIsolation } from './registry-connection.js';
+import {
+  isInsufficientScopeAuthError,
+  recordOAuthAuthChallenge,
+  refreshServerOAuthHeader,
+  restartUnderIsolation,
+} from './registry-connection.js';
 import { rereadConfigIfChanged } from './registry-config.js';
 
 function resolveToolPinsPath(state: McpRegistryState): string {
@@ -260,24 +266,61 @@ async function loadCatalog<T>(
   load: () => Promise<T>,
   extractPinInput: (value: T, revisionBefore: number) => CatalogPinCheckInput,
   signal?: AbortSignal,
+  clearStepUpOnSuccess = false,
 ): Promise<T> {
-  const revisionBefore = client.catalogRevision;
-  let value: T;
-  try {
-    value = await load();
-  } catch (error) {
-    if (!signal?.aborted && !isAbortLike(error) && client.isConnected) {
-      const wasQuarantined = state.freshness.isQuarantined(serverName);
-      state.freshness.markFailed(serverName, summarizeError(error));
-      if (!wasQuarantined && state.freshness.isQuarantined(serverName)) {
-        invalidatePolicyLifetime(state, serverName, 'it was quarantined after its tool list failed to load repeatedly');
-      } else {
-        state.lifecycle.degraded(serverName, `its tool list could not be read: ${summarizeError(error)}`);
+  const initialCfg = state.serverConfigs.get(serverName);
+  if (initialCfg && client.isConnected && !signal?.aborted) {
+    await refreshServerOAuthHeader(state, serverName, initialCfg, {
+      client,
+      ...(signal ? { signal } : {}),
+    });
+  }
+  let revisionBefore = client.catalogRevision;
+  let value!: T;
+  for (let attempt = 0; ; attempt += 1) {
+    revisionBefore = client.catalogRevision;
+    try {
+      value = await load();
+      break;
+    } catch (error) {
+      if (!signal?.aborted && !isAbortLike(error) && client.isConnected) {
+        const auth = mcpAuthRefusal(error);
+        if (auth?.status === 401 && attempt === 0) {
+          const cfg = state.serverConfigs.get(serverName);
+          const refreshed = cfg
+            ? await refreshServerOAuthHeader(state, serverName, cfg, {
+                force: true,
+                client,
+                ...(signal ? { signal } : {}),
+              })
+            : null;
+          if (refreshed && !signal?.aborted && client.isConnected) {
+            continue;
+          }
+        }
+        if (auth && (auth.status === 401 || isInsufficientScopeAuthError(auth))) {
+          const cfg = state.serverConfigs.get(serverName);
+          if (cfg) {
+            await recordOAuthAuthChallenge(state, serverName, cfg, auth).catch(() => undefined);
+          }
+          state.lifecycle.authRequired(serverName, summarizeError(error), auth.authType);
+          throw error;
+        }
+        const wasQuarantined = state.freshness.isQuarantined(serverName);
+        state.freshness.markFailed(serverName, summarizeError(error));
+        if (!wasQuarantined && state.freshness.isQuarantined(serverName)) {
+          invalidatePolicyLifetime(state, serverName, 'it was quarantined after its tool list failed to load repeatedly');
+        } else {
+          state.lifecycle.degraded(serverName, `its tool list could not be read: ${summarizeError(error)}`);
+        }
       }
+      throw error;
     }
-    throw error;
   }
   verifyCatalogToolPins(state, serverName, client, extractPinInput(value, revisionBefore));
+  if (clearStepUpOnSuccess) {
+    state.oauthStepUpAttemptsByServer.delete(serverName);
+  }
   if (!state.freshness.isQuarantined(serverName) && state.freshness.getFreshness(serverName) !== 'fresh') {
     state.freshness.markFresh(serverName);
     state.lifecycle.recovered(serverName);
@@ -325,6 +368,7 @@ export function captureToolCatalog(
           () => source.client.listTools(options?.signal),
           (items, revisionBefore) => pinInputForToolList(source.client, items, revisionBefore),
           options?.signal,
+          true,
         );
         const drifted = state.driftedToolsByServer.get(source.name);
         return tools
@@ -353,6 +397,8 @@ export async function listAllTools(state: McpRegistryState): Promise<RegisteredT
         client,
         () => client.listTools(),
         (items, revisionBefore) => pinInputForToolList(client, items, revisionBefore),
+        undefined,
+        true,
       );
       const drifted = state.driftedToolsByServer.get(serverName);
       return tools
@@ -617,7 +663,14 @@ export async function callTool(
       if (client.catalogRevision !== verifiedRevision || client.getCachedToolSchema(parsed.toolName) !== schema) {
         throw new Error(`MCP call '${qualifiedName}' blocked: tool catalog changed before dispatch; nothing was sent. Call the tool again.`);
       }
-      const result = await client.callTool(parsed.toolName, args, {
+      const serverCfgBeforeCall = state.serverConfigs.get(serverName);
+      if (serverCfgBeforeCall && client.isConnected && !callSignal.aborted) {
+        await refreshServerOAuthHeader(state, serverName, serverCfgBeforeCall, {
+          client,
+          signal: callSignal,
+        });
+      }
+      const invokeCallTool = () => client.callTool(parsed.toolName, args, {
         signal: callSignal,
         ...(operation ? { operation } : {}),
         onServerQuestion,
@@ -666,6 +719,30 @@ export async function callTool(
           }
         },
       });
+      let result: unknown;
+      for (let authAttempt = 0; ; authAttempt += 1) {
+        try {
+          result = await invokeCallTool();
+          break;
+        } catch (callErr) {
+          const callAuth = mcpAuthRefusal(callErr);
+          if (authAttempt === 0 && callAuth?.status === 401 && !callSignal.aborted && client.isConnected) {
+            const cfg = state.serverConfigs.get(serverName);
+            const refreshed = cfg
+              ? await refreshServerOAuthHeader(state, serverName, cfg, {
+                  force: true,
+                  client,
+                  signal: callSignal,
+                })
+              : null;
+            if (refreshed && !callSignal.aborted && client.isConnected) {
+              continue;
+            }
+          }
+          throw callErr;
+        }
+      }
+      state.oauthStepUpAttemptsByServer.delete(serverName);
       // The tool has already run: a policy, configuration or caller change after
       // dispatch must not turn a completed call into a failure the caller would
       // retry. A quarantine that landed meanwhile is kept, not cleared as fresh.
@@ -688,6 +765,15 @@ export async function callTool(
       });
       return result;
     } catch (err) {
+      // Mid-session 401 / 403 insufficient_scope transitions lifecycle to authRequired and records step-up metadata.
+      const auth = mcpAuthRefusal(err);
+      if (auth && (auth.status === 401 || isInsufficientScopeAuthError(auth))) {
+        const cfg = state.serverConfigs.get(serverName);
+        if (cfg) {
+          await recordOAuthAuthChallenge(state, serverName, cfg, auth).catch(() => undefined);
+        }
+        state.lifecycle.authRequired(serverName, summarizeError(err), auth.authType);
+      }
       // An error answer from the server is the caller's result, not evidence about the schema,
       // so it never counts toward the server's quarantine.
       let failure = err;

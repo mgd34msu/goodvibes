@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { OAuthTokenExchangeError, verifyOAuthCallbackIssuer } from '../runtime/auth/oauth-core.js';
@@ -17,6 +18,8 @@ export interface OAuthLocalListenerConfig {
   readonly expectedIssuer?: string | undefined;
   /** When true, reject callbacks omitting RFC 9207 `iss` with HTTP 403. */
   readonly requireIssuer?: boolean | undefined;
+  /** When true, enforce exact RFC 9207 §2.4 string matching on `iss` without trailing-slash folding. */
+  readonly exactIssuer?: boolean | undefined;
   /**
    * Optional async validation / token-exchange hook invoked before sending HTTP 200 OK.
    * When it throws or returns `{ ok: false }`, the browser receives 400/403 error HTML
@@ -69,14 +72,32 @@ function errorHtml(message: string): string {
 const RESPONSE_HEADERS = {
   'Content-Type': 'text/html; charset=utf-8',
   'Connection': 'close',
+  'Cache-Control': 'no-store',
+  'Pragma': 'no-cache',
+  'Referrer-Policy': 'no-referrer',
+  'X-Frame-Options': 'DENY',
 } as const;
 
+function constantTimeEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, 'utf8');
+  const b = Buffer.from(right, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function formatUrlHost(rawHost: string): string {
+  const bare = rawHost.replace(/^\[|\]$/g, '');
+  return bare.includes(':') ? `[${bare}]` : bare;
+}
+
 export async function createOAuthLocalListener(config: OAuthLocalListenerConfig): Promise<OAuthLocalListener> {
-  const host = config.host ?? '127.0.0.1';
+  const rawHost = config.host ?? '127.0.0.1';
+  const listenHost = rawHost.replace(/^\[|\]$/g, '');
+  const urlHost = formatUrlHost(listenHost);
   const path = config.path ?? '/callback';
   const timeoutMs = config.timeoutMs ?? 180_000;
   const deferResponse = config.deferResponse ?? true;
   let expectedState = config.expectedState;
+  let boundPort = config.port ?? 0;
 
   let server: Server | null = createServer();
   let timeout: ReturnType<typeof setTimeout> | null = null;
@@ -142,13 +163,17 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
     rejectWait = null;
   };
 
+  let flushingResponse = false;
+
   const writeAndClose = (res: ServerResponse, status: number, body: string, forceClose = false): void => {
     if (res.writableEnded || res.destroyed) {
       closeServer(forceClose);
       return;
     }
+    flushingResponse = true;
     res.writeHead(status, RESPONSE_HEADERS);
     res.end(body, () => {
+      flushingResponse = false;
       closeServer(forceClose);
     });
   };
@@ -201,14 +226,34 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
       finish({ ok: false, status: 403, message: 'Authentication did not complete.' });
       return;
     }
-    closeServer(true);
+    closeServer(!flushingResponse);
   };
 
   server.on('request', (req, res) => {
     res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
     try {
-      const url = new URL(req.url ?? '', `http://${req.headers.host ?? host}`);
+      if (req.method !== 'GET') {
+        res.writeHead(405, { ...RESPONSE_HEADERS, Allow: 'GET' });
+        res.end(errorHtml('Method not allowed.'));
+        return;
+      }
+
+      const rawHostHeader = req.headers.host?.trim().toLowerCase() ?? '';
+      const expectedHostWithPort = `${urlHost.toLowerCase()}:${boundPort}`;
+      const expectedHosts = new Set<string>([expectedHostWithPort]);
+      if (boundPort === 80) expectedHosts.add(urlHost.toLowerCase());
+      if (!rawHostHeader || !expectedHosts.has(rawHostHeader)) {
+        res.writeHead(400, RESPONSE_HEADERS);
+        res.end(errorHtml('Invalid Host header.'));
+        return;
+      }
+
+      const url = new URL(req.url ?? '', `http://${expectedHostWithPort}`);
       if (url.pathname !== path) {
         res.writeHead(404, RESPONSE_HEADERS);
         res.end(errorHtml('Callback route not found.'));
@@ -223,10 +268,16 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
 
       const stateValues = url.searchParams.getAll('state');
       const codeValues = url.searchParams.getAll('code');
-      const error = url.searchParams.get('error');
+      const errorValues = url.searchParams.getAll('error');
+      const errorDescriptionValues = url.searchParams.getAll('error_description');
       const issValues = url.searchParams.getAll('iss');
 
-      if (!expectedState || expectedState.trim().length === 0 || stateValues.length !== 1 || stateValues[0] !== expectedState) {
+      if (
+        !expectedState
+        || expectedState.trim().length === 0
+        || stateValues.length !== 1
+        || !constantTimeEqual(stateValues[0]!, expectedState)
+      ) {
         res.writeHead(400, RESPONSE_HEADERS);
         res.end(errorHtml('State mismatch.'));
         return;
@@ -240,9 +291,38 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
       }
       const iss = issValues.length === 1 ? issValues[0]! : null;
 
+      // RFC 9207 §2.4: validate `iss` BEFORE acting on error responses as well as success responses.
+      if (iss !== null || config.expectedIssuer !== undefined || config.requireIssuer === true) {
+        const issCheck = verifyOAuthCallbackIssuer({
+          expectedIssuer: config.expectedIssuer,
+          callbackIss: iss,
+          requireIssuer: config.requireIssuer,
+          exact: config.exactIssuer,
+        });
+        if (!issCheck.ok) {
+          settleFailure(new Error(issCheck.reason));
+          writeAndClose(res, 403, errorHtml(issCheck.reason));
+          return;
+        }
+      }
+
+      if (errorValues.length > 1) {
+        settleFailure(new Error('OAuth callback included multiple "error" parameters.'));
+        writeAndClose(res, 400, errorHtml('Duplicate error parameter.'));
+        return;
+      }
+      if (errorDescriptionValues.length > 1) {
+        settleFailure(new Error('OAuth callback included multiple "error_description" parameters.'));
+        writeAndClose(res, 400, errorHtml('Duplicate error_description parameter.'));
+        return;
+      }
+      const error = errorValues.length === 1 ? errorValues[0]! : null;
+      const errorDescription = errorDescriptionValues.length === 1 ? errorDescriptionValues[0]!.trim() : '';
+
       if (error) {
-        settleFailure(new Error(`OAuth callback returned error: ${error}`));
-        writeAndClose(res, 400, errorHtml(`Provider returned error: ${error}`));
+        const detail = errorDescription ? `${error} (${errorDescription})` : error;
+        settleFailure(new Error(`OAuth callback returned error: ${detail}`));
+        writeAndClose(res, 400, errorHtml(`Provider returned error: ${detail}`));
         return;
       }
 
@@ -256,19 +336,6 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
         res.writeHead(400, RESPONSE_HEADERS);
         res.end(errorHtml('Authorization code missing.'));
         return;
-      }
-
-      if (config.expectedIssuer !== undefined || config.requireIssuer === true) {
-        const issCheck = verifyOAuthCallbackIssuer({
-          expectedIssuer: config.expectedIssuer,
-          callbackIss: iss,
-          requireIssuer: config.requireIssuer,
-        });
-        if (!issCheck.ok) {
-          settleFailure(new Error(issCheck.reason));
-          writeAndClose(res, 403, errorHtml(issCheck.reason));
-          return;
-        }
       }
 
       if (config.onCallback) {
@@ -324,7 +391,7 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
   });
 
   const address = await new Promise<AddressInfo>((resolve, reject) => {
-    server?.listen(config.port ?? 0, host, () => {
+    server?.listen(config.port ?? 0, listenHost, () => {
       const currentAddress = server?.address();
       if (!currentAddress || typeof currentAddress === 'string') {
         reject(new Error('Failed to determine OAuth callback listener address.'));
@@ -334,6 +401,7 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
     });
     server?.once('error', reject);
   });
+  boundPort = address.port;
 
   timeout = setTimeout(() => {
     settleFailure(new Error('Timed out waiting for OAuth callback.'));
@@ -342,7 +410,7 @@ export async function createOAuthLocalListener(config: OAuthLocalListenerConfig)
   timeout.unref?.();
 
   return {
-    redirectUri: `http://${host}:${address.port}${path}`,
+    redirectUri: `http://${urlHost}:${address.port}${path}`,
     setExpectedState: (state: string) => {
       expectedState = state;
     },

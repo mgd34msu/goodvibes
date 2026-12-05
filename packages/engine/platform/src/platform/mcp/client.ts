@@ -42,6 +42,9 @@ import type {
   McpClientServerRequest,
   McpClientUnhandledResponse,
   McpExcludedTool,
+  McpRemoteStdioChannel,
+  McpRemoteStdioSpawner,
+  McpToolAnnotations,
   McpToolInfo,
   McpToolSchema,
   McpUnansweredQuestion,
@@ -120,6 +123,9 @@ export type {
   McpElicitationResolver,
   McpExcludedTool,
   McpProcessSpec,
+  McpRemoteStdioChannel,
+  McpRemoteStdioSpawner,
+  McpToolAnnotations,
   McpToolInfo,
   McpToolSchema,
   McpUnansweredQuestion,
@@ -127,12 +133,14 @@ export type {
 
 function readAnnotations(value: unknown): McpToolSchema['annotations'] {
   if (!isRecord(value)) return undefined;
-  return {
+  const result: McpToolAnnotations = {
+    ...(typeof value.title === 'string' ? { title: value.title } : {}),
     ...(typeof value.readOnlyHint === 'boolean' ? { readOnlyHint: value.readOnlyHint } : {}),
     ...(typeof value.destructiveHint === 'boolean' ? { destructiveHint: value.destructiveHint } : {}),
     ...(typeof value.idempotentHint === 'boolean' ? { idempotentHint: value.idempotentHint } : {}),
     ...(typeof value.openWorldHint === 'boolean' ? { openWorldHint: value.openWorldHint } : {}),
   };
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 /** The question an `elicitation/create` request asks, in the words and fields the server gave. */
@@ -230,6 +238,8 @@ export class McpClient {
   }
 
   private proc: Bun.Subprocess | null = null;
+  private remoteStdio: McpRemoteStdioChannel | null = null;
+  private remoteStdioOpen = false;
   private nextId = 1;
   private pendingRequests = new Map<string, PendingRequest>();
   private buffer = '';
@@ -286,6 +296,7 @@ export class McpClient {
 
   #isConnected(): boolean {
     if (this.http) return this.http.isOpen;
+    if (this.remoteStdio) return this.remoteStdioOpen;
     if (!this.proc) return false;
     try {
       // A process ended by a signal (kill, crash) has a null exitCode but a signalCode.
@@ -362,6 +373,7 @@ export class McpClient {
         fetchImpl: this.options?.fetchImpl,
         ...(this.config.transport ? { transport: this.config.transport } : {}),
         ...(this.config.headers ? { headers: this.config.headers } : {}),
+        ...(this.options?.approvedPrivateHosts ? { approvedPrivateHosts: this.options.approvedPrivateHosts } : {}),
         onUnexpectedClose: (reason) => {
           if (this.intentionalClose) return;
           this.retireConnection(reason);
@@ -379,7 +391,7 @@ export class McpClient {
       this.negotiated = await this.http.negotiate();
       return;
     }
-    if (this.proc && this.isConnected) return;
+    if ((this.proc || this.remoteStdio) && this.isConnected) return;
     await this._startProcess();
     const proc = this.proc;
     try {
@@ -429,11 +441,17 @@ export class McpClient {
         continue;
       }
       const annotations = readAnnotations(entry.annotations);
+      const title = typeof entry.title === 'string' ? entry.title : undefined;
+      const outputSchema = isRecord(entry.outputSchema) ? entry.outputSchema : undefined;
+      const meta = isRecord(entry._meta) ? entry._meta : undefined;
       tools.set(entry.name, {
         name: entry.name,
         description: typeof entry.description === 'string' ? entry.description : '',
         inputSchema,
+        ...(title !== undefined ? { title } : {}),
+        ...(outputSchema !== undefined ? { outputSchema } : {}),
         ...(annotations ? { annotations } : {}),
+        ...(meta !== undefined ? { _meta: meta } : {}),
       });
     }
     return Object.freeze({ revision, tools, excluded: Object.freeze(excluded) });
@@ -464,10 +482,17 @@ export class McpClient {
     return signal ? executePolicyCheck(() => this.#loadCatalog(), signal) : this.#loadCatalog();
   }
 
-  /** Tool names and descriptions from the connection's catalog. */
+  /** Tool names, descriptions, and presentation/schema metadata from the connection's catalog. */
   async listTools(signal?: AbortSignal): Promise<McpToolInfo[]> {
     const catalog = await this.#catalogFor(signal);
-    return [...catalog.tools.values()].map(tool => ({ name: tool.name, description: tool.description }));
+    return [...catalog.tools.values()].map(tool => ({
+      name: tool.name,
+      description: tool.description,
+      ...(tool.title !== undefined ? { title: tool.title } : {}),
+      ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
+      ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
+      ...(tool._meta !== undefined ? { _meta: tool._meta } : {}),
+    }));
   }
 
   /** The full schema of one listed tool, or null when the server does not list it (or it was excluded). */
@@ -493,6 +518,17 @@ export class McpClient {
   /** Underlying HTTP connection for diagnostics and standalone SSE inspection; null for stdio / disconnected. */
   get httpConnection(): McpHttpConnection | null {
     return this.http;
+  }
+
+  /** Swap or set the live `Authorization` header on an active HTTP/SSE client (e.g. after mid-session OAuth token refresh). */
+  setAuthorizationHeader(value: string): void {
+    const nextHeaders: Record<string, string> = {};
+    for (const [key, val] of Object.entries(this.config.headers ?? {})) {
+      if (key.toLowerCase() !== 'authorization') nextHeaders[key] = val;
+    }
+    nextHeaders['Authorization'] = value;
+    this.config = { ...this.config, headers: nextHeaders };
+    this.http?.setAuthorizationHeader(value);
   }
 
   /** Why a tool name cannot be called on this server: not listed, or listed but excluded and why. */
@@ -610,6 +646,25 @@ export class McpClient {
       if (this.http === http) { this.http = null; this.negotiated = null; this.#phase = 'closed'; }
       return NOTHING_RUNNING;
     }
+    if (this.remoteStdio) {
+      const channel = this.remoteStdio;
+      this.remoteStdio = null;
+      this.remoteStdioOpen = false;
+      this.initialized = false;
+      this.negotiated = null;
+      for (const [, pending] of this.pendingRequests) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error(`McpClient(${this.config.name}): disconnected`));
+      }
+      this.pendingRequests.clear();
+      try {
+        await channel.close();
+      } catch (err: unknown) {
+        logger.debug('[McpClient] closing remote stdio channel failed', { server: this.config.name, error: summarizeError(err) });
+      }
+      this.#phase = 'closed';
+      return NOTHING_RUNNING;
+    }
     const proc = this.proc;
     if (!proc && this.#processScopes.size === 0) { this.#phase = 'closed'; return NOTHING_RUNNING; }
     // Reject all pending requests
@@ -658,11 +713,51 @@ export class McpClient {
       throw new Error(`McpClient(${this.config.name}): no command configured (stdio servers need 'command'; HTTP servers need 'url')`);
     }
     const args = processSpec?.args ?? this.config.args ?? [];
+
+    if (this.options?.remoteStdioSpawn) {
+      const remoteEnv: Record<string, string> = {
+        ...(this.config.env ?? {}),
+        ...(processSpec?.env ?? {}),
+      };
+      try {
+        this.options.beforeProcessStart?.();
+        const channel = await this.options.remoteStdioSpawn(
+          {
+            command: cmd,
+            args: [...args],
+            cwd: processSpec?.cwd,
+            env: remoteEnv,
+          },
+          this.connectionLife.signal,
+        );
+        this.remoteStdio = channel;
+        this.remoteStdioOpen = true;
+        this.buffer = '';
+        this.intentionalClose = false;
+        channel.onMessage((line) => {
+          if (this.remoteStdio !== channel) return;
+          const trimmed = line.trim();
+          if (trimmed) this._dispatchLine(trimmed);
+        });
+        channel.onExit((code, sig) => {
+          if (this.remoteStdio !== channel) return;
+          this.#onRemoteStdioExit(channel, code, sig);
+        });
+        return;
+      } catch (err) {
+        logger.error('McpClient: failed to start remote stdio channel', { server: this.config.name, err: summarizeError(err) });
+        this.remoteStdio = null;
+        this.remoteStdioOpen = false;
+        throw new Error(`McpClient(${this.config.name}): failed to start remote stdio: ${summarizeError(err)}`);
+      }
+    }
+
     // What the server inherits carries no credential of this process (the operator token, the person's exported keys):
     // only what its own configuration gives it (tools/exec/credential-env.ts).
     const rawEnv = { ...inheritedEnvWithoutCredentials(), ...(this.config.env ?? {}), ...(processSpec?.env ?? {}) };
     const wrapper = processSpec?.wrapper ?? [];
     const cwd = processSpec?.cwd ?? process.cwd();
+
     const preWrapped = wrapper.length > 0;
     const sandboxCfg = typeof this.config.sandbox === 'object' && this.config.sandbox !== null ? this.config.sandbox : undefined;
     const sandboxOptedOut = this.config.sandbox === false || sandboxCfg?.enabled === false;
@@ -800,9 +895,17 @@ export class McpClient {
     return this._rawRequest<T>(method, finalParams, timeoutOverrideMs, beforeSend, requestSignal);
   }
 
+  private _writeStdioLine(line: string): void {
+    if (this.remoteStdio) {
+      this.remoteStdio.send(line.endsWith('\n') ? line.slice(0, -1) : line);
+      return;
+    }
+    (this.proc?.stdin as import('bun').FileSink | undefined)?.write(line);
+  }
+
   /** Send a JSON-RPC request over stdio without protocol decoration. */
   private _rawRequest<T = unknown>(method: string, params?: unknown, timeoutOverrideMs?: number, beforeSend?: () => void, operationSignal?: AbortSignal): Promise<T> {
-    if (!this.proc) {
+    if (!this.proc && !this.remoteStdio) {
       return Promise.reject(new Error(`McpClient(${this.config.name}): not running`));
     }
 
@@ -839,7 +942,7 @@ export class McpClient {
       // The caller's own refusal reaches it as thrown, so it is not mistaken for a transport write failure.
       try { beforeSend?.(); } catch (err) { cleanup(); this.pendingRequests.delete(pendingKey); reject(err); return; }
       try {
-        (this.proc?.stdin as import('bun').FileSink | undefined)?.write(line);
+        this._writeStdioLine(line);
         written = true;
       } catch (err) {
         cleanup();
@@ -855,9 +958,9 @@ export class McpClient {
    * the specification forbids cancelling `initialize`, and a gone process needs nothing.
    */
   #cancelRequest(requestId: number, method: string, reason: string): void {
-    if (method === 'initialize' || !this.proc || !this.isConnected) return;
+    if (method === 'initialize' || (!this.proc && !this.remoteStdio) || !this.isConnected) return;
     try {
-      (this.proc.stdin as import('bun').FileSink).write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason } })}\n`);
+      this._writeStdioLine(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason } })}\n`);
     } catch (err) {
       logger.debug('McpClient: could not send request cancellation', { server: this.config.name, method, err: summarizeError(err) });
     }
@@ -865,13 +968,13 @@ export class McpClient {
 
   /** Send a JSON-RPC notification (no response expected). */
   private _notify(method: string, params?: unknown): void {
-    if (!this.proc || !this.isConnected) {
+    if ((!this.proc && !this.remoteStdio) || !this.isConnected) {
       logger.warn('McpClient: skipped JSON-RPC notification because process is not connected', { server: this.config.name, method });
       return;
     }
     try {
       const msg = { jsonrpc: '2.0', method, params };
-      (this.proc.stdin as import('bun').FileSink).write(JSON.stringify(msg) + '\n');
+      this._writeStdioLine(JSON.stringify(msg) + '\n');
     } catch (err) {
       logger.warn('McpClient: failed to send JSON-RPC notification', { server: this.config.name, method, err: summarizeError(err) });
     }
@@ -899,6 +1002,31 @@ export class McpClient {
         if (this.proc === proc) this.#onProcessExit(proc);
       }
     })();
+  }
+
+  #onRemoteStdioExit(channel: McpRemoteStdioChannel, code: number | null, sig?: string | null): void {
+    if (this.remoteStdio !== channel) return;
+    this.remoteStdioOpen = false;
+    const detail = sig ? `signal ${sig}` : code !== null ? `exit code ${code}` : 'unexpectedly';
+    const exited = `the remote stdio server exited (${detail})`;
+    for (const [, pending] of this.pendingRequests) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(`McpClient(${this.config.name}): ${exited}`));
+    }
+    this.pendingRequests.clear();
+    this.retireConnection(exited);
+    this.initialized = false;
+    this.negotiated = null;
+    this.remoteStdio = null;
+
+    if (this.intentionalClose) {
+      this.#phase = 'closed';
+      return;
+    }
+    this.#lastError ??= exited;
+    this.#phase = 'gave-up';
+    logger.info('McpClient: remote stdio server stopped unexpectedly', { server: this.config.name, code, signal: sig ?? null });
+    this.#reportUnexpectedExit();
   }
 
   #onProcessExit(proc: Bun.Subprocess): void {
@@ -1051,11 +1179,11 @@ export class McpClient {
         server: this.config.name,
         id: request.id,
       });
-      const proc = this.proc, connectionId = this.connectionId;
+      const proc = this.proc, remoteStdio = this.remoteStdio, connectionId = this.connectionId;
       void this.resolveElicitation(request.id, request.params)
         .then((outcome) => {
           try {
-            if (this.proc !== proc || this.connectionId !== connectionId || !this.isConnected) return;
+            if (this.proc !== proc || this.remoteStdio !== remoteStdio || this.connectionId !== connectionId || !this.isConnected) return;
             commitMcpElicitation(outcome);
             this._sendJsonRpcResult(request.id, outcome);
           } finally { discardMcpElicitation(outcome); }
@@ -1068,7 +1196,7 @@ export class McpClient {
           });
           // A resolver failure is not the same as an unsupported method, report
           // an internal error so the server can distinguish the two.
-          if (this.proc === proc && this.connectionId === connectionId && this.isConnected && !this.connectionLife.signal.aborted)
+          if (this.proc === proc && this.remoteStdio === remoteStdio && this.connectionId === connectionId && this.isConnected && !this.connectionLife.signal.aborted)
             this._sendJsonRpcError(request.id, -32603, 'Elicitation request could not be resolved');
         });
       return;
@@ -1102,14 +1230,14 @@ export class McpClient {
   }
 
   private _sendJsonRpcError(id: JsonRpcId, code: number, message: string): void {
-    if (!this.proc || !this.isConnected) return;
+    if ((!this.proc && !this.remoteStdio) || !this.isConnected) return;
     try {
       const response: JsonRpcResponse = {
         jsonrpc: '2.0',
         id,
         error: { code, message },
       };
-      (this.proc.stdin as import('bun').FileSink).write(JSON.stringify(response) + '\n');
+      this._writeStdioLine(JSON.stringify(response) + '\n');
     } catch (err) {
       logger.warn('McpClient: failed to send JSON-RPC error response', {
         server: this.config.name,
@@ -1120,14 +1248,14 @@ export class McpClient {
   }
 
   private _sendJsonRpcResult(id: JsonRpcId, result: unknown): void {
-    if (!this.proc || !this.isConnected) return;
+    if ((!this.proc && !this.remoteStdio) || !this.isConnected) return;
     try {
       const response: JsonRpcResponse = {
         jsonrpc: '2.0',
         id,
         result,
       };
-      (this.proc.stdin as import('bun').FileSink).write(JSON.stringify(response) + '\n');
+      this._writeStdioLine(JSON.stringify(response) + '\n');
     } catch (err) {
       logger.warn('McpClient: failed to send JSON-RPC result response', {
         server: this.config.name,

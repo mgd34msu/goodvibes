@@ -10,6 +10,7 @@
  * store) and are never returned or logged: the result names the provider,
  * the token type and when it ends.
  */
+import { timingSafeEqual } from 'node:crypto';
 import { createOAuthLocalListener } from './oauth-local-listener.js';
 import { getSubscriptionProviderConfig } from './subscription-providers.js';
 import type { OAuthProviderConfig, ProviderSubscription, SubscriptionManager } from './subscriptions.js';
@@ -19,12 +20,23 @@ export type AuthorizationInput =
   | { readonly ok: true; readonly code: string; readonly state: string; readonly iss?: string | undefined }
   | { readonly ok: false; readonly reason: string };
 
+function constantTimeEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, 'utf8');
+  const b = Buffer.from(right, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 /**
  * Read what a user pasted to finish a sign-in: the full redirect URL from the browser.
  * Requires a valid http(s) redirect URL with a matching CSRF `state` parameter (no bare-code
- * or omitted-state bypasses), no provider error, a non-empty `code`, and at most one `iss`.
+ * or omitted-state bypasses), optional expected `redirectUri` origin + pathname match,
+ * no provider error, a non-empty `code`, and at most one `iss`.
  */
-export function readAuthorizationInput(input: string, pendingState?: string | undefined): AuthorizationInput {
+export function readAuthorizationInput(
+  input: string,
+  pendingState?: string | undefined,
+  redirectUri?: string | undefined,
+): AuthorizationInput {
   const trimmed = input.trim();
   if (!trimmed) return { ok: false, reason: 'No authorization redirect address was given.' };
   if (!pendingState || pendingState.trim().length === 0) {
@@ -39,16 +51,38 @@ export function readAuthorizationInput(input: string, pendingState?: string | un
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     return { ok: false, reason: 'Paste the full http(s) redirect URL from your browser (including the state parameter for CSRF verification).' };
   }
-  const error = url.searchParams.get('error');
+  if (redirectUri !== undefined && redirectUri.trim().length > 0) {
+    let expected: URL;
+    try {
+      expected = new URL(redirectUri);
+    } catch {
+      return { ok: false, reason: 'The expected redirect address for this login is invalid. Start the login again.' };
+    }
+    if (url.origin !== expected.origin || url.pathname !== expected.pathname) {
+      return {
+        ok: false,
+        reason: `The pasted redirect address (${url.origin}${url.pathname}) does not match the expected redirect address (${expected.origin}${expected.pathname}). Paste the redirect from the latest login attempt.`,
+      };
+    }
+  }
+  const errorValues = url.searchParams.getAll('error');
+  if (errorValues.length > 1) {
+    return { ok: false, reason: 'The pasted address includes multiple "error" parameters. Start the login again.' };
+  }
+  const errorDescValues = url.searchParams.getAll('error_description');
+  if (errorDescValues.length > 1) {
+    return { ok: false, reason: 'The pasted address includes multiple "error_description" parameters. Start the login again.' };
+  }
+  const error = errorValues.length === 1 ? errorValues[0]! : null;
   if (error) {
-    const description = url.searchParams.get('error_description');
+    const description = errorDescValues.length === 1 ? errorDescValues[0]!.trim() : '';
     return { ok: false, reason: `The provider returned an error: ${error}${description ? ` (${description})` : ''}. Start the login again.` };
   }
   const stateValues = url.searchParams.getAll('state');
   if (stateValues.length === 0) {
     return { ok: false, reason: 'The pasted redirect address is missing the required state parameter (CSRF check failed). Paste the full redirect URL from the browser, or start the login again.' };
   }
-  if (stateValues.length > 1 || stateValues[0] !== pendingState) {
+  if (stateValues.length > 1 || !constantTimeEqual(stateValues[0]!, pendingState)) {
     return { ok: false, reason: 'The pasted address belongs to a different login attempt (state mismatch). Paste the redirect from the latest start, or start again.' };
   }
   const codeValues = url.searchParams.getAll('code');
@@ -179,7 +213,8 @@ export async function beginSubscriptionSignIn(deps: SubscriptionSignInDeps, prov
 export async function finishSubscriptionSignIn(deps: SubscriptionSignInDeps, provider: string, codeOrAddress: string): Promise<ProviderSubscription> {
   const resolved = getSubscriptionProviderConfig(provider, deps.service(provider));
   if (!resolved) throw new SubscriptionSignInUnavailableError(provider);
-  const authorization = readAuthorizationInput(codeOrAddress, deps.manager.getPending(provider)?.state);
+  const pending = deps.manager.getPending(provider);
+  const authorization = readAuthorizationInput(codeOrAddress, pending?.state, pending?.redirectUri);
   if (!authorization.ok) throw new Error(authorization.reason);
   return deps.manager.completeOAuthLogin(provider, returnConfig(resolved.oauth, false), authorization.code, {
     ...(authorization.iss !== undefined ? { callbackIss: authorization.iss } : {}),

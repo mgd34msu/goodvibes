@@ -23,7 +23,7 @@ export interface SettingsLayoutModal {
   readonly openList: string | null;
 }
 /**
- * The settings screen of both terminal programs: the search row, the seven
+ * The settings screen of both terminal programs: the search row, the twelve
  * topics on the left (they step aside while a search is shown), the rows on
  * the right, and under them the selected row's help in a few sentences.
  */

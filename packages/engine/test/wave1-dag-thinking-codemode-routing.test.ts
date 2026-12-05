@@ -123,6 +123,133 @@ describe('Wave 1.1: DAG session tree and v2 migration', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('SessionTree preserves activeLeafId on label append, honors firstKeptEntryId and branch_summary, and preserves legacy-label/orphan subtrees in getTreeView', () => {
+    // 1. append({ type: 'label' }) does not advance activeLeafId or orphan subsequent messages
+    const tree = new SessionTree();
+    const m1 = tree.appendMessage({ role: 'user', content: 'turn 1' });
+    const lbl = tree.append({ type: 'label', targetId: m1.id, label: 'v1' });
+    expect(tree.getActiveLeafId()).toBe(m1.id);
+    expect(lbl.parentId).toBe(m1.id);
+    const m2 = tree.appendMessage({ role: 'assistant', content: 'reply 1' });
+    expect(m2.parentId).toBe(m1.id);
+    expect(tree.getActiveLeafId()).toBe(m2.id);
+
+    // 2. getMessages() honors firstKeptEntryId (replaying kept non-system pre-compaction messages without duplicating system messages)
+    const compTree = new SessionTree();
+    compTree.appendMessage({ role: 'system', content: 'sys prompt' });
+    compTree.appendMessage({ role: 'user', content: 'dropped old turn' });
+    const keptFirst = compTree.appendMessage({ role: 'user', content: 'kept pre-compaction question' });
+    compTree.appendMessage({ role: 'assistant', content: 'kept pre-compaction answer' });
+    compTree.append({
+      type: 'compaction',
+      summary: 'Compacted summary',
+      firstKeptEntryId: keptFirst.id,
+      tokensBefore: 1000,
+    });
+    compTree.appendMessage({ role: 'user', content: 'post-compaction question' });
+    expect(compTree.getMessages().map((m) => `${m.role}:${typeof m.content === 'string' ? m.content : ''}`)).toEqual([
+      'system:sys prompt',
+      'user:Compacted summary',
+      'user:kept pre-compaction question',
+      'assistant:kept pre-compaction answer',
+      'user:post-compaction question',
+    ]);
+
+    // ConversationManager.replaceMessagesForLLM never duplicates pre-compaction messages
+    const compConv = new ConversationManager();
+    compConv.addUserMessage('old request');
+    compConv.addAssistantMessage('old reply');
+    compConv.replaceMessagesForLLM([
+      { role: 'user', content: 'summary block' },
+      { role: 'assistant', content: 'kept tail reply' },
+    ]);
+    expect(compConv.getSessionTree().getMessages().map((m) => m.content)).toEqual([
+      'summary block',
+      'kept tail reply',
+    ]);
+
+    // 3. getMessages() projects standalone branch_summary and avoids duplicating legacy v3 [branch_summary, message(branchSummary: true)] pairs
+    const bsTree = new SessionTree();
+    bsTree.appendMessage({ role: 'user', content: 'root' });
+    bsTree.append({ type: 'branch_summary', fromId: 'ent_old', summary: 'Tried option A' });
+    bsTree.appendMessage({ role: 'user', content: 'Try option B' });
+    const bsMsgs = bsTree.getMessages();
+    expect(bsMsgs).toHaveLength(3);
+    expect(bsMsgs[1]).toEqual({
+      role: 'user',
+      content: '[Branch summary from earlier path]\nTried option A',
+      branchSummary: true,
+    });
+
+    const legacyTree = new SessionTree({
+      activeLeafId: 'm_after',
+      entries: [
+        { id: 'm_root', parentId: null, timestamp: 1, type: 'message', message: { role: 'user', content: 'root' } },
+        { id: 'bs_1', parentId: 'm_root', timestamp: 2, type: 'branch_summary', fromId: 'old', summary: 'Legacy summary' },
+        { id: 'm_bs', parentId: 'bs_1', timestamp: 3, type: 'message', message: { role: 'user', content: '[Branch summary from earlier path]\nLegacy summary', branchSummary: true } },
+        { id: 'm_after', parentId: 'm_bs', timestamp: 4, type: 'message', message: { role: 'user', content: 'next' } },
+      ],
+    });
+    expect(legacyTree.getMessages().map((m) => m.content)).toEqual([
+      'root',
+      '[Branch summary from earlier path]\nLegacy summary',
+      'next',
+    ]);
+
+    // 4. getTreeView() recurses through legacy label nodes with children at the same depth AND emits orphaned branches at depth 0
+    const viewTree = new SessionTree({
+      activeLeafId: 'm_under_lbl',
+      entries: [
+        { id: 'm_a', parentId: null, timestamp: 1, type: 'message', message: { role: 'user', content: 'root msg' } },
+        { id: 'lbl_legacy', parentId: 'm_a', timestamp: 2, type: 'label', targetId: 'm_a', label: 'pinned' },
+        { id: 'm_under_lbl', parentId: 'lbl_legacy', timestamp: 3, type: 'message', message: { role: 'assistant', content: 'descendant under label' } },
+        { id: 'm_orphan', parentId: 'missing_corrupt_line', timestamp: 4, type: 'message', message: { role: 'user', content: 'orphaned branch root' } },
+        { id: 'm_orphan_child', parentId: 'm_orphan', timestamp: 5, type: 'message', message: { role: 'assistant', content: 'orphaned branch child' } },
+      ],
+    });
+    const view = viewTree.getTreeView();
+    expect(view.map((n) => ({ id: n.id, depth: n.depth }))).toEqual([
+      { id: 'm_a', depth: 0 },
+      { id: 'm_under_lbl', depth: 1 },
+      { id: 'm_orphan', depth: 0 },
+      { id: 'm_orphan_child', depth: 1 },
+    ]);
+    expect(view.find((n) => n.id === 'm_a')?.childCount).toBe(1);
+
+    // 5. ConversationManager.undo() after navigateToTreeNode({ summarizeAbandoned: true }) preserves activeLeafId on A1
+    const undoConv = new ConversationManager();
+    undoConv.addUserMessage('U1');
+    undoConv.addAssistantMessage('A1');
+    undoConv.addUserMessage('U2');
+    undoConv.addAssistantMessage('A2');
+    const a1Node = undoConv.getTreeView().find((n) => n.preview === 'A1');
+    expect(a1Node).toBeDefined();
+    const navRes = undoConv.navigateToTreeNode(a1Node!.id, { summarizeAbandoned: true });
+    expect(navRes.navigated).toBe(true);
+    expect(undoConv.getMessagesForLLM()).toHaveLength(3);
+    expect(undoConv.undo()).toBe(true);
+    expect(undoConv.getSessionTree().getActiveLeafId()).toBe(a1Node!.id);
+    expect(undoConv.getMessagesForLLM().map((m) => m.content)).toEqual(['U1', 'A1']);
+    expect(undoConv.getSessionTree().getMessages().map((m) => m.content)).toEqual(['U1', 'A1']);
+
+    // 6. Pre-Track-1 legacy compacted v3 SessionTree (firstKeptEntryId === comp.parentId + duplicated tail) does not duplicate messages
+    const legacyCompacted = new SessionTree({
+      activeLeafId: 'm_tail_dup',
+      entries: [
+        { id: 'm_old', parentId: null, timestamp: 1, type: 'message', message: { role: 'user', content: 'old turn' } },
+        { id: 'm_last', parentId: 'm_old', timestamp: 2, type: 'message', message: { role: 'assistant', content: 'last before compaction' } },
+        { id: 'comp_1', parentId: 'm_last', timestamp: 3, type: 'compaction', summary: 'Legacy summary', firstKeptEntryId: 'm_last', tokensBefore: 500 },
+        { id: 'm_tail_1', parentId: 'comp_1', timestamp: 4, type: 'message', message: { role: 'user', content: 'kept earlier question' } },
+        { id: 'm_tail_dup', parentId: 'm_tail_1', timestamp: 5, type: 'message', message: { role: 'assistant', content: 'last before compaction' } },
+      ],
+    });
+    expect(legacyCompacted.getMessages().map((m) => `${m.role}:${typeof m.content === 'string' ? m.content : ''}`)).toEqual([
+      'user:Legacy summary',
+      'user:kept earlier question',
+      'assistant:last before compaction',
+    ]);
+  });
 });
 
 describe('Wave 1.2: Cross-provider thinking-block and signature replay', () => {
@@ -273,6 +400,71 @@ describe('Wave 1.3: TypeScript codemode QuickJS-WASM sandbox', () => {
     expect(parsed.blockedErr).toContain('Permission denied by gate');
     expect(parsed.topTool).toBe('read');
     expect(invoked).toEqual(['read:a.ts', 'read:b.ts', 'exec:rm -rf /']);
+  });
+
+  test('Worker-isolated codemode infinite loops do not freeze the host event loop and interrupt cleanly via AbortSignal and timeout with partial output', async () => {
+    // 1. Synchronous tight loop: host event loop stays responsive and aborts via SharedArrayBuffer Atomics
+    const ac = new AbortController();
+    let hostTickedDuringSpin = false;
+    let abortTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const syncSpinRes = await executeCodemodeScript(
+        `
+        console.log('before-sync-spin');
+        await tools.enter_spin({});
+        while (true) {}
+        `,
+        {
+          catalog: [
+            { name: 'enter_spin', description: 'Signals host that guest is about to spin', category: 'read', parameters: { type: 'object', properties: {} } },
+          ],
+          invokeTool: async () => {
+            abortTimer = setTimeout(() => {
+              hostTickedDuringSpin = true;
+              ac.abort(new Error('operator cancelled tight loop'));
+            }, 25);
+            return { callId: 'spin-1', success: true, output: 'ok' };
+          },
+          storeValue: () => {},
+          loadValue: () => undefined,
+          listStoreKeys: () => [],
+        },
+        {
+          timeoutMs: 10_000,
+          maxMemoryMb: 64,
+          maxOutputTokens: 2_000,
+          executeOptions: { signal: ac.signal },
+        },
+      );
+
+      expect(syncSpinRes.success).toBe(false);
+      expect(hostTickedDuringSpin).toBe(true);
+      expect(syncSpinRes.error).toMatch(/aborted/i);
+      expect(syncSpinRes.output).toContain('before-sync-spin');
+    } finally {
+      if (abortTimer !== undefined) clearTimeout(abortTimer);
+    }
+
+    // 2. Async microtask infinite loop: interrupted cleanly by timeout with partial output preserved
+    const asyncSpinRes = await executeCodemodeScript(
+      `
+      text('before-async-spin');
+      while (true) {
+        await null;
+      }
+      `,
+      {
+        catalog: [],
+        invokeTool: async () => ({ callId: 'x', success: true, output: '' }),
+        storeValue: () => {},
+        loadValue: () => undefined,
+        listStoreKeys: () => [],
+      },
+      { timeoutMs: 800, maxMemoryMb: 64, maxOutputTokens: 2_000 },
+    );
+    expect(asyncSpinRes.success).toBe(false);
+    expect(asyncSpinRes.error).toMatch(/timeout/i);
+    expect(asyncSpinRes.output).toContain('before-async-spin');
   });
 });
 

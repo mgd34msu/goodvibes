@@ -27,8 +27,10 @@ import {
 import {
   attachInteractiveSshTools,
   createInlineImageEmitter,
+  wireRemoteMcpSpawner,
   type InlineImageConversationSource,
   type InteractiveSshAttachHandle,
+  type RemoteStdioMcpRegistryTarget,
 } from './interactive-session-helpers.js';
 import { createPluginPanelsModal, type TerminalPluginUIHost } from './plugin-ui-host.js';
 import { createModeWordsSource, getSharedModeFlash, type ModeWordsSource } from './session-permission-mode.js';
@@ -333,6 +335,7 @@ export async function wireInteractivePluginAndReloadContext(options: {
   readonly setActiveThemeName: (name: string) => unknown;
   readonly invalidateTranscript: () => void;
   readonly sshSpec?: string | undefined;
+  readonly mcpRegistry?: RemoteStdioMcpRegistryTarget | undefined;
   readonly toolRegistry: ToolRegistry;
   readonly checkPermission: (
     tool: string,
@@ -405,6 +408,7 @@ export async function wireInteractivePluginAndReloadContext(options: {
       ...(options.afterSshOverride ? { afterOverride: options.afterSshOverride } : {}),
       notify: (message) => options.notify(message, 'info'),
     });
+    wireRemoteMcpSpawner(options.mcpRegistry, sshAttachment, options.onCleanup);
   }
 
   const emitPendingInlineImages = createInlineImageEmitter({

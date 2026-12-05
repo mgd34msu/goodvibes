@@ -107,7 +107,7 @@ function rolledUpCounter(inner: Counter): RolledUpCounter {
   return {
     add(delta = 1, labels) {
       inner.add(delta, labels);
-      if (delta < 0) return;
+      if (!Number.isFinite(delta) || delta < 0) return;
       const key = rollupKey(labels);
       const entry = entries.get(key);
       if (entry) entry.value += delta;
@@ -128,6 +128,7 @@ function rolledUpGauge(inner: Gauge): RolledUpGauge {
   return {
     set(value, labels) {
       inner.set(value, labels);
+      if (!Number.isFinite(value)) return;
       entries.set(rollupKey(labels), { labels: labels ? (filterMetricLabels(labels) as MetricLabels) : {}, value });
     },
     value: (labels) => inner.value(labels),
@@ -145,6 +146,7 @@ function rolledUpHistogram(inner: Histogram): RolledUpHistogram {
   return {
     record(value, labels) {
       inner.record(value, labels);
+      if (!Number.isFinite(value)) return;
       const key = rollupKey(labels);
       const entry = entries.get(key);
       const at = Date.now();
@@ -400,15 +402,18 @@ export function snapshotMetrics(): RuntimeMetricsSnapshot {
     allow: sandboxEgressTotal.total({ egress_action: 'allow' }),
     deny: sandboxEgressTotal.total({ egress_action: 'deny' }),
     dns_error: sandboxEgressTotal.total({ egress_action: 'dns_error' }),
+    total: sandboxEgressTotal.total(),
   };
   const codemodeRunsSnapshot = {
     success: codemodeRunsTotal.total({ outcome: 'success' }),
     error: codemodeRunsTotal.total({ outcome: 'error' }),
+    total: codemodeRunsTotal.total(),
   };
   const mcpHttpRequestsSnapshot = {
     '2xx': mcpHttpRequestsTotal.total({ status_class: '2xx' }),
     '4xx': mcpHttpRequestsTotal.total({ status_class: '4xx' }),
     '5xx': mcpHttpRequestsTotal.total({ status_class: '5xx' }),
+    total: mcpHttpRequestsTotal.total(),
   };
   const rewindOperationsSnapshot = {
     plan: rewindOperationsTotal.total({ operation: 'plan' }),

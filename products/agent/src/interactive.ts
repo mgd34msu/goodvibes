@@ -370,6 +370,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     setActiveThemeName,
     invalidateTranscript: () => conversation.invalidateRenderedLines(),
     sshSpec: cli.flags.ssh,
+    mcpRegistry: ctx.services.mcpRegistry,
     toolRegistry: ctx.toolRegistry,
     checkPermission: (tool, params, signal) => ctx.permissions.check(tool, params, undefined, signal ? { signal } : undefined),
     afterSshOverride: (sshTarget, overridden) => {

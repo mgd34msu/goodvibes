@@ -2,7 +2,6 @@
  * Single model request attempt inside the orchestrator turn loop: preflight,
  * Pre/Post/Fail LLM hooks, provider dispatch, error recovery, and telemetry.
  */
-import { withOpenTierProfileBlock } from '../agents/orchestrator-prompts.js';
 import type { HookEvent, HookResult } from '../hooks/types.js';
 import { captureAutonomousSource } from '../permissions/autonomous.js';
 import { ProviderAttemptDeniedError, revalidateProviderAttempt } from '../providers/attempt-guard.js';
@@ -23,7 +22,6 @@ import {
   emitStreamStart,
   emitTurnError,
 } from '../runtime/emitters/index.js';
-import { appendGoodVibesRuntimeAwarenessPrompt } from '../tools/goodvibes-runtime/index.js';
 import type { Outcome } from '@goodvibes/judgment';
 import { ProviderError, isContextSizeExceededError, peekRecordedErrorFailure, readStatedContextLimit } from '../types/errors.js';
 import { recordDecisionTruth } from '../runtime/judge.js';
@@ -42,11 +40,12 @@ import {
 } from './orchestrator-turn-helpers.js';
 import { readTurnFailure } from './turn-failure.js';
 import type { TurnRequest } from './turn-loop.js';
-import { FINAL_RESPONSE_REVIEW_INSTRUCTIONS } from './verification/response-prompt.js';
 import type { TurnKnowledgeController } from './orchestrator-turn-knowledge.js';
 import {
   appendPreLlmHookContext,
   cloneProviderMessages,
+  composeBaseTurnSystemPrompt,
+  composeStaticTurnSystemPrompt,
   resolveEffectiveToolProfile,
   resolveModelPoolPromptBlock,
   resolvePreviousReasoningEffort,
@@ -502,9 +501,7 @@ export async function attemptTurnModelRequest(
     ? (await resolveSystemPrompt(async (s) => (await context.getDynamicSystemPrompt!(s)) ?? '', signal)).trim() || undefined
     : undefined;
   assertActiveTurn();
-  const baseSystemPromptForCall = appendGoodVibesRuntimeAwarenessPrompt(resolvedSystemPrompt);
-  const composedBaseSystemPrompt = baseSystemPromptForCall
-    + `\n\n${FINAL_RESPONSE_REVIEW_INSTRUCTIONS}`;
+  const composedBaseSystemPrompt = composeBaseTurnSystemPrompt(resolvedSystemPrompt);
   const { contextWindow, contextCompactThreshold } = await knowledge.prepareForRequest({
     model: state.model,
     composedBaseSystemPrompt,
@@ -519,12 +516,10 @@ export async function attemptTurnModelRequest(
   // and allowed reasoning efforts once per conversation prefix so the prompt cache
   // remains stable across turns while invalidating on /clear or config change.
   const modelPoolBlock = resolveModelPoolPromptBlock(context);
-  const promptWithModelPool = modelPoolBlock
-    ? `${composedBaseSystemPrompt}\n\n${modelPoolBlock}`
-    : composedBaseSystemPrompt;
-  const systemPromptForCall = withOpenTierProfileBlock(promptWithModelPool);
+  const systemPromptForCall = composeStaticTurnSystemPrompt(resolvedSystemPrompt, modelPoolBlock);
   const { hookMutatedSystemPrompt, hookMutatedMessages, hookAdditionalContext } = await runPreLlmChatHook(deps, systemPromptForCall);
   const effectiveSystemPrompt = hookMutatedSystemPrompt ?? systemPromptForCall;
+  context.setLastEffectiveSystemPrompt?.(effectiveSystemPrompt);
   const effectiveBaseMessages = hookMutatedMessages ?? context.conversation.getMessagesForLLM();
   const placedKnowledgeRecord = knowledge.placeForRequest({
     effectiveSystemPrompt,

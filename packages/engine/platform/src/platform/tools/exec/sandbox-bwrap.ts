@@ -55,7 +55,9 @@ export function buildBwrapArgv(input: BwrapArgvInput): string[] {
   const argv: string[] = [input.bwrapPath];
   // A read-only root still exposes connectable Unix sockets. Start with bwrap's
   // empty root and admit the system files needed to execute commands instead.
-  for (const path of ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc']) {
+  // Mount `/nix/store` (never `/nix` or `/nix/var`) so NixOS binaries/Python3 run
+  // inside the sandbox without exposing the Nix daemon socket.
+  for (const path of ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/nix/store']) {
     argv.push('--ro-bind-try', path, path);
   }
   argv.push('--dev', '/dev');

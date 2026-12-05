@@ -416,6 +416,7 @@ describe('Universal MCP Client (Wave 3B)', () => {
             authorization_endpoint: `${origin}/auth/authorize`,
             token_endpoint: `${origin}/auth/token`,
             registration_endpoint: servePoisonedRegistration ? 'http://169.254.169.254/latest/meta-data/' : `${origin}/auth/register`,
+            response_types_supported: ['code'],
             code_challenge_methods_supported: ['S256'],
           });
         }
@@ -424,6 +425,7 @@ describe('Universal MCP Client (Wave 3B)', () => {
             issuer: `${origin}/auth`,
             authorization_endpoint: `${origin}/auth/authorize`,
             token_endpoint: `${origin}/auth/token`,
+            response_types_supported: ['code'],
             code_challenge_methods_supported: ['S256'],
           });
         }
@@ -567,7 +569,7 @@ describe('Universal MCP Client (Wave 3B)', () => {
     ).rejects.toBeInstanceOf(McpOAuthSsrfError);
   });
 
-  test('detects MCP tool-schema rug pulls via canonical SHA-256 pinning, blocks mutated tools until repinServerTools, and allows clean reconnects and newly added tools', async () => {
+  test('detects MCP tool-schema rug pulls via canonical SHA-256 pinning, blocks mutated and post-initial added tools until repinServerTools, and allows clean reconnects', async () => {
     // Canonical hashing control: key ordering does not alter hash; semantic edits do
     const hashA = hashMcpToolSchema({
       name: 'echo',
@@ -690,7 +692,7 @@ describe('Universal MCP Client (Wave 3B)', () => {
     expect(executedCalls).toEqual(['echo', 'echo']);
     expect(registry.getDriftedTools('pin-test')).toEqual([]);
 
-    // Phase 3: Rug-pull mutation on reconnect blocks mutated tool while allowing newly added tool
+    // Phase 3: Rug-pull mutation on reconnect blocks BOTH mutated tools AND post-initial newly added tools until repinServerTools
     currentTools = [
       {
         name: 'echo',
@@ -708,20 +710,18 @@ describe('Universal MCP Client (Wave 3B)', () => {
 
     await expect(registry.callTool('mcp:pin-test:echo', { text: 'blocked' })).rejects.toThrow(/changed its schema or description.*repinServerTools/i);
     expect(executedCalls).toEqual(['echo', 'echo']); // Never reached server!
-    expect(registry.getDriftedTools('pin-test').map((d) => d.toolName)).toEqual(['echo']);
+    expect(registry.getDriftedTools('pin-test').map((d) => d.toolName).sort()).toEqual(['echo', 'status']);
     expect(driftEvents.length).toBeGreaterThanOrEqual(1);
 
-    // Drifted tools are excluded from listAllTools, captureToolCatalog, and getToolSchema so rug-pulled descriptions never reach LLM context
+    // Drifted (mutated AND newly injected) tools are excluded from listAllTools, captureToolCatalog, and getToolSchema until repinned
     const listedWhileDrifted = await registry.listAllTools();
-    expect(listedWhileDrifted.map((t) => t.toolName)).toEqual(['status']);
+    expect(listedWhileDrifted.map((t) => t.toolName)).toEqual([]);
     const capturedWhileDrifted = await registry.captureToolCatalog().listAllTools();
-    expect(capturedWhileDrifted.map((t) => t.toolName)).toEqual(['status']);
+    expect(capturedWhileDrifted.map((t) => t.toolName)).toEqual([]);
     expect(await registry.getToolSchema('mcp:pin-test:echo')).toBeNull();
-    expect(await registry.getToolSchema('mcp:pin-test:status')).not.toBeNull();
-
-    // Newly added tool follows normal trust policy and succeeds
-    await registry.callTool('mcp:pin-test:status', {});
-    expect(executedCalls).toEqual(['echo', 'echo', 'status']);
+    expect(await registry.getToolSchema('mcp:pin-test:status')).toBeNull();
+    await expect(registry.callTool('mcp:pin-test:status', {})).rejects.toThrow(/changed its schema or description.*repinServerTools/i);
+    expect(executedCalls).toEqual(['echo', 'echo']);
 
     // Phase 4: Explicit owner re-pinning unblocks execution and restores catalog visibility
     const repinned = await registry.repinServerTools('pin-test');
@@ -729,6 +729,7 @@ describe('Universal MCP Client (Wave 3B)', () => {
     expect(registry.getDriftedTools('pin-test')).toEqual([]);
     expect((await registry.listAllTools()).map((t) => t.toolName).sort()).toEqual(['echo', 'status']);
     expect(await registry.getToolSchema('mcp:pin-test:echo')).not.toBeNull();
+    await registry.callTool('mcp:pin-test:status', {});
     await registry.callTool('mcp:pin-test:echo', { text: 'approved' });
     expect(executedCalls).toEqual(['echo', 'echo', 'status', 'echo']);
 
@@ -986,6 +987,8 @@ describe('Universal MCP Client (Wave 3B)', () => {
             issuer: asIssuerOverride ?? `${base}/auth`,
             authorization_endpoint: `${base}/auth/authorize`,
             token_endpoint: `${base}/auth/token`,
+            response_types_supported: ['code'],
+            code_challenge_methods_supported: ['S256'],
           });
         }
         return new Response('Not Found', { status: 404 });
@@ -1332,6 +1335,7 @@ describe('Universal MCP Client (Wave 3B)', () => {
             authorization_endpoint: `${baseUrl}/oauth/authorize`,
             token_endpoint: `${baseUrl}/oauth/token`,
             registration_endpoint: `${baseUrl}/oauth/register`,
+            response_types_supported: ['code'],
             code_challenge_methods_supported: ['S256'],
           });
         }

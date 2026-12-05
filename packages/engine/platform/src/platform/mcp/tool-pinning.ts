@@ -11,7 +11,9 @@
  * - Previously pinned tools whose canonical hash changed are flagged as drift
  *   without overwriting the pinned hash, blocking silent execution until the
  *   owner explicitly calls `repinServerTools(serverName)`.
- * - Newly added tools are pinned automatically and follow normal trust policy.
+ * - Newly added tools on an already-pinned server are also flagged as drift
+ *   (closing post-initial rug-pull injection via newly registered tools) until
+ *   the owner explicitly calls `repinServerTools(serverName)`.
  */
 import { createHash } from 'node:crypto';
 import { withSyncFileLock } from '../config/sync-file-lock.js';
@@ -25,6 +27,7 @@ const PINS_FILE = 'mcp-tool-pins.json';
 export interface McpPinnableTool extends Pick<McpToolSchema, 'name' | 'description' | 'inputSchema' | 'annotations'> {
   readonly title?: string | undefined;
   readonly outputSchema?: Record<string, unknown> | undefined;
+  readonly _meta?: Record<string, unknown> | undefined;
 }
 
 export interface McpPinnedToolRecord {
@@ -90,7 +93,7 @@ export function canonicalizeJsonValue(value: unknown): string {
 
 /**
  * Compute the canonical SHA-256 hex digest of a tool's `{ name, description, inputSchema }`
- * along with `annotations`, `outputSchema`, and `title` when present.
+ * along with `annotations`, `outputSchema`, `title`, and `_meta` when present.
  */
 export function hashMcpToolSchema(tool: McpPinnableTool): string {
   const payload: Record<string, unknown> = {
@@ -101,6 +104,7 @@ export function hashMcpToolSchema(tool: McpPinnableTool): string {
   if (tool.annotations !== undefined) payload.annotations = tool.annotations;
   if (tool.outputSchema !== undefined) payload.outputSchema = tool.outputSchema;
   if (tool.title !== undefined) payload.title = tool.title;
+  if (tool._meta !== undefined) payload._meta = tool._meta;
   const canonical = canonicalizeJsonValue(payload);
   return createHash('sha256').update(canonical).digest('hex');
 }
@@ -159,7 +163,8 @@ function sameScope(entry: McpServerToolPins, serverName: string, endpoint: strin
  * - First observation of `(serverName, endpoint)`: pins all tools and writes atomically (`0o600`).
  * - Previously pinned tool with matching hash: verified.
  * - Previously pinned tool with mutated hash: reported in `drifted` (existing pin is preserved!).
- * - Newly added tool: pinned and persisted without overwriting drifted tools' expected hashes.
+ * - Newly added tool on an already-pinned server: reported in `drifted` (not auto-pinned!) until
+ *   explicitly approved via `repinServerToolSchemas`.
  */
 export function verifyAndPinServerTools(
   filePath: string,
@@ -180,17 +185,27 @@ export function verifyAndPinServerTools(
         nextTools[toolName] = record;
       }
     }
-    let dirty = !existing;
+    const dirty = !existing;
 
     for (const tool of tools) {
       const actualHash = hashMcpToolSchema(tool);
-      const prior = existing && Object.hasOwn(existing.tools, tool.name)
+      if (!existing) {
+        nextTools[tool.name] = { name: tool.name, hash: actualHash, pinnedAt: now };
+        newlyPinned.push(tool.name);
+        continue;
+      }
+      const prior = Object.hasOwn(existing.tools, tool.name)
         ? existing.tools[tool.name]
         : undefined;
       if (!prior) {
-        nextTools[tool.name] = { name: tool.name, hash: actualHash, pinnedAt: now };
-        newlyPinned.push(tool.name);
-        dirty = true;
+        drifted.push({
+          serverName,
+          endpoint,
+          toolName: tool.name,
+          expectedHash: 'unpinned-new-tool',
+          actualHash,
+          detectedAt: now,
+        });
         continue;
       }
       if (prior.hash === actualHash) {
@@ -269,6 +284,8 @@ export function readServerToolPins(
   serverName: string,
   endpoint: string,
 ): McpServerToolPins | null {
-  const doc = readPinDocument(filePath);
-  return doc.servers.find((entry) => sameScope(entry, serverName, endpoint)) ?? null;
+  return withSyncFileLock(filePath, () => {
+    const doc = readPinDocument(filePath);
+    return doc.servers.find((entry) => sameScope(entry, serverName, endpoint)) ?? null;
+  });
 }

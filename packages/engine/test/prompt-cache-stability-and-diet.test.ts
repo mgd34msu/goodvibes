@@ -15,7 +15,12 @@ import { MemoryEmbeddingProviderRegistry, MemoryRegistry, MemoryStore, memoryPro
 import { buildAnthropicChatRequestBody } from '../platform/src/platform/providers/anthropic.js';
 import { AnthropicCompatProvider } from '../platform/src/platform/providers/anthropic-compat.js';
 import { buildCompatChatRequest } from '../platform/src/platform/providers/openai-compat.js';
-import { computeStablePromptCacheKey } from '../platform/src/platform/providers/prompt-cache-warming.js';
+import { computeStablePromptCacheKey, PromptCacheWarmer } from '../platform/src/platform/providers/prompt-cache-warming.js';
+import { createOrchestratorPromptCacheWarmer } from '../platform/src/platform/core/orchestrator-attachments.js';
+import { composeStaticTurnSystemPrompt } from '../platform/src/platform/core/orchestrator-turn-loop-types.js';
+import { ConversationManager } from '../platform/src/platform/core/conversation.js';
+import type { LLMProvider, ChatRequest } from '../platform/src/platform/providers/interface.js';
+import type { ModelDefinition } from '../platform/src/platform/providers/registry-types.js';
 import { getCacheCapability, getStableTtl } from '../platform/src/platform/providers/cache-capability.js';
 import { resolveCacheStrategy } from '../platform/src/platform/providers/cache-strategy.js';
 import { ConfigManager } from '../platform/src/platform/config/manager.js';
@@ -513,5 +518,264 @@ describe('Wave 4A: Prompt-cache stability, agent policy diet, and token economy'
     expect(disabledCodemodeFirst).toContain('secondary_tool');
     registry.setCodemodeEnabled(true);
     expect(registry.getModelToolDefinitions('full').some((d) => d.name === 'codemode')).toBe(true);
+  });
+
+  test('PromptCacheWarmer gates on positive EV, skips unreplayable Anthropic budget_tokens thinking, and auto-disables after miss streak until touch()', async () => {
+    // 1. EV-gated warming: skip with negative-ev when savings <= pingCost * ratio or tokens < minCacheableTokens
+    let pingCalls = 0;
+    let savingsUsd = 0.002;
+    let cacheableTokens = 500;
+    const evWarmer = new PromptCacheWarmer({
+      getSettings: () => ({ enabled: true, maxIdleWindowMinutes: 15, intervalMinutes: 4 }),
+      getSessionSpendUsd: () => 0,
+      getBudgetAlertUsd: () => 0,
+      estimatedPingCostUsd: 0.005,
+      estimateCacheWriteSavingsUsd: () => savingsUsd,
+      minExpectedValueRatio: 1.5,
+      minCacheableTokens: 1024,
+      getEstimatedCacheableTokens: () => cacheableTokens,
+      sendWarmPing: async () => {
+        pingCalls += 1;
+        return { sent: true, cacheHit: true };
+      },
+    });
+    try {
+      expect(await evWarmer.tick()).toEqual({ sent: false, reason: 'negative-ev' });
+      cacheableTokens = 4_000;
+      expect(await evWarmer.tick()).toEqual({ sent: false, reason: 'negative-ev' }); // 0.002 <= 0.005 * 1.5
+      savingsUsd = 0.01;
+      expect(await evWarmer.tick()).toEqual({ sent: true });
+      expect(pingCalls).toBe(1);
+    } finally {
+      evWarmer.dispose();
+    }
+
+    // 2. Miss-streak auto-disable: 2 consecutive cacheHit=false pauses warming until touch()
+    let hitNext = false;
+    let streakPings = 0;
+    const streakWarmer = new PromptCacheWarmer({
+      getSettings: () => ({ enabled: true, maxIdleWindowMinutes: 15, intervalMinutes: 4 }),
+      getSessionSpendUsd: () => 0,
+      getBudgetAlertUsd: () => 0,
+      maxMissStreak: 2,
+      sendWarmPing: async () => {
+        streakPings += 1;
+        return { sent: true, cacheHit: hitNext };
+      },
+    });
+    try {
+      expect(await streakWarmer.tick()).toEqual({ sent: true });
+      expect(streakWarmer.missStreak).toBe(1);
+      // A cache hit resets the streak
+      hitNext = true;
+      expect(await streakWarmer.tick()).toEqual({ sent: true });
+      expect(streakWarmer.missStreak).toBe(0);
+      // Two consecutive misses auto-disable warming
+      hitNext = false;
+      expect(await streakWarmer.tick()).toEqual({ sent: true });
+      expect(await streakWarmer.tick()).toEqual({ sent: true });
+      expect(streakWarmer.missStreak).toBe(2);
+      expect(await streakWarmer.tick()).toEqual({ sent: false, reason: 'miss-streak-disabled' });
+      expect(streakPings).toBe(4);
+      // Real user turn (touch()) resets streak and re-enables warming
+      streakWarmer.touch();
+      expect(streakWarmer.missStreak).toBe(0);
+      hitNext = true;
+      expect(await streakWarmer.tick()).toEqual({ sent: true });
+      expect(streakPings).toBe(5);
+    } finally {
+      streakWarmer.dispose();
+    }
+
+    // 3. Orchestrator warmer: skips cache-incapable providers ('none'), skips Anthropic budget_tokens thinking,
+    //    and reports cacheHit from response.usage.cacheReadTokens
+    const conv = new ConversationManager();
+    conv.addUserMessage('Earlier prompt');
+    conv.addAssistantMessage('Earlier reply');
+    const chatRequests: ChatRequest[] = [];
+    let nextCacheReadTokens = 0;
+    let currentModel: ModelDefinition = {
+      id: 'mistral-large',
+      provider: 'mistral',
+      registryKey: 'mistral:mistral-large',
+      displayName: 'Mistral Large',
+      description: 'Mistral',
+      contextWindow: 128_000,
+      selectable: true,
+      pricing: { input: 2, output: 6 },
+      capabilities: { toolCalling: true, codeEditing: true, reasoning: false, multimodal: false },
+    };
+    let configuredEffort: string | undefined = 'medium';
+    const fakeProvider: LLMProvider = {
+      name: 'anthropic',
+      adapterKind: 'anthropic',
+      models: ['claude-sonnet-4-5'],
+      credentialAuthority: 'anonymous',
+      async chat(req: ChatRequest) {
+        chatRequests.push(req);
+        return {
+          content: '',
+          toolCalls: [],
+          usage: { inputTokens: 2_000, outputTokens: 1, cacheReadTokens: nextCacheReadTokens },
+          stopReason: 'completed',
+        };
+      },
+    };
+    const fakeRegistry = {
+      getCurrentModel: () => currentModel,
+      getForModel: () => fakeProvider,
+      resolveModelPricing: () => ({
+        status: 'priced' as const,
+        source: 'catalog' as const,
+        rates: {
+          inputPerMTok: currentModel.pricing?.input ?? 3,
+          outputPerMTok: currentModel.pricing?.output ?? 15,
+          ...(currentModel.provider === 'anthropic' ? { cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75 } : {}),
+        },
+      }),
+      cacheRatios: (p: string) => (p === 'anthropic' ? { read: 0.1, write: 1.25 } : undefined),
+    };
+    const fakeConfig = {
+      get: (key: string) => {
+        if (key === 'provider.promptCacheWarming.enabled') return true;
+        if (key === 'provider.reasoningEffort') return configuredEffort;
+        return undefined;
+      },
+    };
+    const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const orchWarmer = createOrchestratorPromptCacheWarmer({
+      conversation: conv,
+      toolRegistry: new ToolRegistry(),
+      getUsage: () => usage,
+      getLastInputTokens: () => 4_000,
+      getCoreServices: () => ({
+        configManager: fakeConfig as unknown as ConfigManager,
+        providerRegistry: fakeRegistry as unknown as never,
+      }),
+      getSystemPrompt: () => 'Static prompt',
+    });
+    try {
+      // Provider with cacheCapability 'none' (mistral) -> skipped with negative-ev
+      expect(await orchWarmer.tick()).toEqual({ sent: false, reason: 'negative-ev' });
+      expect(chatRequests).toHaveLength(0);
+
+      // Anthropic budget_tokens model with active thinking budget -> skipped with unreplayable-thinking
+      currentModel = {
+        id: 'claude-sonnet-4-5',
+        provider: 'anthropic',
+        registryKey: 'anthropic:claude-sonnet-4-5',
+        displayName: 'Claude Sonnet 4.5',
+        description: 'Anthropic budget model',
+        contextWindow: 200_000,
+        selectable: true,
+        pricing: { input: 3, output: 15 },
+        capabilities: { toolCalling: true, codeEditing: true, reasoning: true, multimodal: true },
+        reasoningEffort: {
+          kind: 'budget_tokens',
+          values: ['none', 'low', 'medium', 'high'],
+          defaultValue: 'medium',
+          minBudgetTokens: 1024,
+          canDisableReasoning: true,
+          source: 'family',
+        },
+      };
+      expect(await orchWarmer.tick()).toEqual({ sent: false, reason: 'unreplayable-thinking' });
+      expect(chatRequests).toHaveLength(0);
+
+      // With reasoning effort disabled ('none'), warming proceeds, sends the exact composed static turn system prompt,
+      // and tracks cache misses -> auto-disables after 2 misses
+      configuredEffort = 'none';
+      nextCacheReadTokens = 0;
+      expect(await orchWarmer.tick()).toEqual({ sent: true });
+      expect(await orchWarmer.tick()).toEqual({ sent: true });
+      expect(await orchWarmer.tick()).toEqual({ sent: false, reason: 'miss-streak-disabled' });
+      expect(chatRequests).toHaveLength(2);
+      expect(chatRequests[0]!.systemPrompt).toBe(composeStaticTurnSystemPrompt('Static prompt'));
+    } finally {
+      orchWarmer.dispose();
+    }
+
+    // 4. OpenAI gpt-4o (50% cache read discount, no write surcharge) is rejected as negative-ev (no fabricated 1.25x surcharge),
+    //    while an unpriced explicit-cache model (pricing.status === 'unknown') is NOT falsely rejected as negative-ev,
+    //    and getLastEffectiveSystemPrompt() is replayed byte-for-byte when available.
+    let modelCase: 'openai-gpt4o' | 'anthropic-unknown' = 'openai-gpt4o';
+    const pricingChatRequests: ChatRequest[] = [];
+    const openaiModel: ModelDefinition = {
+      id: 'gpt-4o',
+      provider: 'openai',
+      registryKey: 'openai:gpt-4o',
+      displayName: 'GPT-4o',
+      description: 'OpenAI GPT-4o',
+      contextWindow: 128_000,
+      selectable: true,
+      pricing: { input: 2.5, output: 10 },
+      capabilities: { toolCalling: true, codeEditing: true, reasoning: false, multimodal: true },
+    };
+    const unknownAnthropicModel: ModelDefinition = {
+      id: 'claude-custom-preview',
+      provider: 'anthropic',
+      registryKey: 'anthropic:claude-custom-preview',
+      displayName: 'Claude Custom Preview',
+      description: 'Unpriced explicit-cache model',
+      contextWindow: 200_000,
+      selectable: true,
+      capabilities: { toolCalling: true, codeEditing: true, reasoning: false, multimodal: true },
+    };
+    const pricingProvider: LLMProvider = {
+      name: 'pricing-probe',
+      models: ['gpt-4o', 'claude-custom-preview'],
+      credentialAuthority: 'anonymous',
+      async chat(req: ChatRequest) {
+        pricingChatRequests.push(req);
+        return {
+          content: '',
+          toolCalls: [],
+          usage: { inputTokens: 100, outputTokens: 1, cacheReadTokens: 3_900 },
+          stopReason: 'completed',
+        };
+      },
+    };
+    const pricingRegistry = {
+      getCurrentModel: () => (modelCase === 'openai-gpt4o' ? openaiModel : unknownAnthropicModel),
+      getForModel: () => pricingProvider,
+      resolveModelPricing: () =>
+        modelCase === 'openai-gpt4o'
+          ? {
+              status: 'priced' as const,
+              source: 'catalog' as const,
+              rates: { inputPerMTok: 2.5, outputPerMTok: 10, cacheReadPerMTok: 1.25 },
+            }
+          : { status: 'unknown' as const },
+      cacheRatios: (p: string) => (p === 'openai' ? { read: 0.5 } : undefined),
+    };
+    let lastEffectivePrompt: string | undefined;
+    const pricingWarmer = createOrchestratorPromptCacheWarmer({
+      conversation: conv,
+      toolRegistry: new ToolRegistry(),
+      getUsage: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+      getLastInputTokens: () => 4_000,
+      getLastEffectiveSystemPrompt: () => lastEffectivePrompt,
+      getCoreServices: () => ({
+        configManager: fakeConfig as unknown as ConfigManager,
+        providerRegistry: pricingRegistry as unknown as never,
+      }),
+      getSystemPrompt: () => 'Static prompt',
+    });
+    try {
+      // OpenAI gpt-4o: 50% cache read discount with no write surcharge (write multiplier 1.0, never fabricated 1.25)
+      // has avoided savings ($0.005) <= ping cost ($0.00501), so it must skip as negative-ev.
+      expect(await pricingWarmer.tick()).toEqual({ sent: false, reason: 'negative-ev' });
+      expect(pricingChatRequests).toHaveLength(0);
+
+      // Explicit-cache Anthropic model with pricing.status === 'unknown': savings is undefined,
+      // so EV comparison is skipped rather than falsely rejecting as negative-ev.
+      modelCase = 'anthropic-unknown';
+      lastEffectivePrompt = 'HOOK_MUTATED_EXACT_TURN_SYSTEM_PROMPT';
+      expect(await pricingWarmer.tick()).toEqual({ sent: true });
+      expect(pricingChatRequests).toHaveLength(1);
+      expect(pricingChatRequests[0]!.systemPrompt).toBe('HOOK_MUTATED_EXACT_TURN_SYSTEM_PROMPT');
+    } finally {
+      pricingWarmer.dispose();
+    }
   });
 });

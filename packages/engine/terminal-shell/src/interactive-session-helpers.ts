@@ -38,6 +38,107 @@ export interface InteractiveSshAttachHandle {
   readonly overridden: readonly string[];
 }
 
+export interface RemoteStdioMcpChannel {
+  send(line: string): void;
+  onMessage(cb: (line: string) => void): void;
+  onExit(cb: (code: number | null, signal?: string | null) => void): void;
+  close(): Promise<void>;
+}
+
+export type RemoteStdioMcpSpawner = (
+  options: {
+    readonly command: string;
+    readonly args: readonly string[];
+    readonly cwd?: string | undefined;
+    readonly env?: Record<string, string> | undefined;
+  },
+  signal?: AbortSignal,
+) => Promise<RemoteStdioMcpChannel>;
+
+export interface RemoteStdioMcpRegistryTarget {
+  setRemoteStdioSpawner?: ((spawner: RemoteStdioMcpSpawner | null) => void) | undefined;
+}
+
+/**
+ * Bind an active SSH attachment's remote MCP stdio spawner onto `mcpRegistry`
+ * when the registry exposes `setRemoteStdioSpawner`, adapting `SshRemoteMcpHandle`
+ * to the newline-delimited JSON-RPC channel contract and clearing it on teardown.
+ * Returns `true` when bound.
+ */
+export function wireRemoteMcpSpawner(
+  mcpRegistry: RemoteStdioMcpRegistryTarget | null | undefined,
+  sshAttachment: InteractiveSshAttachHandle | null | undefined,
+  onCleanup?: ((cleanup: () => void) => void) | undefined,
+): boolean {
+  if (!mcpRegistry || typeof mcpRegistry.setRemoteStdioSpawner !== 'function' || !sshAttachment) {
+    return false;
+  }
+  const setSpawner = mcpRegistry.setRemoteStdioSpawner.bind(mcpRegistry);
+  setSpawner(async (mcpOptions, signal) => {
+    const pendingLines: string[] = [];
+    const messageListeners = new Set<(line: string) => void>();
+    const exitListeners = new Set<(code: number | null, signal?: string | null) => void>();
+    let latchedExit: { readonly code: number | null; readonly stderr?: string | undefined } | undefined;
+
+    const effectiveCwd = mcpOptions.cwd ?? sshAttachment.target.remoteCwd;
+    const handle = await sshAttachment.sshClient.spawnMcp(
+      {
+        command: mcpOptions.command,
+        args: mcpOptions.args,
+        ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
+        ...(mcpOptions.env !== undefined ? { env: mcpOptions.env } : {}),
+        onMessage: (notification) => {
+          const line = notification.raw
+            ?? (notification.message !== undefined ? JSON.stringify(notification.message) : '');
+          if (!line) return;
+          if (messageListeners.size === 0) {
+            pendingLines.push(line);
+            return;
+          }
+          for (const cb of [...messageListeners]) {
+            cb(line);
+          }
+        },
+        onExit: (exitCode, stderr) => {
+          if (latchedExit !== undefined) return;
+          latchedExit = { code: exitCode, ...(stderr !== undefined ? { stderr } : {}) };
+          for (const cb of [...exitListeners]) {
+            cb(exitCode, null);
+          }
+        },
+      },
+      signal,
+    );
+    return {
+      send(line: string): void {
+        void handle.send(line).catch(() => { /* exit/close surfaces transport loss */ });
+      },
+      onMessage(cb: (line: string) => void): void {
+        messageListeners.add(cb);
+        if (pendingLines.length > 0) {
+          const drained = pendingLines.splice(0, pendingLines.length);
+          for (const line of drained) {
+            cb(line);
+          }
+        }
+      },
+      onExit(cb: (code: number | null, signal?: string | null) => void): void {
+        exitListeners.add(cb);
+        if (latchedExit !== undefined) {
+          cb(latchedExit.code, null);
+        }
+      },
+      close(): Promise<void> {
+        return handle.close();
+      },
+    };
+  });
+  onCleanup?.(() => {
+    setSpawner(null);
+  });
+  return true;
+}
+
 /**
  * Fail-closed SSH remote tool shim attachment for interactive TUI and Agent sessions:
  * parses the target, opens the SSH stdio transport, verifies connectivity via a

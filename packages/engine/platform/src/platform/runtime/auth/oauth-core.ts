@@ -5,12 +5,33 @@ import type { OAuthStartState, OAuthTokenPayload } from '../../../client-auth/oa
 import { createTimeoutController, instrumentedFetch } from '../../utils/fetch-with-timeout.js';
 export type { OAuthStartState, OAuthTokenPayload } from '../../../client-auth/oauth-types.js';
 
+/** RFC 7636 §4.1 code_verifier grammar: 43..128 unreserved URI characters. */
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
+
+/** Maximum OAuth token endpoint response size (1 MiB). */
+const MAX_OAUTH_TOKEN_RESPONSE_BYTES = 1024 * 1024;
+
+export function isValidPkceVerifier(verifier: string): boolean {
+  return PKCE_VERIFIER_RE.test(verifier);
+}
+
+export function assertValidPkceVerifier(verifier: string): void {
+  if (!isValidPkceVerifier(verifier)) {
+    throw new Error('Invalid PKCE code_verifier: must be 43 to 128 characters from [A-Za-z0-9._~-] (RFC 7636 §4.1).');
+  }
+}
+
 export function createOAuthState(bytes = 24): string {
   return randomBytesBase64url(bytes);
 }
 
 export function createPkceVerifier(bytes = 32): string {
-  return randomBytesBase64url(bytes);
+  if (!Number.isInteger(bytes) || bytes < 32 || bytes > 96) {
+    throw new RangeError('PKCE code_verifier entropy must be an integer between 32 and 96 bytes (RFC 7636 §4.1).');
+  }
+  const verifier = randomBytesBase64url(bytes);
+  assertValidPkceVerifier(verifier);
+  return verifier;
 }
 
 export async function createPkceChallenge(verifier: string): Promise<string> {
@@ -46,6 +67,7 @@ export async function buildOAuthAuthorizationStart(
     url.searchParams.set('audience', config.audience);
   }
   if (config.usePkce ?? true) {
+    assertValidPkceVerifier(verifier);
     url.searchParams.set('code_challenge', await createPkceChallenge(verifier));
     url.searchParams.set('code_challenge_method', 'S256');
   }
@@ -78,14 +100,56 @@ export class OAuthTokenExchangeError extends Error {
   }
 }
 
-/** The RFC 6749 `error` code in a token endpoint's error body, or undefined. */
-function oauthErrorCode(text: string): string | undefined {
+function sanitizeOAuthErrorText(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const clean = value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return undefined;
+  return clean.length > maxLen ? `${clean.slice(0, maxLen)}…` : clean;
+}
+
+/** Extract RFC 6749 §5.2 `error` and `error_description` without leaking raw response bodies. */
+function parseOAuthErrorBody(text: string): { readonly error?: string | undefined; readonly errorDescription?: string | undefined } {
   try {
-    const parsed = JSON.parse(text) as { error?: unknown };
-    return typeof parsed.error === 'string' && parsed.error.length > 0 ? parsed.error : undefined;
+    const parsed = JSON.parse(text) as { error?: unknown; error_description?: unknown };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const error = sanitizeOAuthErrorText(parsed.error, 64);
+    const errorDescription = sanitizeOAuthErrorText(parsed.error_description, 256);
+    return {
+      ...(error ? { error } : {}),
+      ...(errorDescription ? { errorDescription } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
+}
+
+async function readBoundedTextResponse(response: Response, maxBytes: number): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`OAuth token endpoint response exceeds ${maxBytes} bytes.`);
+    }
+    return text;
+  }
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        void reader.cancel().catch(() => undefined);
+        throw new Error(`OAuth token endpoint response exceeds ${maxBytes} bytes.`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return text + decoder.decode();
 }
 
 /** Bound on a token exchange: an authorization server that accepts the socket and hangs must not hang the caller's turn. */
@@ -104,8 +168,11 @@ async function exchangeOAuthRequest(
   try {
     response = await instrumentedFetch(url, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'Content-Type': encoding === 'json' ? 'application/json' : 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+        'Cache-Control': 'no-store',
       },
       body,
       signal: timeout.signal,
@@ -113,11 +180,27 @@ async function exchangeOAuthRequest(
   } finally {
     timeout.dispose();
   }
-  if (!response.ok) {
-    const text = await response.text().catch(() => '');
-    throw new OAuthTokenExchangeError(`OAuth token exchange failed (${response.status}): ${text}`, response.status, oauthErrorCode(text));
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new OAuthTokenExchangeError(
+      `OAuth token exchange refused redirect (${response.status}).`,
+      response.status,
+    );
   }
-  const json = await response.json() as {
+  if (!response.ok) {
+    const text = await readBoundedTextResponse(response, MAX_OAUTH_TOKEN_RESPONSE_BYTES).catch(() => '');
+    const parsedErr = parseOAuthErrorBody(text);
+    const detail = parsedErr.error
+      ? `${parsedErr.error}${parsedErr.errorDescription ? `: ${parsedErr.errorDescription}` : ''}`
+      : 'authorization server rejected token request';
+    throw new OAuthTokenExchangeError(
+      `OAuth token exchange failed (${response.status}): ${detail}`,
+      response.status,
+      parsedErr.error,
+    );
+  }
+  const rawJson = await readBoundedTextResponse(response, MAX_OAUTH_TOKEN_RESPONSE_BYTES);
+  const json = JSON.parse(rawJson) as {
     access_token?: unknown | undefined;
     refresh_token?: unknown | undefined;
     token_type?: unknown | undefined;
@@ -186,7 +269,7 @@ function normalizeOAuthIssuer(raw: string): string | null {
       }
     }
   }
-  const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+  const pathname = parsed.pathname === '/' ? '' : parsed.pathname;
   return `${parsed.origin}${pathname}`;
 }
 
@@ -199,6 +282,8 @@ export function verifyOAuthCallbackIssuer(input: {
   readonly expectedIssuer?: string | undefined;
   readonly callbackIss?: string | null | undefined;
   readonly requireIssuer?: boolean | undefined;
+  /** When true, require exact RFC 9207 §2.4 simple string equality without root trailing-slash folding. */
+  readonly exact?: boolean | undefined;
 }): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   const expected = input.expectedIssuer?.trim();
   const hasCallbackParam = input.callbackIss !== undefined && input.callbackIss !== null;
@@ -217,7 +302,16 @@ export function verifyOAuthCallbackIssuer(input: {
   }
   const normExpected = normalizeOAuthIssuer(expected);
   const normActual = normalizeOAuthIssuer(actual);
-  if (!normExpected || !normActual || normExpected !== normActual) {
+  if (!normExpected || !normActual) {
+    return {
+      ok: false,
+      reason: `OAuth callback issuer mismatch (RFC 9207): expected "${expected}", received "${actual}".`,
+    };
+  }
+  const matched = input.exact === true
+    ? expected === actual
+    : normExpected === normActual;
+  if (!matched) {
     return {
       ok: false,
       reason: `OAuth callback issuer mismatch (RFC 9207): expected "${expected}", received "${actual}".`,
@@ -230,6 +324,7 @@ export function assertOAuthCallbackIssuer(input: {
   readonly expectedIssuer?: string | undefined;
   readonly callbackIss?: string | null | undefined;
   readonly requireIssuer?: boolean | undefined;
+  readonly exact?: boolean | undefined;
 }): void {
   const check = verifyOAuthCallbackIssuer(input);
   if (!check.ok) {

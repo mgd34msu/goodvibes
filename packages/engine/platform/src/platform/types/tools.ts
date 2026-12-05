@@ -420,6 +420,8 @@ export interface ToolResult {
    * tool produced any before stopping.
    */
   cancelled?: boolean | undefined;
+  /** True when the tool executed under an interactive PTY (e.g., remote SSH PTY exec). */
+  pty?: boolean | undefined;
   /** Host-only facts about this result; never rendered to the model. See {@link ToolHostEvidence}. */
   hostEvidence?: ToolHostEvidence | undefined;
   /** True when the call's arguments did not match the tool's schema: nothing ran, and the model was asked to send it again. */

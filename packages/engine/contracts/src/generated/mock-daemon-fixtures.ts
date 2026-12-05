@@ -21651,6 +21651,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "headerKeys": [
             "sample"
           ],
+          "clientMetadataUrl": "sample",
           "role": "sample",
           "trustMode": "sample",
           "allowedPaths": [
@@ -21712,6 +21713,90 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
       ]
     }
   },
+  "mcp.servers.oauth.authenticate": {
+    "methodId": "mcp.servers.oauth.authenticate",
+    "http": {
+      "method": "POST",
+      "path": "/api/mcp/servers/{serverName}/oauth/authenticate"
+    },
+    "status": 200,
+    "body": {
+      "serverName": "sample",
+      "authorizationUrl": "sample",
+      "issuer": "sample",
+      "redirectUri": "sample",
+      "pending": false
+    }
+  },
+  "mcp.servers.oauth.discovery.get": {
+    "methodId": "mcp.servers.oauth.discovery.get",
+    "http": {
+      "method": "GET",
+      "path": "/api/mcp/servers/{serverName}/oauth/discovery"
+    },
+    "status": 200,
+    "body": {
+      "serverName": "sample",
+      "discovery": {
+        "resourceUrl": "sample",
+        "challenge": {
+          "scheme": "sample",
+          "resourceMetadataUrl": "sample",
+          "scope": "sample",
+          "realm": "sample",
+          "error": "sample",
+          "errorDescription": "sample",
+          "raw": "sample"
+        },
+        "resourceMetadataUrl": "sample",
+        "resourceMetadata": {
+          "resource": "sample",
+          "authorization_servers": [
+            "sample"
+          ],
+          "scopes_supported": [
+            "sample"
+          ],
+          "bearer_methods_supported": [
+            "sample"
+          ],
+          "resource_documentation": "sample"
+        },
+        "authorizationServerUrl": "sample",
+        "authorizationServerMetadataUrl": "sample",
+        "authorizationServer": {
+          "issuer": "sample",
+          "authorization_endpoint": "sample",
+          "token_endpoint": "sample",
+          "registration_endpoint": "sample",
+          "revocation_endpoint": "sample",
+          "jwks_uri": "sample",
+          "scopes_supported": [
+            "sample"
+          ],
+          "response_types_supported": [
+            "sample"
+          ],
+          "grant_types_supported": [
+            "sample"
+          ],
+          "code_challenge_methods_supported": [
+            "sample"
+          ],
+          "token_endpoint_auth_methods_supported": [
+            "sample"
+          ],
+          "authorization_response_iss_parameter_supported": false,
+          "client_id_metadata_document_supported": false
+        },
+        "pkceSupported": false,
+        "supportsDynamicClientRegistration": false,
+        "scopes": [
+          "sample"
+        ]
+      }
+    }
+  },
   "mcp.servers.quarantine.accept": {
     "methodId": "mcp.servers.quarantine.accept",
     "http": {
@@ -21768,6 +21853,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -21843,6 +21929,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -21903,6 +21990,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "sample"
           ],
           "headers": {},
+          "clientMetadataUrl": "sample",
           "role": "sample",
           "trustMode": "sample",
           "allowedPaths": [
@@ -21975,6 +22063,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -22053,6 +22142,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -22131,6 +22221,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -22156,6 +22247,23 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "heldForTrust": [
           "sample"
         ]
+      }
+    }
+  },
+  "mcp.servers.tools.repin": {
+    "methodId": "mcp.servers.tools.repin",
+    "http": {
+      "method": "POST",
+      "path": "/api/mcp/servers/{serverName}/repin-tools"
+    },
+    "status": 200,
+    "body": {
+      "serverName": "sample",
+      "pins": {
+        "serverName": "sample",
+        "endpoint": "sample",
+        "updatedAt": 0,
+        "tools": {}
       }
     }
   },
@@ -22209,6 +22317,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -22287,6 +22396,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -22363,6 +22473,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -22438,6 +22549,7 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -22464,6 +22576,26 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "sample"
         ]
       }
+    }
+  },
+  "mcp.tools.drifted.list": {
+    "methodId": "mcp.tools.drifted.list",
+    "http": {
+      "method": "GET",
+      "path": "/api/mcp/drifted-tools"
+    },
+    "status": 200,
+    "body": {
+      "driftedTools": [
+        {
+          "serverName": "sample",
+          "endpoint": "sample",
+          "toolName": "sample",
+          "expectedHash": "sample",
+          "actualHash": "sample",
+          "detectedAt": 0
+        }
+      ]
     }
   },
   "mcp.tools.list": {

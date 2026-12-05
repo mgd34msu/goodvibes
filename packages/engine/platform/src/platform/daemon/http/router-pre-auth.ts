@@ -19,7 +19,7 @@ import { isSurfaceIngressEnabled } from '../surface-policy.js';
 import { webAppLink } from '../web-app-link.js';
 import { ownBrowserOrigins } from './browser-origin.js';
 import { handleBrowserNodeSession, handleBrowserSession } from './browser-session.js';
-import { jsonErrorResponse } from './error-response.js';
+import { authenticationRequiredResponse, jsonErrorResponse } from './error-response.js';
 import {
   handleRemotePairRequest,
   handleRemotePairVerify,
@@ -80,8 +80,26 @@ export function handleRouterLogin(deps: Pick<RouterPreAuthDeps, 'context' | 'sig
   });
 }
 
+const MCP_SERVER_PATHS: ReadonlySet<string> = new Set([
+  '/mcp',
+  '/api/mcp',
+  '/mcp/sse',
+  '/api/mcp/sse',
+  '/mcp/messages',
+  '/api/mcp/messages',
+]);
+
+function isMcpServerPathname(req: Request): boolean {
+  try {
+    return MCP_SERVER_PATHS.has(new URL(req.url).pathname);
+  } catch {
+    return false;
+  }
+}
+
 /** The 401 for a request without a valid credential; a refused credential the daemon knows is told why. */
 export function refuseUnauthenticatedRequest(deps: Pick<RouterPreAuthDeps, 'context' | 'authFailures'>, req: Request): Response {
+  const mcpAuthHeaders = isMcpServerPathname(req) ? { 'WWW-Authenticate': 'Bearer' } : undefined;
   // Only a presented credential that was refused is a failed sign-in; a
   // request with none is a probe (a starting host's identity challenge is one).
   const presented = deps.context.extractAuthToken(req);
@@ -90,9 +108,14 @@ export function refuseUnauthenticatedRequest(deps: Pick<RouterPreAuthDeps, 'cont
   // or an offer that expired unused) is told why and what to do.
   const known = presented ? deps.context.describeCredentialRefusal?.(presented) ?? null : null;
   if (known) {
-    return jsonErrorResponse({ error: known.reason, code: known.code, state: known.state, next: known.next }, { status: 401 });
+    return jsonErrorResponse(
+      { error: known.reason, code: known.code, state: known.state, next: known.next },
+      { status: 401, ...(mcpAuthHeaders ? { headers: mcpAuthHeaders } : {}) },
+    );
   }
-  return authenticationRequired();
+  return mcpAuthHeaders
+    ? authenticationRequiredResponse(undefined, { headers: mcpAuthHeaders })
+    : authenticationRequired();
 }
 
 /**

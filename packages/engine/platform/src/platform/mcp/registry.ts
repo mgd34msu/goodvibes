@@ -28,7 +28,7 @@ import type {
   McpToolRule,
 } from './config.js';
 import type { McpClient, McpToolSchema } from './client.js';
-import type { McpClientPhase, McpExcludedTool, McpToolCallOptions } from './client-types.js';
+import type { McpClientPhase, McpExcludedTool, McpRemoteStdioSpawner, McpToolCallOptions } from './client-types.js';
 import type { McpElicitationHandler } from './elicitation.js';
 import type { HookDispatcher } from '../hooks/dispatcher.js';
 import type { RepositoryFileGate } from '../runtime/workspace-trust.js';
@@ -135,6 +135,11 @@ export class McpRegistry {
   /** Attach or replace the SecretStore used to automatically load and persist MCP OAuth tokens. */
   setSecretsManager(secretsManager: McpSecretsStore | null): void {
     this.#state.secretsManager = secretsManager;
+  }
+
+  /** Attach or clear a remote stdio MCP spawner (e.g. SSH transport) for stdio MCP servers. */
+  setRemoteStdioSpawner(spawner: McpRemoteStdioSpawner | null): void {
+    this.#state.remoteStdioSpawner = spawner;
   }
 
   setPermissionHost(host: ExternalPermissionHost): void {

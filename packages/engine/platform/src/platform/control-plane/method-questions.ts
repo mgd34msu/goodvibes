@@ -301,6 +301,8 @@ export const METHOD_QUESTIONS: Readonly<Record<string, string>> = {
   'mcp.servers.role.set': 'Change what a tool server is used for?',
   'mcp.servers.reload': 'Reconnect every tool server from its settings?',
   'mcp.servers.quarantine.accept': 'Accept a tool server\'s changed tools?',
+  'mcp.servers.tools.repin': 'Approve and re-pin a tool server\'s changed tool definitions?',
+  'mcp.servers.oauth.authenticate': 'Start OAuth sign-in for a remote tool server?',
   // Memory, knowledge, skills
   'memory.consolidation.decide': 'Answer a proposal to tidy your memory?',
   'memory.snapshots.restore': 'Put your memory back as a saved copy holds it?',

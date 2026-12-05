@@ -5,9 +5,20 @@ import { resolveSystemPrompt } from './orchestrator-system-prompt.js';
 import { isClassicOperation } from '../runtime/decision-policy.js';
 import type { ConversationManager } from './conversation.js';
 import type { ToolRegistry } from '../tools/registry.js';
-import { PromptCacheWarmer, normalizePromptCacheWarmingSettings } from '../providers/prompt-cache-warming.js';
-import { computeUsageCostUsdCents } from '../providers/model-pricing.js';
+import {
+  PromptCacheWarmer,
+  normalizePromptCacheWarmingSettings,
+  type PromptCacheWarmPingResult,
+} from '../providers/prompt-cache-warming.js';
+import { getCacheCapability, type ProviderCacheCapability } from '../providers/cache-capability.js';
+import { providerAdapterKind, speaksAnthropicMessages, type ProviderAdapterKind } from '../providers/adapter-kind.js';
+import { cacheRateMultipliers, computeUsageCostUsdCents } from '../providers/model-pricing.js';
 import { estimateConversationTokens } from './context-compaction.js';
+import {
+  composeStaticTurnSystemPrompt,
+  resolveModelPoolPromptBlock,
+  resolveTurnReasoning,
+} from './orchestrator-turn-loop-types.js';
 import type { PermissionManager } from '../permissions/manager.js';
 import { appendPlanModeInstruction } from '../permissions/plan-mode-instructions.js';
 import type { AcpManager } from '../acp/manager.js';
@@ -34,6 +45,8 @@ export interface OrchestratorPromptCacheWarmerDeps {
   readonly toolRegistry: ToolRegistry;
   readonly getUsage: () => OrchestratorUsageTotals;
   readonly getLastInputTokens?: (() => number) | undefined;
+  readonly getLastEffectiveSystemPrompt?: (() => string | undefined) | undefined;
+  readonly getSessionId?: (() => string) | undefined;
   readonly getCoreServices: () => OrchestratorCoreServices;
   readonly getSystemPrompt: (signal?: AbortSignal) => string | Promise<string>;
 }
@@ -86,6 +99,13 @@ export function createOrchestratorFollowUpRuntime(
 export function createOrchestratorPromptCacheWarmer(
   deps: OrchestratorPromptCacheWarmerDeps,
 ): PromptCacheWarmer {
+  const estimateContextTokens = (): number => {
+    const liveTokens = deps.getLastInputTokens?.() ?? 0;
+    return liveTokens > 0
+      ? liveTokens
+      : estimateConversationTokens(deps.conversation.getMessagesForLLM()) + 500;
+  };
+
   return new PromptCacheWarmer({
     getSettings: () => {
       const cfg = deps.getCoreServices().configManager;
@@ -108,13 +128,13 @@ export function createOrchestratorPromptCacheWarmer(
         const current = registry.getCurrentModel();
         const pricing = registry.resolveModelPricing(current.id, current.provider);
         if (pricing.status !== 'priced') return 0;
-        const ratio = registry.cacheRatios(current.provider);
+        const mult = cacheRateMultipliers(registry.cacheRatios(current.provider));
         const { inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok } = pricing.rates;
         return (
           (usage.input * inputPerMTok)
           + (usage.output * outputPerMTok)
-          + (usage.cacheRead * (cacheReadPerMTok ?? inputPerMTok * (ratio?.read ?? 0.1)))
-          + (usage.cacheWrite * (cacheWritePerMTok ?? inputPerMTok * (ratio?.write ?? 1.25)))
+          + (usage.cacheRead * (cacheReadPerMTok ?? inputPerMTok * mult.read))
+          + (usage.cacheWrite * (cacheWritePerMTok ?? inputPerMTok * mult.write))
         ) / 1_000_000;
       } catch {
         return 0;
@@ -124,6 +144,39 @@ export function createOrchestratorPromptCacheWarmer(
       const val = deps.getCoreServices().configManager?.get('behavior.budgetAlertUsd');
       return typeof val === 'number' && Number.isFinite(val) ? val : 0;
     },
+    shouldWarm: () => {
+      const services = deps.getCoreServices();
+      if (services.configManager?.get('cache.enabled') === false) {
+        return { ok: false, reason: 'disabled' };
+      }
+      const registry = services.providerRegistry;
+      if (!registry) return { ok: false, reason: 'skipped' };
+      try {
+        const current = registry.getCurrentModel();
+        const provider = registry.getForModel(current.registryKey, current.provider) as
+          | { readonly cacheCapability?: ProviderCacheCapability | undefined }
+          | undefined;
+        const cap = provider?.cacheCapability ?? getCacheCapability(current.provider);
+        const pricing = registry.resolveModelPricing(current.id, current.provider);
+        const hasExplicitCacheDiscount =
+          pricing.status === 'priced'
+          && pricing.rates.cacheReadPerMTok !== undefined
+          && pricing.rates.cacheReadPerMTok < pricing.rates.inputPerMTok;
+        if (cap.type === 'none' && !hasExplicitCacheDiscount) {
+          return { ok: false, reason: 'negative-ev' };
+        }
+        const contextTokens = estimateContextTokens();
+        if (cap.type === 'explicit' && contextTokens < cap.minCacheableTokens) {
+          return { ok: false, reason: 'negative-ev' };
+        }
+        if (cap.type === 'automatic' && contextTokens < 1024) {
+          return { ok: false, reason: 'negative-ev' };
+        }
+        return { ok: true };
+      } catch {
+        return { ok: false, reason: 'skipped' };
+      }
+    },
     estimatePingCostUsd: () => {
       const registry = deps.getCoreServices().providerRegistry;
       if (!registry) return 0.005;
@@ -132,18 +185,34 @@ export function createOrchestratorPromptCacheWarmer(
         const pricing = registry.resolveModelPricing(current.id, current.provider);
         if (pricing.status === 'subscription') return 0;
         if (pricing.status !== 'priced') return 0.005;
-        const liveTokens = deps.getLastInputTokens?.() ?? 0;
-        const contextTokens = liveTokens > 0
-          ? liveTokens
-          : estimateConversationTokens(deps.conversation.getMessagesForLLM()) + 500;
-        const ratio = registry.cacheRatios(current.provider);
-        const cacheReadPerMTok = pricing.rates.cacheReadPerMTok ?? (pricing.rates.inputPerMTok * (ratio?.read ?? 0.1));
+        const contextTokens = estimateContextTokens();
+        const mult = cacheRateMultipliers(registry.cacheRatios(current.provider));
+        const cacheReadPerMTok = pricing.rates.cacheReadPerMTok ?? (pricing.rates.inputPerMTok * mult.read);
         return (Math.max(1, contextTokens) * cacheReadPerMTok + pricing.rates.outputPerMTok) / 1_000_000;
       } catch {
         return 0.005;
       }
     },
-    sendWarmPing: async (signal): Promise<boolean> => {
+    estimateCacheWriteSavingsUsd: () => {
+      const registry = deps.getCoreServices().providerRegistry;
+      if (!registry) return undefined;
+      try {
+        const current = registry.getCurrentModel();
+        const pricing = registry.resolveModelPricing(current.id, current.provider);
+        if (pricing.status === 'subscription') return 0;
+        if (pricing.status !== 'priced') return undefined;
+        const contextTokens = estimateContextTokens();
+        const mult = cacheRateMultipliers(registry.cacheRatios(current.provider));
+        const cacheReadPerMTok = pricing.rates.cacheReadPerMTok ?? (pricing.rates.inputPerMTok * mult.read);
+        const cacheWritePerMTok = pricing.rates.cacheWritePerMTok ?? (pricing.rates.inputPerMTok * mult.write);
+        const avoidedPerMTok = Math.max(pricing.rates.inputPerMTok, cacheWritePerMTok) - cacheReadPerMTok;
+        if (!Number.isFinite(avoidedPerMTok) || avoidedPerMTok <= 0) return 0;
+        return (Math.max(1, contextTokens) * avoidedPerMTok) / 1_000_000;
+      } catch {
+        return undefined;
+      }
+    },
+    sendWarmPing: async (signal): Promise<PromptCacheWarmPingResult> => {
       const services = deps.getCoreServices();
       const registry = services.providerRegistry;
       if (!registry) return false;
@@ -155,7 +224,49 @@ export function createOrchestratorPromptCacheWarmer(
       const current = registry.getCurrentModel();
       const provider = registry.getForModel(current.registryKey, current.provider);
       if (!provider) return false;
-      const sysPrompt = await deps.getSystemPrompt(signal);
+
+      // Guard Anthropic / Anthropic-compat models with active budget_tokens thinking:
+      // a `maxTokens: 1` warm ping cannot replay `thinking.budget_tokens` (minimum 1024),
+      // so sending it without thinking warms a mismatched cache bucket or fails HTTP 400.
+      const adapterKind =
+        (provider as { readonly adapterKind?: ProviderAdapterKind | undefined }).adapterKind
+        ?? providerAdapterKind(current.provider);
+      const isAnthropicWire = speaksAnthropicMessages(adapterKind) || current.provider.toLowerCase() === 'anthropic';
+      if (isAnthropicWire) {
+        const configuredEffort = services.configManager?.get('provider.reasoningEffort');
+        const reasoning = resolveTurnReasoning(
+          current,
+          typeof configuredEffort === 'string' ? configuredEffort : undefined,
+        );
+        const spec = reasoning.reasoningEffortSpec;
+        const hasActiveBudgetThinking =
+          spec?.kind === 'budget_tokens'
+          && (
+            (reasoning.reasoningEffort !== undefined && reasoning.reasoningEffort !== 'none')
+            || (reasoning.reasoningEffort === undefined && spec.canDisableReasoning === false)
+          );
+        if (hasActiveBudgetThinking) {
+          return { sent: false, reason: 'unreplayable-thinking' };
+        }
+      }
+
+      const cachedTurnSystemPrompt = deps.getLastEffectiveSystemPrompt?.();
+      let sysPrompt: string;
+      if (cachedTurnSystemPrompt !== undefined) {
+        sysPrompt = cachedTurnSystemPrompt;
+      } else {
+        const resolvedSystemPrompt = await resolveSystemPrompt(deps.getSystemPrompt, signal);
+        if (signal.aborted) return false;
+        const modelPoolBlock = services.configManager && typeof registry.listModels === 'function'
+          ? resolveModelPoolPromptBlock({
+              conversation: deps.conversation,
+              sessionId: deps.getSessionId?.() ?? '',
+              configManager: services.configManager,
+              providerRegistry: registry,
+            })
+          : '';
+        sysPrompt = composeStaticTurnSystemPrompt(resolvedSystemPrompt, modelPoolBlock);
+      }
       if (signal.aborted) return false;
       const codemodeEnabled = services.configManager?.get('tools.codemode.enabled') !== false;
       if (typeof deps.toolRegistry.setCodemodeEnabled === 'function') {
@@ -184,6 +295,7 @@ export function createOrchestratorPromptCacheWarmer(
         signal,
       });
       if (signal.aborted) return false;
+      const cacheHit = (response?.usage?.cacheReadTokens ?? 0) > 0;
       if (response?.usage) {
         const usage = deps.getUsage();
         usage.input += response.usage.inputTokens;
@@ -196,7 +308,7 @@ export function createOrchestratorPromptCacheWarmer(
           usage.costUsd = (usage.costUsd ?? 0) + costUsdCents / 100;
         }
       }
-      return true;
+      return { sent: true, cacheHit };
     },
   });
 }

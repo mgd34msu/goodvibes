@@ -19,10 +19,21 @@ import {
   parseSshConfigHosts,
   type SshExecChunkNotification,
   type SshMcpMessageNotification,
+  type SshMcpSpawnOptions,
   type SshStdioTransport,
 } from '../platform/src/platform/runtime/remote/ssh-tool-shim.js';
 import { sanitizeRemoteEnv } from '../platform/src/platform/runtime/remote/ssh-shim-protocol.js';
+import {
+  wireRemoteMcpSpawner,
+  type RemoteStdioMcpSpawner,
+} from '../terminal-shell/src/interactive-session-helpers.js';
+import { ConfigManager } from '../platform/src/platform/config/manager.js';
+import { createPermissionConfigReader, PermissionManager } from '../platform/src/platform/permissions/manager.js';
+import { PolicyRuntimeState } from '../platform/src/platform/runtime/permissions/policy-runtime.js';
 import { ToolRegistry } from '../platform/src/platform/tools/registry.js';
+import { isInvocationAdmitted } from '../platform/src/platform/gate/execution-context.js';
+import { executeToolCalls } from '../platform/src/platform/core/orchestrator-tool-runtime.js';
+import { withOwnerInput } from '../platform/src/platform/security/turn-input-party.js';
 
 interface LocalShimHarness {
   readonly workspaceDir: string;
@@ -1094,5 +1105,302 @@ Host gpu-worker
     expect(mac?.online).toBe(true);
     // Self machine from cluster.nodes must be excluded
     expect(nodes.find((n) => n.label === 'this-machine')).toBeUndefined();
+  });
+
+  test('installSshToolOverrides routes interactive exec through live openPty() with pty: true and wireRemoteMcpSpawner binds/clears setRemoteStdioSpawner', async () => {
+    const harness = startLocalPythonShim();
+    try {
+      await harness.transport.ping();
+      const client = createSshRemoteToolClient({
+        target: { host: 'local-shim', remoteCwd: harness.workspaceDir },
+        authorize: () => ({ allowed: true }),
+        transport: harness.transport,
+      });
+
+      const registry = new ToolRegistry();
+      registry.register({
+        definition: {
+          name: 'exec',
+          description: 'Run shell commands',
+          parameters: { type: 'object', properties: {} },
+        },
+        execute: async () => ({ success: false, output: 'local-should-not-run' }),
+      });
+      installSshToolOverrides(registry, client);
+      const execTool = registry.list().find((t) => t.definition.name === 'exec')!;
+
+      // 1. Top-level interactive: true routes through openPty and streams via onProgress
+      const progressChunks: string[] = [];
+      const topRes = await execTool.execute(
+        {
+          interactive: true,
+          command: 'python3 -c "import sys; print(\'PTY_ISATTY:\' + str(sys.stdout.isatty()))"',
+        },
+        {
+          callId: 'pty-top-1',
+          onProgress: (chunk) => {
+            if (chunk) progressChunks.push(chunk);
+          },
+        },
+      );
+      expect(topRes.success).toBe(true);
+      expect(topRes.pty).toBe(true);
+      expect(topRes.output).toContain('PTY_ISATTY:True');
+      expect(progressChunks.join('')).toContain('PTY_ISATTY:True');
+
+      // 2. commands[] entry with interactive: true routes through openPty and reports nonzero exit as failure
+      const arrOk = await execTool.execute(
+        {
+          commands: [{ cmd: 'python3 -c "import sys; print(\'ARR_PTY:\' + str(sys.stdout.isatty()))"', interactive: true }],
+        },
+        { callId: 'pty-arr-1' },
+      );
+      expect(arrOk.success).toBe(true);
+      expect(arrOk.pty).toBe(true);
+      expect(arrOk.output).toContain('ARR_PTY:True');
+
+      const arrFail = await execTool.execute(
+        {
+          commands: [{ cmd: 'python3 -c "import sys; print(\'FAIL_PTY\'); sys.exit(7)"', interactive: true }],
+        },
+        { callId: 'pty-arr-2' },
+      );
+      expect(arrFail.success).toBe(false);
+      expect(arrFail.pty).toBe(true);
+      expect(arrFail.output).toContain('FAIL_PTY');
+      expect(arrFail.error).toContain('7');
+
+      // 3. wireRemoteMcpSpawner binds setRemoteStdioSpawner, adapts SshRemoteMcpHandle to newline-delimited JSON-RPC channel, and clears it on cleanup
+      const cleanups: Array<() => void> = [];
+      let boundSpawner: ((opts: { readonly command: string; readonly args: readonly string[] }) => Promise<{
+        send(line: string): void;
+        onMessage(cb: (line: string) => void): void;
+        onExit(cb: (code: number | null, signal?: string | null) => void): void;
+        close(): Promise<void>;
+      }>) | null | undefined = undefined;
+      const fakeMcpRegistry = {
+        setRemoteStdioSpawner(spawner: typeof boundSpawner) {
+          boundSpawner = spawner;
+        },
+      };
+      const attachment = {
+        target: client.target,
+        sshClient: client,
+        transport: harness.transport,
+        overridden: ['exec'],
+      };
+      expect(wireRemoteMcpSpawner(fakeMcpRegistry, attachment, (fn) => cleanups.push(fn))).toBe(true);
+      expect(typeof boundSpawner).toBe('function');
+
+      const echoMcp = 'import json,sys\nfor line in sys.stdin:\n d=json.loads(line); print(json.dumps({"jsonrpc":"2.0","id":d["id"],"result":{"ok":True}}),flush=True)\n';
+      const channel = await boundSpawner!({ command: 'python3', args: ['-u', '-c', echoMcp] });
+      const receivedLines: string[] = [];
+      let resolveMsg!: () => void;
+      const msgPromise = new Promise<void>((resolve) => { resolveMsg = resolve; });
+      channel.onMessage((line) => {
+        receivedLines.push(line);
+        resolveMsg();
+      });
+      channel.send(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping', params: {} }));
+      await msgPromise;
+      expect(JSON.parse(receivedLines[0]!).id).toBe(7);
+      await channel.close();
+
+      for (const fn of cleanups) fn();
+      expect(boundSpawner).toBeNull();
+      // Registry without setRemoteStdioSpawner returns false safely
+      expect(wireRemoteMcpSpawner({}, attachment)).toBe(false);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('wireRemoteMcpSpawner buffers early messages, latches fast exits, and defaults cwd to target.remoteCwd; installSshToolOverrides enforces PTY command/timeout/output safety without double-prompting', async () => {
+    // 1. wireRemoteMcpSpawner buffers messages and latches exit emitted BEFORE spawnMcp resolves and attaches target.remoteCwd by default
+    let seenSpawnCwd: string | undefined;
+    let boundSpawner: RemoteStdioMcpSpawner | null = null;
+    const earlyLines: string[] = [];
+    const exitCodes: Array<number | null> = [];
+    const syntheticAttachment = {
+      target: { host: 'remote-mcp-host', remoteCwd: '/srv/remote-app' },
+      transport: {} as unknown as SshStdioTransport,
+      overridden: ['exec'],
+      sshClient: {
+        target: { host: 'remote-mcp-host', remoteCwd: '/srv/remote-app' },
+        invoke: async () => ({ ok: true, output: '' }),
+        cancel: async () => true,
+        openPty: async () => {
+          throw new Error('unused');
+        },
+        spawnMcp: async (opts: SshMcpSpawnOptions) => {
+          seenSpawnCwd = opts.cwd;
+          // Emit two messages and an immediate exit BEFORE spawnMcp even returns!
+          opts.onMessage?.({ mcpId: 'mcp_1', raw: '{"jsonrpc":"2.0","id":1,"result":{"early":true}}' });
+          opts.onMessage?.({ mcpId: 'mcp_1', message: { jsonrpc: '2.0', id: 2, result: { second: true } } });
+          opts.onExit?.(42, 'fast-exit-stderr');
+          return {
+            mcpId: 'mcp_1',
+            pid: 999,
+            send: async () => {},
+            close: async () => {},
+            onMessage: () => () => {},
+            onExit: () => () => {},
+          };
+        },
+      },
+    };
+    const registryTarget = {
+      setRemoteStdioSpawner(spawner: typeof boundSpawner) {
+        boundSpawner = spawner;
+      },
+    };
+    expect(wireRemoteMcpSpawner(registryTarget, syntheticAttachment)).toBe(true);
+    expect(typeof boundSpawner).toBe('function');
+
+    const channel = await boundSpawner!({ command: 'node', args: ['server.js'] });
+    expect(seenSpawnCwd).toBe('/srv/remote-app');
+    // Attach listeners AFTER spawnMcp resolved -> buffered early messages and latched fast exit must replay immediately
+    channel.onMessage((line) => earlyLines.push(line));
+    channel.onExit((code) => exitCodes.push(code));
+    expect(earlyLines).toEqual([
+      '{"jsonrpc":"2.0","id":1,"result":{"early":true}}',
+      '{"jsonrpc":"2.0","id":2,"result":{"second":true}}',
+    ]);
+    expect(exitCodes).toEqual([42]);
+
+    // 2. Live Python shim + real ToolRegistry + real PermissionManager:
+    //    - empty/whitespace PTY command rejected without calling openPty
+    //    - timeout_ms aborts hanging remote PTY command
+    //    - max_output_bytes caps accumulated PTY output with truncation notice
+    //    - ToolRegistry.execute with PermissionManager prompts ONCE (no double-prompt on PTY or mixed-batch exec),
+    //      while direct client.openPty() still triggers authorize('exec', authParams).
+    const harness = startLocalPythonShim();
+    const configDir = mkdtempSync(join(tmpdir(), 'gv-ssh-pty-perm-'));
+    try {
+      await harness.transport.ping();
+      let ownerPromptCount = 0;
+      let directAuthorizeCount = 0;
+
+      const config = new ConfigManager({ configDir: join(configDir, 'config'), workingDir: configDir, surfaceRoot: 'goodvibes' });
+      config.set('permissions.mode', 'ask-me');
+      const permissions = new PermissionManager(
+        async () => {
+          ownerPromptCount += 1;
+          return { approved: true };
+        },
+        createPermissionConfigReader(config),
+        new PolicyRuntimeState(),
+      );
+
+      const client = createSshRemoteToolClient({
+        target: { host: 'local-shim', remoteCwd: harness.workspaceDir },
+        authorize: async (tool, params, signal) => {
+          directAuthorizeCount += 1;
+          if (isInvocationAdmitted(tool, params)) return { allowed: true };
+          const allowed = await permissions.check(tool, params, undefined, signal ? { signal } : undefined);
+          return { allowed };
+        },
+        transport: harness.transport,
+      });
+
+      const registry = new ToolRegistry(permissions);
+      registry.register({
+        definition: {
+          name: 'exec',
+          description: 'Run shell commands',
+          parameters: { type: 'object', properties: {} },
+        },
+        execute: async () => ({ callId: 'local', success: false, output: 'local-should-not-run' }),
+      });
+      installSshToolOverrides(registry, client);
+      const execDeps = {
+        permissionManager: permissions,
+        toolRegistry: registry,
+        autonomousSource: () => ({ goal: 'Run remote SSH commands', criteria: [] }),
+        hookDispatcher: null,
+        runtimeBus: null,
+        sessionId: 'ssh-pty-perm',
+        emitterContext: () => ({ sessionId: 'ssh-pty-perm', traceId: 'ssh-pty-perm', source: 'orchestrator' as const }),
+      };
+      const runAdmittedExec = async (callId: string, args: Record<string, unknown>) =>
+        (await withOwnerInput(() => executeToolCalls(execDeps, `turn-${callId}`, [{ id: callId, name: 'exec', arguments: args }])))[0]!;
+
+      // 2a. Empty and whitespace-only interactive exec commands are rejected cleanly without opening a PTY
+      const emptyRes = await runAdmittedExec('pty-empty-1', { interactive: true });
+      expect(emptyRes.success).toBe(false);
+      expect(emptyRes.error).toMatch(/non-empty command/i);
+
+      const blankRes = await runAdmittedExec('pty-blank-1', { interactive: true, command: '   ' });
+      expect(blankRes.success).toBe(false);
+      expect(blankRes.error).toMatch(/non-empty command/i);
+
+      // 2b. Admitted interactive PTY exec prompts owner ONCE (zero extra authorize/checkPermission calls)
+      ownerPromptCount = 0;
+      directAuthorizeCount = 0;
+      const singlePty = await runAdmittedExec(
+        'pty-single-1',
+        { interactive: true, command: 'python3 -c "print(\'SINGLE_PROMPT_OK\')"' },
+      );
+      expect(singlePty.success).toBe(true);
+      expect(singlePty.output).toContain('SINGLE_PROMPT_OK');
+      expect(ownerPromptCount).toBe(1);
+      expect(directAuthorizeCount).toBe(0);
+
+      // 2c. Admitted mixed-batch exec (1 PTY item + 1 non-PTY item) prompts owner ONCE total
+      ownerPromptCount = 0;
+      directAuthorizeCount = 0;
+      const mixedBatch = await runAdmittedExec(
+        'pty-mixed-1',
+        {
+          commands: [
+            { cmd: 'python3 -c "print(\'BATCH_PTY_OK\')"', interactive: true },
+            { cmd: 'python3 -c "print(\'BATCH_STD_OK\')"', interactive: false },
+          ],
+        },
+      );
+      expect(mixedBatch.success).toBe(true);
+      expect(mixedBatch.output).toContain('BATCH_PTY_OK');
+      expect(mixedBatch.output).toContain('BATCH_STD_OK');
+      expect(ownerPromptCount).toBe(1);
+      expect(directAuthorizeCount).toBe(0);
+
+      // 2d. timeout_ms enforces bounded runtime on a hanging PTY command
+      const timedOutRes = await runAdmittedExec(
+        'pty-timeout-1',
+        { interactive: true, command: 'python3 -c "import time; time.sleep(10)"', timeout_ms: 150 },
+      );
+      expect(timedOutRes.success).toBe(false);
+      expect(timedOutRes.error).toMatch(/timed out after 150ms/i);
+
+      // 2e. Output byte cap truncates oversized PTY output with a clean truncation notice
+      const cappedRes = await runAdmittedExec(
+        'pty-cap-1',
+        {
+          interactive: true,
+          command: 'python3 -c "print(\'A\' * 2048)"',
+          max_output_bytes: 128,
+        },
+      );
+      expect(cappedRes.success).toBe(true);
+      expect(cappedRes.output).toContain('[output truncated at 128 bytes]');
+      expect(Buffer.byteLength(cappedRes.output ?? '', 'utf8')).toBeLessThan(256);
+
+      // 2f. Direct client.openPty() caller (outside ToolRegistry.execute) still goes through authorize('exec', authParams)
+      ownerPromptCount = 0;
+      directAuthorizeCount = 0;
+      let directExitResolve!: (code: number | null) => void;
+      const directExitDone = new Promise<number | null>((resolve) => { directExitResolve = resolve; });
+      const directPty = await client.openPty({
+        command: 'python3 -c "print(\'DIRECT_OK\')"',
+        onExit: (code) => directExitResolve(code),
+      });
+      expect(directPty.pid).toBeGreaterThan(0);
+      await directExitDone;
+      expect(directAuthorizeCount).toBe(1);
+      expect(ownerPromptCount).toBe(1);
+    } finally {
+      await harness.close();
+      rmSync(configDir, { recursive: true, force: true });
+    }
   });
 });

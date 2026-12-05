@@ -4,7 +4,7 @@ Generated from the synced GoodVibes operator contract artifact.
 
 ## Summary
 
-- Methods: `683`
+- Methods: `687`
 - Events: `37`
 - Auth modes: `shared-bearer`, `session-login`
 - HTTP status path: `/status`
@@ -125409,6 +125409,9 @@ Return effective MCP config from global, external, and project sources. Environm
               "type": "string"
             }
           },
+          "clientMetadataUrl": {
+            "type": "string"
+          },
           "role": {
             "anyOf": [
               {
@@ -125653,6 +125656,324 @@ Return configured MCP servers, runtime security posture, and sandbox bindings.
 }
 ```
 
+#### `mcp.servers.oauth.authenticate`
+
+Start an interactive OAuth 2.1 PKCE sign-in flow for an HTTP/SSE MCP server and return the browser authorization URL immediately while the loopback callback listener completes token exchange and reconnect in the background. Owner-only act: refused for the Agent's model.
+
+- Title: `Begin MCP Server OAuth Sign-In`
+- Source: `builtin`
+- Access: `admin`
+- Transport: `http`, `ws`
+- HTTP: `POST /api/mcp/servers/{serverName}/oauth/authenticate`
+- Scopes: `write:mcp`
+- Emits events: `runtime.mcp`
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "serverName": {
+      "type": "string"
+    },
+    "serverUrl": {
+      "type": "string"
+    },
+    "clientId": {
+      "type": "string"
+    },
+    "clientSecret": {
+      "type": "string"
+    },
+    "clientMetadataUrl": {
+      "type": "string"
+    },
+    "clientName": {
+      "type": "string"
+    },
+    "scopes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "timeoutMs": {
+      "type": "number"
+    },
+    "reconnect": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "serverName"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "serverName": {
+      "type": "string"
+    },
+    "authorizationUrl": {
+      "type": "string"
+    },
+    "issuer": {
+      "type": "string"
+    },
+    "redirectUri": {
+      "type": "string"
+    },
+    "pending": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "serverName",
+    "authorizationUrl",
+    "issuer",
+    "redirectUri",
+    "pending"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `mcp.servers.oauth.discovery.get`
+
+Return cached RFC 9728 / RFC 8414 OAuth discovery metadata and Bearer challenge state for an HTTP/SSE MCP server. Admin only.
+
+- Title: `Get MCP Server OAuth Discovery Metadata`
+- Source: `builtin`
+- Access: `admin`
+- Transport: `http`, `ws`
+- HTTP: `GET /api/mcp/servers/{serverName}/oauth/discovery`
+- Scopes: `read:mcp`
+- Emits events: `runtime.mcp`
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "serverName": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "serverName"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "serverName": {
+      "type": "string"
+    },
+    "discovery": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "resourceUrl": {
+              "type": "string"
+            },
+            "challenge": {
+              "type": "object",
+              "properties": {
+                "scheme": {
+                  "type": "string"
+                },
+                "resourceMetadataUrl": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                },
+                "realm": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "errorDescription": {
+                  "type": "string"
+                },
+                "raw": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "scheme",
+                "raw"
+              ],
+              "additionalProperties": false
+            },
+            "resourceMetadataUrl": {
+              "type": "string"
+            },
+            "resourceMetadata": {
+              "type": "object",
+              "properties": {
+                "resource": {
+                  "type": "string"
+                },
+                "authorization_servers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "scopes_supported": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "bearer_methods_supported": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "resource_documentation": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "resource",
+                "authorization_servers"
+              ],
+              "additionalProperties": false
+            },
+            "authorizationServerUrl": {
+              "type": "string"
+            },
+            "authorizationServerMetadataUrl": {
+              "type": "string"
+            },
+            "authorizationServer": {
+              "type": "object",
+              "properties": {
+                "issuer": {
+                  "type": "string"
+                },
+                "authorization_endpoint": {
+                  "type": "string"
+                },
+                "token_endpoint": {
+                  "type": "string"
+                },
+                "registration_endpoint": {
+                  "type": "string"
+                },
+                "revocation_endpoint": {
+                  "type": "string"
+                },
+                "jwks_uri": {
+                  "type": "string"
+                },
+                "scopes_supported": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "response_types_supported": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "grant_types_supported": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "code_challenge_methods_supported": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "token_endpoint_auth_methods_supported": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "authorization_response_iss_parameter_supported": {
+                  "type": "boolean"
+                },
+                "client_id_metadata_document_supported": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "issuer",
+                "authorization_endpoint",
+                "token_endpoint"
+              ],
+              "additionalProperties": false
+            },
+            "pkceSupported": {
+              "type": "boolean"
+            },
+            "supportsDynamicClientRegistration": {
+              "type": "boolean"
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "resourceUrl",
+            "resourceMetadataUrl",
+            "resourceMetadata",
+            "authorizationServerUrl",
+            "authorizationServerMetadataUrl",
+            "authorizationServer",
+            "pkceSupported",
+            "supportsDynamicClientRegistration",
+            "scopes"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "serverName",
+    "discovery"
+  ],
+  "additionalProperties": false
+}
+```
+
 #### `mcp.servers.quarantine.accept`
 
 Accept the tools of a server whose tools were held back because they changed since they were last accepted, and offer them again on this daemon. Refused when its tools are not held back. Offers tools nobody has reviewed, so it is the owner's own act: refused for the Agent's model. The same as /mcp accept-tools <server>.
@@ -125864,6 +126185,9 @@ Read every MCP config file again and reconnect the servers that were added, remo
                 "items": {
                   "type": "string"
                 }
+              },
+              "clientMetadataUrl": {
+                "type": "string"
               },
               "role": {
                 "anyOf": [
@@ -126161,6 +126485,9 @@ Remove a project/global MCP server config and disconnect it without daemon resta
                   "type": "string"
                 }
               },
+              "clientMetadataUrl": {
+                "type": "string"
+              },
               "role": {
                 "anyOf": [
                   {
@@ -126385,6 +126712,9 @@ Return effective MCP config with environment and request-header VALUES (env, hea
             "additionalProperties": {
               "type": "string"
             }
+          },
+          "clientMetadataUrl": {
+            "type": "string"
           },
           "role": {
             "anyOf": [
@@ -126681,6 +127011,9 @@ Keep a server's role (what kind of server it is) with its entry in the MCP confi
                 "items": {
                   "type": "string"
                 }
+              },
+              "clientMetadataUrl": {
+                "type": "string"
               },
               "role": {
                 "anyOf": [
@@ -126993,6 +127326,9 @@ Keep a block of one tool with its MCP server's entry in the config file that hol
                 "items": {
                   "type": "string"
                 }
+              },
+              "clientMetadataUrl": {
+                "type": "string"
               },
               "role": {
                 "anyOf": [
@@ -127308,6 +127644,9 @@ Keep an exemption of one tool with its MCP server's entry in the owner's global 
                   "type": "string"
                 }
               },
+              "clientMetadataUrl": {
+                "type": "string"
+              },
               "role": {
                 "anyOf": [
                   {
@@ -127418,6 +127757,99 @@ Keep an exemption of one tool with its MCP server's entry in the owner's global 
     "changed",
     "reload",
     "config"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `mcp.servers.tools.repin`
+
+Explicitly re-pin all currently listed tool schemas for a connected MCP server after reviewing drifted definitions, clearing active drift blocks. Offers tools whose definitions changed, so it is the owner's own act: refused for the Agent's model.
+
+- Title: `Re-pin an MCP Server's Tool Schemas`
+- Source: `builtin`
+- Access: `admin`
+- Transport: `http`, `ws`
+- HTTP: `POST /api/mcp/servers/{serverName}/repin-tools`
+- Scopes: `write:mcp`
+- Emits events: `runtime.mcp`
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "serverName": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "serverName"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "serverName": {
+      "type": "string"
+    },
+    "pins": {
+      "type": "object",
+      "properties": {
+        "serverName": {
+          "type": "string"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "hash": {
+                "type": "string"
+              },
+              "pinnedAt": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "name",
+              "hash",
+              "pinnedAt"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "serverName",
+        "endpoint",
+        "updatedAt",
+        "tools"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "serverName",
+    "pins"
   ],
   "additionalProperties": false
 }
@@ -127621,6 +128053,9 @@ Drop the block kept for one tool with its MCP server's entry, and this daemon's 
                 "items": {
                   "type": "string"
                 }
+              },
+              "clientMetadataUrl": {
+                "type": "string"
               },
               "role": {
                 "anyOf": [
@@ -127936,6 +128371,9 @@ Drop the exemption kept for one tool with its MCP server's entry and apply it at
                   "type": "string"
                 }
               },
+              "clientMetadataUrl": {
+                "type": "string"
+              },
               "role": {
                 "anyOf": [
                   {
@@ -128244,6 +128682,9 @@ Keep a server's trust level with its entry in the MCP config file that holds it 
                   "type": "string"
                 }
               },
+              "clientMetadataUrl": {
+                "type": "string"
+              },
               "role": {
                 "anyOf": [
                   {
@@ -128418,6 +128859,9 @@ Persist a project/global MCP server config and reconnect the changed runtime ser
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "clientMetadataUrl": {
+          "type": "string"
         },
         "role": {
           "anyOf": [
@@ -128652,6 +129096,9 @@ Persist a project/global MCP server config and reconnect the changed runtime ser
                   "type": "string"
                 }
               },
+              "clientMetadataUrl": {
+                "type": "string"
+              },
               "role": {
                 "anyOf": [
                   {
@@ -128758,6 +129205,83 @@ Persist a project/global MCP server config and reconnect the changed runtime ser
     "path",
     "reload",
     "config"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `mcp.tools.drifted.list`
+
+Return MCP tools whose schema or description drifted since they were pinned, optionally filtered by server name. Admin only.
+
+- Title: `List Drifted MCP Tools`
+- Source: `builtin`
+- Access: `admin`
+- Transport: `http`, `ws`
+- HTTP: `GET /api/mcp/drifted-tools`
+- Scopes: `read:mcp`
+- Emits events: `runtime.mcp`
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "server": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "driftedTools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "serverName": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "toolName": {
+            "type": "string"
+          },
+          "expectedHash": {
+            "type": "string"
+          },
+          "actualHash": {
+            "type": "string"
+          },
+          "detectedAt": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "serverName",
+          "endpoint",
+          "toolName",
+          "expectedHash",
+          "actualHash",
+          "detectedAt"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "driftedTools"
   ],
   "additionalProperties": false
 }

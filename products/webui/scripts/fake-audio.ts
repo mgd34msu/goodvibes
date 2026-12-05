@@ -42,9 +42,8 @@ export async function installFakeAudio(page: Page): Promise<void> {
         return Promise.resolve();
       }
     }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test shim
-    (window as any).AudioContext = FakeAudioContext;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test shim
-    (window as any).webkitAudioContext = FakeAudioContext;
+    const globalWin = window as unknown as Record<string, unknown>;
+    globalWin['AudioContext'] = FakeAudioContext;
+    globalWin['webkitAudioContext'] = FakeAudioContext;
   });
 }

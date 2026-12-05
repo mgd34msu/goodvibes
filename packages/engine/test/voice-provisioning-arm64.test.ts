@@ -552,9 +552,11 @@ describe('Nix flake.lock pinning and offline-safe flake.nix', () => {
     });
     expect(syntaxCheck.exitCode).toBe(0);
 
-    // All 4 Nix target systems supported (Linux + macOS, x86_64 + aarch64).
-    for (const system of ['x86_64-linux', 'aarch64-linux', 'x86_64-darwin', 'aarch64-darwin']) {
+    // Supported Nix target systems matching pinned pkgs.bun (Linux x86_64/aarch64 + Apple Silicon macOS).
+    for (const system of ['x86_64-linux', 'aarch64-linux', 'aarch64-darwin']) {
       expect(flake).toContain(`"${system}"`);
     }
+    expect(flake).toContain('doInstallCheck = true;');
+    expect(flake).toContain('installCheckPhase');
   });
 });

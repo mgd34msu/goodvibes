@@ -21,12 +21,15 @@ import type { AgentManager } from '../tools/agent/index.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { ToolCall, ToolResult } from '../types/tools.js';
 import { logger } from '../utils/logger.js';
+import { withOpenTierProfileBlock } from '../agents/orchestrator-prompts.js';
 import type { TurnCodeIndexSource, TurnInjectionRecord, TurnKnowledgeRegistrySource } from '../agents/turn-knowledge-injection.js';
+import { appendGoodVibesRuntimeAwarenessPrompt } from '../tools/goodvibes-runtime/index.js';
 import type { ConversationManager } from './conversation.js';
 import type { ExecutionPlanManager } from './execution-plan.js';
 import { HOST_MESSAGE_HEADER, type HostKey } from './host-instructions.js';
 import type { ContractSessionHooks } from './orchestrator-turn-helpers.js';
 import type { OrchestratorUsageTotals } from './orchestrator-usage.js';
+import { FINAL_RESPONSE_REVIEW_INSTRUCTIONS } from './verification/response-prompt.js';
 import { VerificationStore } from './verification/store.js';
 
 /** Host-channel keys only this loop writes, each about the turn that wrote it. */
@@ -115,6 +118,7 @@ export interface OrchestratorTurnLoopContext {
   readonly addStreamingOutputTokens: (value: number) => void;
   readonly setLastRequestInputTokens: (value: number) => void;
   readonly setLastInputTokens: (value: number) => void;
+  readonly setLastEffectiveSystemPrompt?: ((value: string) => void) | undefined;
   readonly markTurnFailed: () => void;
   /** A provider failure moved the rest of this turn to the next model of the fallback order. */
   readonly onFailover?: ((move: TurnFailoverMove) => void) | undefined;
@@ -258,7 +262,24 @@ interface CachedModelPoolBlock {
 
 const modelPoolPromptCache = new WeakMap<ConversationManager, CachedModelPoolBlock>();
 
-export function resolveModelPoolPromptBlock(context: OrchestratorTurnLoopContext): string {
+export function composeBaseTurnSystemPrompt(resolvedSystemPrompt: string): string {
+  return `${appendGoodVibesRuntimeAwarenessPrompt(resolvedSystemPrompt)}\n\n${FINAL_RESPONSE_REVIEW_INSTRUCTIONS}`;
+}
+
+export function composeStaticTurnSystemPrompt(
+  resolvedSystemPrompt: string,
+  modelPoolBlock?: string | undefined,
+): string {
+  const composedBaseSystemPrompt = composeBaseTurnSystemPrompt(resolvedSystemPrompt);
+  const promptWithModelPool = modelPoolBlock
+    ? `${composedBaseSystemPrompt}\n\n${modelPoolBlock}`
+    : composedBaseSystemPrompt;
+  return withOpenTierProfileBlock(promptWithModelPool);
+}
+
+export function resolveModelPoolPromptBlock(
+  context: Pick<OrchestratorTurnLoopContext, 'conversation' | 'sessionId' | 'configManager' | 'providerRegistry'>,
+): string {
   const modelPoolSettings = captureAgentModelPoolSettings(context.configManager.get('agents.modelPool'));
   if (!modelPoolSettings.enabled || modelPoolSettings.entries.length === 0) {
     modelPoolPromptCache.delete(context.conversation);

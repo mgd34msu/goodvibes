@@ -86,14 +86,43 @@ test('the session file another process has open is not opened, saved over or del
     const code = (act: () => unknown): unknown => { try { act(); return 'done'; } catch (error) { return (error as { code?: unknown }).code; } };
     expect(code(() => here.openForWriting('one'))).toBe('SESSION_OPEN_ELSEWHERE');
     expect(code(() => here.save('one', [{ role: 'user', content: 'turn written in the second terminal' }], meta))).toBe('SESSION_OPEN_ELSEWHERE');
+    expect(code(() => here.rename('one', 'hijacked title'))).toBe('SESSION_OPEN_ELSEWHERE');
     expect(code(() => here.delete('one'))).toBe('SESSION_OPEN_ELSEWHERE');
     expect(readFileSync(file, 'utf-8')).toBe(written);
 
     holder.kill('SIGKILL');
     await holder.exited;
     expect(code(() => here.openForWriting('one'))).toBe('done');
+    expect(code(() => here.rename('one', 'legitimate title'))).toBe('done');
+    expect(here.getMeta('one')?.title).toBe('legitimate title');
     expect(code(() => here.save('one', [{ role: 'user', content: 'turn written in the second terminal' }], meta))).toBe('done');
     expect(readFileSync(file, 'utf-8')).toContain('turn written in the second terminal');
+
+    // In-process multi-holder guard: a second SessionManager holding the same session blocks delete until released
+    const second = new SessionManager(root, { sessionsDir });
+    expect(code(() => second.openForWriting('one'))).toBe('done');
+    expect(code(() => here.delete('one'))).toBe('SESSION_OPEN_ELSEWHERE');
+    expect(here.has('one')).toBe(true);
+    second.closeForWriting();
+
+    // Renaming an unlocked session externally updated by another process succeeds cleanly without false SessionSavedElsewhereError
+    here.closeForWriting();
+    const updater = join(root, 'external-updater.ts');
+    writeFileSync(updater, [
+      `import { SessionManager } from ${JSON.stringify(join(SESSIONS, 'manager.ts'))};`,
+      `const sm = new SessionManager(process.argv[2]!, { sessionsDir: process.argv[3]! });`,
+      `sm.save('one', [{ role: 'user', content: 'turn written in external closed process' }], ${JSON.stringify(meta)});`,
+      `sm.closeForWriting();`,
+      '',
+    ].join('\n'));
+    const external = Bun.spawn([process.execPath, updater, root, sessionsDir], { stdin: 'ignore', stdout: 'ignore', stderr: 'inherit' });
+    expect(await external.exited).toBe(0);
+    expect(code(() => here.rename('one', 'renamed after external save'))).toBe('done');
+    expect(here.getMeta('one')?.title).toBe('renamed after external save');
+    expect(readFileSync(file, 'utf-8')).toContain('turn written in external closed process');
+
+    expect(code(() => here.delete('one'))).toBe('done');
+    expect(here.has('one')).toBe(false);
     here.closeForWriting();
   } finally {
     holder.kill('SIGKILL');

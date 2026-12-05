@@ -120,6 +120,12 @@ export function SessionRewind({ sessionId }: SessionRewindProps) {
   // warnings name each file that kept its content and the undo checkpoint.
   const filesPartial = Boolean(receipt?.files && !receipt.files.restored && receipt.files.checkpointId !== null
     && receipt.files.safetyCheckpointId !== null && (receipt.files.restoredFileCount > 0 || receipt.files.removedFileCount > 0));
+  const filesRolledBack = Boolean(
+    receipt?.files
+    && !receipt.files.restored
+    && receipt.files.checkpointId === null
+    && receipt.warnings.some((w) => w.includes('automatically rolled back')),
+  );
   const undoFailed = undoFiles.data?.result?.failedPaths ?? [];
 
   // Each press opens its confirm dialog first, in every mode (as released).
@@ -239,7 +245,9 @@ export function SessionRewind({ sessionId }: SessionRewindProps) {
 
         {receipt && (
           <div className="session-rewind__receipt" role="status">
-            <h4 className="session-rewind__receipt-title">{filesPartial ? 'Rewind partly applied' : 'Rewind applied'}</h4>
+            <h4 className="session-rewind__receipt-title">
+              {filesRolledBack ? 'Rewind rolled back' : filesPartial ? 'Rewind partly applied' : 'Rewind applied'}
+            </h4>
             <ul className="session-rewind__plan-list">
               {receipt.files && (
                 <li>
@@ -248,7 +256,9 @@ export function SessionRewind({ sessionId }: SessionRewindProps) {
                     ? `restored ${receipt.files.restoredFileCount} file${receipt.files.restoredFileCount === 1 ? '' : 's'}${receipt.files.removedFileCount ? `, removed ${receipt.files.removedFileCount}` : ''}`
                     : filesPartial
                       ? `partly restored; the files that kept their current content are listed below, with the checkpoint that undoes this rewind`
-                      : 'not restored'}
+                      : filesRolledBack
+                        ? 'not restored; automatically rolled back to pre-rewind state (see notes below)'
+                        : 'not restored'}
                 </li>
               )}
               {receipt.conversation && (

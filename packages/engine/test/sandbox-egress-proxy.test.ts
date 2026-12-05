@@ -290,6 +290,9 @@ describe('sandbox host-side egress proxy and secret injection', () => {
         });
         expect(bwrapArgv).toContain('--unshare-net');
         expect(bwrapArgv).toContain('--ro-bind');
+        expect(bwrapArgv).toContain('/nix/store');
+        expect(bwrapArgv).not.toContain('/nix');
+        expect(bwrapArgv).not.toContain('/nix/var');
 
         // Run python inside bwrap --unshare-net via bridge.py:
         // (a) direct TCP to host upstream port fails (network isolated)

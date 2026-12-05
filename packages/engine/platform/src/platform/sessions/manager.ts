@@ -99,14 +99,16 @@ export class SessionSavedElsewhereError extends Error {
   }
 }
 
-/** Another terminal has this session open for writing. Nothing was opened, saved or deleted here. */
+/** Another terminal has this session open for writing. Nothing was opened, saved, renamed or deleted here. */
 export class SessionOpenElsewhereError extends Error {
   readonly code = 'SESSION_OPEN_ELSEWHERE';
-  constructor(readonly sessionName: string, action: 'open' | 'delete' = 'open') {
+  constructor(readonly sessionName: string, action: 'open' | 'delete' | 'rename' = 'open') {
     super(action === 'delete'
       ? `Session ${sessionName} is open in another terminal, so it was not deleted. Close it there, or switch that terminal to another session, then delete it.`
-      : `Session ${sessionName} is open in another terminal, which writes it, so it was not opened here: two terminals writing one session would overwrite each other's turns. `
-        + `Continue it in that terminal, or close it there (or switch that terminal to another session) and run \`/resume ${sessionName}\` here again. To keep working here, start a new session.`);
+      : action === 'rename'
+        ? `Session ${sessionName} is open in another terminal, so it was not renamed. Close it there, or switch that terminal to another session, then rename it.`
+        : `Session ${sessionName} is open in another terminal, which writes it, so it was not opened here: two terminals writing one session would overwrite each other's turns. `
+          + `Continue it in that terminal, or close it there (or switch that terminal to another session) and run \`/resume ${sessionName}\` here again. To keep working here, start a new session.`);
     this.name = 'SessionOpenElsewhereError';
   }
 }
@@ -196,6 +198,29 @@ function readOwnerStamp(value: unknown): OwnerStamp | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const { owner, revision } = value as { readonly owner?: unknown; readonly revision?: unknown };
   return typeof owner === 'string' && typeof revision === 'string' ? { owner, revision } : undefined;
+}
+
+/** Extract searchable plain text from a persisted message content field (string or multimodal array). */
+function extractSearchableMessageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const part of content) {
+      if (typeof part === 'string') {
+        parts.push(part);
+      } else if (
+        part !== null
+        && typeof part === 'object'
+        && (part as Record<string, unknown>).type === 'text'
+        && typeof (part as Record<string, unknown>).text === 'string'
+      ) {
+        parts.push((part as Record<string, unknown>).text as string);
+      }
+    }
+    return parts.join('\n');
+  }
+  if (content === null || content === undefined) return '';
+  return String(content);
 }
 
 /** Messages in a file saved before its meta line recorded the count: every non-removed message line. */
@@ -443,16 +468,6 @@ export class SessionManager {
     }
   }
 
-  /**
-   * Read just the `saveSource` stamp off an existing session file's meta line
-   * (line 0), without loading the conversation. Returns undefined when the
-   * file is absent, unreadable, or carries no readable stamp.
-   */
-  private _readExistingSaveSource(filePath: string): 'user' | 'auto' | undefined {
-    const record = this._readExistingMetaRecord(filePath);
-    return record?.saveSource === 'user' || record?.saveSource === 'auto' ? record.saveSource : undefined;
-  }
-
   /** The refusal for a save whose name already holds another conversation: when it was saved and how long it is. */
   private _describeOtherConversation(name: string, filePath: string): string {
     let saved = 'at an unknown time';
@@ -534,9 +549,9 @@ export class SessionManager {
    * stamped `'user'` PRESERVES `'user'` rather than downgrading it (see the
    * invariant on {@link SessionMeta.saveSource}).
    */
-  private _resolveSaveSource(filePath: string, incoming: 'user' | 'auto' | undefined): 'user' | 'auto' {
+  private _resolveSaveSource(existingSaveSource: unknown, incoming: 'user' | 'auto' | undefined): 'user' | 'auto' {
     if (incoming === 'user') return 'user';
-    return this._readExistingSaveSource(filePath) === 'user' ? 'user' : (incoming ?? 'auto');
+    return existingSaveSource === 'user' ? 'user' : (incoming ?? 'auto');
   }
 
   /**
@@ -649,7 +664,7 @@ export class SessionManager {
       provider: meta.provider,
       titleSource: meta.titleSource ?? 'system',
       returnContext: loadedReturnContext(meta.returnContext),
-      saveSource: this._resolveSaveSource(filePath, meta.saveSource),
+      saveSource: this._resolveSaveSource(existing?.saveSource, meta.saveSource),
       ...(meta.conversationId !== undefined ? { conversationId: meta.conversationId } : {}),
       messageCount: messages.filter(message => (message as { removed?: unknown }).removed !== true).length,
       ...(meta.mirroredFrom ? { mirroredFrom: { owner: meta.mirroredFrom.owner, revision: meta.mirroredFrom.revision } } : {}),
@@ -938,36 +953,51 @@ export class SessionManager {
     if (!name || !name.trim()) throw new Error('Session name cannot be empty');
     const filePath = this._resolveSessionFile(name);
     if (filePath === null) throw new Error(`Session not found: ${name}`);
-
-    const fd = openSync(filePath, 'r');
-    let raw: string, read: string;
-    try {
-      read = fileIdentityOf(fd);
-      raw = readFileSync(fd, 'utf-8');
-    } finally { closeSync(fd); }
-    const lines = raw.split('\n');
-    if (lines.length === 0) throw new Error('Session file is empty');
+    const sessionId = basename(filePath).replace(/\.jsonl$/, '');
+    const ownHold = heldSessionFiles.get(filePath);
+    const acquiredLock = ownHold ? null : holdProcessLock(sessionLockPath(filePath));
+    if (!ownHold && !acquiredLock) throw new SessionOpenElsewhereError(sessionId, 'rename');
 
     try {
-      const record = JSON.parse(lines[0]!) as Record<string, unknown>;
-      record.title = newTitle;
-      // This is the explicit owner-rename contract, not automatic title generation.
-      // Preserve the choice after reload and keep curated sessions out of auto retention.
-      record.titleSource = newTitle.trim().length > 0 ? 'user' : 'system';
-      record.saveSource = 'user';
-      // A metadata rewrite must not carry retired pane state forward.
-      if ('returnContext' in record) {
-        const returnContext = loadedReturnContext(record.returnContext);
-        if (returnContext) record.returnContext = returnContext;
-        else delete record.returnContext;
+      const fd = openSync(filePath, 'r');
+      let raw: string, read: string;
+      try {
+        read = fileIdentityOf(fd);
+        raw = readFileSync(fd, 'utf-8');
+      } finally { closeSync(fd); }
+
+      const known = knownSessionFiles.get(filePath);
+      const lines = raw.split('\n');
+      const firstLine = lines[0]?.trim() ?? '';
+      if (firstLine.length === 0) throw new Error('Session file is empty');
+
+      try {
+        const parsed: unknown = JSON.parse(firstLine);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || (parsed as Record<string, unknown>).type !== 'meta') {
+          throw new Error('Session file is missing a valid meta header');
+        }
+        const record = parsed as Record<string, unknown>;
+        record.title = newTitle;
+        // This is the explicit owner-rename contract, not automatic title generation.
+        // Preserve the choice after reload and keep curated sessions out of auto retention.
+        record.titleSource = newTitle.trim().length > 0 ? 'user' : 'system';
+        record.saveSource = 'user';
+        // A metadata rewrite must not carry retired pane state forward.
+        if ('returnContext' in record) {
+          const returnContext = loadedReturnContext(record.returnContext);
+          if (returnContext) record.returnContext = returnContext;
+          else delete record.returnContext;
+        }
+        lines[0] = JSON.stringify(record);
+        // The title is changed on the file as read now; bless the new identity only if this process
+        // already held a current copy of the file (known === read).
+        this._atomicWrite(filePath, lines.join('\n'), known === read);
+      } catch (err: unknown) {
+        if (err instanceof SessionSavedElsewhereError || err instanceof SessionOpenElsewhereError) throw err;
+        throw new Error(`Failed to update session title: ${name}: ${summarizeError(err)}`);
       }
-      lines[0]! = JSON.stringify(record);
-      // The title is changed on the file as read now, so another terminal's save is kept. This process's own copy
-      // counts as current afterwards only if it was current before (no other save came between).
-      this._atomicWrite(filePath, lines.join('\n'), knownSessionFiles.get(filePath) === read);
-    } catch (err: unknown) {
-      if (err instanceof SessionSavedElsewhereError) throw err;
-      throw new Error(`Failed to update session title: ${name}: ${summarizeError(err)}`);
+    } finally {
+      acquiredLock?.release();
     }
   }
 
@@ -980,27 +1010,37 @@ export class SessionManager {
     const filePath = this._resolveSessionFile(name);
     if (filePath === null) throw new Error(`Session not found: ${name}`);
     const sessionId = basename(filePath).replace(/\.jsonl$/, '');
-    const journals = this._verificationJournalsOf(filePath, sessionId);
-    // Deleted while holding its lock, so no other terminal has it open meanwhile; its lock file goes with it,
-    // removed before the lock is let go. This process's own hold (a terminal deleting the session it has open) serves.
+    // Only allow deleting when unheld or held exclusively by this manager: another
+    // manager in this process (or another process) holding the session must not have
+    // its file or lock pulled out from under it.
     const ownHold = heldSessionFiles.get(filePath);
+    if (ownHold && !(ownHold.holders.size === 1 && ownHold.holders.has(this))) {
+      throw new SessionOpenElsewhereError(sessionId, 'delete');
+    }
     const lock = ownHold?.lock ?? holdProcessLock(sessionLockPath(filePath));
     if (!lock) throw new SessionOpenElsewhereError(sessionId, 'delete');
+    let deleted = false;
+    let journals: { readonly conversations: ReadonlySet<string>; readonly agents: readonly string[] } | undefined;
     try {
-      unlinkSync(filePath);
-    } catch (e) {
-      // Not deleted: a hold this process had stays; one taken for the delete is let go.
-      if (!ownHold) lock.release();
-      throw new Error(`Failed to delete session: ${summarizeError(e)}`);
+      journals = this._verificationJournalsOf(filePath, sessionId);
+      try {
+        unlinkSync(filePath);
+        deleted = true;
+      } catch (e) {
+        throw new Error(`Failed to delete session: ${summarizeError(e)}`);
+      }
+      if (ownHold) heldSessionFiles.delete(filePath);
+      if (this.#open === filePath) this.#open = null;
+      knownSessionFiles.delete(filePath);
+    } finally {
+      // Release the lock cleanly before returning (or if deletion failed for a temporary lock).
+      // Per utils/process-lock.ts, the empty `.held` lock file stays on disk rather than being
+      // unlinked while held, avoiding POSIX lock-inode split races across concurrent processes.
+      if (deleted || !ownHold) {
+        lock.release();
+      }
     }
-    try { unlinkSync(sessionLockPath(filePath)); } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') logger.warn('SessionManager: a deleted session\'s lock file could not be removed', { file: sessionLockPath(filePath), error: summarizeError(e) });
-    }
-    if (ownHold) heldSessionFiles.delete(filePath);
-    lock.release();
-    if (this.#open === filePath) this.#open = null;
-    knownSessionFiles.delete(filePath);
-    this._forgetVerificationJournals(journals);
+    if (journals) this._forgetVerificationJournals(journals);
     for (const listener of [...this.deletedListeners]) {
       try {
         listener(sessionId);
@@ -1083,7 +1123,10 @@ export class SessionManager {
         for (const line of lines.slice(1)) { // skip meta line
           try {
             const record = JSON.parse(line) as Record<string, unknown>;
-            if (record.type === 'message') messages.push(String(record.content ?? ''));
+            if (record.type === 'message') {
+              if (record.removed === true) continue;
+              messages.push(extractSearchableMessageText(record.content));
+            }
           } catch (err: unknown) {
             // Malformed line in session during search: skip it.
             logger.warn('SessionManager: malformed line during search', {

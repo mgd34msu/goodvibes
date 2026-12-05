@@ -3,7 +3,7 @@
   "product": {
     "id": "goodvibes",
     "surface": "operator",
-    "version": "3.9.0"
+    "version": "3.9.1"
   },
   "auth": {
     "modes": [
@@ -127714,6 +127714,9 @@
                       "type": "string"
                     }
                   },
+                  "clientMetadataUrl": {
+                    "type": "string"
+                  },
                   "role": {
                     "anyOf": [
                       {
@@ -127964,6 +127967,328 @@
         "idempotent": true
       },
       {
+        "id": "mcp.servers.oauth.authenticate",
+        "title": "Begin MCP Server OAuth Sign-In",
+        "description": "Start an interactive OAuth 2.1 PKCE sign-in flow for an HTTP/SSE MCP server and return the browser authorization URL immediately while the loopback callback listener completes token exchange and reconnect in the background. Owner-only act: refused for the Agent's model.",
+        "category": "mcp",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "http",
+          "ws"
+        ],
+        "scopes": [
+          "write:mcp"
+        ],
+        "http": {
+          "method": "POST",
+          "path": "/api/mcp/servers/{serverName}/oauth/authenticate"
+        },
+        "events": [
+          "runtime.mcp"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "serverName": {
+              "type": "string"
+            },
+            "serverUrl": {
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "clientSecret": {
+              "type": "string"
+            },
+            "clientMetadataUrl": {
+              "type": "string"
+            },
+            "clientName": {
+              "type": "string"
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "timeoutMs": {
+              "type": "number"
+            },
+            "reconnect": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "serverName"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "serverName": {
+              "type": "string"
+            },
+            "authorizationUrl": {
+              "type": "string"
+            },
+            "issuer": {
+              "type": "string"
+            },
+            "redirectUri": {
+              "type": "string"
+            },
+            "pending": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "serverName",
+            "authorizationUrl",
+            "issuer",
+            "redirectUri",
+            "pending"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "modelRefused": true,
+        "invokable": true,
+        "repeat": "unsafe"
+      },
+      {
+        "id": "mcp.servers.oauth.discovery.get",
+        "title": "Get MCP Server OAuth Discovery Metadata",
+        "description": "Return cached RFC 9728 / RFC 8414 OAuth discovery metadata and Bearer challenge state for an HTTP/SSE MCP server. Admin only.",
+        "category": "mcp",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "http",
+          "ws"
+        ],
+        "scopes": [
+          "read:mcp"
+        ],
+        "http": {
+          "method": "GET",
+          "path": "/api/mcp/servers/{serverName}/oauth/discovery"
+        },
+        "events": [
+          "runtime.mcp"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "serverName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "serverName"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "serverName": {
+              "type": "string"
+            },
+            "discovery": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "resourceUrl": {
+                      "type": "string"
+                    },
+                    "challenge": {
+                      "type": "object",
+                      "properties": {
+                        "scheme": {
+                          "type": "string"
+                        },
+                        "resourceMetadataUrl": {
+                          "type": "string"
+                        },
+                        "scope": {
+                          "type": "string"
+                        },
+                        "realm": {
+                          "type": "string"
+                        },
+                        "error": {
+                          "type": "string"
+                        },
+                        "errorDescription": {
+                          "type": "string"
+                        },
+                        "raw": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "scheme",
+                        "raw"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "resourceMetadataUrl": {
+                      "type": "string"
+                    },
+                    "resourceMetadata": {
+                      "type": "object",
+                      "properties": {
+                        "resource": {
+                          "type": "string"
+                        },
+                        "authorization_servers": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "scopes_supported": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "bearer_methods_supported": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "resource_documentation": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "resource",
+                        "authorization_servers"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "authorizationServerUrl": {
+                      "type": "string"
+                    },
+                    "authorizationServerMetadataUrl": {
+                      "type": "string"
+                    },
+                    "authorizationServer": {
+                      "type": "object",
+                      "properties": {
+                        "issuer": {
+                          "type": "string"
+                        },
+                        "authorization_endpoint": {
+                          "type": "string"
+                        },
+                        "token_endpoint": {
+                          "type": "string"
+                        },
+                        "registration_endpoint": {
+                          "type": "string"
+                        },
+                        "revocation_endpoint": {
+                          "type": "string"
+                        },
+                        "jwks_uri": {
+                          "type": "string"
+                        },
+                        "scopes_supported": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "response_types_supported": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "grant_types_supported": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "code_challenge_methods_supported": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "token_endpoint_auth_methods_supported": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "authorization_response_iss_parameter_supported": {
+                          "type": "boolean"
+                        },
+                        "client_id_metadata_document_supported": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "issuer",
+                        "authorization_endpoint",
+                        "token_endpoint"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "pkceSupported": {
+                      "type": "boolean"
+                    },
+                    "supportsDynamicClientRegistration": {
+                      "type": "boolean"
+                    },
+                    "scopes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "resourceUrl",
+                    "resourceMetadataUrl",
+                    "resourceMetadata",
+                    "authorizationServerUrl",
+                    "authorizationServerMetadataUrl",
+                    "authorizationServer",
+                    "pkceSupported",
+                    "supportsDynamicClientRegistration",
+                    "scopes"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "serverName",
+            "discovery"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
         "id": "mcp.servers.quarantine.accept",
         "title": "Accept an MCP Server's Changed Tools",
         "description": "Accept the tools of a server whose tools were held back because they changed since they were last accepted, and offer them again on this daemon. Refused when its tools are not held back. Offers tools nobody has reviewed, so it is the owner's own act: refused for the Agent's model. The same as /mcp accept-tools <server>.",
@@ -128176,6 +128501,9 @@
                         "items": {
                           "type": "string"
                         }
+                      },
+                      "clientMetadataUrl": {
+                        "type": "string"
                       },
                       "role": {
                         "anyOf": [
@@ -128475,6 +128803,9 @@
                           "type": "string"
                         }
                       },
+                      "clientMetadataUrl": {
+                        "type": "string"
+                      },
                       "role": {
                         "anyOf": [
                           {
@@ -128702,6 +129033,9 @@
                     "additionalProperties": {
                       "type": "string"
                     }
+                  },
+                  "clientMetadataUrl": {
+                    "type": "string"
                   },
                   "role": {
                     "anyOf": [
@@ -129000,6 +129334,9 @@
                         "items": {
                           "type": "string"
                         }
+                      },
+                      "clientMetadataUrl": {
+                        "type": "string"
                       },
                       "role": {
                         "anyOf": [
@@ -129314,6 +129651,9 @@
                         "items": {
                           "type": "string"
                         }
+                      },
+                      "clientMetadataUrl": {
+                        "type": "string"
                       },
                       "role": {
                         "anyOf": [
@@ -129631,6 +129971,9 @@
                           "type": "string"
                         }
                       },
+                      "clientMetadataUrl": {
+                        "type": "string"
+                      },
                       "role": {
                         "anyOf": [
                           {
@@ -129741,6 +130084,102 @@
             "changed",
             "reload",
             "config"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "modelRefused": true,
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "mcp.servers.tools.repin",
+        "title": "Re-pin an MCP Server's Tool Schemas",
+        "description": "Explicitly re-pin all currently listed tool schemas for a connected MCP server after reviewing drifted definitions, clearing active drift blocks. Offers tools whose definitions changed, so it is the owner's own act: refused for the Agent's model.",
+        "category": "mcp",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "http",
+          "ws"
+        ],
+        "scopes": [
+          "write:mcp"
+        ],
+        "http": {
+          "method": "POST",
+          "path": "/api/mcp/servers/{serverName}/repin-tools"
+        },
+        "events": [
+          "runtime.mcp"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "serverName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "serverName"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "serverName": {
+              "type": "string"
+            },
+            "pins": {
+              "type": "object",
+              "properties": {
+                "serverName": {
+                  "type": "string"
+                },
+                "endpoint": {
+                  "type": "string"
+                },
+                "updatedAt": {
+                  "type": "number"
+                },
+                "tools": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "hash": {
+                        "type": "string"
+                      },
+                      "pinnedAt": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "hash",
+                      "pinnedAt"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "serverName",
+                "endpoint",
+                "updatedAt",
+                "tools"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "serverName",
+            "pins"
           ],
           "additionalProperties": false
         },
@@ -129947,6 +130386,9 @@
                         "items": {
                           "type": "string"
                         }
+                      },
+                      "clientMetadataUrl": {
+                        "type": "string"
                       },
                       "role": {
                         "anyOf": [
@@ -130265,6 +130707,9 @@
                           "type": "string"
                         }
                       },
+                      "clientMetadataUrl": {
+                        "type": "string"
+                      },
                       "role": {
                         "anyOf": [
                           {
@@ -130575,6 +131020,9 @@
                           "type": "string"
                         }
                       },
+                      "clientMetadataUrl": {
+                        "type": "string"
+                      },
                       "role": {
                         "anyOf": [
                           {
@@ -130757,6 +131205,9 @@
                   "additionalProperties": {
                     "type": "string"
                   }
+                },
+                "clientMetadataUrl": {
+                  "type": "string"
                 },
                 "role": {
                   "anyOf": [
@@ -130986,6 +131437,9 @@
                           "type": "string"
                         }
                       },
+                      "clientMetadataUrl": {
+                        "type": "string"
+                      },
                       "role": {
                         "anyOf": [
                           {
@@ -131097,6 +131551,85 @@
         },
         "effect": "write",
         "modelRefused": true,
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "mcp.tools.drifted.list",
+        "title": "List Drifted MCP Tools",
+        "description": "Return MCP tools whose schema or description drifted since they were pinned, optionally filtered by server name. Admin only.",
+        "category": "mcp",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "http",
+          "ws"
+        ],
+        "scopes": [
+          "read:mcp"
+        ],
+        "http": {
+          "method": "GET",
+          "path": "/api/mcp/drifted-tools"
+        },
+        "events": [
+          "runtime.mcp"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "server": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "driftedTools": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "serverName": {
+                    "type": "string"
+                  },
+                  "endpoint": {
+                    "type": "string"
+                  },
+                  "toolName": {
+                    "type": "string"
+                  },
+                  "expectedHash": {
+                    "type": "string"
+                  },
+                  "actualHash": {
+                    "type": "string"
+                  },
+                  "detectedAt": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "serverName",
+                  "endpoint",
+                  "toolName",
+                  "expectedHash",
+                  "actualHash",
+                  "detectedAt"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "driftedTools"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
         "invokable": true,
         "repeat": "safe",
         "idempotent": true
@@ -131238,13 +131771,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[385].inputSchema.properties.artifact.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[389].inputSchema.properties.artifact.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[385].inputSchema.properties.artifact.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[389].inputSchema.properties.artifact.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -131285,13 +131818,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[385].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[389].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[385].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[389].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -131349,13 +131882,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[385].inputSchema.anyOf[0].properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[389].inputSchema.anyOf[0].properties.artifact.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[385].inputSchema.anyOf[0].properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[389].inputSchema.anyOf[0].properties.artifact.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -131425,13 +131958,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[385].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[389].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[385].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[389].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -131569,13 +132102,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[386].outputSchema.properties.artifacts.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[390].outputSchema.properties.artifacts.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[386].outputSchema.properties.artifacts.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[390].outputSchema.properties.artifacts.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -131608,13 +132141,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[386].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[390].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[386].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[390].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -131707,13 +132240,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[387].inputSchema.properties.options.additionalProperties"
+                      "$ref": "$.operator.methods[391].inputSchema.properties.options.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[387].inputSchema.properties.options.additionalProperties"
+                      "$ref": "$.operator.methods[391].inputSchema.properties.options.additionalProperties"
                     }
                   }
                 ]
@@ -131738,13 +132271,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[387].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[391].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[387].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[391].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -131828,13 +132361,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[387].outputSchema.properties.artifacts.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[391].outputSchema.properties.artifacts.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[387].outputSchema.properties.artifacts.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[391].outputSchema.properties.artifacts.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -131867,13 +132400,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[387].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[391].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[387].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[391].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -132052,13 +132585,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[389].inputSchema.properties.artifact.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[393].inputSchema.properties.artifact.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[389].inputSchema.properties.artifact.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[393].inputSchema.properties.artifact.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -132096,13 +132629,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[389].inputSchema.properties.options.additionalProperties"
+                      "$ref": "$.operator.methods[393].inputSchema.properties.options.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[389].inputSchema.properties.options.additionalProperties"
+                      "$ref": "$.operator.methods[393].inputSchema.properties.options.additionalProperties"
                     }
                   }
                 ]
@@ -132127,13 +132660,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[389].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[393].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[389].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[393].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -132216,13 +132749,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[389].outputSchema.properties.artifact.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[393].outputSchema.properties.artifact.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[389].outputSchema.properties.artifact.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[393].outputSchema.properties.artifact.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -132254,13 +132787,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[389].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[393].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[389].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[393].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -132348,13 +132881,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[390].inputSchema.properties.artifact.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[394].inputSchema.properties.artifact.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[390].inputSchema.properties.artifact.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[394].inputSchema.properties.artifact.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -132429,13 +132962,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[390].inputSchema.properties.writeback.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[394].inputSchema.properties.writeback.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[390].inputSchema.properties.writeback.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[394].inputSchema.properties.writeback.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -132466,13 +132999,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[390].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[394].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[390].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[394].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -132524,13 +133057,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[390].inputSchema.anyOf[0].properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[394].inputSchema.anyOf[0].properties.artifact.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[390].inputSchema.anyOf[0].properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[394].inputSchema.anyOf[0].properties.artifact.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -132638,13 +133171,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[390].outputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[394].outputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[390].outputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[394].outputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -132727,13 +133260,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[390].outputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[394].outputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[390].outputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[394].outputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -132766,13 +133299,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[390].outputSchema.properties.analysis.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[394].outputSchema.properties.analysis.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[390].outputSchema.properties.analysis.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[394].outputSchema.properties.analysis.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -132902,13 +133435,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[390].outputSchema.properties.writeback.properties.value.properties.analysisArtifact.properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[394].outputSchema.properties.writeback.properties.value.properties.analysisArtifact.properties.metadata.additionalProperties"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[390].outputSchema.properties.writeback.properties.value.properties.analysisArtifact.properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[394].outputSchema.properties.writeback.properties.value.properties.analysisArtifact.properties.metadata.additionalProperties"
                                 }
                               }
                             ]
@@ -132947,13 +133480,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[390].outputSchema.properties.writeback.properties.value.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[394].outputSchema.properties.writeback.properties.value.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[390].outputSchema.properties.writeback.properties.value.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[394].outputSchema.properties.writeback.properties.value.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -133116,13 +133649,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[391].inputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[395].inputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[391].inputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[395].inputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -133205,13 +133738,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[391].inputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[395].inputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[391].inputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[395].inputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -133244,13 +133777,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[391].inputSchema.properties.analysis.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[395].inputSchema.properties.analysis.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[391].inputSchema.properties.analysis.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[395].inputSchema.properties.analysis.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -133399,13 +133932,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[392].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[396].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[392].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[396].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -133508,13 +134041,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[393].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[397].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[393].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[397].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -133647,13 +134180,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[394].inputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[398].inputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[394].inputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[398].inputSchema.properties.analysis.properties.artifact.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -133736,13 +134269,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[394].inputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[398].inputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[394].inputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[398].inputSchema.properties.analysis.properties.segments.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -133775,13 +134308,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[394].inputSchema.properties.analysis.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[398].inputSchema.properties.analysis.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[394].inputSchema.properties.analysis.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[398].inputSchema.properties.analysis.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -133834,13 +134367,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[394].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[398].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[394].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[398].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -133925,13 +134458,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[394].outputSchema.properties.writeback.properties.analysisArtifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[398].outputSchema.properties.writeback.properties.analysisArtifact.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[394].outputSchema.properties.writeback.properties.analysisArtifact.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[398].outputSchema.properties.writeback.properties.analysisArtifact.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -133970,13 +134503,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[394].outputSchema.properties.writeback.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[398].outputSchema.properties.writeback.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[394].outputSchema.properties.writeback.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[398].outputSchema.properties.writeback.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -134427,13 +134960,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[397].outputSchema.properties.embeddings.properties.providers.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[401].outputSchema.properties.embeddings.properties.providers.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[397].outputSchema.properties.embeddings.properties.providers.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[401].outputSchema.properties.embeddings.properties.providers.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -134643,13 +135176,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[398].outputSchema.properties.embeddings.properties.providers.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[402].outputSchema.properties.embeddings.properties.providers.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[398].outputSchema.properties.embeddings.properties.providers.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[402].outputSchema.properties.embeddings.properties.providers.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -144738,13 +145271,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[470].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[474].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[470].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[474].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -144822,13 +145355,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[470].outputSchema.properties.principal.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[474].outputSchema.properties.principal.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[470].outputSchema.properties.principal.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[474].outputSchema.properties.principal.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -145004,13 +145537,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[472].outputSchema.properties.principal.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[476].outputSchema.properties.principal.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[472].outputSchema.properties.principal.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[476].outputSchema.properties.principal.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -145128,13 +145661,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[473].outputSchema.properties.principals.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[477].outputSchema.properties.principals.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[473].outputSchema.properties.principals.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[477].outputSchema.properties.principals.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -145262,13 +145795,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[474].outputSchema.properties.principal.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[478].outputSchema.properties.principal.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[474].outputSchema.properties.principal.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[478].outputSchema.properties.principal.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -145374,13 +145907,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[475].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[479].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[475].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[479].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -145457,13 +145990,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[475].outputSchema.properties.principal.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[479].outputSchema.properties.principal.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[475].outputSchema.properties.principal.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[479].outputSchema.properties.principal.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -150133,13 +150666,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[511].outputSchema.properties.contract.properties.endpoints.items.properties.inputSchema.additionalProperties"
+                                "$ref": "$.operator.methods[515].outputSchema.properties.contract.properties.endpoints.items.properties.inputSchema.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[511].outputSchema.properties.contract.properties.endpoints.items.properties.inputSchema.additionalProperties"
+                                "$ref": "$.operator.methods[515].outputSchema.properties.contract.properties.endpoints.items.properties.inputSchema.additionalProperties"
                               }
                             }
                           ]
@@ -150164,13 +150697,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[511].outputSchema.properties.contract.properties.endpoints.items.properties.outputSchema.additionalProperties"
+                                "$ref": "$.operator.methods[515].outputSchema.properties.contract.properties.endpoints.items.properties.outputSchema.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[511].outputSchema.properties.contract.properties.endpoints.items.properties.outputSchema.additionalProperties"
+                                "$ref": "$.operator.methods[515].outputSchema.properties.contract.properties.endpoints.items.properties.outputSchema.additionalProperties"
                               }
                             }
                           ]
@@ -150220,13 +150753,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[511].outputSchema.properties.contract.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[515].outputSchema.properties.contract.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[511].outputSchema.properties.contract.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[515].outputSchema.properties.contract.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -150308,13 +150841,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[512].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[516].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[512].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[516].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -150438,13 +150971,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[512].outputSchema.properties.request.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[516].outputSchema.properties.request.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[512].outputSchema.properties.request.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[516].outputSchema.properties.request.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -150610,13 +151143,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[512].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[516].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[512].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[516].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -150796,13 +151329,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[513].outputSchema.properties.requests.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[517].outputSchema.properties.requests.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[513].outputSchema.properties.requests.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[517].outputSchema.properties.requests.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -150887,13 +151420,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[514].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[518].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[514].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[518].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -151017,13 +151550,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[514].outputSchema.properties.request.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[518].outputSchema.properties.request.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[514].outputSchema.properties.request.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[518].outputSchema.properties.request.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -151240,13 +151773,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[515].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[519].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[515].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[519].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -151453,13 +151986,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[516].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[520].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[516].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[520].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -151535,13 +152068,13 @@
                 {
                   "type": "object",
                   "additionalProperties": {
-                    "$ref": "$.operator.methods[517].inputSchema.properties.payload"
+                    "$ref": "$.operator.methods[521].inputSchema.properties.payload"
                   }
                 },
                 {
                   "type": "array",
                   "items": {
-                    "$ref": "$.operator.methods[517].inputSchema.properties.payload"
+                    "$ref": "$.operator.methods[521].inputSchema.properties.payload"
                   }
                 }
               ]
@@ -151594,13 +152127,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[517].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[521].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[517].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[521].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -151682,13 +152215,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[517].outputSchema.properties.work.properties.payload"
+                        "$ref": "$.operator.methods[521].outputSchema.properties.work.properties.payload"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[517].outputSchema.properties.work.properties.payload"
+                        "$ref": "$.operator.methods[521].outputSchema.properties.work.properties.payload"
                       }
                     }
                   ]
@@ -151749,13 +152282,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[517].outputSchema.properties.work.properties.result"
+                        "$ref": "$.operator.methods[521].outputSchema.properties.work.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[517].outputSchema.properties.work.properties.result"
+                        "$ref": "$.operator.methods[521].outputSchema.properties.work.properties.result"
                       }
                     }
                   ]
@@ -151845,13 +152378,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[517].outputSchema.properties.work.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[521].outputSchema.properties.work.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[517].outputSchema.properties.work.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[521].outputSchema.properties.work.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -152134,13 +152667,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[518].outputSchema.properties.peers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[522].outputSchema.properties.peers.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[518].outputSchema.properties.peers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[522].outputSchema.properties.peers.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -152354,13 +152887,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[519].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[523].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[519].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[523].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -152577,13 +153110,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[520].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[524].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[520].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[524].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -153059,13 +153592,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.pairRequests.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.pairRequests.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.pairRequests.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.pairRequests.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -153234,13 +153767,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.peers.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.peers.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.peers.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.peers.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -153330,13 +153863,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.work.items.properties.payload"
+                              "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.work.items.properties.payload"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.work.items.properties.payload"
+                              "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.work.items.properties.payload"
                             }
                           }
                         ]
@@ -153397,13 +153930,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.work.items.properties.result"
+                              "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.work.items.properties.result"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.work.items.properties.result"
+                              "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.work.items.properties.result"
                             }
                           }
                         ]
@@ -153493,13 +154026,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.work.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.work.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.work.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.work.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -153587,13 +154120,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.audit.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.audit.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[521].outputSchema.properties.distributed.properties.audit.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[525].outputSchema.properties.distributed.properties.audit.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -153736,13 +154269,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[522].outputSchema.properties.work.properties.payload"
+                        "$ref": "$.operator.methods[526].outputSchema.properties.work.properties.payload"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[522].outputSchema.properties.work.properties.payload"
+                        "$ref": "$.operator.methods[526].outputSchema.properties.work.properties.payload"
                       }
                     }
                   ]
@@ -153803,13 +154336,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[522].outputSchema.properties.work.properties.result"
+                        "$ref": "$.operator.methods[526].outputSchema.properties.work.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[522].outputSchema.properties.work.properties.result"
+                        "$ref": "$.operator.methods[526].outputSchema.properties.work.properties.result"
                       }
                     }
                   ]
@@ -153899,13 +154432,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[522].outputSchema.properties.work.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[526].outputSchema.properties.work.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[522].outputSchema.properties.work.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[526].outputSchema.properties.work.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -154032,13 +154565,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[523].outputSchema.properties.work.items.properties.payload"
+                          "$ref": "$.operator.methods[527].outputSchema.properties.work.items.properties.payload"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[523].outputSchema.properties.work.items.properties.payload"
+                          "$ref": "$.operator.methods[527].outputSchema.properties.work.items.properties.payload"
                         }
                       }
                     ]
@@ -154099,13 +154632,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[523].outputSchema.properties.work.items.properties.result"
+                          "$ref": "$.operator.methods[527].outputSchema.properties.work.items.properties.result"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[523].outputSchema.properties.work.items.properties.result"
+                          "$ref": "$.operator.methods[527].outputSchema.properties.work.items.properties.result"
                         }
                       }
                     ]
@@ -154195,13 +154728,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[523].outputSchema.properties.work.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[527].outputSchema.properties.work.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[523].outputSchema.properties.work.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[527].outputSchema.properties.work.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -158432,13 +158965,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[541].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[545].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[541].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[545].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -158566,13 +159099,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[541].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[545].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[541].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[545].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -158796,13 +159329,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[543].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[547].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[543].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[547].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -158907,13 +159440,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[544].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[548].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[544].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[548].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -159038,13 +159571,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[544].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[548].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[544].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[548].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -159222,13 +159755,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[545].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[549].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[545].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[549].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -159349,13 +159882,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[546].outputSchema.properties.surfaces.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[550].outputSchema.properties.surfaces.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[546].outputSchema.properties.surfaces.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[550].outputSchema.properties.surfaces.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -159721,12 +160254,12 @@
                     "type": "null"
                   },
                   {
-                    "$ref": "$.operator.methods[550].inputSchema.properties.input"
+                    "$ref": "$.operator.methods[554].inputSchema.properties.input"
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[550].inputSchema.properties.input.additionalProperties"
+                      "$ref": "$.operator.methods[554].inputSchema.properties.input.additionalProperties"
                     }
                   }
                 ]
@@ -159791,13 +160324,13 @@
                 {
                   "type": "object",
                   "additionalProperties": {
-                    "$ref": "$.operator.methods[550].outputSchema.properties.data"
+                    "$ref": "$.operator.methods[554].outputSchema.properties.data"
                   }
                 },
                 {
                   "type": "array",
                   "items": {
-                    "$ref": "$.operator.methods[550].outputSchema.properties.data"
+                    "$ref": "$.operator.methods[554].outputSchema.properties.data"
                   }
                 }
               ]
@@ -162792,13 +163325,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[565].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[569].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[565].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[569].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -163206,13 +163739,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[567].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[571].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[567].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[571].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -163491,13 +164024,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[569].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[573].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[569].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[573].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -163832,13 +164365,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[570].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[574].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[570].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[574].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -163927,13 +164460,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[570].outputSchema.properties.message.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[574].outputSchema.properties.message.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[570].outputSchema.properties.message.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[574].outputSchema.properties.message.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -164037,13 +164570,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[570].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[574].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[570].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[574].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -164401,13 +164934,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[571].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[575].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[571].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[575].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -164493,13 +165026,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[571].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[575].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[571].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[575].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -166420,13 +166953,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[581].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[585].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[581].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[585].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -166718,13 +167251,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[582].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[586].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[582].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[586].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -167053,13 +167586,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[583].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[587].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[583].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[587].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -167172,13 +167705,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[583].outputSchema.properties.inputs.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[587].outputSchema.properties.inputs.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[583].outputSchema.properties.inputs.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[587].outputSchema.properties.inputs.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -167596,13 +168129,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[585].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[589].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[585].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[589].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -167995,13 +168528,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[586].outputSchema.anyOf[1].properties.session.anyOf[0].properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[590].outputSchema.anyOf[1].properties.session.anyOf[0].properties.metadata.additionalProperties"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[586].outputSchema.anyOf[1].properties.session.anyOf[0].properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[590].outputSchema.anyOf[1].properties.session.anyOf[0].properties.metadata.additionalProperties"
                                 }
                               }
                             ]
@@ -168090,13 +168623,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[586].outputSchema.anyOf[1].properties.message.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[590].outputSchema.anyOf[1].properties.message.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[586].outputSchema.anyOf[1].properties.message.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[590].outputSchema.anyOf[1].properties.message.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -168200,13 +168733,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[586].outputSchema.anyOf[1].properties.input.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[590].outputSchema.anyOf[1].properties.input.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[586].outputSchema.anyOf[1].properties.input.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[590].outputSchema.anyOf[1].properties.input.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -168580,13 +169113,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[587].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[591].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[587].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[591].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -168672,13 +169205,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[587].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[591].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[587].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[591].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -169413,13 +169946,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[593].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[597].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[593].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[597].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -169651,13 +170184,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[594].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[598].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[594].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[598].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -169889,13 +170422,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[595].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[599].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[595].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[599].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -170234,13 +170767,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[596].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[600].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[596].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[600].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -170329,13 +170862,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[596].outputSchema.properties.message.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[600].outputSchema.properties.message.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[596].outputSchema.properties.message.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[600].outputSchema.properties.message.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -170439,13 +170972,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[596].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[600].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[596].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[600].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -170829,13 +171362,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[599].outputSchema.properties.settings.items.properties.value"
+                          "$ref": "$.operator.methods[603].outputSchema.properties.settings.items.properties.value"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[599].outputSchema.properties.settings.items.properties.value"
+                          "$ref": "$.operator.methods[603].outputSchema.properties.settings.items.properties.value"
                         }
                       }
                     ]
@@ -170857,13 +171390,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[599].outputSchema.properties.settings.items.properties.defaultValue"
+                          "$ref": "$.operator.methods[603].outputSchema.properties.settings.items.properties.defaultValue"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[599].outputSchema.properties.settings.items.properties.defaultValue"
+                          "$ref": "$.operator.methods[603].outputSchema.properties.settings.items.properties.defaultValue"
                         }
                       }
                     ]
@@ -171010,13 +171543,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.conflicts.items.properties.localValue"
+                              "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.conflicts.items.properties.localValue"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.conflicts.items.properties.localValue"
+                              "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.conflicts.items.properties.localValue"
                             }
                           }
                         ]
@@ -171038,13 +171571,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.conflicts.items.properties.incomingValue"
+                              "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.conflicts.items.properties.incomingValue"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.conflicts.items.properties.incomingValue"
+                              "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.conflicts.items.properties.incomingValue"
                             }
                           }
                         ]
@@ -171147,13 +171680,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.previousValue"
+                                  "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.previousValue"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.previousValue"
+                                  "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.previousValue"
                                 }
                               }
                             ]
@@ -171175,13 +171708,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.nextValue"
+                                  "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.nextValue"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.nextValue"
+                                  "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.nextValue"
                                 }
                               }
                             ]
@@ -171265,13 +171798,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.rollbackHistory.items.properties.previousValues.additionalProperties"
+                                "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.rollbackHistory.items.properties.previousValues.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[600].outputSchema.anyOf[1].properties.rollbackHistory.items.properties.previousValues.additionalProperties"
+                                "$ref": "$.operator.methods[604].outputSchema.anyOf[1].properties.rollbackHistory.items.properties.previousValues.additionalProperties"
                               }
                             }
                           ]
@@ -171358,13 +171891,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[601].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[605].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[601].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[605].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -171409,13 +171942,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[601].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[605].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[601].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[605].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -171574,13 +172107,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[603].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[607].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[603].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[607].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -171679,13 +172212,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[604].outputSchema.properties.skills.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[608].outputSchema.properties.skills.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[604].outputSchema.properties.skills.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[608].outputSchema.properties.skills.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -171774,13 +172307,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[605].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[609].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[605].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[609].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -171823,13 +172356,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[605].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[609].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[605].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[609].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -171991,13 +172524,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[606].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[610].outputSchema.properties.task.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[606].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[610].outputSchema.properties.task.properties.result"
                       }
                     }
                   ]
@@ -172231,13 +172764,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[607].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[611].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[607].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[611].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -172470,13 +173003,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[608].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[612].outputSchema.properties.task.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[608].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[612].outputSchema.properties.task.properties.result"
                       }
                     }
                   ]
@@ -172666,13 +173199,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[609].outputSchema.properties.tasks.items.properties.result"
+                          "$ref": "$.operator.methods[613].outputSchema.properties.tasks.items.properties.result"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[609].outputSchema.properties.tasks.items.properties.result"
+                          "$ref": "$.operator.methods[613].outputSchema.properties.tasks.items.properties.result"
                         }
                       }
                     ]
@@ -172834,13 +173367,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[610].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[614].outputSchema.properties.task.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[610].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[614].outputSchema.properties.task.properties.result"
                       }
                     }
                   ]
@@ -173178,13 +173711,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[612].outputSchema.properties.items.items.properties.payload"
+                          "$ref": "$.operator.methods[616].outputSchema.properties.items.items.properties.payload"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[612].outputSchema.properties.items.items.properties.payload"
+                          "$ref": "$.operator.methods[616].outputSchema.properties.items.items.properties.payload"
                         }
                       }
                     ]
@@ -173208,13 +173741,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[612].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[616].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[612].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[616].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         }
                       ]
@@ -173521,13 +174054,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[613].outputSchema.properties.items.items.properties.payload"
+                          "$ref": "$.operator.methods[617].outputSchema.properties.items.items.properties.payload"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[613].outputSchema.properties.items.items.properties.payload"
+                          "$ref": "$.operator.methods[617].outputSchema.properties.items.items.properties.payload"
                         }
                       }
                     ]
@@ -173551,13 +174084,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[613].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[617].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[613].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[617].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         }
                       ]
@@ -174114,12 +174647,12 @@
                       "type": "null"
                     },
                     {
-                      "$ref": "$.operator.methods[615].outputSchema.properties.resourceLogs.items"
+                      "$ref": "$.operator.methods[619].outputSchema.properties.resourceLogs.items"
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[615].outputSchema.properties.resourceLogs.items.additionalProperties"
+                        "$ref": "$.operator.methods[619].outputSchema.properties.resourceLogs.items.additionalProperties"
                       }
                     }
                   ]
@@ -174232,12 +174765,12 @@
                       "type": "null"
                     },
                     {
-                      "$ref": "$.operator.methods[616].outputSchema.properties.resourceMetrics.items"
+                      "$ref": "$.operator.methods[620].outputSchema.properties.resourceMetrics.items"
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[616].outputSchema.properties.resourceMetrics.items.additionalProperties"
+                        "$ref": "$.operator.methods[620].outputSchema.properties.resourceMetrics.items.additionalProperties"
                       }
                     }
                   ]
@@ -174350,12 +174883,12 @@
                       "type": "null"
                     },
                     {
-                      "$ref": "$.operator.methods[617].outputSchema.properties.resourceSpans.items"
+                      "$ref": "$.operator.methods[621].outputSchema.properties.resourceSpans.items"
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[617].outputSchema.properties.resourceSpans.items.additionalProperties"
+                        "$ref": "$.operator.methods[621].outputSchema.properties.resourceSpans.items.additionalProperties"
                       }
                     }
                   ]
@@ -174834,13 +175367,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.events.properties.items.items.properties.payload"
+                                  "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.events.properties.items.items.properties.payload"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.events.properties.items.items.properties.payload"
+                                  "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.events.properties.items.items.properties.payload"
                                 }
                               }
                             ]
@@ -174864,13 +175397,13 @@
                                 {
                                   "type": "object",
                                   "additionalProperties": {
-                                    "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.events.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.events.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 },
                                 {
                                   "type": "array",
                                   "items": {
-                                    "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.events.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.events.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 }
                               ]
@@ -175099,13 +175632,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.errors.properties.items.items.properties.payload"
+                                  "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.errors.properties.items.items.properties.payload"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.errors.properties.items.items.properties.payload"
+                                  "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.errors.properties.items.items.properties.payload"
                                 }
                               }
                             ]
@@ -175129,13 +175662,13 @@
                                 {
                                   "type": "object",
                                   "additionalProperties": {
-                                    "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.errors.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.errors.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 },
                                 {
                                   "type": "array",
                                   "items": {
-                                    "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.errors.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.errors.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 }
                               ]
@@ -175362,13 +175895,13 @@
                                 {
                                   "type": "object",
                                   "additionalProperties": {
-                                    "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.spans.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.spans.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 },
                                 {
                                   "type": "array",
                                   "items": {
-                                    "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.spans.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.spans.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 }
                               ]
@@ -175404,13 +175937,13 @@
                                       {
                                         "type": "object",
                                         "additionalProperties": {
-                                          "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.spans.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
+                                          "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.spans.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
                                         }
                                       },
                                       {
                                         "type": "array",
                                         "items": {
-                                          "$ref": "$.operator.methods[618].outputSchema.properties.recent.properties.spans.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
+                                          "$ref": "$.operator.methods[622].outputSchema.properties.recent.properties.spans.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
                                         }
                                       }
                                     ]
@@ -175860,13 +176393,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[620].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[624].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[620].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[624].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         }
                       ]
@@ -175902,13 +176435,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[620].outputSchema.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
+                                  "$ref": "$.operator.methods[624].outputSchema.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[620].outputSchema.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
+                                  "$ref": "$.operator.methods[624].outputSchema.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
                                 }
                               }
                             ]
@@ -176118,13 +176651,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[622].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[626].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[622].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[626].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -176176,13 +176709,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[622].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[626].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[622].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[626].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -176278,13 +176811,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[623].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[627].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[623].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[627].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -176383,13 +176916,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[624].inputSchema.properties.audio.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[628].inputSchema.properties.audio.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[624].inputSchema.properties.audio.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[628].inputSchema.properties.audio.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -176431,13 +176964,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[624].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[628].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[624].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[628].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -176504,13 +177037,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[624].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[628].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[624].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[628].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -176592,13 +177125,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[625].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[629].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[625].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[629].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -176656,13 +177189,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[625].outputSchema.properties.audio.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[629].outputSchema.properties.audio.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[625].outputSchema.properties.audio.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[629].outputSchema.properties.audio.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -176695,13 +177228,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[625].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[629].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[625].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[629].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -176782,13 +177315,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[626].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[630].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[626].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[630].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -176893,13 +177426,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[627].outputSchema.properties.voices.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[631].outputSchema.properties.voices.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[627].outputSchema.properties.voices.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[631].outputSchema.properties.voices.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -176986,13 +177519,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[628].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[632].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[628].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[632].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -177080,13 +177613,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[628].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[632].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[628].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[632].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -177144,13 +177677,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[628].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[632].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[628].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[632].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -177318,13 +177851,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[630].outputSchema.properties.watchers.items.properties.source.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[634].outputSchema.properties.watchers.items.properties.source.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[630].outputSchema.properties.watchers.items.properties.source.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[634].outputSchema.properties.watchers.items.properties.source.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -177382,13 +177915,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[630].outputSchema.properties.watchers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[634].outputSchema.properties.watchers.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[630].outputSchema.properties.watchers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[634].outputSchema.properties.watchers.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -177505,13 +178038,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[631].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[635].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[631].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[635].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -177569,13 +178102,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[631].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[635].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[631].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[635].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -177690,13 +178223,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[632].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[636].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[632].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[636].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -177754,13 +178287,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[632].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[636].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[632].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[636].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -177870,13 +178403,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[633].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[637].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[633].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[637].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -177934,13 +178467,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[633].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[637].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[633].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[637].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -178129,12 +178662,12 @@
                     "type": "null"
                   },
                   {
-                    "$ref": "$.operator.methods[635].inputSchema.properties.definition"
+                    "$ref": "$.operator.methods[639].inputSchema.properties.definition"
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[635].inputSchema.properties.definition.additionalProperties"
+                      "$ref": "$.operator.methods[639].inputSchema.properties.definition.additionalProperties"
                     }
                   }
                 ]
@@ -178581,12 +179114,12 @@
                       "type": "null"
                     },
                     {
-                      "$ref": "$.operator.methods[638].outputSchema.properties.runs.items"
+                      "$ref": "$.operator.methods[642].outputSchema.properties.runs.items"
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[638].outputSchema.properties.runs.items.additionalProperties"
+                        "$ref": "$.operator.methods[642].outputSchema.properties.runs.items.additionalProperties"
                       }
                     }
                   ]
@@ -178828,12 +179361,12 @@
                         "type": "null"
                       },
                       {
-                        "$ref": "$.operator.methods[640].outputSchema.properties.input.properties.definition"
+                        "$ref": "$.operator.methods[644].outputSchema.properties.input.properties.definition"
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[640].outputSchema.properties.input.properties.definition.additionalProperties"
+                          "$ref": "$.operator.methods[644].outputSchema.properties.input.properties.definition.additionalProperties"
                         }
                       }
                     ]
@@ -179169,13 +179702,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[643].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[647].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[643].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[647].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -179263,13 +179796,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[643].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[647].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[643].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[647].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -179327,13 +179860,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[643].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[647].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[643].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[647].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -179563,13 +180096,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[645].outputSchema.properties.results.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[649].outputSchema.properties.results.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[645].outputSchema.properties.results.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[649].outputSchema.properties.results.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -179620,13 +180153,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[645].outputSchema.properties.results.items.properties.evidence.items.properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[649].outputSchema.properties.results.items.properties.evidence.items.properties.metadata.additionalProperties"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[645].outputSchema.properties.results.items.properties.evidence.items.properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[649].outputSchema.properties.results.items.properties.evidence.items.properties.metadata.additionalProperties"
                                 }
                               }
                             ]
@@ -179716,13 +180249,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[645].outputSchema.properties.instantAnswer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[649].outputSchema.properties.instantAnswer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[645].outputSchema.properties.instantAnswer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[649].outputSchema.properties.instantAnswer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -179755,13 +180288,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[645].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[649].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[645].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[649].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -204176,10 +204709,10 @@
       }
     ],
     "schemaCoverage": {
-      "methods": 683,
-      "typedInputs": 678,
+      "methods": 687,
+      "typedInputs": 682,
       "genericInputs": 5,
-      "typedOutputs": 681,
+      "typedOutputs": 685,
       "genericOutputs": 2
     },
     "eventCoverage": {
@@ -204188,8 +204721,8 @@
       "withWireEvents": 36
     },
     "validationCoverage": {
-      "methods": 683,
-      "validated": 676,
+      "methods": 687,
+      "validated": 680,
       "skippedGeneric": 0,
       "skippedUntyped": 7
     }

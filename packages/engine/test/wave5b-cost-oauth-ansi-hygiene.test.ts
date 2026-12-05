@@ -251,6 +251,36 @@ describe('Wave 5B: cost cap, OAuth hardening, unified VT500 ANSI sanitizer, and 
       fakeConfig(pool) as never,
     );
     expect(filteredFallbacks).toEqual(['openai:gpt-5-mini']);
+
+    // Unknown output pricing when input pricing IS known and within maxCostUsdPerMTok must attribute
+    // strictly to maxOutputCostUsdPerMTok (not maxCostUsdPerMTok) across validation, filter, and prompt block.
+    const partialOutputUnknownModel: ModelDefinition = {
+      ...makeModel('openai', 'gpt-unknown-out'),
+      pricing: { input: 2, output: Number.NaN },
+    };
+    const bothCapsPool: AgentModelPoolSettings = {
+      enabled: true,
+      maxCostUsdPerMTok: 5,
+      maxOutputCostUsdPerMTok: 20,
+      entries: [{ provider: 'openai', model: 'gpt-unknown-out' }],
+    };
+    const unknownOutValidation = validateModelPoolSelection(bothCapsPool, {}, { models: [partialOutputUnknownModel] });
+    expect(unknownOutValidation.allowed).toBe(false);
+    expect(unknownOutValidation.reason).toContain('maxOutputCostUsdPerMTok');
+    expect(unknownOutValidation.reason).not.toContain('maxCostUsdPerMTok');
+
+    const unknownOutFilter = filterModelsByPoolWithDiagnostics([partialOutputUnknownModel], bothCapsPool);
+    expect(unknownOutFilter.models).toEqual([]);
+    expect(unknownOutFilter.diagnostic).toContain('exceed maxOutputCostUsdPerMTok');
+    expect(unknownOutFilter.diagnostic).toContain('unknown output pricing');
+    expect(unknownOutFilter.diagnostic).not.toContain('maxCostUsdPerMTok');
+
+    const unknownOutPromptBlock = formatModelPoolPromptBlock(
+      summarizeModelPool(bothCapsPool, { models: [partialOutputUnknownModel] }),
+    );
+    expect(unknownOutPromptBlock).toContain('exceed maxOutputCostUsdPerMTok');
+    expect(unknownOutPromptBlock).toContain('unknown output pricing');
+    expect(unknownOutPromptBlock).not.toContain('maxCostUsdPerMTok');
   });
 
   test('10b: OAuth enforces requireIssuer on OpenAI & Google/Calendar, removes state bypasses, and defers HTTP 200 until validation passes', async () => {
@@ -585,6 +615,66 @@ describe('Wave 5B: cost cap, OAuth hardening, unified VT500 ANSI sanitizer, and 
     expect(defaultRejected.allowed).toBe(false);
     expect(defaultRejected.reason).toContain('acme:mystery-pro');
     expect(defaultRejected.reason).toContain('pricing.modelPrices');
+
+    // maxOutputCostUsdPerMTok enforces output rate cap independently of maxCostUsdPerMTok, fails closed on unknown output pricing,
+    // and summarizeModelPool falls back to modelDef.pricing when resolveModelPricing is absent or returns unknown.
+    const sonnet = makeModel('anthropic', 'claude-sonnet-4-6', 3); // input=3, output=12 via makeModel
+    const mini = makeModel('openai', 'gpt-5-mini', 0.25); // input=0.25, output=1
+    const unpricedOutputPool = captureAgentModelPoolSettings({
+      enabled: true,
+      maxCostUsdPerMTok: 5,
+      maxOutputCostUsdPerMTok: 10,
+      entries: [
+        { provider: 'anthropic', model: 'claude-sonnet-4-6' },
+        { provider: 'openai', model: 'gpt-5-mini', maxOutputCostUsdPerMTok: 2 },
+        { provider: 'acme', model: 'mystery-pro' },
+      ],
+    });
+    const outPricing = makePricingResolver({
+      'anthropic:claude-sonnet-4-6': { status: 'priced', source: 'catalog', rates: { inputPerMTok: 3, outputPerMTok: 15 } },
+      'openai:gpt-5-mini': { status: 'priced', source: 'catalog', rates: { inputPerMTok: 0.25, outputPerMTok: 2 } },
+      'acme:mystery-pro': { status: 'unknown' },
+    });
+
+    const sonnetOutCheck = checkModelPoolCostCap(
+      unpricedOutputPool,
+      unpricedOutputPool.entries[0]!,
+      outPricing('anthropic:claude-sonnet-4-6'),
+      sonnet,
+    );
+    expect(sonnetOutCheck.withinBudget).toBe(false);
+    expect(sonnetOutCheck.outputPerMTok).toBe(15);
+    expect(sonnetOutCheck.maxOutputCostUsdPerMTok).toBe(10);
+    expect(sonnetOutCheck.reason).toContain('maxOutputCostUsdPerMTok');
+
+    // Fail closed when output pricing is unknown under maxOutputCostUsdPerMTok-only cap
+    const outputOnlyPool: AgentModelPoolSettings = {
+      enabled: true,
+      maxOutputCostUsdPerMTok: 10,
+      entries: [{ provider: 'acme', model: 'mystery-pro' }],
+    };
+    const unknownOutCheck = checkModelPoolCostCap(outputOnlyPool, outputOnlyPool.entries[0]!, { status: 'unknown' }, unpricedMetered);
+    expect(unknownOutCheck.withinBudget).toBe(false);
+    expect(unknownOutCheck.unknownPricing).toBe(true);
+    expect(unknownOutCheck.reason).toContain('maxOutputCostUsdPerMTok');
+
+    // Filter keeps gpt-5-mini ($2 <= $2) and excludes sonnet ($15 > $10) + unpriced acme
+    const filteredOut = filterModelsByPoolWithDiagnostics([sonnet, mini, unpricedMetered], unpricedOutputPool, { resolveModelPricing: outPricing });
+    expect(filteredOut.models.map((m) => m.registryKey)).toEqual(['openai:gpt-5-mini']);
+    expect(filteredOut.excludedByCostCap).toHaveLength(2);
+    expect(filteredOut.excludedByCostCap.find((e) => e.registryKey === 'anthropic:claude-sonnet-4-6')?.outputPerMTok).toBe(15);
+
+    // summarizeModelPool falls back to modelDef.pricing when resolveModelPricing is absent or returns 'unknown'
+    const fallbackSummary = summarizeModelPool(
+      { enabled: true, entries: [{ provider: 'anthropic', model: 'claude-sonnet-4-6' }] },
+      { models: [sonnet], resolveModelPricing: () => ({ status: 'unknown' }) },
+    );
+    expect(fallbackSummary[0]?.pricing).toEqual({ status: 'priced', inputPerMTok: 3, outputPerMTok: 12 });
+    const absentResolverSummary = summarizeModelPool(
+      { enabled: true, entries: [{ provider: 'anthropic', model: 'claude-sonnet-4-6' }] },
+      { models: [sonnet] },
+    );
+    expect(absentResolverSummary[0]?.pricing).toEqual({ status: 'priced', inputPerMTok: 3, outputPerMTok: 12 });
   });
 
   test('W5-5B-3: matches colon-bearing pool model IDs and attaches defaultEffort in route-planner', async () => {

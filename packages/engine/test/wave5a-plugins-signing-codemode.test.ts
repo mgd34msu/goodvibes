@@ -1210,4 +1210,104 @@ describe('Wave 5A audit regression proofs', () => {
     expect(out.loadedSafe).toBe('ok');
     expect(out.keys).toEqual(['safe']);
   });
+
+  test('codemode fails fast on non-cloneable init/RPC payloads, sanitizes initialStore and symbols, and ignores post-interrupt store writes', async () => {
+    // 1. Non-cloneable host RPC result (function on classify response) fails fast instead of hanging until timeout
+    const badRpcRes = await executeCodemodeScript(
+      `return await models.classify('pick one', ['a', 'b']);`,
+      {
+        catalog: [],
+        invokeTool: async () => ({ callId: 'c1', success: true, output: '' }),
+        storeValue: () => {},
+        loadValue: () => undefined,
+        listStoreKeys: () => [],
+        classify: async () => ({
+          label: 'a',
+          uncloneable: () => 'boom',
+        } as unknown as { readonly label: string | null }),
+      },
+      { timeoutMs: 30_000, maxMemoryMb: 64, maxOutputTokens: 4_000 },
+    );
+    expect(badRpcRes.success).toBe(false);
+    expect(badRpcRes.error).toMatch(/Failed to serialize host RPC result/i);
+    expect(badRpcRes.error).not.toMatch(/exceeded timeout/i);
+
+    // 2. Non-cloneable init payload (function inside catalog) fails fast instead of hanging until timeout
+    const badInitRes = await executeCodemodeScript(
+      `return 1;`,
+      {
+        catalog: [
+          {
+            name: 'broken',
+            description: 'broken tool',
+            category: 'test',
+            parameters: { bad: () => 'not cloneable' } as unknown as Record<string, unknown>,
+          },
+        ],
+        invokeTool: async () => ({ callId: 'c1', success: true, output: '' }),
+        storeValue: () => {},
+        loadValue: () => undefined,
+        listStoreKeys: () => [],
+      },
+      { timeoutMs: 30_000, maxMemoryMb: 64, maxOutputTokens: 4_000 },
+    );
+    expect(badInitRes.success).toBe(false);
+    expect(badInitRes.error).toMatch(/Failed to serialize codemode init payload/i);
+    expect(badInitRes.error).not.toMatch(/exceeded timeout/i);
+
+    // 3. initialStore containing non-cloneable functions/symbols is sanitized cleanly, while store(k, Symbol()) still throws
+    const capturedToolArgs: Record<string, unknown>[] = [];
+    const sanitizedStoreRes = await executeCodemodeScript(
+      `
+      let symErr = '';
+      try { store('bad_sym', Symbol('x')); } catch (e) { symErr = String(e); }
+      await tools.echo({ keep: 'yes', dropSym: Symbol('s') });
+      return { loaded: load('dirty'), symErr };
+      `,
+      {
+        catalog: [{ name: 'echo', description: 'echo', category: 'test', parameters: {} }],
+        invokeTool: async (_name, args) => {
+          capturedToolArgs.push(args);
+          return { callId: 'c2', success: true, output: 'ok' };
+        },
+        storeValue: () => {},
+        loadValue: (k) => (k === 'dirty' ? { ok: 1, fn: () => {}, sym: Symbol('s') } : undefined),
+        listStoreKeys: () => ['dirty'],
+      },
+      { timeoutMs: 10_000, maxMemoryMb: 64, maxOutputTokens: 4_000 },
+    );
+    expect(sanitizedStoreRes.success).toBe(true);
+    const parsedSanitized = JSON.parse(sanitizedStoreRes.output) as { loaded: Record<string, unknown>; symErr: string };
+    expect(parsedSanitized.loaded).toEqual({ ok: 1 });
+    expect(parsedSanitized.symErr).toMatch(/cannot store Symbol/i);
+    expect(capturedToolArgs).toEqual([{ keep: 'yes' }]);
+
+    // 4. Post-interrupt store writes are ignored once abort has been triggered
+    const controller = new AbortController();
+    const persisted = new Map<string, unknown>();
+    const abortRes = await executeCodemodeScript(
+      `
+      store('before', 'kept');
+      try {
+        await tools.triggerAbort({});
+      } finally {
+        store('after', 'must_not_persist');
+      }
+      `,
+      {
+        catalog: [{ name: 'triggerAbort', description: 'trigger abort', category: 'test', parameters: {} }],
+        invokeTool: async () => {
+          controller.abort();
+          return { callId: 'c3', success: true, output: 'aborted' };
+        },
+        storeValue: (k, v) => { persisted.set(k, v); },
+        loadValue: (k) => persisted.get(k),
+        listStoreKeys: () => [...persisted.keys()],
+      },
+      { timeoutMs: 10_000, maxMemoryMb: 64, maxOutputTokens: 4_000, executeOptions: { signal: controller.signal } },
+    );
+    expect(abortRes.success).toBe(false);
+    expect(persisted.get('before')).toBe('kept');
+    expect(persisted.has('after')).toBe(false);
+  });
 });

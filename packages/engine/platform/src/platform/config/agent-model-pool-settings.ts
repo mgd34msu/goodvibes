@@ -18,6 +18,8 @@ export interface AgentModelPoolEntry {
   readonly role?: string | undefined;
   /** Optional owner budget guardrail in USD per 1M input tokens. */
   readonly maxCostUsdPerMTok?: number | undefined;
+  /** Optional owner budget guardrail in USD per 1M output tokens. */
+  readonly maxOutputCostUsdPerMTok?: number | undefined;
 }
 
 export interface AgentModelPoolSettings {
@@ -25,6 +27,8 @@ export interface AgentModelPoolSettings {
   readonly entries: readonly AgentModelPoolEntry[];
   /** Optional pool-wide budget guardrail in USD per 1M input tokens (entries may set a tighter cap). */
   readonly maxCostUsdPerMTok?: number | undefined;
+  /** Optional pool-wide budget guardrail in USD per 1M output tokens (entries may set a tighter cap). */
+  readonly maxOutputCostUsdPerMTok?: number | undefined;
 }
 
 export const DEFAULT_AGENT_MODEL_POOL_SETTINGS: AgentModelPoolSettings = Object.freeze({
@@ -60,6 +64,10 @@ export function validAgentModelPoolEntry(value: unknown): value is AgentModelPoo
     const cost = value['maxCostUsdPerMTok'];
     if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0) return false;
   }
+  if (value['maxOutputCostUsdPerMTok'] !== undefined) {
+    const outputCost = value['maxOutputCostUsdPerMTok'];
+    if (typeof outputCost !== 'number' || !Number.isFinite(outputCost) || outputCost < 0) return false;
+  }
   return true;
 }
 
@@ -72,6 +80,10 @@ export function validAgentModelPoolSettings(value: unknown): value is AgentModel
     const cost = value['maxCostUsdPerMTok'];
     if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0) return false;
   }
+  if (value['maxOutputCostUsdPerMTok'] !== undefined) {
+    const outputCost = value['maxOutputCostUsdPerMTok'];
+    if (typeof outputCost !== 'number' || !Number.isFinite(outputCost) || outputCost < 0) return false;
+  }
   return value['entries'].every(validAgentModelPoolEntry);
 }
 
@@ -80,6 +92,7 @@ export function captureAgentModelPoolSettings(raw: unknown): AgentModelPoolSetti
   return {
     enabled: raw.enabled,
     ...(raw.maxCostUsdPerMTok !== undefined ? { maxCostUsdPerMTok: raw.maxCostUsdPerMTok } : {}),
+    ...(raw.maxOutputCostUsdPerMTok !== undefined ? { maxOutputCostUsdPerMTok: raw.maxOutputCostUsdPerMTok } : {}),
     entries: raw.entries.map((entry) => ({
       provider: entry.provider.trim(),
       model: entry.model.trim(),
@@ -87,6 +100,7 @@ export function captureAgentModelPoolSettings(raw: unknown): AgentModelPoolSetti
       ...(entry.defaultEffort ? { defaultEffort: entry.defaultEffort.trim() } : {}),
       ...(entry.role !== undefined ? { role: entry.role.trim() } : {}),
       ...(entry.maxCostUsdPerMTok !== undefined ? { maxCostUsdPerMTok: entry.maxCostUsdPerMTok } : {}),
+      ...(entry.maxOutputCostUsdPerMTok !== undefined ? { maxOutputCostUsdPerMTok: entry.maxOutputCostUsdPerMTok } : {}),
     })),
   };
 }

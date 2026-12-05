@@ -491,6 +491,6 @@ export const featureConfigSettings: ConfigSettingRow[] = [
     description:
       'Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it.',
     validate: validAgentModelPoolSettings,
-    validationHint: '{ enabled: boolean, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok? }] }',
+    validationHint: '{ enabled: boolean, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok?, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok? }] }',
   },
 ];

@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.9.1] - 2026-12-05
+
+### Added
+
+- **Full MCP & OAuth RFC compliance (RFC 9728, 8414, 9207, 8707, 7636, 7591, CIMD, 9700, MCP 2025-11-25 / 2026-07-28):**
+  Added automatic OAuth token refresh (`refreshMcpOAuthTokens`) with RFC 8707 `resource` indicators, issuer/resource binding, in-process single-flight dedupe, cross-process file locking, and live mid-session header updates across connect, `tools/list`, `getToolSchema`, and `tools/call`. Added HTTP `403 insufficient_scope` step-up scope-union handling with bounded retry caps, CIMD (`clientMetadataUrl`) URL validation and MCP 2025-11-25 registration precedence (pre-registered → CIMD → DCR), RFC 7591 `client_secret_basic` / `client_secret_post` support and `redirect_uris` verification, server-specific OAuth callback paths (RFC 9700 §4.4.2.2), non-blocking `POST /api/mcp/servers/{serverName}/oauth/authenticate` begin flow + 4 cataloged MCP admin operator methods (`mcp.tools.drifted.list`, `mcp.servers.tools.repin`, `mcp.servers.oauth.discovery.get`, `mcp.servers.oauth.authenticate`), `WWW-Authenticate: Bearer` on daemon MCP `401`s, and `2026-07-28` `server/discover` `supportedVersions` + header consistency (`-32020`/`-32022`).
+- **Model-pool output cost caps (`agents.modelPool.maxOutputCostUsdPerMTok`) and EV-gated prompt-cache warming:**
+  Added optional per-pool/per-entry `maxOutputCostUsdPerMTok` failing closed on unknown/non-finite output pricing, EV-gated prompt-cache warming with real `cacheRateMultipliers`, Anthropic `budget_tokens` replayability protection (`unreplayable-thinking`), consecutive miss-streak auto-disable (`miss-streak-disabled`), byte-identical static system prompt warming, and TUI `getDynamicSystemPrompt` static/dynamic splitting.
+- **Live `--ssh` PTY execution and remote stdio MCP forwarding:**
+  Wired `installSshToolOverrides()` `exec` with `interactive: true` through `client.openPty()` (with `timeout_ms`, output byte caps, and single-prompt admission) and wired `McpRegistry.setRemoteStdioSpawner()` end-to-end across TUI and Agent (deferring TUI startup MCP connection when `--ssh` is set, omitting local `cwd`/`process.env`/local sandbox, and buffering early frames/exits).
+
+### Fixed
+
+- **Codemode Worker-thread isolation (`tools/codemode/sandbox-worker.ts`):**
+  Moved QuickJS-WASM execution off the host main thread into a Bun `Worker` with `SharedArrayBuffer` / `Atomics` interrupt signaling so tight JS/microtask loops cannot freeze the daemon/TUI/WebUI event loop, with fail-fast `DataCloneError` handling, post-interrupt `store` write guards, OOM pending-job settlement, and clean compiled-binary fallback.
+- **Sessions, SessionTree, and Rewind reliability (7 fixes):**
+  Locked `SessionManager.rename()` against concurrent holders without falsely refusing unlocked externally-updated sessions; hardened `SessionManager.delete()` multi-holder ownership and journal lookup ordering; fixed `SessionManager.readSearchable()` to skip `removed: true` rows and extract multimodal text; preserved `activeLeafId` on `SessionTree.append({ type: 'label' })`, honored `firstKeptEntryId` (with legacy pre-3.9.1 dedupe) and projected `branch_summary` in `SessionTree.getMessages()` + `ConversationManager.findLeafBeforeRemovedMessages()`, preserved label descendants & orphaned entries in `getTreeView()`, and made `UnifiedRewindService.applyNow({ scope: 'both' })` refuse unmatched/missing halves pre-mutation and roll back workspace files cleanly (clearing stale receipt counters and recording `outcome: 'error'`) when conversation rewind fails.
+- **MCP security & RFC fail-closed hardening:**
+  Fixed RFC 8414/7636 PKCE `code_challenge_methods_supported` to fail closed when omitted, enforced RFC 9207 `authorization_response_iss_parameter_supported` fail-closed + error-response `iss` validation, prevented `oauth-local-listener` `closeAllConnections()` from racing response flushes, enforced unconditional loopback `Host` validation in `checkMcpOrigin()`, added SSRF (`checkDestination` + `pinnedFetch` + `redirect: 'manual'` + `isCloudMetadataAddress` blocking `fd00:ec2::254` and IPv4-mapped/NAT64/6to4 `100.100.100.200`), preserved `title`/`outputSchema`/`annotations.title`/`_meta` in MCP tool-pinning hashes while flagging post-initial added tools as drift, and routed unsupported HTTP methods on `/mcp/sse` and `/mcp/messages` to `405`.
+- **NixOS sandbox compatibility, metrics hygiene, and repo-wide `any:check`:**
+  Added `/nix/store` read-only bind in `sandbox-bwrap.ts` and `/nix/store/` + `/run/current-system/sw/bin` resolution in `egress-proxy.ts`, hardened `flake.nix` (`cp -a` symlink preservation, `doInstallCheck`, supported platforms), added `Number.isFinite` guards and `.total` rollups in `metrics.ts`, wired local TUI `/undo rewind` accounting + crash-safe `syncAfterSnapshot` persistence, widened `any:check` across all packages and products, and added product-local risk tests for TUI and WebUI.
+
 ## [3.9.0] - 2026-12-05
 
 ### Added

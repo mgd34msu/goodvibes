@@ -105,6 +105,7 @@ export interface OrchestratorTurnExecutionHost extends Omit<OrchestratorTurnErro
   readonly setCompletionActivity: (activity: { readonly phase: 'checking' | 'waiting'; readonly startedAtMs: number } | null) => void;
   readonly getLastInputTokens: () => number;
   readonly setLastInputTokens: (value: number) => void;
+  readonly setLastEffectiveSystemPrompt?: ((value: string) => void) | undefined;
   readonly setLastRequestInputTokens: (value: number) => void;
   readonly setStreamingInputTokens: (value: number) => void;
   readonly addStreamingOutputTokens: (value: number) => void;
@@ -437,6 +438,9 @@ async function runOrchestratorTurnStream(
     addStreamingOutputTokens: (value) => { host.addStreamingOutputTokens(value); },
     setLastRequestInputTokens: (value) => { host.setLastRequestInputTokens(value); },
     setLastInputTokens: (value) => { host.setLastInputTokens(value); },
+    ...(host.setLastEffectiveSystemPrompt
+      ? { setLastEffectiveSystemPrompt: (value: string) => { host.setLastEffectiveSystemPrompt?.(value); } }
+      : {}),
     markTurnFailed: () => { host.state.turnFailed = true; },
     onFailover: (move) => {
       // The selection the turn started on stays the configured one across a second move.

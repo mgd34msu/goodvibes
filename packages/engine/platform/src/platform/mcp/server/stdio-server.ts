@@ -14,6 +14,10 @@
  * discipline.
  */
 import { formatRefusal, readRefusal } from '@goodvibes/engine/errors';
+import {
+  MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
+  META_PROTOCOL_VERSION,
+} from '../protocol.js';
 import type { McpToolDefinition, OperatorMcpToolSet } from './tool-definitions.js';
 
 /** The default MCP protocol version this server advertises when the client sends none. */
@@ -223,8 +227,16 @@ export class OperatorMcpServer {
     return { content: [{ type: 'text', text: message }], isError: true };
   }
 
-  private initializeResult(params: Record<string, unknown> | undefined): Record<string, unknown> {
-    const requestedVersion = params?.protocolVersion;
+  private readMetaProtocolVersion(params: Record<string, unknown> | undefined): string | undefined {
+    const rawMeta = params?.['_meta'];
+    if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) return undefined;
+    const version = (rawMeta as Record<string, unknown>)[META_PROTOCOL_VERSION];
+    return typeof version === 'string' && version.trim().length > 0 ? version.trim() : undefined;
+  }
+
+  private initializeResult(params: Record<string, unknown> | undefined, includeSupportedVersions = false): Record<string, unknown> {
+    const metaVersion = this.readMetaProtocolVersion(params);
+    const requestedVersion = metaVersion ?? params?.protocolVersion;
     // Echo only a version this server implements; otherwise answer with its own, as the specification asks.
     const protocolVersion = typeof requestedVersion === 'string' && SERVED_PROTOCOL_VERSIONS.has(requestedVersion)
       ? requestedVersion : DEFAULT_MCP_PROTOCOL_VERSION;
@@ -235,6 +247,7 @@ export class OperatorMcpServer {
     };
     return {
       protocolVersion,
+      ...(includeSupportedVersions ? { supportedVersions: [...SERVED_MCP_PROTOCOL_VERSIONS] } : {}),
       capabilities,
       serverInfo: this.serverInfo,
       ...(this.instructions ? { instructions: this.instructions } : {}),
@@ -248,10 +261,27 @@ export class OperatorMcpServer {
   ): Promise<JsonRpcResponse | null> {
     const isNotification = request.id === undefined || request.id === null;
     const id = request.id ?? null;
+
+    // MCP 2026-07-28: honor per-request `_meta['io.modelcontextprotocol/protocolVersion']` and reject unsupported versions with -32022.
+    const metaProtoVer = this.readMetaProtocolVersion(request.params);
+    if (metaProtoVer !== undefined && !SERVED_PROTOCOL_VERSIONS.has(metaProtoVer)) {
+      if (isNotification) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
+          message: `Unsupported protocol version "${metaProtoVer}".`,
+          data: { supported: [...SERVED_MCP_PROTOCOL_VERSIONS] },
+        },
+      };
+    }
+
     switch (request.method) {
       case 'initialize':
+        return isNotification ? null : { jsonrpc: '2.0', id, result: this.initializeResult(request.params, false) };
       case 'server/discover':
-        return isNotification ? null : { jsonrpc: '2.0', id, result: this.initializeResult(request.params) };
+        return isNotification ? null : { jsonrpc: '2.0', id, result: this.initializeResult(request.params, true) };
       case 'notifications/initialized':
         return null;
       case 'notifications/cancelled': {

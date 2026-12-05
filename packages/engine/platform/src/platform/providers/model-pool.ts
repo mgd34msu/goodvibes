@@ -28,6 +28,7 @@ export interface ModelPoolCandidateSummary {
   readonly defaultEffort?: string | undefined;
   readonly role?: string | undefined;
   readonly maxCostUsdPerMTok?: number | undefined;
+  readonly maxOutputCostUsdPerMTok?: number | undefined;
   readonly exceedsCostCap?: boolean | undefined;
   readonly benchmarks?: ModelBenchmarks | undefined;
   readonly compositeScore?: number | undefined;
@@ -43,15 +44,21 @@ export interface ModelPoolCostCheck {
   readonly withinBudget: boolean;
   readonly maxCostUsdPerMTok?: number | undefined;
   readonly inputPerMTok?: number | undefined;
+  readonly maxOutputCostUsdPerMTok?: number | undefined;
+  readonly outputPerMTok?: number | undefined;
   readonly unknownPricing?: boolean | undefined;
+  readonly unknownOutputPricing?: boolean | undefined;
   readonly reason?: string | undefined;
 }
 
 export interface ModelPoolCostExclusion {
   readonly registryKey: string;
   readonly inputPerMTok?: number | undefined;
-  readonly maxCostUsdPerMTok: number;
+  readonly maxCostUsdPerMTok?: number | undefined;
+  readonly outputPerMTok?: number | undefined;
+  readonly maxOutputCostUsdPerMTok?: number | undefined;
   readonly unknownPricing?: boolean | undefined;
+  readonly unknownOutputPricing?: boolean | undefined;
 }
 
 export interface ModelPoolFilterResult {
@@ -125,9 +132,22 @@ export function resolveEffectiveMaxCostUsdPerMTok(
   return entryCap ?? poolCap;
 }
 
+/** Resolve the effective per-1M-output-token cost cap for a pool entry (tighter of pool-level and entry-level caps). */
+export function resolveEffectiveMaxOutputCostUsdPerMTok(
+  pool: AgentModelPoolSettings,
+  entry: AgentModelPoolEntry,
+): number | undefined {
+  const poolCap = pool.maxOutputCostUsdPerMTok;
+  const entryCap = entry.maxOutputCostUsdPerMTok;
+  if (poolCap !== undefined && entryCap !== undefined) return Math.min(poolCap, entryCap);
+  return entryCap ?? poolCap;
+}
+
 interface ResolvedCandidateCost {
   readonly inputPerMTok?: number | undefined;
+  readonly outputPerMTok?: number | undefined;
   readonly unknownPricing: boolean;
+  readonly unknownOutputPricing: boolean;
 }
 
 function resolveCandidateCost(
@@ -135,52 +155,105 @@ function resolveCandidateCost(
   modelDef: ModelDefinition | undefined,
 ): ResolvedCandidateCost {
   if (resolvedPricing?.status === 'priced') {
-    return { inputPerMTok: resolvedPricing.rates.inputPerMTok, unknownPricing: false };
+    const inputPerMTok = Number.isFinite(resolvedPricing.rates.inputPerMTok)
+      ? resolvedPricing.rates.inputPerMTok
+      : undefined;
+    const outputPerMTok = Number.isFinite(resolvedPricing.rates.outputPerMTok)
+      ? resolvedPricing.rates.outputPerMTok
+      : undefined;
+    return {
+      ...(inputPerMTok !== undefined ? { inputPerMTok } : {}),
+      ...(outputPerMTok !== undefined ? { outputPerMTok } : {}),
+      unknownPricing: inputPerMTok === undefined,
+      unknownOutputPricing: outputPerMTok === undefined,
+    };
   }
   if (resolvedPricing?.status === 'subscription') {
-    return { inputPerMTok: 0, unknownPricing: false };
+    return { inputPerMTok: 0, outputPerMTok: 0, unknownPricing: false, unknownOutputPricing: false };
   }
   if (modelDef?.local === true || modelDef?.tier === 'free' || modelDef?.tier === 'subscription') {
-    return { inputPerMTok: 0, unknownPricing: false };
+    return { inputPerMTok: 0, outputPerMTok: 0, unknownPricing: false, unknownOutputPricing: false };
   }
   if (modelDef?.pricing && Number.isFinite(modelDef.pricing.input)) {
-    return { inputPerMTok: modelDef.pricing.input, unknownPricing: false };
+    const outputPerMTok = Number.isFinite(modelDef.pricing.output)
+      ? modelDef.pricing.output
+      : undefined;
+    return {
+      inputPerMTok: modelDef.pricing.input,
+      ...(outputPerMTok !== undefined ? { outputPerMTok } : {}),
+      unknownPricing: false,
+      unknownOutputPricing: outputPerMTok === undefined,
+    };
   }
-  return { unknownPricing: true };
+  return { unknownPricing: true, unknownOutputPricing: true };
 }
 
-/** Check whether a pool entry's priced input cost satisfies its effective `maxCostUsdPerMTok` cap. */
+/** Check whether a pool entry's priced input and output costs satisfy its effective cost caps. */
 export function checkModelPoolCostCap(
   pool: AgentModelPoolSettings,
   entry: AgentModelPoolEntry,
   resolvedPricing?: ResolvedModelPricing | undefined,
   modelDef?: ModelDefinition | undefined,
 ): ModelPoolCostCheck {
-  const cap = resolveEffectiveMaxCostUsdPerMTok(pool, entry);
-  if (cap === undefined) return { withinBudget: true };
+  const inputCap = resolveEffectiveMaxCostUsdPerMTok(pool, entry);
+  const outputCap = resolveEffectiveMaxOutputCostUsdPerMTok(pool, entry);
+  if (inputCap === undefined && outputCap === undefined) return { withinBudget: true };
   const modelId = normalizeModelId(entry.provider, entry.model);
   const registryKey = `${entry.provider}:${modelId}`;
-  const { inputPerMTok, unknownPricing } = resolveCandidateCost(resolvedPricing, modelDef);
-  if (unknownPricing || inputPerMTok === undefined) {
-    return {
-      withinBudget: false,
-      maxCostUsdPerMTok: cap,
-      unknownPricing: true,
-      reason: `Model "${registryKey}" has unknown pricing and cannot be verified against agents.modelPool maxCostUsdPerMTok cap of $${cap.toFixed(2)}/1M tokens. Configure pricing in pricing.modelPrices or raise/remove maxCostUsdPerMTok.`,
-    };
+  const { inputPerMTok, outputPerMTok, unknownPricing, unknownOutputPricing } = resolveCandidateCost(resolvedPricing, modelDef);
+
+  if (inputCap !== undefined) {
+    if (unknownPricing || inputPerMTok === undefined) {
+      return {
+        withinBudget: false,
+        maxCostUsdPerMTok: inputCap,
+        ...(outputCap !== undefined ? { maxOutputCostUsdPerMTok: outputCap } : {}),
+        unknownPricing: true,
+        reason: `Model "${registryKey}" has unknown pricing and cannot be verified against agents.modelPool maxCostUsdPerMTok cap of $${inputCap.toFixed(2)}/1M tokens. Configure pricing in pricing.modelPrices or raise/remove maxCostUsdPerMTok.`,
+      };
+    }
+    if (inputPerMTok > inputCap) {
+      return {
+        withinBudget: false,
+        maxCostUsdPerMTok: inputCap,
+        inputPerMTok,
+        ...(outputCap !== undefined ? { maxOutputCostUsdPerMTok: outputCap } : {}),
+        ...(outputPerMTok !== undefined ? { outputPerMTok } : {}),
+        reason: `Model "${registryKey}" costs $${inputPerMTok.toFixed(2)}/1M input tokens, exceeding agents.modelPool maxCostUsdPerMTok cap of $${inputCap.toFixed(2)}/1M tokens.`,
+      };
+    }
   }
-  if (inputPerMTok > cap) {
-    return {
-      withinBudget: false,
-      maxCostUsdPerMTok: cap,
-      inputPerMTok,
-      reason: `Model "${registryKey}" costs $${inputPerMTok.toFixed(2)}/1M input tokens, exceeding agents.modelPool maxCostUsdPerMTok cap of $${cap.toFixed(2)}/1M tokens.`,
-    };
+
+  if (outputCap !== undefined) {
+    if (unknownOutputPricing || outputPerMTok === undefined) {
+      return {
+        withinBudget: false,
+        ...(inputCap !== undefined ? { maxCostUsdPerMTok: inputCap } : {}),
+        ...(inputPerMTok !== undefined ? { inputPerMTok } : {}),
+        maxOutputCostUsdPerMTok: outputCap,
+        ...(unknownPricing ? { unknownPricing: true } : {}),
+        unknownOutputPricing: true,
+        reason: `Model "${registryKey}" has unknown output pricing and cannot be verified against agents.modelPool maxOutputCostUsdPerMTok cap of $${outputCap.toFixed(2)}/1M tokens. Configure pricing in pricing.modelPrices or raise/remove maxOutputCostUsdPerMTok.`,
+      };
+    }
+    if (outputPerMTok > outputCap) {
+      return {
+        withinBudget: false,
+        ...(inputCap !== undefined ? { maxCostUsdPerMTok: inputCap } : {}),
+        ...(inputPerMTok !== undefined ? { inputPerMTok } : {}),
+        maxOutputCostUsdPerMTok: outputCap,
+        outputPerMTok,
+        reason: `Model "${registryKey}" costs $${outputPerMTok.toFixed(2)}/1M output tokens, exceeding agents.modelPool maxOutputCostUsdPerMTok cap of $${outputCap.toFixed(2)}/1M tokens.`,
+      };
+    }
   }
+
   return {
     withinBudget: true,
-    maxCostUsdPerMTok: cap,
-    inputPerMTok,
+    ...(inputCap !== undefined ? { maxCostUsdPerMTok: inputCap } : {}),
+    ...(inputPerMTok !== undefined ? { inputPerMTok } : {}),
+    ...(outputCap !== undefined ? { maxOutputCostUsdPerMTok: outputCap } : {}),
+    ...(outputPerMTok !== undefined ? { outputPerMTok } : {}),
   };
 }
 
@@ -192,15 +265,43 @@ function findMatchingModelDef(
   return models.find((m) => entryMatches(entry, m.provider, m.id));
 }
 
+function isInputExclusion(item: ModelPoolCostExclusion): boolean {
+  return item.maxCostUsdPerMTok !== undefined
+    && (item.inputPerMTok === undefined || item.inputPerMTok > item.maxCostUsdPerMTok);
+}
+
+function isOutputExclusion(item: ModelPoolCostExclusion): boolean {
+  return item.maxOutputCostUsdPerMTok !== undefined
+    && (item.unknownOutputPricing || item.outputPerMTok === undefined || item.outputPerMTok > item.maxOutputCostUsdPerMTok);
+}
+
+function formatExclusionItem(item: ModelPoolCostExclusion): string {
+  const inputExceeded = isInputExclusion(item);
+  const outputExceeded = isOutputExclusion(item);
+
+  if (inputExceeded && item.maxCostUsdPerMTok !== undefined) {
+    return item.inputPerMTok === undefined
+      ? `${item.registryKey} (unknown pricing; configure pricing.modelPrices or remove/raise maxCostUsdPerMTok cap of $${item.maxCostUsdPerMTok.toFixed(2)}/1M tok)`
+      : `${item.registryKey} ($${item.inputPerMTok.toFixed(2)} > $${item.maxCostUsdPerMTok.toFixed(2)}/1M tok)`;
+  }
+  if (outputExceeded && item.maxOutputCostUsdPerMTok !== undefined) {
+    return item.unknownOutputPricing || item.outputPerMTok === undefined
+      ? `${item.registryKey} (unknown output pricing; configure pricing.modelPrices or remove/raise maxOutputCostUsdPerMTok cap of $${item.maxOutputCostUsdPerMTok.toFixed(2)}/1M tok)`
+      : `${item.registryKey} (output $${item.outputPerMTok.toFixed(2)} > $${item.maxOutputCostUsdPerMTok.toFixed(2)}/1M tok)`;
+  }
+  return `${item.registryKey} (exceeds cost cap)`;
+}
+
 function formatAllExceededDiagnostic(excluded: readonly ModelPoolCostExclusion[]): string {
-  const details = excluded
-    .map((item) =>
-      item.unknownPricing || item.inputPerMTok === undefined
-        ? `${item.registryKey} (unknown pricing; configure pricing.modelPrices or remove/raise maxCostUsdPerMTok cap of $${item.maxCostUsdPerMTok.toFixed(2)}/1M tok)`
-        : `${item.registryKey} ($${item.inputPerMTok.toFixed(2)} > $${item.maxCostUsdPerMTok.toFixed(2)}/1M tok)`,
-    )
-    .join(', ');
-  return `All ${excluded.length} candidate model(s) in agents.modelPool exceed maxCostUsdPerMTok: ${details}.`;
+  const details = excluded.map(formatExclusionItem).join(', ');
+  const hasInput = excluded.some(isInputExclusion);
+  const hasOutput = excluded.some(isOutputExclusion);
+  const capLabel = hasInput && hasOutput
+    ? 'maxCostUsdPerMTok / maxOutputCostUsdPerMTok'
+    : hasOutput && !hasInput
+      ? 'maxOutputCostUsdPerMTok'
+      : 'maxCostUsdPerMTok';
+  return `All ${excluded.length} candidate model(s) in agents.modelPool exceed ${capLabel}: ${details}.`;
 }
 
 /**
@@ -218,18 +319,33 @@ export function summarizeModelPool(
     const benchmarks = deps.getBenchmarks?.(modelId) ?? deps.getBenchmarks?.(registryKey);
     const compositeScore = deps.getCompositeScore?.(modelId) ?? deps.getCompositeScore?.(registryKey);
     const resolvedPricing = deps.resolveModelPricing?.(registryKey, entry.provider);
-    const pricing = resolvedPricing
-      ? {
-          status: resolvedPricing.status,
-          ...(resolvedPricing.status === 'priced'
-            ? {
-                inputPerMTok: resolvedPricing.rates.inputPerMTok,
-                outputPerMTok: resolvedPricing.rates.outputPerMTok,
-              }
-            : {}),
-        }
-      : undefined;
     const modelDef = findMatchingModelDef(entry, deps.models);
+    const pricing: ModelPoolCandidateSummary['pricing'] =
+      resolvedPricing && resolvedPricing.status !== 'unknown'
+        ? {
+            status: resolvedPricing.status,
+            ...(resolvedPricing.status === 'priced'
+              ? {
+                  ...(Number.isFinite(resolvedPricing.rates.inputPerMTok)
+                    ? { inputPerMTok: resolvedPricing.rates.inputPerMTok }
+                    : {}),
+                  ...(Number.isFinite(resolvedPricing.rates.outputPerMTok)
+                    ? { outputPerMTok: resolvedPricing.rates.outputPerMTok }
+                    : {}),
+                }
+              : {}),
+          }
+        : modelDef?.pricing && Number.isFinite(modelDef.pricing.input)
+          ? {
+              status: 'priced',
+              inputPerMTok: modelDef.pricing.input,
+              ...(Number.isFinite(modelDef.pricing.output) ? { outputPerMTok: modelDef.pricing.output } : {}),
+            }
+          : modelDef?.tier === 'subscription'
+            ? { status: 'subscription' }
+            : resolvedPricing
+              ? { status: resolvedPricing.status }
+              : undefined;
     const costCheck = checkModelPoolCostCap(pool, entry, resolvedPricing, modelDef);
     const contextWindow = deps.getContextWindow?.(entry.provider, modelId);
     const configured = deps.isProviderConfigured ? deps.isProviderConfigured(entry.provider) : true;
@@ -242,6 +358,7 @@ export function summarizeModelPool(
       ...(entry.defaultEffort ? { defaultEffort: entry.defaultEffort } : {}),
       ...(entry.role ? { role: entry.role } : {}),
       ...(costCheck.maxCostUsdPerMTok !== undefined ? { maxCostUsdPerMTok: costCheck.maxCostUsdPerMTok } : {}),
+      ...(costCheck.maxOutputCostUsdPerMTok !== undefined ? { maxOutputCostUsdPerMTok: costCheck.maxOutputCostUsdPerMTok } : {}),
       ...(!costCheck.withinBudget ? { exceedsCostCap: true } : {}),
       ...(benchmarks ? { benchmarks } : {}),
       ...(compositeScore !== undefined ? { compositeScore } : {}),
@@ -293,8 +410,11 @@ export function validateModelPoolSelection(
         excluded.push({
           registryKey: `${entry.provider}:${modelId}`,
           ...(costCheck.inputPerMTok !== undefined ? { inputPerMTok: costCheck.inputPerMTok } : {}),
-          maxCostUsdPerMTok: costCheck.maxCostUsdPerMTok!,
+          ...(costCheck.maxCostUsdPerMTok !== undefined ? { maxCostUsdPerMTok: costCheck.maxCostUsdPerMTok } : {}),
+          ...(costCheck.outputPerMTok !== undefined ? { outputPerMTok: costCheck.outputPerMTok } : {}),
+          ...(costCheck.maxOutputCostUsdPerMTok !== undefined ? { maxOutputCostUsdPerMTok: costCheck.maxOutputCostUsdPerMTok } : {}),
           ...(costCheck.unknownPricing ? { unknownPricing: true } : {}),
+          ...(costCheck.unknownOutputPricing ? { unknownOutputPricing: true } : {}),
         });
         continue;
       }
@@ -380,8 +500,11 @@ export function filterModelsByPoolWithDiagnostics(
       excludedByCostCap.push({
         registryKey: model.registryKey,
         ...(costCheck.inputPerMTok !== undefined ? { inputPerMTok: costCheck.inputPerMTok } : {}),
-        maxCostUsdPerMTok: costCheck.maxCostUsdPerMTok!,
+        ...(costCheck.maxCostUsdPerMTok !== undefined ? { maxCostUsdPerMTok: costCheck.maxCostUsdPerMTok } : {}),
+        ...(costCheck.outputPerMTok !== undefined ? { outputPerMTok: costCheck.outputPerMTok } : {}),
+        ...(costCheck.maxOutputCostUsdPerMTok !== undefined ? { maxOutputCostUsdPerMTok: costCheck.maxOutputCostUsdPerMTok } : {}),
         ...(costCheck.unknownPricing ? { unknownPricing: true } : {}),
+        ...(costCheck.unknownOutputPricing ? { unknownOutputPricing: true } : {}),
       });
       continue;
     }
@@ -445,6 +568,9 @@ export function formatModelPoolPromptBlock(summaries: readonly ModelPoolCandidat
     if (s.maxCostUsdPerMTok !== undefined) {
       parts.push(`cap <= $${s.maxCostUsdPerMTok.toFixed(2)}/1M tok`);
     }
+    if (s.maxOutputCostUsdPerMTok !== undefined) {
+      parts.push(`output cap <= $${s.maxOutputCostUsdPerMTok.toFixed(2)}/1M tok`);
+    }
     if (s.allowedEfforts?.length) {
       parts.push(`efforts: ${s.allowedEfforts.join('|')}`);
     } else if (s.defaultEffort) {
@@ -453,14 +579,39 @@ export function formatModelPoolPromptBlock(summaries: readonly ModelPoolCandidat
     lines.push(parts.join(' · '));
   }
   if (lines.length === 1 && configuredExcludedByCost.length > 0) {
+    const inputExceededFor = (s: ModelPoolCandidateSummary): boolean =>
+      s.maxCostUsdPerMTok !== undefined
+      && s.pricing?.status !== 'subscription'
+      && (!Number.isFinite(s.pricing?.inputPerMTok) || (s.pricing?.inputPerMTok ?? Number.POSITIVE_INFINITY) > s.maxCostUsdPerMTok);
+    const outputExceededFor = (s: ModelPoolCandidateSummary): boolean =>
+      s.maxOutputCostUsdPerMTok !== undefined
+      && s.pricing?.status !== 'subscription'
+      && (!Number.isFinite(s.pricing?.outputPerMTok) || (s.pricing?.outputPerMTok ?? Number.POSITIVE_INFINITY) > s.maxOutputCostUsdPerMTok);
+    const hasInput = configuredExcludedByCost.some(inputExceededFor);
+    const hasOutput = configuredExcludedByCost.some(outputExceededFor);
+    const capLabel = hasInput && hasOutput
+      ? 'maxCostUsdPerMTok / maxOutputCostUsdPerMTok'
+      : hasOutput && !hasInput
+        ? 'maxOutputCostUsdPerMTok'
+        : 'maxCostUsdPerMTok';
     const details = configuredExcludedByCost
-      .map((s) =>
-        s.pricing?.inputPerMTok !== undefined
-          ? `${s.registryKey} ($${s.pricing.inputPerMTok.toFixed(2)} > $${(s.maxCostUsdPerMTok ?? 0).toFixed(2)}/1M tok)`
-          : `${s.registryKey} (unknown pricing; cap $${(s.maxCostUsdPerMTok ?? 0).toFixed(2)}/1M tok)`,
-      )
+      .map((s) => {
+        const inputRate = s.pricing?.inputPerMTok;
+        const outputRate = s.pricing?.outputPerMTok;
+        if (inputExceededFor(s) && s.maxCostUsdPerMTok !== undefined) {
+          return inputRate !== undefined && Number.isFinite(inputRate)
+            ? `${s.registryKey} ($${inputRate.toFixed(2)} > $${s.maxCostUsdPerMTok.toFixed(2)}/1M tok)`
+            : `${s.registryKey} (unknown pricing; cap $${s.maxCostUsdPerMTok.toFixed(2)}/1M tok)`;
+        }
+        if (outputExceededFor(s) && s.maxOutputCostUsdPerMTok !== undefined) {
+          return outputRate !== undefined && Number.isFinite(outputRate)
+            ? `${s.registryKey} (output $${outputRate.toFixed(2)} > $${s.maxOutputCostUsdPerMTok.toFixed(2)}/1M tok)`
+            : `${s.registryKey} (unknown output pricing; cap $${s.maxOutputCostUsdPerMTok.toFixed(2)}/1M tok)`;
+        }
+        return `${s.registryKey} (exceeds cost cap)`;
+      })
       .join(', ');
-    return `Subagent Model Pool (owner-configured): all ${configuredExcludedByCost.length} configured candidate model(s) exceed maxCostUsdPerMTok: ${details}.`;
+    return `Subagent Model Pool (owner-configured): all ${configuredExcludedByCost.length} configured candidate model(s) exceed ${capLabel}: ${details}.`;
   }
   return lines.length > 1 ? lines.join('\n') : '';
 }

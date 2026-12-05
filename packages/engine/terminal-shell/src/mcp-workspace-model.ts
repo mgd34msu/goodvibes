@@ -197,7 +197,10 @@ export function nextEnumValue<T extends readonly string[]>(values: T, current: T
 export function mergeServers(
   effectiveConfig: McpEffectiveConfig,
   runtimeServers: readonly McpServerSecurityRecord[],
-  oauthDiscovery?: ((serverName: string) => { readonly authorizationServer: { readonly issuer: string } } | null) | undefined,
+  oauthDiscovery?: ((serverName: string) => {
+    readonly authorizationServer: { readonly issuer: string };
+    readonly challenge?: { readonly error?: string | undefined } | undefined;
+  } | null) | undefined,
 ): McpWorkspaceServerRow[] {
   const configByName = new Map<string, McpServerConfigEntry>();
   for (const entry of effectiveConfig.servers) configByName.set(entry.server.name, entry);
@@ -219,7 +222,11 @@ export function mergeServers(
       const driftedTools = runtime?.driftedTools && runtime.driftedTools.length > 0 ? runtime.driftedTools : undefined;
       const driftedToolCount = runtime?.driftedToolCount ?? driftedTools?.length;
       const discovery = oauthDiscovery?.(name) ?? null;
-      const oauthRequired = discovery !== null && !(runtime?.connected ?? false);
+      const oauthRequired = discovery !== null && (
+        !(runtime?.connected ?? false)
+        || runtime?.reconnect?.state === 'auth_required'
+        || discovery.challenge?.error === 'insufficient_scope'
+      );
       return {
         name,
         connected: runtime?.connected ?? false,

@@ -91,6 +91,34 @@ test('a session saved under a display name keeps saving when it is opened by its
   // Another name that maps to the same file is still refused, and nothing is lost.
   expect(() => reopened.save('my chat!', [], meta('Other'))).toThrow();
   expect(reopened.load(fileName).messages).toHaveLength(2);
+
+  // readSearchable() skips removed messages and extracts text from multimodal content arrays instead of "[object Object]".
+  reopened.save(
+    'searchable-session',
+    [
+      { role: 'user', content: 'alpha plain searchable message' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'beta multimodal searchable body' },
+          { type: 'image', data: 'AAAA', mediaType: 'image/png' },
+        ],
+      },
+      { role: 'user', content: 'gamma removed secret payload', removed: true },
+    ],
+    meta('Searchable'),
+  );
+  const searchable = reopened.readSearchable().find((entry) => entry.session.name === 'searchable-session');
+  expect(searchable).toBeDefined();
+  expect(searchable!.messages).toEqual([
+    'alpha plain searchable message',
+    'beta multimodal searchable body',
+  ]);
+  expect(searchable!.messages.join('\n')).not.toContain('[object Object]');
+  expect(reopened.search('beta multimodal')).toHaveLength(1);
+  expect(reopened.search('gamma removed')).toHaveLength(0);
+  reopened.closeForWriting();
+  sessions.closeForWriting();
 });
 
 test('a compacted session log keeps every message and only each input\'s newest version', async () => {

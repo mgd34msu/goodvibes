@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { resolveGoodVibesDaemonHome } from '@goodvibes/engine/platform/platform/config';
 import { writeFatalLine } from '@goodvibes/engine/platform/platform/daemon';
 import { sanitizeSessionName } from '@goodvibes/engine/platform/platform/sessions';
+import { logger, summarizeError } from '@goodvibes/engine/platform/platform/utils';
+import { projectIdentityOf } from '@goodvibes/engine/platform/platform/workspace';
 import {
   applyConfiguredHitlMode,
   applyTerminalRuntimeConfigDefaults,
@@ -106,6 +108,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     workingDir: bootstrapWorkingDir,
     homeDirectory: bootstrapHomeDirectory,
     daemonHomeDirectory: resolveGoodVibesDaemonHome(bootstrapHomeDirectory),
+    toolServersOnFirstUse: Boolean(cli.flags.ssh),
     onHookDispatcherReady: ({ runtime: activeRuntime, surface, hookDispatcher: dispatcher }) => {
       refreshHerdr = () => {
         void herdrSession.update({
@@ -359,7 +362,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     activeInput.cursorPos = text.length;
     render();
   };
-  const { emitPendingInlineImages } = await wireInteractivePluginAndReloadContext({
+  const { emitPendingInlineImages, sshAttachment } = await wireInteractivePluginAndReloadContext({
     product: 'goodvibes',
     version: VERSION,
     surfaceRoot: GOODVIBES_TUI_SURFACE_ROOT,
@@ -377,6 +380,7 @@ async function main(prepared: PreparedShellCliRuntime) {
     setActiveThemeName,
     invalidateTranscript: () => conversation.clearLineCache(),
     sshSpec: cli.flags.ssh,
+    mcpRegistry: ctx.services.mcpRegistry,
     toolRegistry: ctx.toolRegistry,
     checkPermission: (tool, params, signal) => ctx.permissions.check(tool, params, undefined, signal ? { signal } : undefined),
     onCleanup: (cleanup) => unsubs.push(cleanup),
@@ -386,6 +390,15 @@ async function main(prepared: PreparedShellCliRuntime) {
     stdout,
     render,
   });
+  if (sshAttachment) {
+    const projectRoots = {
+      workingDirectory: projectIdentityOf(ctx.services.shellPaths.workingDirectory),
+      homeDirectory: ctx.services.shellPaths.homeDirectory,
+    };
+    void ctx.services.mcpRegistry.connectAll(projectRoots).catch((err: unknown) => {
+      logger.warn('MCP auto-connect over SSH failed', { error: summarizeError(err) });
+    });
+  }
   commandContext.jumpToBookmark = (key: string) => {
     conversation.getDisplayBlocks();
     const block = conversation.getBlockRegistry().find((entry) => entry.collapseKey === key);

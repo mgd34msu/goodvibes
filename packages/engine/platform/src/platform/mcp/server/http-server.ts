@@ -55,12 +55,29 @@ import {
   type LegacyHttpSseMcpHandlerOptions,
 } from './http-sse-server.js';
 import {
-  DEFAULT_MCP_PROTOCOL_VERSION,
+  MCP_ERROR_HEADER_MISMATCH,
+  MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
+  MCP_HTTP_VERSION_HEADER_SINCE,
+  META_PROTOCOL_VERSION,
+} from '../protocol.js';
+import {
   SERVED_MCP_PROTOCOL_VERSIONS,
   type JsonRpcRequest,
   type JsonRpcResponse,
   type OperatorMcpNotificationEmitter,
 } from './stdio-server.js';
+
+/** Per MCP Streamable HTTP 2025-06-18+, omitted `MCP-Protocol-Version` defaults to `2025-03-26`. */
+const HTTP_OMITTED_PROTOCOL_VERSION_DEFAULT = '2025-03-26';
+const MAX_POST_STREAMS_PER_SESSION = 32;
+const BASE64_SENTINEL_PREFIX = '=?base64?';
+const BASE64_SENTINEL_SUFFIX = '?=';
+
+const NAMED_MCP_METHODS: Readonly<Record<string, 'name' | 'uri'>> = {
+  'tools/call': 'name',
+  'prompts/get': 'name',
+  'resources/read': 'uri',
+};
 
 interface ReplayEventEntry {
   readonly id: string;
@@ -112,6 +129,17 @@ class MonotonicEventChannel {
       }
     }
     return entry;
+  }
+
+  /** Initial priming event ID for this stream (seq 0 before first event). */
+  primingId(): string {
+    return `${this.streamPrefix}:0`;
+  }
+
+  /** Whether `eventId` belongs to this specific stream (matching prefix). */
+  ownsEventId(eventId: string): boolean {
+    const trimmed = eventId.trim();
+    return trimmed.startsWith(`${this.streamPrefix}:`);
   }
 
   /** Return all buffered events strictly after `lastEventId`. */
@@ -184,6 +212,8 @@ export interface StreamableHttpMcpSession {
 
 interface InternalStreamableSession extends StreamableHttpMcpSession {
   readonly channel: MonotonicEventChannel;
+  readonly postStreams: Map<string, MonotonicEventChannel>;
+  nextPostStreamSeq: number;
 }
 
 /**
@@ -246,6 +276,8 @@ export class StreamableHttpMcpSessionManager {
       lastActivityAt: createdAt,
       ownerKey,
       channel: new MonotonicEventChannel(id, this.maxReplayEvents),
+      postStreams: new Map(),
+      nextPostStreamSeq: 1,
     };
     this.sessions.set(id, session);
     return session;
@@ -281,20 +313,42 @@ export class StreamableHttpMcpSessionManager {
   }
 
   /**
+   * Allocate an isolated per-stream replay channel for a `POST /mcp` SSE response
+   * stream so its event IDs (`<sessionId>:post:<n>:<seq>`) never mix into the
+   * standalone `GET /mcp` replay buffer or other `POST` streams.
+   */
+  createPostStreamChannel(sessionId: string | null, ownerKey?: string): MonotonicEventChannel | null {
+    if (sessionId === null) return null;
+    const session = this.sessions.get(sessionId);
+    if (!session || session.ownerKey !== ownerKey) return null;
+    const streamSeq = session.nextPostStreamSeq;
+    session.nextPostStreamSeq += 1;
+    const prefix = `${session.id}:post:${streamSeq}`;
+    const channel = new MonotonicEventChannel(prefix, this.maxReplayEvents);
+    session.postStreams.set(prefix, channel);
+    while (session.postStreams.size > MAX_POST_STREAMS_PER_SESSION) {
+      const oldest = session.postStreams.keys().next().value;
+      if (oldest === undefined) break;
+      session.postStreams.delete(oldest);
+    }
+    return channel;
+  }
+
+  /**
    * Record a `POST /mcp` SSE frame on an active owner-verified session's
-   * monotonic event sequence. For stateless requests (`sessionId === null`) or
-   * missing/terminated sessions, emits an ephemeral SSE ID without storing
-   * anything in any shared replay buffer.
+   * isolated POST stream channel (when provided) or as an ephemeral frame.
+   * Never mixes POST frames into the standalone `GET /mcp` replay buffer.
    */
   recordResponseFrame(
     sessionId: string | null,
     data: string,
     ownerKey?: string,
+    postStream?: MonotonicEventChannel | null,
   ): { readonly id: string; readonly frame: string } {
-    if (sessionId !== null) {
+    if (postStream && sessionId !== null) {
       const session = this.sessions.get(sessionId);
       if (session && session.ownerKey === ownerKey) {
-        const entry = session.channel.record(data, 'message');
+        const entry = postStream.record(data, 'message');
         return { id: entry.id, frame: entry.frame };
       }
     }
@@ -352,12 +406,53 @@ export class StreamableHttpMcpSessionManager {
       return jsonRpcErrorResponse(503, -32000, 'Too many active MCP SSE streams for this session.');
     }
 
-    const channel = internalSession ? internalSession.channel : this.globalChannel;
     const lastEventId = req.headers.get('last-event-id');
-    // Scope Last-Event-ID replay strictly to an owner-verified Mcp-Session-Id.
-    const replayEntries = internalSession !== null && lastEventId !== null
+    // Isolate Last-Event-ID replay strictly to the specific stream (standalone GET vs a specific POST stream)
+    // within the owner-verified session.
+    let resumedPostStream: MonotonicEventChannel | null = null;
+    if (internalSession !== null && lastEventId !== null) {
+      for (const candidate of internalSession.postStreams.values()) {
+        if (candidate.ownsEventId(lastEventId)) {
+          resumedPostStream = candidate;
+          break;
+        }
+      }
+    }
+
+    if (resumedPostStream !== null && internalSession !== null && lastEventId !== null) {
+      const postReplayEntries = resumedPostStream.eventsAfter(lastEventId);
+      let closedPost = false;
+      const postStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const entry of postReplayEntries) {
+            if (closedPost) return;
+            controller.enqueue(encodeSseChunk(entry.frame));
+          }
+          if (!closedPost) {
+            closedPost = true;
+            controller.close();
+          }
+        },
+        cancel() {
+          closedPost = true;
+        },
+      }, new CountQueuingStrategy({ highWaterMark: Math.max(1, postReplayEntries.length) }));
+      return new Response(postStream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache, no-transform',
+          'MCP-Protocol-Version': protocolVersion,
+          'Mcp-Session-Id': internalSession.id,
+        },
+      });
+    }
+
+    const channel = internalSession ? internalSession.channel : this.globalChannel;
+    const replayEntries = internalSession !== null && lastEventId !== null && internalSession.channel.ownsEventId(lastEventId)
       ? internalSession.channel.eventsAfter(lastEventId)
       : [];
+    const primingId = internalSession ? internalSession.channel.primingId() : 'global:0';
 
     let cleanupRef: (() => void) | null = null;
     this.activeStreamCount += 1;
@@ -403,8 +498,9 @@ export class StreamableHttpMcpSessionManager {
         const subscriber: SseStreamSubscriber = { send, close: cleanup };
         channel.addSubscriber(subscriber);
 
-        // Prime stream headers immediately, then replay any missed events in order.
-        if (!send(': connected\n\n')) return;
+        // Emit initial priming SSE `id:` event (single chunk) so clients can immediately record a resume cursor,
+        // then replay any missed events from this stream in order.
+        if (!send(`id: ${primingId}\n\n`)) return;
         for (const entry of replayEntries) {
           if (!send(entry.frame)) return;
         }
@@ -508,19 +604,98 @@ function negotiatedVersionHeader(
   const reqVer = req.headers.get('mcp-protocol-version')?.trim();
   if (reqVer && SERVED_VERSIONS_SET.has(reqVer)) return reqVer;
   if (sessionVersion && SERVED_VERSIONS_SET.has(sessionVersion)) return sessionVersion;
-  return DEFAULT_MCP_PROTOCOL_VERSION;
+  return HTTP_OMITTED_PROTOCOL_VERSION_DEFAULT;
 }
 
-function validateProtocolVersionHeader(req: Request): Response | null {
+function validateProtocolVersionHeader(
+  req: Request,
+  activeSessionVersion?: string,
+): Response | null {
   const reqProtoVer = req.headers.get('mcp-protocol-version');
   if (reqProtoVer === null) return null;
   const trimmedVer = reqProtoVer.trim();
   if (!SERVED_VERSIONS_SET.has(trimmedVer)) {
     return jsonRpcErrorResponse(
       400,
-      -32600,
+      MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
       `Unsupported MCP-Protocol-Version "${trimmedVer}". Supported: ${SERVED_MCP_PROTOCOL_VERSIONS.join(', ')}.`,
+      undefined,
+      { supported: [...SERVED_MCP_PROTOCOL_VERSIONS] },
     );
+  }
+  if (activeSessionVersion !== undefined && trimmedVer !== activeSessionVersion) {
+    return jsonRpcErrorResponse(
+      400,
+      MCP_ERROR_HEADER_MISMATCH,
+      `MCP-Protocol-Version header "${trimmedVer}" does not match active session protocolVersion "${activeSessionVersion}".`,
+    );
+  }
+  return null;
+}
+
+function decodeMcpHeaderValue(raw: string): string | null {
+  if (raw.startsWith(BASE64_SENTINEL_PREFIX) && raw.endsWith(BASE64_SENTINEL_SUFFIX)) {
+    const b64 = raw.slice(BASE64_SENTINEL_PREFIX.length, -BASE64_SENTINEL_SUFFIX.length);
+    try {
+      return Buffer.from(b64, 'base64').toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+}
+
+/**
+ * Validate MCP 2026-07-28 HTTP routing headers (`Mcp-Method`, `Mcp-Name`,
+ * `MCP-Protocol-Version`) against the JSON-RPC body and `_meta`, returning
+ * `-32020` (`MCP_ERROR_HEADER_MISMATCH`) or `-32022` (`MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION`).
+ */
+function validateModernRequestHeaders(req: Request, item: JsonRpcRequest): Response | null {
+  const reqProtoVer = req.headers.get('mcp-protocol-version')?.trim();
+  const mcpMethod = req.headers.get('mcp-method')?.trim();
+  const mcpNameRaw = req.headers.get('mcp-name');
+
+  const meta = isPlainRecord(item.params) && isPlainRecord(item.params['_meta'])
+    ? item.params['_meta']
+    : undefined;
+  const metaProtoVer = typeof meta?.[META_PROTOCOL_VERSION] === 'string'
+    ? meta[META_PROTOCOL_VERSION].trim()
+    : undefined;
+
+  if (metaProtoVer !== undefined && !SERVED_VERSIONS_SET.has(metaProtoVer)) {
+    return jsonRpcErrorResponse(
+      400,
+      MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
+      `Unsupported protocol version "${metaProtoVer}" in _meta.`,
+      undefined,
+      { supported: [...SERVED_MCP_PROTOCOL_VERSIONS] },
+    );
+  }
+  if (reqProtoVer && metaProtoVer && reqProtoVer !== metaProtoVer) {
+    return jsonRpcErrorResponse(
+      400,
+      MCP_ERROR_HEADER_MISMATCH,
+      `MCP-Protocol-Version header "${reqProtoVer}" does not match _meta protocolVersion "${metaProtoVer}".`,
+    );
+  }
+  if (mcpMethod !== undefined && mcpMethod.length > 0 && mcpMethod !== item.method) {
+    return jsonRpcErrorResponse(
+      400,
+      MCP_ERROR_HEADER_MISMATCH,
+      `Mcp-Method header "${mcpMethod}" does not match JSON-RPC method "${item.method}".`,
+    );
+  }
+  if (mcpNameRaw !== null) {
+    const expectedField = NAMED_MCP_METHODS[item.method];
+    const bodyValue = expectedField && isPlainRecord(item.params) ? item.params[expectedField] : undefined;
+    const decodedHeader = decodeMcpHeaderValue(mcpNameRaw);
+    if (!expectedField || typeof bodyValue !== 'string' || decodedHeader === null || decodedHeader !== bodyValue) {
+      return jsonRpcErrorResponse(
+        400,
+        MCP_ERROR_HEADER_MISMATCH,
+        `Mcp-Name header does not match JSON-RPC params for method "${item.method}".`,
+      );
+    }
   }
   return null;
 }
@@ -564,12 +739,13 @@ function buildSsePostResponse(
   responses: readonly JsonRpcResponse[],
   ownerKey?: string,
 ): Response {
+  const postStream = sessionManager.createPostStreamChannel(sessionId, ownerKey);
   const frames: string[] = [];
   for (const notifJson of notifications) {
-    frames.push(sessionManager.recordResponseFrame(sessionId, notifJson, ownerKey).frame);
+    frames.push(sessionManager.recordResponseFrame(sessionId, notifJson, ownerKey, postStream).frame);
   }
   for (const resp of responses) {
-    frames.push(sessionManager.recordResponseFrame(sessionId, JSON.stringify(resp), ownerKey).frame);
+    frames.push(sessionManager.recordResponseFrame(sessionId, JSON.stringify(resp), ownerKey, postStream).frame);
   }
   let closed = false;
   const stream = new ReadableStream<Uint8Array>({
@@ -632,11 +808,17 @@ export function createStreamableHttpMcpHandler(
     const ownerKey = ownerResult.ownerKey;
 
     if (req.method === 'DELETE') {
+      const versionErr = validateProtocolVersionHeader(req);
+      if (versionErr) return versionErr;
       if (req.headers.has('mcp-session-id')) {
         const sessionId = req.headers.get('mcp-session-id')?.trim() ?? '';
-        if (sessionId.length === 0 || !sessionManager.terminateSession(sessionId, ownerKey)) {
+        const existing = sessionId.length > 0 ? sessionManager.getSession(sessionId, ownerKey) : null;
+        if (!existing) {
           return jsonRpcErrorResponse(404, -32600, 'Unknown or expired MCP session.');
         }
+        const sessionVerErr = validateProtocolVersionHeader(req, existing.protocolVersion);
+        if (sessionVerErr) return sessionVerErr;
+        sessionManager.terminateSession(sessionId, ownerKey);
       }
       return new Response(null, { status: 204 });
     }
@@ -648,7 +830,7 @@ export function createStreamableHttpMcpHandler(
           JSON.stringify({
             error: 'Method Not Allowed. Use GET /mcp with Accept: text/event-stream or POST /mcp for JSON-RPC requests.',
           }),
-          { status: 405, headers: { 'Content-Type': 'application/json', Allow: 'GET, POST, DELETE' } },
+          { status: 405, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Allow: 'GET, POST, DELETE' } },
         );
       }
 
@@ -662,6 +844,8 @@ export function createStreamableHttpMcpHandler(
         if (!activeSession) {
           return jsonRpcErrorResponse(404, -32600, 'Unknown or expired MCP session.');
         }
+        const sessionVerErr = validateProtocolVersionHeader(req, activeSession.protocolVersion);
+        if (sessionVerErr) return sessionVerErr;
       }
 
       const protoVer = negotiatedVersionHeader(req, [], activeSession?.protocolVersion);
@@ -671,12 +855,17 @@ export function createStreamableHttpMcpHandler(
     if (req.method !== 'POST') {
       return new Response(
         JSON.stringify({ error: 'Method Not Allowed. Use POST /mcp for JSON-RPC requests.' }),
-        { status: 405, headers: { 'Content-Type': 'application/json', Allow: 'GET, POST, DELETE' } },
+        { status: 405, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Allow: 'GET, POST, DELETE' } },
       );
     }
 
     const versionErr = validateProtocolVersionHeader(req);
     if (versionErr) return versionErr;
+
+    const accept = parseAcceptHeader(req.headers.get('accept'));
+    if (accept.jsonQuality <= 0 && accept.sseQuality <= 0) {
+      return jsonRpcErrorResponse(406, -32600, 'Not Acceptable: client must accept application/json or text/event-stream.');
+    }
 
     let activeSession: StreamableHttpMcpSession | null = null;
     if (req.headers.has('mcp-session-id')) {
@@ -685,13 +874,26 @@ export function createStreamableHttpMcpHandler(
       if (!activeSession) {
         return jsonRpcErrorResponse(404, -32600, 'Unknown or expired MCP session.');
       }
+      const sessionVerErr = validateProtocolVersionHeader(req, activeSession.protocolVersion);
+      if (sessionVerErr) return sessionVerErr;
     }
 
     const parsed = await readAndParseJsonRpcBody(req, maxBodyBytes);
     if (parsed instanceof Response) return parsed;
 
+    const effectiveRequestVersion = req.headers.get('mcp-protocol-version')?.trim()
+      ?? activeSession?.protocolVersion
+      ?? HTTP_OMITTED_PROTOCOL_VERSION_DEFAULT;
+
     const isBatch = Array.isArray(parsed);
     if (isBatch) {
+      if (effectiveRequestVersion >= MCP_HTTP_VERSION_HEADER_SINCE) {
+        return jsonRpcErrorResponse(
+          400,
+          -32600,
+          `JSON-RPC batch requests are not supported in MCP protocol version ${effectiveRequestVersion} (removed in 2025-06-18).`,
+        );
+      }
       if (parsed.length === 0 || parsed.length > maxBatchSize) {
         return jsonRpcErrorResponse(400, -32600, `Invalid JSON-RPC batch size (1..${maxBatchSize}).`);
       }
@@ -700,8 +902,12 @@ export function createStreamableHttpMcpHandler(
     }
 
     const items: readonly unknown[] = isBatch ? parsed : [parsed];
+    if (!isBatch && isJsonRpcObject(parsed)) {
+      const modernHeaderErr = validateModernRequestHeaders(req, parsed);
+      if (modernHeaderErr) return modernHeaderErr;
+    }
+
     const mcpServer = resolveMcpServer(server, req);
-    const accept = parseAcceptHeader(req.headers.get('accept'));
     const acceptsSse = accept.sseQuality > 0;
     const prefersSse = acceptsSse && accept.sseQuality > accept.jsonQuality;
 
@@ -711,6 +917,7 @@ export function createStreamableHttpMcpHandler(
     if (prefersSse && !hasHandshakeMethod(items) && hasAnyRequestWithId(items)) {
       const protoVer = negotiatedVersionHeader(req, [], activeSession?.protocolVersion);
       const sessionId = activeSession?.id ?? null;
+      const postStreamChannel = sessionManager.createPostStreamChannel(sessionId, ownerKey);
 
       let closed = false;
       const stream = new ReadableStream<Uint8Array>({
@@ -732,7 +939,7 @@ export function createStreamableHttpMcpHandler(
               return;
             }
             try {
-              const recorded = sessionManager.recordResponseFrame(sessionId, data, ownerKey);
+              const recorded = sessionManager.recordResponseFrame(sessionId, data, ownerKey, postStreamChannel);
               controller.enqueue(encodeSseChunk(recorded.frame));
             } catch {
               closed = true;
@@ -834,6 +1041,8 @@ export function createStreamableHttpMcpHandler(
       status: 200,
       headers: {
         'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
         'MCP-Protocol-Version': protoVer,
         ...(sessionId !== null ? { 'Mcp-Session-Id': sessionId } : {}),
       },

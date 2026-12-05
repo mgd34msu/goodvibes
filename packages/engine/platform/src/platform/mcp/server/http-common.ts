@@ -4,6 +4,7 @@
  * (`http-server.ts`) and Legacy 2024-11-05 HTTP+SSE (`http-sse-server.ts`).
  */
 import { randomBytes } from 'node:crypto';
+import { isLoopbackHost } from '@goodvibes/engine/transport-http/paths';
 import { readTextBodyWithinLimit } from '../../utils/request-body.js';
 import {
   SERVED_MCP_PROTOCOL_VERSIONS,
@@ -74,11 +75,42 @@ export function jsonRpcErrorResponse(
   code: number,
   message: string,
   extraHeaders?: Record<string, string>,
+  data?: unknown,
 ): Response {
+  const errorObj = data !== undefined ? { code, message, data } : { code, message };
   return new Response(
-    JSON.stringify({ jsonrpc: '2.0', id: null, error: { code, message } }),
-    { status, headers: { 'Content-Type': 'application/json', ...extraHeaders } },
+    JSON.stringify({ jsonrpc: '2.0', id: null, error: errorObj }),
+    {
+      status,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        ...extraHeaders,
+      },
+    },
   );
+}
+
+function normalizeOriginValue(rawOrigin: string): string | null {
+  try {
+    const parsed = new URL(rawOrigin.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function extractHostHeaderHostname(rawHost: string): string | null {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    return parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 function deriveAllowedHosts(allowed: ReadonlySet<string>): ReadonlySet<string> {
@@ -102,29 +134,83 @@ function deriveAllowedHosts(allowed: ReadonlySet<string>): ReadonlySet<string> {
 
 /**
  * Enforce the MCP Streamable HTTP / HTTP+SSE `Origin` & `Host` DNS-rebinding defense.
- * - When `allowedOrigins` is configured and `Origin` is present, requests whose
- *   `Origin` is `"null"` or not in the allowed set are refused with HTTP 403.
- * - When `allowedOrigins` is configured and `Origin` is absent, if a `Host`
- *   header is present it is validated against the hosts derived from
- *   `allowedOrigins`, returning HTTP 403 on mismatch.
+ * - Normalizes origins case-insensitively via `new URL(origin).origin`.
+ * - When `allowedOrigins` is configured:
+ *   - If `Origin` is present, refuses `"null"` or any origin not in `allowedOrigins` with HTTP 403.
+ *   - ALWAYS validates `Host` header (when present) against hosts derived from `allowedOrigins`,
+ *     even when `Origin` is present and allowed.
+ * - When `allowedOrigins` is undefined:
+ *   - Fails closed on any browser `Origin` header unless it is a same-origin loopback URL.
+ *   - Validates loopback `Host` header against DNS rebinding when serving on a loopback URL.
  */
 export function checkMcpOrigin(
   req: Request,
   allowedOrigins: AllowedOriginsOption | undefined,
 ): Response | null {
-  if (allowedOrigins === undefined) return null;
-  const allowed = typeof allowedOrigins === 'function' ? allowedOrigins() : allowedOrigins;
   const origin = req.headers.get('origin');
-  if (origin !== null) {
-    if (origin === 'null' || !allowed.has(origin)) {
-      return jsonRpcErrorResponse(403, -32600, 'Origin not allowed.');
+  const host = req.headers.get('host');
+
+  if (allowedOrigins === undefined) {
+    let reqUrl: URL | null = null;
+    try { reqUrl = new URL(req.url); } catch { reqUrl = null; }
+
+    // Validate Host unconditionally against loopback to prevent DNS-rebinding
+    // (Bun.serve derives req.url from the incoming Host header, so req.url
+    // cannot be trusted to decide whether to check Host).
+    if (host !== null) {
+      const hostHostname = extractHostHeaderHostname(host);
+      if (!hostHostname || !isLoopbackHost(hostHostname)) {
+        return jsonRpcErrorResponse(403, -32600, 'Host not allowed.');
+      }
+    } else {
+      const reqHostname = reqUrl ? reqUrl.hostname.replace(/^\[|\]$/g, '') : '';
+      if (!reqHostname || !isLoopbackHost(reqHostname)) {
+        return jsonRpcErrorResponse(403, -32600, 'Host not allowed.');
+      }
+    }
+
+    if (origin !== null) {
+      if (origin === 'null') {
+        return jsonRpcErrorResponse(403, -32600, 'Origin not allowed.');
+      }
+      const normalizedOrigin = normalizeOriginValue(origin);
+      if (!normalizedOrigin) {
+        return jsonRpcErrorResponse(403, -32600, 'Origin not allowed.');
+      }
+      const parsedOrigin = new URL(normalizedOrigin);
+      const originHost = parsedOrigin.hostname.replace(/^\[|\]$/g, '');
+      const targetOrigin = reqUrl
+        ? (host !== null ? `${reqUrl.protocol}//${host.trim().toLowerCase()}` : reqUrl.origin.toLowerCase())
+        : null;
+      const normalizedTarget = targetOrigin ? normalizeOriginValue(targetOrigin) : null;
+      if (!isLoopbackHost(originHost) || normalizedTarget === null || normalizedOrigin !== normalizedTarget) {
+        return jsonRpcErrorResponse(403, -32600, 'Origin not allowed.');
+      }
     }
     return null;
   }
-  const host = req.headers.get('host');
+
+  const rawAllowed = typeof allowedOrigins === 'function' ? allowedOrigins() : allowedOrigins;
+  const normalizedAllowed = new Set<string>();
+  for (const entry of rawAllowed) {
+    const normalized = normalizeOriginValue(entry);
+    if (normalized) normalizedAllowed.add(normalized);
+  }
+
+  if (origin !== null) {
+    if (origin === 'null') {
+      return jsonRpcErrorResponse(403, -32600, 'Origin not allowed.');
+    }
+    const normalizedOrigin = normalizeOriginValue(origin);
+    if (!normalizedOrigin || !normalizedAllowed.has(normalizedOrigin)) {
+      return jsonRpcErrorResponse(403, -32600, 'Origin not allowed.');
+    }
+  }
+
+  // ALWAYS validate Host header when present, even when Origin is present and allowed.
   if (host !== null) {
     const normalizedHost = host.trim().toLowerCase();
-    const allowedHosts = deriveAllowedHosts(allowed);
+    const allowedHosts = deriveAllowedHosts(rawAllowed);
     if (normalizedHost.length === 0 || !allowedHosts.has(normalizedHost)) {
       return jsonRpcErrorResponse(403, -32600, 'Host not allowed.');
     }
@@ -134,7 +220,8 @@ export function checkMcpOrigin(
 
 /**
  * Resolve the caller's principal/owner key. When `resolveOwnerKey` is
- * configured, fails closed with HTTP 401 if no owner key can be resolved.
+ * configured, fails closed with HTTP 401 (including `WWW-Authenticate: Bearer`)
+ * if no owner key can be resolved.
  */
 export function resolveRequiredOwnerKey(
   req: Request,
@@ -147,7 +234,9 @@ export function resolveRequiredOwnerKey(
   if (ownerKey === undefined || ownerKey.trim().length === 0) {
     return {
       ok: false,
-      response: jsonRpcErrorResponse(401, -32600, 'Authentication required.'),
+      response: jsonRpcErrorResponse(401, -32600, 'Authentication required.', {
+        'WWW-Authenticate': 'Bearer',
+      }),
     };
   }
   return { ok: true, ownerKey };
@@ -241,17 +330,19 @@ export function encodeSseChunk(frame: string): Uint8Array {
 }
 
 /**
- * Parse an HTTP `Accept` header for explicit `application/json` and
- * `text/event-stream` quality values (q-factors in `[0, 1]`).
+ * Parse an HTTP `Accept` header for `application/json` and `text/event-stream`
+ * quality values (q-factors in `[0, 1]`), honoring wildcard ranges (any/any,
+ * `application/*`, `text/*`) while returning `{ jsonQuality: 0, sseQuality: 0 }`
+ * for incompatible explicit `Accept` headers (e.g. `text/html`).
  */
 export function parseAcceptHeader(acceptHeader: string | null): ParsedAcceptPreference {
   if (!acceptHeader || acceptHeader.trim().length === 0) {
     return { jsonQuality: 1, sseQuality: 0 };
   }
-  let jsonQuality = 0;
-  let sseQuality = 0;
-  let sawExplicitJson = false;
-  let sawExplicitSse = false;
+  let explicitJson: number | undefined;
+  let explicitSse: number | undefined;
+  let wildcardJson = 0;
+  let wildcardSse = 0;
   for (const rawRange of acceptHeader.split(',')) {
     const parts = rawRange.split(';').map((part) => part.trim()).filter((part) => part.length > 0);
     const mediaType = parts[0]?.toLowerCase();
@@ -269,15 +360,18 @@ export function parseAcceptHeader(acceptHeader: string | null): ParsedAcceptPref
       }
     }
     if (mediaType === 'application/json') {
-      sawExplicitJson = true;
-      if (q > jsonQuality) jsonQuality = q;
+      explicitJson = explicitJson === undefined ? q : Math.max(explicitJson, q);
     } else if (mediaType === 'text/event-stream') {
-      sawExplicitSse = true;
-      if (q > sseQuality) sseQuality = q;
+      explicitSse = explicitSse === undefined ? q : Math.max(explicitSse, q);
+    } else if (mediaType === 'application/*') {
+      if (q > wildcardJson) wildcardJson = q;
+    } else if (mediaType === 'text/*') {
+      if (q > wildcardSse) wildcardSse = q;
+    } else if (mediaType === '*/*') {
+      if (q > wildcardJson) wildcardJson = q;
     }
   }
-  if (!sawExplicitJson && !sawExplicitSse) {
-    return { jsonQuality: 1, sseQuality: 0 };
-  }
+  const jsonQuality = explicitJson !== undefined ? explicitJson : wildcardJson;
+  const sseQuality = explicitSse !== undefined ? explicitSse : wildcardSse;
   return { jsonQuality, sseQuality };
 }

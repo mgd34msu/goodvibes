@@ -136,6 +136,7 @@ export class Orchestrator {
    * current context-window usage; 0 before the first response.
    */
   public lastInputTokens = 0;
+  private lastEffectiveSystemPrompt: string | undefined;
   /** Fresh input tokens from the most recent turn (excluding cache-read reuse where applicable). */
   public lastRequestInputTokens = 0;
   /** Approximate input tokens for the current streaming turn (from prior turn's response). */
@@ -297,11 +298,16 @@ export class Orchestrator {
       toolRegistry: this.toolRegistry,
       getUsage: () => this.usage,
       getLastInputTokens: () => this.lastInputTokens,
+      getLastEffectiveSystemPrompt: () => this.lastEffectiveSystemPrompt,
+      getSessionId: () => this.currentSessionId,
       getCoreServices: () => this.coreServices,
       getSystemPrompt: (signal) => this.getSystemPrompt(signal),
     });
     this.unsubscribeConversationReset = typeof this.conversation.onReset === 'function'
-      ? this.conversation.onReset(() => this.promptCacheWarmer.reset({ preservePaused: this.isTurnInFlight }))
+      ? this.conversation.onReset(() => {
+          this.lastEffectiveSystemPrompt = undefined;
+          this.promptCacheWarmer.reset({ preservePaused: this.isTurnInFlight });
+        })
       : () => {};
   }
 
@@ -317,6 +323,7 @@ export class Orchestrator {
         () => this.coreServices.providerRegistry,
       );
       this.compactionSessionId = sessionId;
+      this.lastEffectiveSystemPrompt = undefined;
       this.promptCacheWarmer.reset({ preservePaused: this.isTurnInFlight });
     }
     return this.compactionManager;
@@ -818,6 +825,7 @@ export class Orchestrator {
       setCompletionActivity: (activity) => { this.completionActivity = activity; },
       getLastInputTokens: () => this.lastInputTokens,
       setLastInputTokens: (value) => { this.lastInputTokens = value; },
+      setLastEffectiveSystemPrompt: (value) => { this.lastEffectiveSystemPrompt = value; },
       setLastRequestInputTokens: (value) => { this.lastRequestInputTokens = value; },
       setStreamingInputTokens: (value) => { this.streamingInputTokens = value; },
       addStreamingOutputTokens: (value) => { this.streamingOutputTokens += value; },

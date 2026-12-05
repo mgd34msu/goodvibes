@@ -418,7 +418,9 @@ export class SessionTree {
   /** Append a new entry under the current `activeLeafId` and advance `activeLeafId` (except labels, which stay attached without moving the message leaf). */
   append(input: SessionTreeAppendInput): SessionTreeEntry {
     const entry = this.appendAt(this.activeLeafId, input);
-    this.activeLeafId = entry.id;
+    if (input.type !== 'label') {
+      this.activeLeafId = entry.id;
+    }
     return entry;
   }
 
@@ -504,6 +506,29 @@ export class SessionTree {
       if (branch[i]?.type === 'compaction') lastCompactionIdx = i;
     }
     const out: ConversationMessageSnapshot[] = [];
+    const pushProjected = (index: number, skipSystem: boolean): void => {
+      const entry = branch[index]!;
+      if (entry.type === 'message') {
+        if (skipSystem && entry.message.role === 'system') return;
+        out.push(structuredClone(entry.message));
+        return;
+      }
+      if (entry.type === 'branch_summary') {
+        // Backward compatibility: older v3 JSONL files appended a duplicate `message`
+        // with `branchSummary: true` immediately after `branch_summary`. Skip synthetic
+        // projection when that following message is already present.
+        const next = branch[index + 1];
+        if (next?.type === 'message' && next.message.role === 'user' && next.message.branchSummary === true) {
+          return;
+        }
+        out.push({
+          role: 'user',
+          content: `[Branch summary from earlier path]\n${entry.summary}`,
+          branchSummary: true,
+        });
+      }
+    };
+
     if (lastCompactionIdx !== -1) {
       // Preserve any system messages recorded before compaction
       for (let i = 0; i < lastCompactionIdx; i++) {
@@ -515,19 +540,49 @@ export class SessionTree {
       const comp = branch[lastCompactionIdx]!;
       if (comp.type === 'compaction') {
         out.push({ role: 'user', content: comp.summary });
+        if (comp.firstKeptEntryId !== null) {
+          const firstKeptIdx = branch.findIndex((e) => e.id === comp.firstKeptEntryId);
+          if (firstKeptIdx >= 0 && firstKeptIdx < lastCompactionIdx) {
+            let skipLegacyDuplicate = false;
+            if (comp.firstKeptEntryId === comp.parentId && firstKeptIdx === lastCompactionIdx - 1) {
+              const projectedEntryKey = (entry: SessionTreeEntry): string | null => {
+                if (entry.type === 'message') {
+                  return entry.message.role === 'system' ? null : stableMessageKey(entry.message);
+                }
+                if (entry.type === 'branch_summary') {
+                  return stableMessageKey({
+                    role: 'user',
+                    content: `[Branch summary from earlier path]\n${entry.summary}`,
+                    branchSummary: true,
+                  });
+                }
+                return null;
+              };
+              const firstKeptKey = projectedEntryKey(branch[firstKeptIdx]!);
+              if (firstKeptKey !== null) {
+                for (let i = lastCompactionIdx + 1; i < branch.length; i++) {
+                  if (projectedEntryKey(branch[i]!) === firstKeptKey) {
+                    skipLegacyDuplicate = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (!skipLegacyDuplicate) {
+              for (let i = firstKeptIdx; i < lastCompactionIdx; i++) {
+                pushProjected(i, true);
+              }
+            }
+          }
+        }
       }
       for (let i = lastCompactionIdx + 1; i < branch.length; i++) {
-        const entry = branch[i]!;
-        if (entry.type === 'message') {
-          out.push(structuredClone(entry.message));
-        }
+        pushProjected(i, false);
       }
       return out;
     }
-    for (const entry of branch) {
-      if (entry.type === 'message') {
-        out.push(structuredClone(entry.message));
-      }
+    for (let i = 0; i < branch.length; i++) {
+      pushProjected(i, false);
     }
     return out;
   }
@@ -586,33 +641,79 @@ export class SessionTree {
     const nodes: SessionTreeViewNode[] = [];
     const visited = new Set<string>();
 
+    const countVisibleChildren = (parentId: string): number => {
+      let count = 0;
+      const stack = [...(this.childrenByParent.get(parentId) ?? [])];
+      const seen = new Set<string>();
+      while (stack.length > 0) {
+        const cid = stack.pop()!;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        const child = this.byId.get(cid);
+        if (!child) continue;
+        if (child.type === 'label') {
+          for (const grandId of this.childrenByParent.get(cid) ?? []) {
+            stack.push(grandId);
+          }
+        } else {
+          count++;
+        }
+      }
+      return count;
+    };
+
+    const visitEntry = (entry: SessionTreeEntry, depth: number): void => {
+      if (visited.has(entry.id)) return;
+      visited.add(entry.id);
+      if (entry.type === 'label') {
+        // Legacy label nodes that inadvertently acquired children must not drop their descendants:
+        // transparently recurse into their children at the same depth.
+        walk(entry.id, depth);
+        return;
+      }
+      const label = labels.get(entry.id);
+      nodes.push({
+        id: entry.id,
+        parentId: entry.parentId,
+        depth,
+        type: entry.type,
+        ...(entry.type === 'message' ? { role: entry.message.role } : {}),
+        preview: entryPreview(entry),
+        ...(label !== undefined ? { label } : {}),
+        isOnActivePath: activePathIds.has(entry.id),
+        isActiveLeaf: entry.id === this.activeLeafId,
+        childCount: countVisibleChildren(entry.id),
+        timestamp: entry.timestamp,
+      });
+      walk(entry.id, depth + 1);
+    };
+
     const walk = (parentId: string | null, depth: number): void => {
       const childIds = this.childrenByParent.get(parentId) ?? [];
       for (const id of childIds) {
         if (visited.has(id)) continue;
-        visited.add(id);
         const entry = this.byId.get(id);
-        if (!entry || entry.type === 'label') continue;
-        const visibleChildren = (this.childrenByParent.get(id) ?? []).filter((cid) => this.byId.get(cid)?.type !== 'label');
-        const label = labels.get(id);
-        nodes.push({
-          id: entry.id,
-          parentId: entry.parentId,
-          depth,
-          type: entry.type,
-          ...(entry.type === 'message' ? { role: entry.message.role } : {}),
-          preview: entryPreview(entry),
-          ...(label !== undefined ? { label } : {}),
-          isOnActivePath: activePathIds.has(entry.id),
-          isActiveLeaf: entry.id === this.activeLeafId,
-          childCount: visibleChildren.length,
-          timestamp: entry.timestamp,
-        });
-        walk(id, depth + 1);
+        if (!entry) continue;
+        visitEntry(entry, depth);
       }
     };
 
     walk(null, 0);
+
+    // Malformed-line recovery: emit any orphaned entries whose parentId is missing from the tree
+    // at depth 0 so recovered branches are never silently hidden.
+    for (const entry of this.entries) {
+      if (visited.has(entry.id)) continue;
+      if (entry.parentId !== null && !this.byId.has(entry.parentId)) {
+        visitEntry(entry, 0);
+      }
+    }
+    // Defensive pass for any remaining unvisited entries (e.g. a broken cycle in corrupted logs).
+    for (const entry of this.entries) {
+      if (visited.has(entry.id)) continue;
+      visitEntry(entry, 0);
+    }
+
     return nodes;
   }
 

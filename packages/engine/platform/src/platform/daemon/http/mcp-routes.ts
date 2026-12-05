@@ -6,11 +6,14 @@ import type {
   McpServerConfig,
   McpToolRule,
 } from '../../mcp/config.js';
+import { validateMcpServerUrl } from '../../mcp/http-sse-client.js';
+import { validateClientIdMetadataUrl } from '../../mcp/oauth-discovery.js';
 import type { JsonRecord } from '../helpers.js';
 import { jsonErrorResponse } from './error-response.js';
 import { isRecord } from '../../utils/record-coerce.js';
 import { decodePathSegment } from './route-helpers.js';
 import { summarizeError } from '../../utils/error-display.js';
+import { logger } from '../../utils/logger.js';
 
 interface McpRouteContext {
   readonly mcpRegistry: Pick<
@@ -28,6 +31,10 @@ interface McpRouteContext {
     | 'listServerSandboxBindings'
     | 'listAllTools'
     | 'heldForWorkspaceTrust'
+    | 'repinServerTools'
+    | 'getDriftedTools'
+    | 'getServerOAuthDiscovery'
+    | 'authenticateServerOAuth'
   >;
   readonly roots: McpConfigRoots;
   readonly parseJsonBody: (req: Request) => Promise<JsonRecord | Response>;
@@ -89,6 +96,13 @@ function parseServerConfig(value: unknown): McpServerConfig | Response {
   if (command && url) {
     return jsonErrorResponse({ error: 'MCP server may set command (stdio) or url (HTTP), not both.' }, { status: 400 });
   }
+  if (url) {
+    try {
+      validateMcpServerUrl(url);
+    } catch (error) {
+      return jsonErrorResponse({ error: summarizeError(error), code: 'INVALID_ARGUMENT', field: 'url' }, { status: 400 });
+    }
+  }
   const args = readShaped(value.args, 'args', 'an array of strings', stringArray);
   if (args instanceof Response) return args;
   const env = readShaped(value.env, 'env', 'an object of string values', stringRecord);
@@ -97,6 +111,17 @@ function parseServerConfig(value: unknown): McpServerConfig | Response {
   if (headers instanceof Response) return headers;
   if (headers !== undefined && !url) {
     return jsonErrorResponse({ error: 'MCP server headers are sent only to a url (HTTP) server; this server has a command.', code: 'INVALID_ARGUMENT', field: 'headers' }, { status: 400 });
+  }
+  let clientMetadataUrl: string | undefined;
+  if (value.clientMetadataUrl !== undefined && value.clientMetadataUrl !== null) {
+    if (typeof value.clientMetadataUrl !== 'string' || !value.clientMetadataUrl.trim()) {
+      return jsonErrorResponse({ error: 'MCP server clientMetadataUrl must be a valid https CIMD URL.', code: 'INVALID_ARGUMENT', field: 'clientMetadataUrl' }, { status: 400 });
+    }
+    try {
+      clientMetadataUrl = validateClientIdMetadataUrl(value.clientMetadataUrl.trim());
+    } catch (error) {
+      return jsonErrorResponse({ error: summarizeError(error), code: 'INVALID_ARGUMENT', field: 'clientMetadataUrl' }, { status: 400 });
+    }
   }
   // Absent: the kept per-tool rules stay as they are. A list replaces them; an empty one clears them.
   const deniedTools = readShaped(value.deniedTools, 'deniedTools', 'an array of tool names', stringArray);
@@ -117,6 +142,7 @@ function parseServerConfig(value: unknown): McpServerConfig | Response {
     args,
     env,
     headers,
+    ...(clientMetadataUrl !== undefined ? { clientMetadataUrl } : {}),
     role,
     trustMode,
     allowedPaths: stringArray(value.allowedPaths),
@@ -174,6 +200,7 @@ function redactServer(server: McpServerConfig): Record<string, unknown> {
     args: redactMcpArgs(server.args ?? []),
     envKeys: Object.keys(server.env ?? {}).sort(),
     headerKeys: Object.keys(server.headers ?? {}).sort(),
+    ...(server.clientMetadataUrl !== undefined ? { clientMetadataUrl: server.clientMetadataUrl } : {}),
     role: server.role ?? null,
     trustMode: server.trustMode ?? null,
     allowedPaths: server.allowedPaths ?? [],
@@ -263,6 +290,10 @@ export const MCP_ROUTES: readonly { readonly method: string; readonly path: stri
   { method: 'POST', path: '/api/mcp/config/servers/{serverName}/trust' },
   { method: 'POST', path: '/api/mcp/config/servers/{serverName}/role' },
   { method: 'POST', path: '/api/mcp/servers/{serverName}/accept-tools' },
+  { method: 'GET', path: '/api/mcp/drifted-tools' },
+  { method: 'POST', path: '/api/mcp/servers/{serverName}/repin-tools' },
+  { method: 'GET', path: '/api/mcp/servers/{serverName}/oauth/discovery' },
+  { method: 'POST', path: '/api/mcp/servers/{serverName}/oauth/authenticate' },
 ];
 
 function refused(error: string, status = 400, code = 'INVALID_ARGUMENT'): Response {
@@ -424,6 +455,140 @@ export async function dispatchMcpRoutes(req: Request, context: McpRouteContext):
     if (server.schemaFreshness !== 'quarantined') return refused(`${serverName}'s tools are not held back; nothing changed.`, 409, 'NOT_HELD_BACK');
     context.mcpRegistry.approveSchemaQuarantine(serverName, 'owner');
     return Response.json({ serverName, accepted: true });
+  }
+
+  if (pathname === '/api/mcp/drifted-tools' && req.method === 'GET') {
+    const admin = context.requireAdmin(req);
+    if (admin) return admin;
+    const serverFilter = url.searchParams.get('server')?.trim() || undefined;
+    return Response.json({ driftedTools: context.mcpRegistry.getDriftedTools(serverFilter) });
+  }
+
+  const repinMatch = pathname.match(/^\/api\/mcp\/servers\/([^/]+)\/repin-tools$/);
+  if (repinMatch && req.method === 'POST') {
+    const admin = context.requireAdmin(req);
+    if (admin) return admin;
+    const serverName = decodePathSegment(repinMatch[1]!);
+    if (serverName === null) return refused('Malformed server name in path');
+    try {
+      const pins = await context.mcpRegistry.repinServerTools(serverName);
+      return Response.json({ serverName, pins });
+    } catch (error) {
+      return refused(summarizeError(error));
+    }
+  }
+
+  const oauthDiscoveryMatch = pathname.match(/^\/api\/mcp\/servers\/([^/]+)\/oauth\/discovery$/);
+  if (oauthDiscoveryMatch && req.method === 'GET') {
+    const admin = context.requireAdmin(req);
+    if (admin) return admin;
+    const serverName = decodePathSegment(oauthDiscoveryMatch[1]!);
+    if (serverName === null) return refused('Malformed server name in path');
+    return Response.json({
+      serverName,
+      discovery: context.mcpRegistry.getServerOAuthDiscovery(serverName),
+    });
+  }
+
+  const oauthAuthMatch = pathname.match(/^\/api\/mcp\/servers\/([^/]+)\/oauth\/authenticate$/);
+  if (oauthAuthMatch && req.method === 'POST') {
+    const admin = context.requireAdmin(req);
+    if (admin) return admin;
+    const serverName = decodePathSegment(oauthAuthMatch[1]!);
+    if (serverName === null) return refused('Malformed server name in path');
+    const body = await context.parseOptionalJsonBody(req);
+    if (body instanceof Response) return body;
+    const serverUrl = typeof body?.serverUrl === 'string' && body.serverUrl.trim() ? body.serverUrl.trim() : undefined;
+    const clientId = typeof body?.clientId === 'string' && body.clientId.trim() ? body.clientId.trim() : undefined;
+    const clientSecret = typeof body?.clientSecret === 'string' && body.clientSecret.trim() ? body.clientSecret.trim() : undefined;
+    const clientMetadataUrl = typeof body?.clientMetadataUrl === 'string' && body.clientMetadataUrl.trim() ? body.clientMetadataUrl.trim() : undefined;
+    const clientName = typeof body?.clientName === 'string' && body.clientName.trim() ? body.clientName.trim() : undefined;
+    const scopes = readShaped(body?.scopes, 'scopes', 'an array of strings', stringArray);
+    if (scopes instanceof Response) return scopes;
+    const timeoutMs = typeof body?.timeoutMs === 'number' && Number.isSafeInteger(body.timeoutMs) && body.timeoutMs > 0
+      ? body.timeoutMs
+      : undefined;
+    const reconnect = typeof body?.reconnect === 'boolean' ? body.reconnect : undefined;
+    type OAuthBeginPayload = {
+      readonly serverName: string;
+      readonly authorizationUrl: string;
+      readonly issuer: string;
+      readonly redirectUri: string;
+      readonly pending: true;
+    };
+    let resolveBegin!: (payload: OAuthBeginPayload) => void;
+    let rejectBegin!: (error: unknown) => void;
+    let beginSettled = false;
+    const beginPromise = new Promise<OAuthBeginPayload>((resolve, reject) => {
+      resolveBegin = (payload) => {
+        if (beginSettled) return;
+        beginSettled = true;
+        resolve(payload);
+      };
+      rejectBegin = (error) => {
+        if (beginSettled) return;
+        beginSettled = true;
+        reject(error);
+      };
+    });
+
+    const authPromise = context.mcpRegistry.authenticateServerOAuth(serverName, {
+      ...(serverUrl !== undefined ? { serverUrl } : {}),
+      ...(clientId !== undefined ? { clientId } : {}),
+      ...(clientSecret !== undefined ? { clientSecret } : {}),
+      ...(clientMetadataUrl !== undefined ? { clientMetadataUrl } : {}),
+      ...(clientName !== undefined ? { clientName } : {}),
+      ...(scopes !== undefined ? { scopes } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(reconnect !== undefined ? { reconnect } : {}),
+      onAuthorizationUrl: (authorizationUrl, discovery) => {
+        let redirectUri = '';
+        try {
+          redirectUri = new URL(authorizationUrl).searchParams.get('redirect_uri') ?? '';
+        } catch {
+          redirectUri = '';
+        }
+        resolveBegin({
+          serverName,
+          authorizationUrl,
+          issuer: discovery.authorizationServer.issuer,
+          redirectUri,
+          pending: true,
+        });
+      },
+    });
+
+    void authPromise.then(
+      (result) => {
+        if (!beginSettled) {
+          rejectBegin(new Error(`OAuth sign-in for '${serverName}' completed without producing an authorization URL.`));
+          return;
+        }
+        logger.info('MCP OAuth background sign-in completed', {
+          serverName: result.serverName,
+          issuer: result.issuer,
+          connected: result.connected,
+        });
+      },
+      (error: unknown) => {
+        if (!beginSettled) {
+          rejectBegin(error);
+          return;
+        }
+        logger.warn('MCP OAuth background sign-in failed', {
+          serverName,
+          error: summarizeError(error),
+        });
+      },
+    );
+
+    try {
+      const started = await beginPromise;
+      // Never return raw OAuth accessToken/refreshToken/clientSecret over HTTP; return begin metadata only.
+      return Response.json(started);
+    } catch (error) {
+      return refused(summarizeError(error));
+    }
   }
 
   const serverMatch = pathname.match(/^\/api\/mcp\/config\/servers\/([^/]+)$/);

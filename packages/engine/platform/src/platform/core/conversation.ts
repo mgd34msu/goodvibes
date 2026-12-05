@@ -477,6 +477,24 @@ export class ConversationManager {
       const entry = branch[i]!;
       if (entry.type === 'message' && entry.message.role !== 'system') {
         remaining--;
+        if (remaining === 0) {
+          // If removing a legacy duplicate branch-summary message that immediately follows
+          // a `branch_summary` entry, step before the `branch_summary` too so getMessages()
+          // does not resurrect a synthetic projection of it.
+          const prev = branch[i - 1];
+          if (entry.message.role === 'user' && entry.message.branchSummary === true && prev?.type === 'branch_summary') {
+            return prev.parentId;
+          }
+          return entry.parentId;
+        }
+      } else if (entry.type === 'branch_summary') {
+        // Match SessionTree.getMessages()'s legacy-duplicate check: a branch_summary projects
+        // one synthetic user message unless followed immediately by a legacy duplicate message.
+        const next = branch[i + 1];
+        if (next?.type === 'message' && next.message.role === 'user' && next.message.branchSummary === true) {
+          continue;
+        }
+        remaining--;
         if (remaining === 0) return entry.parentId;
       } else if (entry.type === 'compaction') {
         remaining--;
@@ -938,7 +956,6 @@ export class ConversationManager {
     archiveVerificationCompaction(this, this.getMessageSnapshot(), cloneMessages([...systemMessages, ...kept]));
     this.messages = [...systemMessages, ...kept];
     // Keep SessionTree strictly coherent with compacted history while preserving pre-compaction nodes in the DAG.
-    const previousLeaf = this.sessionTree.getActiveLeafId();
     const firstKept = kept[0];
     if (firstKept && firstKept.role === 'user') {
       const summaryText = typeof firstKept.content === 'string'
@@ -947,7 +964,7 @@ export class ConversationManager {
       this.sessionTree.append({
         type: 'compaction',
         summary: summaryText,
-        firstKeptEntryId: previousLeaf,
+        firstKeptEntryId: null,
         tokensBefore: estimatedBeforeTokens,
       });
       for (let i = 1; i < kept.length; i++) {
@@ -1226,12 +1243,6 @@ export class ConversationManager {
         readFiles: summarized.files.readFiles,
         modifiedFiles: summarized.files.modifiedFiles,
       });
-      const summaryMsg: Message = {
-        role: 'user',
-        content: `[Branch summary from earlier path]\n${summarized.summary}`,
-        branchSummary: true,
-      };
-      this.sessionTree.appendMessage(summaryMsg);
     }
 
     this.messages = this.sessionTree.getMessages();

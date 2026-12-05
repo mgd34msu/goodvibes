@@ -9,8 +9,8 @@ import type { OperatorMethodId } from './operator-method-ids.js';
  * webui keeps its ergonomic wrappers (route interpolation, per-family typed
  * call sites) hand-written on top of these generated primitives.
  *
- * Contract product version: 3.9.0
- * Methods: 683 total, 546 REST-routed, 137 ws-only invoke.
+ * Contract product version: 3.9.1
+ * Methods: 687 total, 550 REST-routed, 137 ws-only invoke.
  */
 
 export type WebuiHttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE';
@@ -1248,6 +1248,14 @@ export const WEBUI_METHOD_ROUTES: Readonly<Record<string, WebuiRouteDefinition>>
     "method": "GET",
     "path": "/api/mcp/servers"
   },
+  "mcp.servers.oauth.authenticate": {
+    "method": "POST",
+    "path": "/api/mcp/servers/{serverName}/oauth/authenticate"
+  },
+  "mcp.servers.oauth.discovery.get": {
+    "method": "GET",
+    "path": "/api/mcp/servers/{serverName}/oauth/discovery"
+  },
   "mcp.servers.quarantine.accept": {
     "method": "POST",
     "path": "/api/mcp/servers/{serverName}/accept-tools"
@@ -1276,6 +1284,10 @@ export const WEBUI_METHOD_ROUTES: Readonly<Record<string, WebuiRouteDefinition>>
     "method": "POST",
     "path": "/api/mcp/config/servers/{serverName}/tools/{toolName}/exempt"
   },
+  "mcp.servers.tools.repin": {
+    "method": "POST",
+    "path": "/api/mcp/servers/{serverName}/repin-tools"
+  },
   "mcp.servers.tools.unblock": {
     "method": "POST",
     "path": "/api/mcp/config/servers/{serverName}/tools/{toolName}/unblock"
@@ -1291,6 +1303,10 @@ export const WEBUI_METHOD_ROUTES: Readonly<Record<string, WebuiRouteDefinition>>
   "mcp.servers.upsert": {
     "method": "POST",
     "path": "/api/mcp/config/servers"
+  },
+  "mcp.tools.drifted.list": {
+    "method": "GET",
+    "path": "/api/mcp/drifted-tools"
   },
   "mcp.tools.list": {
     "method": "GET",
@@ -2742,6 +2758,8 @@ export const WEBUI_METHOD_DISPOSITION: Readonly<Record<string, WebuiMethodDispos
   "projectPlanning.workPlan.tasks.reorder": "rest",
   "mcp.config.get": "rest",
   "mcp.servers.list": "rest",
+  "mcp.servers.oauth.authenticate": "rest",
+  "mcp.servers.oauth.discovery.get": "rest",
   "mcp.servers.quarantine.accept": "rest",
   "mcp.servers.reload": "rest",
   "mcp.servers.remove": "rest",
@@ -2749,10 +2767,12 @@ export const WEBUI_METHOD_DISPOSITION: Readonly<Record<string, WebuiMethodDispos
   "mcp.servers.role.set": "rest",
   "mcp.servers.tools.block": "rest",
   "mcp.servers.tools.exempt": "rest",
+  "mcp.servers.tools.repin": "rest",
   "mcp.servers.tools.unblock": "rest",
   "mcp.servers.tools.unexempt": "rest",
   "mcp.servers.trust.set": "rest",
   "mcp.servers.upsert": "rest",
+  "mcp.tools.drifted.list": "rest",
   "mcp.tools.list": "rest",
   "media.analyze": "rest",
   "media.collect": "rest",
@@ -25033,6 +25053,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "headerKeys": [
             "sample"
           ],
+          "clientMetadataUrl": "sample",
           "role": "sample",
           "trustMode": "sample",
           "allowedPaths": [
@@ -25089,6 +25110,94 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
       ]
     }
   },
+  "mcp.servers.oauth.authenticate": {
+    "input": {
+      "serverName": "sample",
+      "serverUrl": "sample",
+      "clientId": "sample",
+      "clientSecret": "sample",
+      "clientMetadataUrl": "sample",
+      "clientName": "sample",
+      "scopes": [
+        "sample"
+      ],
+      "timeoutMs": 0,
+      "reconnect": false
+    },
+    "output": {
+      "serverName": "sample",
+      "authorizationUrl": "sample",
+      "issuer": "sample",
+      "redirectUri": "sample",
+      "pending": false
+    }
+  },
+  "mcp.servers.oauth.discovery.get": {
+    "input": {
+      "serverName": "sample"
+    },
+    "output": {
+      "serverName": "sample",
+      "discovery": {
+        "resourceUrl": "sample",
+        "challenge": {
+          "scheme": "sample",
+          "resourceMetadataUrl": "sample",
+          "scope": "sample",
+          "realm": "sample",
+          "error": "sample",
+          "errorDescription": "sample",
+          "raw": "sample"
+        },
+        "resourceMetadataUrl": "sample",
+        "resourceMetadata": {
+          "resource": "sample",
+          "authorization_servers": [
+            "sample"
+          ],
+          "scopes_supported": [
+            "sample"
+          ],
+          "bearer_methods_supported": [
+            "sample"
+          ],
+          "resource_documentation": "sample"
+        },
+        "authorizationServerUrl": "sample",
+        "authorizationServerMetadataUrl": "sample",
+        "authorizationServer": {
+          "issuer": "sample",
+          "authorization_endpoint": "sample",
+          "token_endpoint": "sample",
+          "registration_endpoint": "sample",
+          "revocation_endpoint": "sample",
+          "jwks_uri": "sample",
+          "scopes_supported": [
+            "sample"
+          ],
+          "response_types_supported": [
+            "sample"
+          ],
+          "grant_types_supported": [
+            "sample"
+          ],
+          "code_challenge_methods_supported": [
+            "sample"
+          ],
+          "token_endpoint_auth_methods_supported": [
+            "sample"
+          ],
+          "authorization_response_iss_parameter_supported": false,
+          "client_id_metadata_document_supported": false
+        },
+        "pkceSupported": false,
+        "supportsDynamicClientRegistration": false,
+        "scopes": [
+          "sample"
+        ]
+      }
+    }
+  },
   "mcp.servers.quarantine.accept": {
     "input": {
       "serverName": "sample"
@@ -25137,6 +25246,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25210,6 +25320,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25265,6 +25376,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "sample"
           ],
           "headers": {},
+          "clientMetadataUrl": "sample",
           "role": "sample",
           "trustMode": "sample",
           "allowedPaths": [
@@ -25335,6 +25447,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25411,6 +25524,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25487,6 +25601,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25512,6 +25627,20 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "heldForTrust": [
           "sample"
         ]
+      }
+    }
+  },
+  "mcp.servers.tools.repin": {
+    "input": {
+      "serverName": "sample"
+    },
+    "output": {
+      "serverName": "sample",
+      "pins": {
+        "serverName": "sample",
+        "endpoint": "sample",
+        "updatedAt": 0,
+        "tools": {}
       }
     }
   },
@@ -25563,6 +25692,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25639,6 +25769,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25713,6 +25844,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25788,6 +25920,7 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
             "headerKeys": [
               "sample"
             ],
+            "clientMetadataUrl": "sample",
             "role": "sample",
             "trustMode": "sample",
             "allowedPaths": [
@@ -25814,6 +25947,23 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "sample"
         ]
       }
+    }
+  },
+  "mcp.tools.drifted.list": {
+    "input": {
+      "server": "sample"
+    },
+    "output": {
+      "driftedTools": [
+        {
+          "serverName": "sample",
+          "endpoint": "sample",
+          "toolName": "sample",
+          "expectedHash": "sample",
+          "actualHash": "sample",
+          "detectedAt": 0
+        }
+      ]
     }
   },
   "mcp.tools.list": {

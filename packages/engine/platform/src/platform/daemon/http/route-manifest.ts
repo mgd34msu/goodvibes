@@ -80,6 +80,14 @@ export const DAEMON_ROUTE_MANIFEST: readonly DaemonRouteDeclaration[] = [
   { method: 'GET', path: /^\/api\/mcp\/sse$/, id: 'route GET /api/mcp/sse', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
   { method: 'POST', path: /^\/api\/mcp\/messages$/, id: 'route POST /api/mcp/messages', kind: 'effects', effects: ['mcp.administer'],
     addresses: { inputs: { sessionId: { not: 'ephemeral MCP HTTP+SSE transport session id, not a daemon session record' } }, decided: 'none' } },
+  // Unsupported HTTP methods on legacy SSE / messages paths route to http-sse-server.ts to answer 405 Method Not Allowed (Allow: GET / Allow: POST).
+  { method: ANY, path: /^\/(?:api\/)?mcp\/sse$/, id: 'route * /mcp/sse (405)', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
+  { method: ANY, path: /^\/(?:api\/)?mcp\/messages$/, id: 'route * /mcp/messages (405)', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
+  // Admin MCP tool-pinning & OAuth inspection/sign-in routes (mcp-routes.ts).
+  { method: 'GET', path: /^\/api\/mcp\/drifted-tools$/, id: 'route GET /api/mcp/drifted-tools', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
+  { method: 'POST', path: /^\/api\/mcp\/servers\/[^/]+\/repin-tools$/, id: 'route POST /api/mcp/servers/:serverName/repin-tools', kind: 'effects', effects: ['mcp.administer'], addresses: NOTHING },
+  { method: 'GET', path: /^\/api\/mcp\/servers\/[^/]+\/oauth\/discovery$/, id: 'route GET /api/mcp/servers/:serverName/oauth/discovery', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
+  { method: 'POST', path: /^\/api\/mcp\/servers\/[^/]+\/oauth\/authenticate$/, id: 'route POST /api/mcp/servers/:serverName/oauth/authenticate', kind: 'effects', effects: ['mcp.administer'], addresses: NOTHING },
   // Aliases of a cataloged path.
   { method: 'GET', path: /^\/api\/events$/, id: 'route GET /api/events', kind: 'alias', aliasOf: { method: 'GET', path: '/api/control-plane/events' } },
   { method: 'PATCH', path: /^\/api\/channels\/policies\/[^/]+$/, id: 'route PATCH /api/channels/policies/:surface', kind: 'alias', aliasOf: { method: 'POST', path: '/api/channels/policies/x' } },

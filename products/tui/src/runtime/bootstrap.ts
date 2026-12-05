@@ -1,5 +1,5 @@
 import { createPendingHostServices } from '@goodvibes/engine/terminal-shell/host-service-status';
-import { joinPromptParts } from '@goodvibes/engine/terminal-shell/prompt-parts';
+import { createTuiTurnPromptResolver } from './turn-prompt.ts';
 import {
   createPluginCommandAdapter,
   wireTerminalMcpReload,
@@ -240,27 +240,29 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
   // Mutable function refs so main.ts can patch these after constructing the scroll/viewport state.
   // The orchestrator closes over these refs, so patching them in main.ts takes immediate effect.
 
+  const tuiTurnPrompt = createTuiTurnPromptResolver({
+    getStaticSystemPrompt: () => runtime.systemPrompt,
+    readDynamicSupplement: (signal) => {
+      const currentModel = providerRegistry.getCurrentModel();
+      return readTierPromptSupplement(
+        factsFor({ catalog: providerRegistry }, currentModel),
+        providerRegistry.modelTiers,
+        'tui.conversation-system-prompt',
+        { audience: 'conversation', signal },
+      );
+    },
+    onSupplementError: (error) => {
+      logger.warn('Optional model guidance unavailable; continuing conversation', { error: summarizeError(error) });
+    },
+  });
+
   const { orchestrator, orchestratorRefs } = createTerminalOrchestrator(
     {
       conversation,
       toolRegistry,
       permissionManager,
-      getSystemPrompt: async (signal) => {
-        signal?.throwIfAborted();
-        const currentModel = providerRegistry.getCurrentModel();
-        const supplement = await readTierPromptSupplement(
-          factsFor({ catalog: providerRegistry }, currentModel),
-          providerRegistry.modelTiers,
-          'tui.conversation-system-prompt',
-          { audience: 'conversation', signal },
-        ).catch((error: unknown) => {
-          signal?.throwIfAborted();
-          logger.warn('Optional model guidance unavailable; continuing conversation', { error: summarizeError(error) });
-          return '';
-        });
-        signal?.throwIfAborted();
-        return joinPromptParts(runtime.systemPrompt, supplement);
-      },
+      getSystemPrompt: tuiTurnPrompt.getSystemPrompt,
+      getDynamicSystemPrompt: tuiTurnPrompt.getDynamicSystemPrompt,
       hookDispatcher,
       flagManager: services.featureFlags,
       runtimeBus,

@@ -10,6 +10,8 @@ import type { ShellPathService } from '../runtime/shell-paths.js';
 import { summarizeError } from '../utils/error-display.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { projectIdentityOf } from '../workspace/project-identity.js';
+import { isCloudMetadataAddress } from '../runtime/network/destination.js';
+import { validateClientIdMetadataUrl } from './oauth-discovery.js';
 
 /** Per-server OS sandbox override for a stdio MCP server. */
 export interface McpServerSandboxConfig {
@@ -38,6 +40,8 @@ export interface McpServerConfig {
   env?: Record<string, string> | undefined;
   /** Optional HTTP headers sent to a `url` server on every request, such as `Authorization`. Read routes list the names only; the admin reveal route shows the values. */
   headers?: Record<string, string> | undefined;
+  /** Optional MCP 2025-11-25+ Client ID Metadata Document (CIMD) HTTPS URL for OAuth sign-in. */
+  clientMetadataUrl?: string | undefined;
   /** Optional role used by runtime coherence checks. */
   role?: 'general' | 'docs' | 'filesystem' | 'git' | 'database' | 'browser' | 'automation' | 'ops' | 'remote' | undefined;
   /** Optional initial trust mode for the runtime MCP trust layer. */
@@ -186,6 +190,20 @@ function optionalToolTimeout(server: string, value: unknown): number | undefined
   return undefined;
 }
 
+function optionalClientMetadataUrl(server: string, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      return validateClientIdMetadataUrl(value.trim());
+    } catch (error) {
+      logger.warn('MCP server config: invalid clientMetadataUrl ignored', { server, error: summarizeError(error) });
+      return undefined;
+    }
+  }
+  logger.warn('MCP server config: clientMetadataUrl must be a valid https CIMD URL; ignored', { server });
+  return undefined;
+}
+
 function optionalSandboxConfig(value: unknown): boolean | McpServerSandboxConfig | undefined {
   if (typeof value === 'boolean') return value;
   if (!isRecord(value)) return undefined;
@@ -211,6 +229,7 @@ function normalizeServerConfig(name: string, raw: Record<string, unknown>): McpS
   if (!command && !url) return null;
   const sandbox = optionalSandboxConfig(raw.sandbox);
   const transport = knownValue<NonNullable<McpServerConfig['transport']>>(name, 'transport', raw.transport, MCP_HTTP_TRANSPORTS);
+  const clientMetadataUrl = optionalClientMetadataUrl(name, raw.clientMetadataUrl);
   return {
     name,
     command,
@@ -219,6 +238,7 @@ function normalizeServerConfig(name: string, raw: Record<string, unknown>): McpS
     args: optionalStringArray(raw.args) ?? [],
     env: optionalStringRecord(raw.env),
     headers: optionalStringRecord(raw.headers),
+    ...(clientMetadataUrl !== undefined ? { clientMetadataUrl } : {}),
     role: knownValue<NonNullable<McpServerConfig['role']>>(name, 'role', raw.role, MCP_SERVER_ROLES),
     trustMode: knownValue<NonNullable<McpServerConfig['trustMode']>>(name, 'trustMode', raw.trustMode, MCP_TRUST_MODES),
     allowedPaths: optionalStringArray(raw.allowedPaths),
@@ -307,8 +327,9 @@ function describeEntry(entry: unknown): string {
 /** One goodvibes-format entry, or null when it lacks a name, or a command or url, or has a field of the wrong type. */
 function readServerEntry(entry: unknown): McpServerConfig | null {
   if (!isServerEntry(entry)) return null;
-  const { role, trustMode, transport, headers, deniedTools, allowedTools, sandbox, ...rest } = entry;
+  const { role, trustMode, transport, headers, clientMetadataUrl, deniedTools, allowedTools, sandbox, ...rest } = entry;
   const knownHeaders = optionalStringRecord(headers);
+  const knownClientMetadataUrl = optionalClientMetadataUrl(entry.name, clientMetadataUrl);
   const knownDenied = toolNameList(deniedTools);
   const knownAllowed = toolNameList(allowedTools);
   const knownRole = knownValue<NonNullable<McpServerConfig['role']>>(entry.name, 'role', role, MCP_SERVER_ROLES);
@@ -319,6 +340,7 @@ function readServerEntry(entry: unknown): McpServerConfig | null {
     ...rest,
     ...(knownTransport !== undefined ? { transport: knownTransport } : {}),
     ...(knownHeaders !== undefined ? { headers: knownHeaders } : {}),
+    ...(knownClientMetadataUrl !== undefined ? { clientMetadataUrl: knownClientMetadataUrl } : {}),
     ...(knownRole !== undefined ? { role: knownRole } : {}),
     ...(knownTrust !== undefined ? { trustMode: knownTrust } : {}),
     ...(knownDenied !== undefined ? { deniedTools: knownDenied } : {}),
@@ -328,7 +350,7 @@ function readServerEntry(entry: unknown): McpServerConfig | null {
 }
 
 /** Fields this module models; anything else in a file is the user's and is carried through a rewrite. */
-const MODELLED_SERVER_FIELDS = new Set(['name', 'command', 'url', 'transport', 'args', 'env', 'headers', 'role', 'trustMode', 'allowedPaths', 'allowedHosts', 'toolTimeoutMs', 'deniedTools', 'allowedTools', 'sandbox', 'disabled']);
+const MODELLED_SERVER_FIELDS = new Set(['name', 'command', 'url', 'transport', 'args', 'env', 'headers', 'clientMetadataUrl', 'role', 'trustMode', 'allowedPaths', 'allowedHosts', 'toolTimeoutMs', 'deniedTools', 'allowedTools', 'sandbox', 'disabled']);
 
 function readUnmodelledFields(path: string): Map<string, Record<string, unknown>> {
   const found = new Map<string, Record<string, unknown>>();
@@ -427,6 +449,31 @@ function readMcpConfigAtPath(path: string): McpConfig {
   return { servers: servers ?? [] };
 }
 
+/** Validate an HTTP/SSE MCP server URL (http/https only, no userinfo credentials, no cloud metadata host). */
+function mcpServerUrlProblem(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x20\x7f]/.test(trimmed)) {
+    return 'MCP server url must not contain control characters or whitespace.';
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return 'MCP server url must be a valid http(s) URL.';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `MCP server url must use http: or https: (got ${parsed.protocol}).`;
+  }
+  if (parsed.username || parsed.password) {
+    return 'MCP server url must not contain embedded userinfo credentials (pass credentials in headers instead).';
+  }
+  const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (isCloudMetadataAddress(bareHost)) {
+    return `MCP server url host '${bareHost}' is a cloud metadata address and is not allowed.`;
+  }
+  return null;
+}
+
 function assertServerConfig(server: McpServerConfig): void {
   const nameProblem = serverNameProblem(server.name);
   if (nameProblem) throw new Error(nameProblem);
@@ -438,6 +485,9 @@ function assertServerConfig(server: McpServerConfig): void {
   }
   if (server.transport !== undefined && !MCP_HTTP_TRANSPORTS.has(server.transport)) {
     throw new Error(`MCP server transport '${server.transport}' is not one of: ${[...MCP_HTTP_TRANSPORTS].join(', ')}.`);
+  }
+  if (server.clientMetadataUrl !== undefined) {
+    validateClientIdMetadataUrl(server.clientMetadataUrl);
   }
   if (server.toolTimeoutMs !== undefined && !isToolTimeout(server.toolTimeoutMs)) {
     throw new Error('MCP server toolTimeoutMs must be a whole number of milliseconds, 0 for no deadline.');
@@ -452,6 +502,10 @@ function assertServerConfig(server: McpServerConfig): void {
   const hasUrl = Boolean(server.url?.trim());
   if (!hasCommand && !hasUrl) throw new Error('MCP server needs a command (stdio) or a url (HTTP).');
   if (hasCommand && hasUrl) throw new Error('MCP server may set command (stdio) or url (HTTP), not both.');
+  if (hasUrl) {
+    const urlProblem = mcpServerUrlProblem(server.url!);
+    if (urlProblem) throw new Error(urlProblem);
+  }
 }
 
 /**
@@ -476,6 +530,7 @@ function writeMcpConfigFile(path: string, config: McpConfig, removedName?: strin
         ...(server.args !== undefined ? { args: [...server.args] } : {}),
         ...(server.env !== undefined ? { env: { ...server.env } } : {}),
         ...(server.headers !== undefined ? { headers: { ...server.headers } } : {}),
+        ...(server.clientMetadataUrl !== undefined ? { clientMetadataUrl: server.clientMetadataUrl } : {}),
         ...(server.role !== undefined ? { role: server.role } : {}),
         ...(server.trustMode !== undefined ? { trustMode: server.trustMode } : {}),
         ...(server.allowedPaths !== undefined ? { allowedPaths: [...server.allowedPaths] } : {}),
@@ -861,6 +916,7 @@ function isServerEntry(s: unknown): s is McpServerConfig {
   if (srv['command'] !== undefined && typeof srv['command'] !== 'string') return false;
   if (srv['url'] !== undefined && typeof srv['url'] !== 'string') return false;
   if (srv['transport'] !== undefined && typeof srv['transport'] !== 'string') return false;
+  if (srv['clientMetadataUrl'] !== undefined && typeof srv['clientMetadataUrl'] !== 'string') return false;
   if (srv['args'] !== undefined) {
     if (!Array.isArray(srv['args'])) return false;
     if (!srv['args'].every((a: unknown) => typeof a === 'string')) return false;

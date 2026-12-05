@@ -41,6 +41,7 @@ import {
 } from '@goodvibes/engine/platform/platform/rewind';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils/native-error-summary';
 import { logger, readDocument, writeDocument } from '@goodvibes/engine/platform/platform/utils';
+import { rewindOperationsTotal } from '@goodvibes/engine/platform/platform/runtime/observability';
 import { join } from 'node:path';
 import type { WorkspaceCheckpointManager } from '@goodvibes/engine/platform/platform/workspace';
 import { commandRefusal } from '@goodvibes/engine/terminal-shell/command-confirmation';
@@ -250,10 +251,18 @@ export async function undoLastRewind(ctx: CommandContext): Promise<RewindReversa
 }
 
 async function undoLastRewindNow(ctx: CommandContext): Promise<RewindReversalResult> {
-  if (ctx.isGenerating?.()) return { handled: true, message: BUSY_MESSAGE('undoing the rewind') };
+  const recordUndo = (
+    outcome: 'refused' | 'success' | 'error',
+    result: RewindReversalResult,
+  ): RewindReversalResult => {
+    rewindOperationsTotal.add(1, { operation: 'undo', outcome });
+    return result;
+  };
+
+  if (ctx.isGenerating?.()) return recordUndo('refused', { handled: true, message: BUSY_MESSAGE('undoing the rewind') });
   const state = stateFor(ctx);
   const receipt = state.undo.pop();
-  if (!receipt) return { handled: false, message: 'No applied rewind to undo. (Bare /undo removes the last conversation turn.)' };
+  if (!receipt) return recordUndo('refused', { handled: false, message: 'No applied rewind to undo. (Bare /undo removes the last conversation turn.)' });
 
   // The pre-rewind copy replaces the whole conversation, so it is only safe
   // while nothing newer has been added since the rewind. Nothing is touched
@@ -261,7 +270,7 @@ async function undoLastRewindNow(ctx: CommandContext): Promise<RewindReversalRes
   const since = receipt.undo.conversation ? state.convPort.messagesSinceRewind(receipt.undo.conversation.undoSnapshotId) : 0;
   if (since !== null && since !== 0) {
     state.undo.push(receipt);
-    return { handled: true, message: `Undo rewind refused: the conversation has ${since > 0 ? `${since} newer message${since === 1 ? '' : 's'}` : 'changed'} since the rewind, and restoring the earlier copy would discard ${since > 0 ? 'them' : 'that change'}. Nothing was changed. Copy what you need, or use /fork to keep this conversation, before rewinding again.` };
+    return recordUndo('refused', { handled: true, message: `Undo rewind refused: the conversation has ${since > 0 ? `${since} newer message${since === 1 ? '' : 's'}` : 'changed'} since the rewind, and restoring the earlier copy would discard ${since > 0 ? 'them' : 'that change'}. Nothing was changed. Copy what you need, or use /fork to keep this conversation, before rewinding again.` });
   }
 
   const mgr = ctx.workspace.workspaceCheckpointManager;
@@ -271,27 +280,27 @@ async function undoLastRewindNow(ctx: CommandContext): Promise<RewindReversalRes
       takingBack = await askAboutOtherSessions(ctx, mgr, receipt.undo.files.restoreCheckpointId, 'Undo the rewind');
     } catch (error) {
       state.undo.push(receipt);
-      return { handled: true, message: summarizeError(error) };
+      return recordUndo('error', { handled: true, message: summarizeError(error) });
     }
     if (takingBack === 'cancelled') {
       state.undo.push(receipt);
-      return { handled: true, message: 'Undo rewind cancelled: nothing changed, and the other sessions\' changes are kept. The rewind is still listed under /undo rewind.' };
+      return recordUndo('refused', { handled: true, message: 'Undo rewind cancelled: nothing changed, and the other sessions\' changes are kept. The rewind is still listed under /undo rewind.' });
     }
     const answer = await confirmFileRestore(ctx, mgr, receipt.undo.files.restoreCheckpointId, 'Undo the rewind: put the files back as they were before it?');
     if (answer !== 'confirmed' || ctx.isGenerating?.()) {
       state.undo.push(receipt);
-      return {
+      return recordUndo('refused', {
         handled: true,
         message: answer === 'no-preview' ? NO_PREVIEW_MESSAGE('Undo rewind')
           : answer === 'cancelled' ? 'Undo rewind cancelled: nothing changed. The rewind is still listed under /undo rewind.'
           : BUSY_MESSAGE('undoing the rewind'),
-      };
+      });
     }
     // The question took time: a message added meanwhile is checked again before anything changes.
     const sinceConfirm = receipt.undo.conversation ? state.convPort.messagesSinceRewind(receipt.undo.conversation.undoSnapshotId) : 0;
     if (sinceConfirm !== null && sinceConfirm !== 0) {
       state.undo.push(receipt);
-      return { handled: true, message: `Undo rewind refused: the conversation changed while you were asked (${sinceConfirm > 0 ? `${sinceConfirm} newer message${sinceConfirm === 1 ? '' : 's'}` : 'an edit'}). Nothing was changed.` };
+      return recordUndo('refused', { handled: true, message: `Undo rewind refused: the conversation changed while you were asked (${sinceConfirm > 0 ? `${sinceConfirm} newer message${sinceConfirm === 1 ? '' : 's'}` : 'an edit'}). Nothing was changed.` });
     }
   }
   const parts: string[] = [];
@@ -321,7 +330,7 @@ async function undoLastRewindNow(ctx: CommandContext): Promise<RewindReversalRes
     }
   } catch (err) {
     state.undo.push(receipt);
-    return { handled: true, message: `Undo rewind failed: ${summarizeError(err)}` };
+    return recordUndo('error', { handled: true, message: `Undo rewind failed: ${summarizeError(err)}` });
   }
   if (filesFailed) {
     // Files that could not be put back mean the undo did not complete; keep it retryable.
@@ -331,23 +340,23 @@ async function undoLastRewindNow(ctx: CommandContext): Promise<RewindReversalRes
     const conversationDone = receipt.undo.conversation !== null && !conversationFailed;
     state.undo.push(conversationDone ? { ...receipt, undo: { ...receipt.undo, conversation: null } } : receipt);
     ctx.renderRequest();
-    return {
+    return recordUndo('error', {
       handled: true,
       message: `Rewind only partly undone: ${parts.join(', ')}; could not restore ${filesFailed}${conversationFailed ? '; the conversation could not be restored either' : ''}. The rewind is still listed under /undo rewind.`,
-    };
+    });
   }
   if (conversationFailed) {
     // Half an undo is reported as half, and the receipt stays undoable.
     state.undo.push(receipt);
     ctx.renderRequest();
-    return {
+    return recordUndo('error', {
       handled: true,
       message: `Rewind only partly undone: ${parts.join(', ') || 'no files were reversed'}; the conversation could not be restored (its pre-rewind copy is gone). The rewind is still listed under /undo rewind.`,
-    };
+    });
   }
   state.redo.push(receipt);
   ctx.renderRequest();
-  return { handled: true, message: `Rewind undone: ${parts.join(', ') || 'nothing to reverse'}. Use /redo rewind to re-apply.` };
+  return recordUndo('success', { handled: true, message: `Rewind undone: ${parts.join(', ') || 'nothing to reverse'}. Use /redo rewind to re-apply.` });
 }
 
 export async function redoLastRewind(ctx: CommandContext): Promise<RewindReversalResult> {
@@ -565,7 +574,13 @@ export async function rewindToTurn(ctx: CommandContext, input: { readonly turn: 
   }
   const receipt = result.receipt;
   if (!receipt) throw commandRefusal(`Nothing changed: ${result.refusal?.reason ?? 'the plan shown no longer matches the conversation'}.`, '/checkpoint rewind shows the plan again.');
-  if (takingBack && receipt.files) await takingBack.tell(receipt.undo.files?.restoreCheckpointId ?? null);
+  if (
+    takingBack
+    && receipt.files
+    && (receipt.files.restored || receipt.files.restoredFileCount > 0 || receipt.files.removedFileCount > 0)
+  ) {
+    await takingBack.tell(receipt.undo.files?.restoreCheckpointId ?? null);
+  }
   if (undoAvailable(receipt)) {
     state.undo.push(receipt);
     state.redo.length = 0; // a fresh apply invalidates the redo stack
@@ -573,10 +588,15 @@ export async function rewindToTurn(ctx: CommandContext, input: { readonly turn: 
   }
   // addTypedSystemMessage persists the receipt into real session history
   // (indexed by getTranscriptEventIndex + save/load), and the [Rewind] prefix
-  // is force-surfaced inline (system-message-router.ts).
+  // is force-surfaced inline (system-message-router.ts). Sync the post-rewind
+  // baseline immediately after so `/undo rewind` is not falsely refused for the
+  // receipt notice itself.
   ctx.session.conversationManager.addTypedSystemMessage(
     buildRewindReceiptBlock({ ...receipt, undoAvailable: undoAvailable(receipt) }),
     'operational',
   );
+  if (receipt.undo.conversation) {
+    await state.convPort.syncAfterSnapshot?.(receipt.undo.conversation.undoSnapshotId);
+  }
   ctx.renderRequest();
 }

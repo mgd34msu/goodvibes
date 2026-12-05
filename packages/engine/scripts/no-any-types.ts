@@ -33,8 +33,8 @@ import { resolve, relative, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-// ANY_CHECK_ROOT lets a test point the gate at a fixture tree.
-const REPO_ROOT = process.env['ANY_CHECK_ROOT'] ?? resolve(__dirname, '..');
+// ANY_CHECK_ROOT lets a test point the gate at a fixture tree; default is the full monorepo root.
+const REPO_ROOT = process.env['ANY_CHECK_ROOT'] ?? resolve(__dirname, '../../..');
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
@@ -128,7 +128,7 @@ function walkSourceFiles(dir: string): string[] {
   for (const entry of entries) {
     const full = resolve(dir, entry.name);
     if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) results.push(...walkSourceFiles(full));
+      if (!entry.name.startsWith('.') && !SKIP_DIRS.has(entry.name)) results.push(...walkSourceFiles(full));
     } else if (entry.isFile() && SOURCE_EXTENSIONS.has(extname(entry.name))) {
       results.push(full);
     }

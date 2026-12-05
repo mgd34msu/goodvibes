@@ -16,20 +16,26 @@ export interface McpProcessSpec {
   wrapper?: readonly string[] | undefined;
 }
 
+export interface McpToolAnnotations {
+  readonly title?: string | undefined;
+  readonly readOnlyHint?: boolean | undefined;
+  readonly destructiveHint?: boolean | undefined;
+  readonly idempotentHint?: boolean | undefined;
+  readonly openWorldHint?: boolean | undefined;
+}
+
 export interface McpToolInfo {
   name: string;
   description: string;
+  title?: string | undefined;
+  outputSchema?: Record<string, unknown> | undefined;
+  /** Server-declared presentation hints; never a permission grant. */
+  annotations?: McpToolAnnotations | undefined;
+  _meta?: Record<string, unknown> | undefined;
 }
 
 export interface McpToolSchema extends McpToolInfo {
   inputSchema: Record<string, unknown>;
-  /** Server-declared presentation hints; never a permission grant. */
-  annotations?: {
-    readonly readOnlyHint?: boolean | undefined;
-    readonly destructiveHint?: boolean | undefined;
-    readonly idempotentHint?: boolean | undefined;
-    readonly openWorldHint?: boolean | undefined;
-  } | undefined;
 }
 
 /** A listed tool the client left out of its catalog, and why it cannot be called. */
@@ -117,6 +123,25 @@ export type McpElicitationResolver = (input: {
  */
 export type McpClientPhase = 'idle' | 'starting' | 'negotiating' | 'ready' | 'restart-wait' | 'gave-up' | 'closed';
 
+/** Bidirectional newline-delimited JSON-RPC channel backing a remote stdio MCP server (e.g. over SSH). */
+export interface McpRemoteStdioChannel {
+  send(line: string): void;
+  onMessage(cb: (line: string) => void): void;
+  onExit(cb: (code: number | null, signal?: string | null) => void): void;
+  close(): Promise<void>;
+}
+
+/** Spawns a remote stdio MCP server channel (e.g. SSH `client.spawnMcp`). */
+export type McpRemoteStdioSpawner = (
+  options: {
+    readonly command: string;
+    readonly args: readonly string[];
+    readonly cwd?: string | undefined;
+    readonly env?: Record<string, string> | undefined;
+  },
+  signal?: AbortSignal,
+) => Promise<McpRemoteStdioChannel>;
+
 export interface McpClientOptions {
   /** Live owner check immediately before every process spawn. */
   beforeProcessStart?: (() => void) | undefined;
@@ -136,6 +161,10 @@ export interface McpClientOptions {
    */
   onUnexpectedExit?: ((reason: string) => void) | undefined;
   processSpec?: McpProcessSpec | undefined;
+  /** Optional remote stdio channel spawner (e.g. SSH transport) used in place of local process spawn. */
+  remoteStdioSpawn?: McpRemoteStdioSpawner | undefined;
+  /** Owner-approved private/loopback hostnames for HTTP MCP SSRF checks. */
+  approvedPrivateHosts?: readonly string[] | undefined;
   onNotification?: ((notification: McpClientNotification) => void) | undefined;
   onServerRequest?: ((request: McpClientServerRequest) => void) | undefined;
   onUnhandledResponse?: ((response: McpClientUnhandledResponse) => void) | undefined;

@@ -900,8 +900,12 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     jevTruthNotesTotal.add(1, { truth_kind: 'owner' });
     sandboxExecutionsTotal.add(1, { sandbox_backend: 'bubblewrap', outcome: 'ok' });
     sandboxEgressTotal.add(1, { egress_action: 'allow' });
+    sandboxEgressTotal.add(Number.NaN, { egress_action: 'allow' });
+    sandboxEgressTotal.add(Number.POSITIVE_INFINITY, { egress_action: 'deny' });
     codemodeRunsTotal.add(1, { outcome: 'success' });
     codemodeDurationMs.record(25, { outcome: 'success' });
+    codemodeDurationMs.record(Number.NaN, { outcome: 'success' });
+    codemodeDurationMs.record(Number.POSITIVE_INFINITY, { outcome: 'success' });
     mcpHttpRequestsTotal.add(1, { mcp_method: 'POST', status_class: '2xx' });
     const snap = snapshotMetrics();
     expect(snap.counters['llm.requests.started']).toBe(1);
@@ -914,9 +918,9 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     });
     expect((snap.counters['jev.truth_notes.total'] as Record<string, number>)['owner']).toBe(1);
     expect((snap.counters['sandbox.executions.total'] as Record<string, number>)['ok']).toBe(1);
-    expect((snap.counters['sandbox.egress.total'] as Record<string, number>)['allow']).toBe(1);
-    expect((snap.counters['codemode.runs.total'] as Record<string, number>)['success']).toBe(1);
-    expect((snap.counters['mcp.http.requests.total'] as Record<string, number>)['2xx']).toBe(1);
+    expect(snap.counters['sandbox.egress.total']).toEqual({ allow: 1, deny: 0, dns_error: 0, total: 1 });
+    expect(snap.counters['codemode.runs.total']).toEqual({ success: 1, error: 0, total: 1 });
+    expect(snap.counters['mcp.http.requests.total']).toEqual({ '2xx': 1, '4xx': 0, '5xx': 0, total: 1 });
     expect(snap.counters['rewind.operations.total']).toEqual({
       plan: 2,
       apply: 4,
@@ -942,5 +946,153 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     );
     expect(defScan.length).toBe(1);
     expect(defScan[0]!.rule).toContain('default import from timers/promises');
+  });
+
+  test('UnifiedRewindService scope=both refuses empty checkpoints or missing conversation port and rolls back files on conversation rewind failure', async () => {
+    // 1. Empty checkpoint list with turnId reports unmatchedTurn and refuses scope='both' before mutating conversation
+    let conversationRewound = 0;
+    const emptyFilesService = new UnifiedRewindService({
+      workspace: {
+        async list() { return []; },
+        async diff() { return { files: [] }; },
+        async restore(id: string) {
+          return { checkpointId: id, safetyCheckpointId: 'cp-safety', restoredFiles: [], removedFiles: [] };
+        },
+      },
+      conversation: {
+        async preview() { return { available: true, messagesToDrop: 2, messagesRemaining: 4, revision: 'rev-1' }; },
+        async rewind() {
+          conversationRewound++;
+          return { available: true, droppedMessages: 2, undoSnapshotId: 'undo-1' };
+        },
+      },
+    });
+    const emptyPlan = await emptyFilesService.plan({ sessionId: 'sess-empty', turnId: 'turn-7' }, 'both');
+    expect(emptyPlan.warnings.some((w) => w.includes('turn-7'))).toBe(true);
+    const emptyApply = await emptyFilesService.apply(
+      { sessionId: 'sess-empty', turnId: 'turn-7' },
+      'both',
+      { confirmToken: emptyPlan.token },
+    );
+    expect(emptyApply.refused).toBe(true);
+    expect(emptyApply.refusal?.options).toEqual(['conversation']);
+    expect(conversationRewound).toBe(0);
+
+    // 2. Missing conversation port refuses scope='both' BEFORE restoring files
+    const restoredNoConv: string[] = [];
+    const noConvService = new UnifiedRewindService({
+      workspace: {
+        async list() { return [{ id: 'cp-1', turnId: 'turn-1', createdAt: 100, label: 'cp1' }]; },
+        async diff() { return { files: ['a.ts'] }; },
+        async restore(id: string) {
+          restoredNoConv.push(id);
+          return { checkpointId: id, safetyCheckpointId: 'cp-safety', restoredFiles: ['a.ts'], removedFiles: [] };
+        },
+      },
+    });
+    const noConvPlan = await noConvService.plan({ sessionId: 'sess-noconv', turnId: 'turn-1' }, 'both');
+    const noConvApply = await noConvService.apply(
+      { sessionId: 'sess-noconv', turnId: 'turn-1' },
+      'both',
+      { confirmToken: noConvPlan.token },
+    );
+    expect(noConvApply.refused).toBe(true);
+    expect(noConvApply.refusal?.options).toEqual(['files']);
+    expect(restoredNoConv).toEqual([]);
+
+    // 3. When applyFiles fails (failedPaths > 0), skip applyConversation completely
+    let convCallsOnFileFail = 0;
+    const partialFileFailService = new UnifiedRewindService({
+      workspace: {
+        async list() { return [{ id: 'cp-1', turnId: 'turn-1', createdAt: 100, label: 'cp1' }]; },
+        async diff() { return { files: ['a.ts'] }; },
+        async restore(id: string) {
+          return {
+            checkpointId: id,
+            safetyCheckpointId: 'cp-safety-partial',
+            restoredFiles: [],
+            removedFiles: [],
+            failedPaths: [{ path: 'a.ts', reason: 'EACCES' }],
+          };
+        },
+      },
+      conversation: {
+        async preview() { return { available: true, messagesToDrop: 1, messagesRemaining: 2, revision: 'rev-1' }; },
+        async rewind() {
+          convCallsOnFileFail++;
+          return { available: true, droppedMessages: 1, undoSnapshotId: 'u-1' };
+        },
+      },
+    });
+    const failPlan = await partialFileFailService.plan({ sessionId: 'sess-f', turnId: 'turn-1' }, 'both');
+    const failApply = await partialFileFailService.apply(
+      { sessionId: 'sess-f', turnId: 'turn-1' },
+      'both',
+      { confirmToken: failPlan.token },
+    );
+    expect(failApply.refused).toBe(false);
+    expect(failApply.receipt?.files?.restored).toBe(false);
+    expect(failApply.receipt?.conversation?.rewound).toBe(false);
+    expect(convCallsOnFileFail).toBe(0);
+
+    // 4. When applyFiles succeeds and applyConversation fails (either throws or returns available: false),
+    //    automatically roll back workspace files using undoFiles.restoreCheckpointId.
+    for (const mode of ['throws', 'unavailable'] as const) {
+      resetMetrics();
+      const restoreLog: Array<{ id: string; safetyCheckpoint?: boolean | undefined }> = [];
+      const rollbackService = new UnifiedRewindService({
+        workspace: {
+          async list() { return [{ id: 'cp-target', turnId: 'turn-2', createdAt: 200, label: 'cp2' }]; },
+          async diff() { return { files: ['b.ts'] }; },
+          async restore(id: string, opts?: { readonly safetyCheckpoint?: boolean | undefined }) {
+            restoreLog.push({ id, safetyCheckpoint: opts?.safetyCheckpoint });
+            return {
+              checkpointId: id,
+              safetyCheckpointId: opts?.safetyCheckpoint ? 'cp-safety-undo' : null,
+              restoredFiles: ['b.ts'],
+              removedFiles: [],
+            };
+          },
+        },
+        conversation: {
+          async preview() { return { available: true, messagesToDrop: 2, messagesRemaining: 3, revision: 'rev-2' }; },
+          async rewind() {
+            if (mode === 'throws') throw new Error('store disk full');
+            return { available: false, unavailableReason: 'revision drifted', droppedMessages: 0, undoSnapshotId: '' };
+          },
+        },
+      });
+      const plan = await rollbackService.plan({ sessionId: `sess-rb-${mode}`, turnId: 'turn-2' }, 'both');
+      const apply = await rollbackService.apply(
+        { sessionId: `sess-rb-${mode}`, turnId: 'turn-2' },
+        'both',
+        { confirmToken: plan.token },
+      );
+      expect(apply.refused).toBe(false);
+      expect(restoreLog).toEqual([
+        { id: 'cp-target', safetyCheckpoint: true },
+        { id: 'cp-safety-undo', safetyCheckpoint: false },
+      ]);
+      expect(apply.receipt?.files).toEqual({
+        restored: false,
+        checkpointId: null,
+        safetyCheckpointId: null,
+        restoredFileCount: 0,
+        removedFileCount: 0,
+      });
+      expect(apply.receipt?.conversation?.rewound).toBe(false);
+      expect(apply.receipt?.undo.files).toBeNull();
+      expect(apply.receipt?.warnings.some((w) => w.includes('automatically rolled back') && w.includes('cp-safety-undo'))).toBe(true);
+      const metricsSnap = snapshotMetrics();
+      expect(metricsSnap.counters['rewind.operations.total']).toEqual({
+        plan: 1,
+        apply: 1,
+        undo: 0,
+        success: 1,
+        refused: 0,
+        error: 1,
+        total: 2,
+      });
+    }
   });
 });

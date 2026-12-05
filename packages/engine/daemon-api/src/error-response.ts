@@ -37,6 +37,8 @@ export interface JsonErrorResponseOptions {
    * structure alone; {@link readErrorResponseBody} supplies it.
    */
   readonly failure?: FailureConclusions | undefined;
+  /** Optional extra HTTP headers to attach to the JSON error response (e.g. `WWW-Authenticate`). */
+  readonly headers?: Readonly<Record<string, string>> | undefined;
 }
 
 interface StructuredErrorLike {
@@ -631,14 +633,17 @@ export const AUTHENTICATION_REQUIRED_GUIDANCE = 'Authenticate with the operator 
  * default next step where the credential is a different one (a remote peer
  * token) or must arrive another way (on a WebSocket upgrade).
  */
-export function authenticationRequiredResponse(guidance: string = AUTHENTICATION_REQUIRED_GUIDANCE): Response {
+export function authenticationRequiredResponse(
+  guidance: string = AUTHENTICATION_REQUIRED_GUIDANCE,
+  options?: { readonly headers?: Readonly<Record<string, string>> | undefined },
+): Response {
   return jsonErrorResponse({
     error: 'Authentication required',
     code: 'AUTH_REQUIRED',
     category: 'authentication',
     source: 'runtime',
     guidance,
-  }, { status: 401 });
+  }, { status: 401, ...(options?.headers ? { headers: options.headers } : {}) });
 }
 
 /**
@@ -710,7 +715,7 @@ function responseFor(body: StructuredDaemonErrorBody, options: JsonErrorResponse
   const status = options.status ?? body.status ?? 500;
   return Response.json(
     Object.assign(Object.create(null) as Record<string, unknown>, body, { status }),
-    { status },
+    { status, ...(options.headers ? { headers: options.headers } : {}) },
   );
 }
 

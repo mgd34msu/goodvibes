@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "GoodVibes Operator API",
-    "version": "3.9.0",
-    "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 683 cataloged methods: 546 with dedicated REST bindings, 137 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
+    "version": "3.9.1",
+    "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 687 cataloged methods: 550 with dedicated REST bindings, 137 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
   },
   "servers": [
     {
@@ -106599,6 +106599,9 @@
                               "type": "string"
                             }
                           },
+                          "clientMetadataUrl": {
+                            "type": "string"
+                          },
                           "role": {
                             "anyOf": [
                               {
@@ -106863,6 +106866,354 @@
         "x-idempotent": true
       }
     },
+    "/api/mcp/servers/{serverName}/oauth/authenticate": {
+      "post": {
+        "operationId": "mcp.servers.oauth.authenticate",
+        "summary": "Begin MCP Server OAuth Sign-In",
+        "description": "Start an interactive OAuth 2.1 PKCE sign-in flow for an HTTP/SSE MCP server and return the browser authorization URL immediately while the loopback callback listener completes token exchange and reconnect in the background. Owner-only act: refused for the Agent's model.",
+        "tags": [
+          "mcp"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "serverName": {
+                      "type": "string"
+                    },
+                    "authorizationUrl": {
+                      "type": "string"
+                    },
+                    "issuer": {
+                      "type": "string"
+                    },
+                    "redirectUri": {
+                      "type": "string"
+                    },
+                    "pending": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "serverName",
+                    "authorizationUrl",
+                    "issuer",
+                    "redirectUri",
+                    "pending"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-access": "admin",
+        "x-transport": [
+          "http",
+          "ws"
+        ],
+        "x-scopes": [
+          "write:mcp"
+        ],
+        "x-effect": "write",
+        "parameters": [
+          {
+            "name": "serverName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "serverName": {
+                    "type": "string"
+                  },
+                  "serverUrl": {
+                    "type": "string"
+                  },
+                  "clientId": {
+                    "type": "string"
+                  },
+                  "clientSecret": {
+                    "type": "string"
+                  },
+                  "clientMetadataUrl": {
+                    "type": "string"
+                  },
+                  "clientName": {
+                    "type": "string"
+                  },
+                  "scopes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "timeoutMs": {
+                    "type": "number"
+                  },
+                  "reconnect": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "serverName"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mcp/servers/{serverName}/oauth/discovery": {
+      "get": {
+        "operationId": "mcp.servers.oauth.discovery.get",
+        "summary": "Get MCP Server OAuth Discovery Metadata",
+        "description": "Return cached RFC 9728 / RFC 8414 OAuth discovery metadata and Bearer challenge state for an HTTP/SSE MCP server. Admin only.",
+        "tags": [
+          "mcp"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "serverName": {
+                      "type": "string"
+                    },
+                    "discovery": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "resourceUrl": {
+                              "type": "string"
+                            },
+                            "challenge": {
+                              "type": "object",
+                              "properties": {
+                                "scheme": {
+                                  "type": "string"
+                                },
+                                "resourceMetadataUrl": {
+                                  "type": "string"
+                                },
+                                "scope": {
+                                  "type": "string"
+                                },
+                                "realm": {
+                                  "type": "string"
+                                },
+                                "error": {
+                                  "type": "string"
+                                },
+                                "errorDescription": {
+                                  "type": "string"
+                                },
+                                "raw": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "scheme",
+                                "raw"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "resourceMetadataUrl": {
+                              "type": "string"
+                            },
+                            "resourceMetadata": {
+                              "type": "object",
+                              "properties": {
+                                "resource": {
+                                  "type": "string"
+                                },
+                                "authorization_servers": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "scopes_supported": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "bearer_methods_supported": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "resource_documentation": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "resource",
+                                "authorization_servers"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "authorizationServerUrl": {
+                              "type": "string"
+                            },
+                            "authorizationServerMetadataUrl": {
+                              "type": "string"
+                            },
+                            "authorizationServer": {
+                              "type": "object",
+                              "properties": {
+                                "issuer": {
+                                  "type": "string"
+                                },
+                                "authorization_endpoint": {
+                                  "type": "string"
+                                },
+                                "token_endpoint": {
+                                  "type": "string"
+                                },
+                                "registration_endpoint": {
+                                  "type": "string"
+                                },
+                                "revocation_endpoint": {
+                                  "type": "string"
+                                },
+                                "jwks_uri": {
+                                  "type": "string"
+                                },
+                                "scopes_supported": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "response_types_supported": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "grant_types_supported": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "code_challenge_methods_supported": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "token_endpoint_auth_methods_supported": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "authorization_response_iss_parameter_supported": {
+                                  "type": "boolean"
+                                },
+                                "client_id_metadata_document_supported": {
+                                  "type": "boolean"
+                                }
+                              },
+                              "required": [
+                                "issuer",
+                                "authorization_endpoint",
+                                "token_endpoint"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "pkceSupported": {
+                              "type": "boolean"
+                            },
+                            "supportsDynamicClientRegistration": {
+                              "type": "boolean"
+                            },
+                            "scopes": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "required": [
+                            "resourceUrl",
+                            "resourceMetadataUrl",
+                            "resourceMetadata",
+                            "authorizationServerUrl",
+                            "authorizationServerMetadataUrl",
+                            "authorizationServer",
+                            "pkceSupported",
+                            "supportsDynamicClientRegistration",
+                            "scopes"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "serverName",
+                    "discovery"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-access": "admin",
+        "x-transport": [
+          "http",
+          "ws"
+        ],
+        "x-scopes": [
+          "read:mcp"
+        ],
+        "x-effect": "read",
+        "x-idempotent": true,
+        "parameters": [
+          {
+            "name": "serverName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
     "/api/mcp/servers/{serverName}/accept-tools": {
       "post": {
         "operationId": "mcp.servers.quarantine.accept",
@@ -107085,6 +107436,9 @@
                                 "items": {
                                   "type": "string"
                                 }
+                              },
+                              "clientMetadataUrl": {
+                                "type": "string"
                               },
                               "role": {
                                 "anyOf": [
@@ -107383,6 +107737,9 @@
                                   "type": "string"
                                 }
                               },
+                              "clientMetadataUrl": {
+                                "type": "string"
+                              },
                               "role": {
                                 "anyOf": [
                                   {
@@ -107642,6 +107999,9 @@
                             "additionalProperties": {
                               "type": "string"
                             }
+                          },
+                          "clientMetadataUrl": {
+                            "type": "string"
                           },
                           "role": {
                             "anyOf": [
@@ -107919,6 +108279,9 @@
                                 "items": {
                                   "type": "string"
                                 }
+                              },
+                              "clientMetadataUrl": {
+                                "type": "string"
                               },
                               "role": {
                                 "anyOf": [
@@ -108268,6 +108631,9 @@
                                   "type": "string"
                                 }
                               },
+                              "clientMetadataUrl": {
+                                "type": "string"
+                              },
                               "role": {
                                 "anyOf": [
                                   {
@@ -108615,6 +108981,9 @@
                                   "type": "string"
                                 }
                               },
+                              "clientMetadataUrl": {
+                                "type": "string"
+                              },
                               "role": {
                                 "anyOf": [
                                   {
@@ -108780,6 +109149,124 @@
                 "required": [
                   "serverName",
                   "toolName"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mcp/servers/{serverName}/repin-tools": {
+      "post": {
+        "operationId": "mcp.servers.tools.repin",
+        "summary": "Re-pin an MCP Server's Tool Schemas",
+        "description": "Explicitly re-pin all currently listed tool schemas for a connected MCP server after reviewing drifted definitions, clearing active drift blocks. Offers tools whose definitions changed, so it is the owner's own act: refused for the Agent's model.",
+        "tags": [
+          "mcp"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "serverName": {
+                      "type": "string"
+                    },
+                    "pins": {
+                      "type": "object",
+                      "properties": {
+                        "serverName": {
+                          "type": "string"
+                        },
+                        "endpoint": {
+                          "type": "string"
+                        },
+                        "updatedAt": {
+                          "type": "number"
+                        },
+                        "tools": {
+                          "type": "object",
+                          "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                              "name": {
+                                "type": "string"
+                              },
+                              "hash": {
+                                "type": "string"
+                              },
+                              "pinnedAt": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "name",
+                              "hash",
+                              "pinnedAt"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "serverName",
+                        "endpoint",
+                        "updatedAt",
+                        "tools"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "serverName",
+                    "pins"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-access": "admin",
+        "x-transport": [
+          "http",
+          "ws"
+        ],
+        "x-scopes": [
+          "write:mcp"
+        ],
+        "x-effect": "write",
+        "x-idempotent": true,
+        "parameters": [
+          {
+            "name": "serverName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "serverName": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "serverName"
                 ],
                 "additionalProperties": false
               }
@@ -108961,6 +109448,9 @@
                                 "items": {
                                   "type": "string"
                                 }
+                              },
+                              "clientMetadataUrl": {
+                                "type": "string"
                               },
                               "role": {
                                 "anyOf": [
@@ -109309,6 +109799,9 @@
                                   "type": "string"
                                 }
                               },
+                              "clientMetadataUrl": {
+                                "type": "string"
+                              },
                               "role": {
                                 "anyOf": [
                                   {
@@ -109644,6 +110137,9 @@
                                   "type": "string"
                                 }
                               },
+                              "clientMetadataUrl": {
+                                "type": "string"
+                              },
                               "role": {
                                 "anyOf": [
                                   {
@@ -109972,6 +110468,9 @@
                                   "type": "string"
                                 }
                               },
+                              "clientMetadataUrl": {
+                                "type": "string"
+                              },
                               "role": {
                                 "anyOf": [
                                   {
@@ -110147,6 +110646,9 @@
                           "type": "string"
                         }
                       },
+                      "clientMetadataUrl": {
+                        "type": "string"
+                      },
                       "role": {
                         "anyOf": [
                           {
@@ -110232,6 +110734,92 @@
             }
           }
         }
+      }
+    },
+    "/api/mcp/drifted-tools": {
+      "get": {
+        "operationId": "mcp.tools.drifted.list",
+        "summary": "List Drifted MCP Tools",
+        "description": "Return MCP tools whose schema or description drifted since they were pinned, optionally filtered by server name. Admin only.",
+        "tags": [
+          "mcp"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "driftedTools": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "serverName": {
+                            "type": "string"
+                          },
+                          "endpoint": {
+                            "type": "string"
+                          },
+                          "toolName": {
+                            "type": "string"
+                          },
+                          "expectedHash": {
+                            "type": "string"
+                          },
+                          "actualHash": {
+                            "type": "string"
+                          },
+                          "detectedAt": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "serverName",
+                          "endpoint",
+                          "toolName",
+                          "expectedHash",
+                          "actualHash",
+                          "detectedAt"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "driftedTools"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-access": "admin",
+        "x-transport": [
+          "http",
+          "ws"
+        ],
+        "x-scopes": [
+          "read:mcp"
+        ],
+        "x-effect": "read",
+        "x-idempotent": true,
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/mcp/tools": {
@@ -175884,6 +176472,22 @@
       "outputSchemaCoverage": "typed"
     },
     {
+      "id": "mcp.servers.oauth.authenticate",
+      "category": "mcp",
+      "access": "admin",
+      "rest": "POST /api/mcp/servers/{serverName}/oauth/authenticate",
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "mcp.servers.oauth.discovery.get",
+      "category": "mcp",
+      "access": "admin",
+      "rest": "GET /api/mcp/servers/{serverName}/oauth/discovery",
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
       "id": "mcp.servers.quarantine.accept",
       "category": "mcp",
       "access": "admin",
@@ -175940,6 +176544,14 @@
       "outputSchemaCoverage": "typed"
     },
     {
+      "id": "mcp.servers.tools.repin",
+      "category": "mcp",
+      "access": "admin",
+      "rest": "POST /api/mcp/servers/{serverName}/repin-tools",
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
       "id": "mcp.servers.tools.unblock",
       "category": "mcp",
       "access": "admin",
@@ -175968,6 +176580,14 @@
       "category": "mcp",
       "access": "admin",
       "rest": "POST /api/mcp/config/servers",
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "mcp.tools.drifted.list",
+      "category": "mcp",
+      "access": "admin",
+      "rest": "GET /api/mcp/drifted-tools",
       "inputSchemaCoverage": "typed",
       "outputSchemaCoverage": "typed"
     },

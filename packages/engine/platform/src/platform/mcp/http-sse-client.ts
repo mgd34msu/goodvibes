@@ -15,7 +15,12 @@
 import { executePolicyCheck } from '../gate/execute-policy-check.js';
 import { snapshotJudgmentInput } from '../gate/judgment-input.js';
 import type { ExternalOperationSource } from '../permissions/external-request.js';
-import { classifyResolvedAddress } from '../runtime/network/destination.js';
+import {
+  checkDestination,
+  isCloudMetadataAddress,
+  pinnedFetch,
+  type ResolvedAddress,
+} from '../runtime/network/destination.js';
 import { injectTraceContextHeaders } from '../runtime/telemetry/trace-context.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
@@ -31,8 +36,6 @@ import {
 /** Legacy HTTP+SSE specification revision. */
 export const MCP_HTTP_SSE_REVISION = '2024-11-05';
 
-/** Cloud metadata IP in CGNAT space refused alongside 169.254.169.254. */
-const CGNAT_CLOUD_METADATA_IP = '100.100.100.200';
 const MAX_JSON_RESPONSE_BYTES = 64 * 1024 * 1024;
 /** Maximum buffered bytes for a single SSE frame or unterminated line before refusing the stream. */
 export const DEFAULT_MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024;
@@ -96,6 +99,17 @@ export class McpRpcError extends Error {
   ) {
     super(message);
     this.name = 'McpRpcError';
+  }
+}
+
+/** Raised when an MCP HTTP/SSE endpoint responds with a 3xx redirect (refused to prevent SSRF / credential leakage). */
+export class McpHttpRedirectError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'McpHttpRedirectError';
   }
 }
 
@@ -256,6 +270,65 @@ export class SseEventParser {
 }
 
 /**
+ * Validate an MCP server HTTP/SSE URL: must be well-formed `http:` or `https:`,
+ * no control characters or whitespace, no embedded userinfo credentials, and
+ * never a cloud metadata literal (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`).
+ */
+export function validateMcpServerUrl(rawUrl: string): URL {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x20\x7f]/.test(trimmed)) {
+    throw new Error('MCP server URL must not be empty or contain control characters or whitespace');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid MCP server URL: '${rawUrl}'`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`MCP server URL scheme '${parsed.protocol}' is not allowed (only http: and https: are supported)`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('MCP server URL must not include embedded userinfo credentials (use headers instead)');
+  }
+  const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (isCloudMetadataAddress(bareHost)) {
+    throw new Error(`MCP server URL host '${bareHost}' is a cloud metadata address and is refused`);
+  }
+  return parsed;
+}
+
+/**
+ * Validate and resolve an MCP HTTP/SSE destination against platform SSRF rules
+ * (`checkDestination` with `owner-webhook` policy + loopback allowed for local dev servers),
+ * returning pinned DNS answers for TOCTOU-free fetching.
+ */
+export async function checkMcpHttpDestination(
+  rawUrl: string,
+  options: {
+    readonly approvedPrivateHosts?: readonly string[] | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly skipDnsLookup?: boolean | undefined;
+  } = {},
+): Promise<{ readonly url: string; readonly addresses: readonly ResolvedAddress[] }> {
+  const parsed = validateMcpServerUrl(rawUrl);
+  if (options.skipDnsLookup) {
+    return { url: parsed.toString(), addresses: [] };
+  }
+  const checked = await checkDestination(parsed, 'owner-webhook', {
+    approvedHosts: options.approvedPrivateHosts ?? [],
+    loopbackApproved: true,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  for (const answer of checked.addresses) {
+    if (isCloudMetadataAddress(answer.address)) {
+      throw new Error(`MCP server URL '${parsed.hostname}' resolved to cloud metadata address ${answer.address} and is refused`);
+    }
+  }
+  return { url: parsed.toString(), addresses: checked.addresses };
+}
+
+/**
  * Validate a legacy `event: endpoint` message URL against the SSE base URL:
  * resolves relative URLs against `baseUrl`, enforces http/https, forbids
  * embedded credentials, blocks cloud metadata addresses, and enforces strict
@@ -285,7 +358,7 @@ export function validateSseEndpointUrl(baseUrl: string, rawEndpoint: string): st
     throw new Error(`MCP SSE endpoint URL '${resolved.toString()}' does not match SSE origin '${base.origin}'`);
   }
   const bareHost = resolved.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (bareHost === CGNAT_CLOUD_METADATA_IP || classifyResolvedAddress(bareHost) === 'metadata') {
+  if (isCloudMetadataAddress(bareHost)) {
     throw new Error(`MCP SSE endpoint URL host '${bareHost}' is a cloud metadata address and is refused`);
   }
   return resolved.toString();
@@ -300,6 +373,7 @@ export interface McpHttpSseClientOptions {
   readonly handshakeTimeoutMs?: number | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly approvedPrivateHosts?: readonly string[] | undefined;
   readonly handlers?: McpHttpServerMessageHandlers | undefined;
   readonly onStreamClosed?: ((reason: string) => void) | undefined;
 }
@@ -360,8 +434,19 @@ export class McpHttpSseClient {
   private nextId = 1;
   private lastEventId: string | null = null;
   private readLoopDone: Promise<void> | null = null;
+  private readonly configuredHeaders: Record<string, string>;
 
-  constructor(private readonly options: McpHttpSseClientOptions) {}
+  constructor(private readonly options: McpHttpSseClientOptions) {
+    this.configuredHeaders = { ...(options.headers ?? {}) };
+  }
+
+  /** Swap or set the live `Authorization` header sent on subsequent HTTP/SSE requests. */
+  setAuthorizationHeader(value: string): void {
+    for (const key of Object.keys(this.configuredHeaders)) {
+      if (key.toLowerCase() === 'authorization') delete this.configuredHeaders[key];
+    }
+    this.configuredHeaders['Authorization'] = value;
+  }
 
   get isOpen(): boolean {
     return !this.closed && this.endpointUrl !== null && this.negotiatedProtocol !== null;
@@ -403,12 +488,23 @@ export class McpHttpSseClient {
     const openSignal = AbortSignal.any([this.lifetime.signal, handshakeController.signal]);
     let response: Response;
     try {
-      response = await executePolicyCheck(() => this.fetchImpl(this.options.url, {
+      const checked = await checkMcpHttpDestination(this.options.url, {
+        approvedPrivateHosts: this.options.approvedPrivateHosts,
+        signal: openSignal,
+        skipDnsLookup: Boolean(this.options.fetchImpl),
+      });
+      const requestInit: RequestInit = {
         method: 'GET',
         headers,
         redirect: 'manual',
         signal: this.lifetime.signal,
-      }), openSignal);
+      };
+      response = await executePolicyCheck(
+        () => this.options.fetchImpl
+          ? this.options.fetchImpl(checked.url, requestInit)
+          : pinnedFetch(checked.url, requestInit, checked.addresses),
+        openSignal,
+      );
     } catch (error) {
       clearTimeout(timer);
       this.closed = true;
@@ -421,7 +517,10 @@ export class McpHttpSseClient {
       await response.body?.cancel().catch(() => undefined);
       this.closed = true;
       this.lifetime.abort();
-      throw new Error(`MCP server '${this.options.serverName}': legacy SSE GET received HTTP ${response.status} redirect, which is refused`);
+      throw new McpHttpRedirectError(
+        response.status,
+        `MCP server '${this.options.serverName}': legacy SSE GET received HTTP ${response.status} redirect, which is refused`,
+      );
     }
     if (response.status === 401 || response.status === 403) {
       clearTimeout(timer);
@@ -556,7 +655,7 @@ export class McpHttpSseClient {
       if (response.status === 401 || response.status === 403) {
         await response.body?.cancel().catch(() => undefined);
         throw new McpHttpAuthError(this.options.serverName, method, response.status, response.headers.get('www-authenticate'), {
-          resourceUrl: this.endpointUrl,
+          resourceUrl: this.options.url,
         });
       }
       if (!response.ok) {
@@ -624,7 +723,7 @@ export class McpHttpSseClient {
 
   private withConfiguredHeaders(headers: Record<string, string>): Record<string, string> {
     const taken = new Set(Object.keys(headers).map((name) => name.toLowerCase()));
-    for (const [name, value] of Object.entries(this.options.headers ?? {})) {
+    for (const [name, value] of Object.entries(this.configuredHeaders)) {
       if (!taken.has(name.toLowerCase())) headers[name] = value;
     }
     return headers;
@@ -644,16 +743,30 @@ export class McpHttpSseClient {
     };
     const merged = this.withConfiguredHeaders(headers);
     injectTraceContextHeaders(merged);
-    const response = await executePolicyCheck(() => this.fetchImpl(target, {
+    const checked = await checkMcpHttpDestination(target, {
+      approvedPrivateHosts: this.options.approvedPrivateHosts,
+      signal,
+      skipDnsLookup: Boolean(this.options.fetchImpl),
+    });
+    const requestInit: RequestInit = {
       method: 'POST',
       headers: merged,
       body: JSON.stringify(body),
       redirect: 'manual',
       signal,
-    }), signal);
+    };
+    const response = await executePolicyCheck(
+      () => this.options.fetchImpl
+        ? this.options.fetchImpl(checked.url, requestInit)
+        : pinnedFetch(checked.url, requestInit, checked.addresses),
+      signal,
+    );
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => undefined);
-      throw new Error(`MCP server '${this.options.serverName}': legacy SSE POST received HTTP ${response.status} redirect, which is refused`);
+      throw new McpHttpRedirectError(
+        response.status,
+        `MCP server '${this.options.serverName}': legacy SSE POST received HTTP ${response.status} redirect, which is refused`,
+      );
     }
     return response;
   }

@@ -1,6 +1,6 @@
 # GoodVibes: overview, terms, architecture and where everything is stored
 
-This file describes GoodVibes release 3.9.0 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
+This file describes GoodVibes release 3.9.1 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
 
 How to read this file:
 
@@ -481,7 +481,7 @@ Terms used here:
 - The install directory is the directory that holds the programs. It is `~/.local/bin` unless an option changes it.
 - A release is a tagged GoodVibes version such as `v3.6.0`, published at `https://github.com/mgd34msu/goodvibes/releases`.
 
-This part describes release 3.9.0.
+This part describes release 3.9.1.
 
 ## Choosing an installation method
 
@@ -2586,7 +2586,7 @@ How each option behaves:
 | `--non-interactive` | Disables every interactive prompt and implies `--yes`. |
 | `--strict` | `doctor` only: also fail on advisory findings. Any other command ignores it. |
 | `-h, --help` | Prints help: first `Most used:` (start the app, `run "<prompt>"`, `pair`, `status`, `goodvibes-daemon update --check`; the Agent adds `setup`), then every command, the options and examples. `goodvibes help <command>` prints one command's help. |
-| `-v, --version` | Prints `goodvibes 3.9.0`. |
+| `-v, --version` | Prints `goodvibes 3.9.1`. |
 
 Only one of `--continue`, `--resume` and `--fork` may be given on one launch.
 
@@ -3143,7 +3143,7 @@ goodvibes completion fish > ~/.config/fish/completions/goodvibes.fish
 ### `goodvibes help` and `goodvibes version`
 
 `goodvibes help` prints the overview; `goodvibes help <command>` prints one command's usage and examples.
-`goodvibes version` prints `goodvibes 3.9.0`.
+`goodvibes version` prints `goodvibes 3.9.1`.
 `goodvibes help version` has no detailed help and prints the overview.
 
 ## The interface
@@ -4240,7 +4240,7 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 | `agents.contextWindowGuard` | boolean | `true` |  | each program | Before each sub-agent provider call, estimate total token count (system prompt + messages + tool definitions) and compact the conversation past agents.contextCompactThreshold, with layered system-prompt assembly for small windows and a single compaction retry on context-size errors. Turn off to revert to unchecked provider calls. |
 | `agents.maxTurns` | number | `0` | integer in [0, 9007199254740991] | each program | Per-agent turn budget. Zero (default) continues until completion, cancellation, or a call that keeps returning the same result (8 identical calls with identical results end the run as repeated_call). A positive value stops the run with a max-turns outcome. A positive agents.maxTurnsCap remains an owner-controlled ceiling. |
 | `agents.maxTurnsCap` | number | `0` | integer in [0, 9007199254740991] | each program | Owner-controlled ceiling on per-spawn turn budgets. Zero (default) disables this ceiling; a positive value cannot be raised by a spawn override. |
-| `agents.modelPool` | object | `{"enabled":false,"entries":[]}` | { enabled: boolean, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok? }] } | daemon file | Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it. |
+| `agents.modelPool` | object | `{"enabled":false,"entries":[]}` | { enabled: boolean, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok?, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok? }] } | daemon file | Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it. |
 | `agents.passiveInjection.budgetTokens` | number | `800` | integer in [0, 1000000] | each program | Default hard token budget for per-turn passive knowledge/code injection. The effective budget is min(this value, 3% of the model context window). Set 0 to disable injection. A per-run passiveKnowledgeInjectionBudgetTokens override still wins. |
 | `agents.passiveInjection.code` | boolean | `false` |  | each program | Additionally inject similarity-ranked chunks from the repo source-code index each turn as untrusted reference pointers, sharing the knowledge-injection budget and relevance floor, each with an honest match label on the turn record. Default off: code chunks carry no review provenance, so this is deliberately opt-in. Also respects storage.codeIndexEnabled. |
 | `agents.passiveInjection.codeLimit` | number | `3` | integer in [0, 100] | each program | Maximum number of source-code chunks injected per turn by passive code injection (chunks share the passive-injection token budget and relevance floor). |
@@ -9593,7 +9593,7 @@ goodvibes-daemon completion fish > ~/.config/fish/completions/goodvibes-daemon.f
 
 `check-install-reader <installed-executable>` is run by the release installer: it checks whether this release can read an installation's saved data without loading settings or changing files. `--describe` lists the readers compiled in. A person does not need to run it.
 
-`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.9.0`.
+`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.9.1`.
 
 ## Network exposure
 
@@ -12086,7 +12086,7 @@ The client sends the token as `Authorization: Bearer <token>`, which is what the
 
 ## SDK entry points
 
-The package `@goodvibes/engine` (version 3.9.0) contains typed clients for this API. It does not call model providers itself; the daemon does.
+The package `@goodvibes/engine` (version 3.9.1) contains typed clients for this API. It does not call model providers itself; the daemon does.
 
 How it is published: two packages of the repository are publishable, `@goodvibes/engine` (`packages/engine`) and `@goodvibes/judgment` (`packages/judgment`); the products (`goodvibes`, `goodvibes-agent`, the daemon, the web UI) are private and never published. The release workflow publishes the two packages to `https://registry.npmjs.org` with provenance only when a release runs from a version tag and the repository variable `PUBLISH_NPM` is `true`; otherwise a release produces the native GitHub release and its installer assets and publishes nothing to npm. The repository does not record that variable's value, so whether a given version is on npm is answered by the registry, not by the source:
 
@@ -12097,8 +12097,8 @@ npm view @goodvibes/engine versions --json
 When the version you need is there, install it like any package:
 
 ```sh
-bun add @goodvibes/engine@3.9.0
-npm install @goodvibes/engine@3.9.0
+bun add @goodvibes/engine@3.9.1
+npm install @goodvibes/engine@3.9.1
 ```
 
 When it is not, use it from a source checkout of the same version, inside that checkout's workspace:
@@ -12106,7 +12106,7 @@ When it is not, use it from a source checkout of the same version, inside that c
 ```sh
 git clone https://github.com/mgd34msu/goodvibes.git
 cd goodvibes
-git checkout v3.9.0
+git checkout v3.9.1
 bun install
 bun run build                 # produces the dist/ directories the package's exports name
 mkdir -p products/my-client
@@ -12180,7 +12180,7 @@ Every operator method (id, REST route or invoke-only, scopes) is listed in "Oper
 
 # Reference
 
-This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.9.0 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
+This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.9.1 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
 
 ## Settings
 
@@ -12221,7 +12221,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - A project file may not set it.
 
 - `agents.modelPool`: Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it.
-  - type `object`; default `{"enabled":false,"entries":[]}`; allowed: { enabled: boolean, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok? }] }.
+  - type `object`; default `{"enabled":false,"entries":[]}`; allowed: { enabled: boolean, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok?, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok? }] }.
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
 
@@ -22728,6 +22728,8 @@ A method with no HTTP route is called with `POST /api/control-plane/methods/{met
 | --- | --- | --- | --- | --- | --- | --- |
 | `mcp.config.get` | `GET /api/mcp/config` | authenticated | `read:mcp` | read | safe to repeat | Return effective MCP config from global, external, and project sources. Environment and request-header values are redacted to envKeys and headerKeys; credentials in url and args read as ***. |
 | `mcp.servers.list` | `GET /api/mcp/servers` | authenticated | `read:mcp` | read | safe to repeat | Return configured MCP servers, runtime security posture, and sandbox bindings. |
+| `mcp.servers.oauth.authenticate` | `POST /api/mcp/servers/{serverName}/oauth/authenticate` | admin | `write:mcp` | write | not safe | Start an interactive OAuth 2.1 PKCE sign-in flow for an HTTP/SSE MCP server and return the browser authorization URL immediately while the loopback callback listener completes token exchange and reconnect in the background. Owner-only act: refused for the Agent's model. |
+| `mcp.servers.oauth.discovery.get` | `GET /api/mcp/servers/{serverName}/oauth/discovery` | admin | `read:mcp` | read | safe to repeat | Return cached RFC 9728 / RFC 8414 OAuth discovery metadata and Bearer challenge state for an HTTP/SSE MCP server. Admin only. |
 | `mcp.servers.quarantine.accept` | `POST /api/mcp/servers/{serverName}/accept-tools` | admin | `write:mcp` | write | safe to repeat | Accept the tools of a server whose tools were held back because they changed since they were last accepted, and offer them again on this daemon. Refused when its tools are not held back. Offers tools nobody has reviewed, so it is the owner's own act: refused for the Agent's model. The same as /mcp accept-tools <server>. |
 | `mcp.servers.reload` | `POST /api/mcp/reload` | admin | `write:mcp` | write | safe to repeat | Read every MCP config file again and reconnect the servers that were added, removed or changed, without restarting the daemon. The same as /mcp reload. |
 | `mcp.servers.remove` | `DELETE /api/mcp/config/servers/{serverName}` | admin | `write:mcp` | write (cannot be undone) | safe to repeat | Remove a project/global MCP server config and disconnect it without daemon restart. |
@@ -22735,10 +22737,12 @@ A method with no HTTP route is called with `POST /api/control-plane/methods/{met
 | `mcp.servers.role.set` | `POST /api/mcp/config/servers/{serverName}/role` | admin | `write:mcp` | write | safe to repeat | Keep a server's role (what kind of server it is) with its entry in the MCP config file that holds it and apply it at once, after a restart too; a role set for this daemon's session ends. The same as /mcp role <server> <role>. |
 | `mcp.servers.tools.block` | `POST /api/mcp/config/servers/{serverName}/tools/{toolName}/block` | admin | `write:mcp` | write | safe to repeat | Keep a block of one tool with its MCP server's entry in the config file that holds it (global or this project's .goodvibes/mcp.json) and apply it at once: every call to the tool is refused, whatever the server's trust level and limits allow, and a call not yet sent ends. A block replaces a kept exemption of the same tool. Refused for a server whose entry is in a file another program owns. The same as /mcp block <server> <tool> --keep. |
 | `mcp.servers.tools.exempt` | `POST /api/mcp/config/servers/{serverName}/tools/{toolName}/exempt` | admin | `write:mcp` | write | safe to repeat | Keep an exemption of one tool with its MCP server's entry in the owner's global MCP config and apply it at once: calls to the tool pass the server's folder and site limits. A blocked server, held-back tools and a block of the same tool still refuse. Loosens what the server may do, so it is the owner's own act: refused for the Agent's model and for a server kept in a project file. The same as /mcp exempt <server> <tool>. |
+| `mcp.servers.tools.repin` | `POST /api/mcp/servers/{serverName}/repin-tools` | admin | `write:mcp` | write | safe to repeat | Explicitly re-pin all currently listed tool schemas for a connected MCP server after reviewing drifted definitions, clearing active drift blocks. Offers tools whose definitions changed, so it is the owner's own act: refused for the Agent's model. |
 | `mcp.servers.tools.unblock` | `POST /api/mcp/config/servers/{serverName}/tools/{toolName}/unblock` | admin | `write:mcp` | write | safe to repeat | Drop the block kept for one tool with its MCP server's entry, and this daemon's block of it for its session, and apply it at once, so the server's trust level and limits decide the tool again. A kept exemption of the tool stays. Refused when the tool is not blocked. Loosens what the server may do, so it is the owner's own act: refused for the Agent's model. The same as /mcp unblock <server> <tool>. |
 | `mcp.servers.tools.unexempt` | `POST /api/mcp/config/servers/{serverName}/tools/{toolName}/unexempt` | admin | `write:mcp` | write | safe to repeat | Drop the exemption kept for one tool with its MCP server's entry and apply it at once, so the server's folder and site limits hold the tool again. A kept block of the tool stays. Refused when the tool has no exemption. The same as /mcp unexempt <server> <tool>. |
 | `mcp.servers.trust.set` | `POST /api/mcp/config/servers/{serverName}/trust` | admin | `write:mcp` | write | safe to repeat | Keep a server's trust level with its entry in the MCP config file that holds it and apply it at once, after a restart too; a level set for this daemon's session ends. allow-all is kept only in the owner's global file. A looser level loosens what the server may do, so it is the owner's own act: refused for the Agent's model. The same as /mcp trust <server> <mode>. |
 | `mcp.servers.upsert` | `POST /api/mcp/config/servers` | admin | `write:mcp` | write | safe to repeat | Persist a project/global MCP server config and reconnect the changed runtime server without daemon restart. |
+| `mcp.tools.drifted.list` | `GET /api/mcp/drifted-tools` | admin | `read:mcp` | read | safe to repeat | Return MCP tools whose schema or description drifted since they were pinned, optionally filtered by server name. Admin only. |
 | `mcp.tools.list` | `GET /api/mcp/tools` | authenticated | `read:mcp` | read | safe to repeat | Return currently connected MCP tools. |
 
 ### media
@@ -23254,8 +23258,8 @@ A token or user carries scopes; a method or event stream needs every scope it li
 | knowledge | `read:knowledge` | yes | 13 | 0 | knowledge |
 | knowledge | `write:knowledge` | no | 35 | 0 | knowledge, media |
 | knowledge-content | `read:knowledge-content` | no | 35 | 0 | knowledge |
-| mcp | `read:mcp` | yes | 4 | 0 | mcp |
-| mcp | `write:mcp` | no | 10 | 0 | mcp |
+| mcp | `read:mcp` | yes | 6 | 0 | mcp |
+| mcp | `write:mcp` | no | 12 | 0 | mcp |
 | media | `read:media` | yes | 4 | 0 | media |
 | media | `write:media` | no | 6 | 0 | media |
 | memory | `read:memory` | no | 13 | 0 | memory |

@@ -8,6 +8,8 @@ export const MAX_PROMPT_CACHE_WARM_IDLE_MINUTES = 30;
 export const DEFAULT_PROMPT_CACHE_WARM_IDLE_MINUTES = 15;
 /** Default keepalive cadence within the idle window (minutes). */
 export const DEFAULT_PROMPT_CACHE_WARM_INTERVAL_MINUTES = 4;
+/** Default consecutive cache-miss pings before warming pauses until the next real user turn. */
+export const DEFAULT_PROMPT_CACHE_WARM_MAX_MISS_STREAK = 2;
 
 export interface PromptCacheWarmingSettings {
   readonly enabled: boolean;
@@ -62,6 +64,27 @@ export function normalizePromptCacheWarmingSettings(
   return { enabled, maxIdleWindowMinutes, intervalMinutes };
 }
 
+export type PromptCacheWarmSkipReason =
+  | 'disabled'
+  | 'paused'
+  | 'idle-window-expired'
+  | 'budget-exceeded'
+  | 'negative-ev'
+  | 'unreplayable-thinking'
+  | 'miss-streak-disabled'
+  | 'in-flight'
+  | 'skipped'
+  | 'disposed';
+
+export type PromptCacheWarmPingResult =
+  | boolean
+  | void
+  | {
+      readonly sent: boolean;
+      readonly cacheHit?: boolean | undefined;
+      readonly reason?: PromptCacheWarmSkipReason | undefined;
+    };
+
 export interface PromptCacheWarmerOptions {
   /** Read current opt-in warming settings live (respects runtime config edits). */
   readonly getSettings: () => PromptCacheWarmingSettings;
@@ -73,22 +96,25 @@ export interface PromptCacheWarmerOptions {
   readonly estimatedPingCostUsd?: number | undefined;
   /** Dynamic USD cost estimator for a warm ping (takes precedence over `estimatedPingCostUsd`). */
   readonly estimatePingCostUsd?: (() => number) | undefined;
+  /** Optional pre-flight guard (e.g. cache capability, prefix size, or replayability check). */
+  readonly shouldWarm?: (() => { readonly ok: boolean; readonly reason?: PromptCacheWarmSkipReason | undefined }) | undefined;
+  /** Optional estimator of expected USD cache-write savings avoided by keeping the cache warm (`undefined` when pricing is unknown). */
+  readonly estimateCacheWriteSavingsUsd?: (() => number | undefined) | undefined;
+  /** Minimum savings-to-ping-cost ratio required for positive expected value (default 1). */
+  readonly minExpectedValueRatio?: number | undefined;
+  /** Optional minimum cacheable prefix token count required before sending a warm ping. */
+  readonly minCacheableTokens?: number | undefined;
+  /** Optional estimator of the current cacheable prefix token count (used with `minCacheableTokens`). */
+  readonly getEstimatedCacheableTokens?: (() => number) | undefined;
+  /** Consecutive warm pings with `cacheHit: false` before auto-disabling until `touch()` (default 2). */
+  readonly maxMissStreak?: number | undefined;
   /** Optional settings-change subscription so runtime config edits take effect immediately. */
   readonly subscribeSettings?: ((onChange: () => void) => () => void) | undefined;
-  /** Executes the minimal 1-token prefix-keeping request. Return `false` when skipped before sending. */
-  readonly sendWarmPing: (signal: AbortSignal) => Promise<boolean | void>;
+  /** Executes the minimal 1-token prefix-keeping request. Return `false` or `{ sent: false }` when skipped. */
+  readonly sendWarmPing: (signal: AbortSignal) => Promise<PromptCacheWarmPingResult>;
   /** Injectable clock for deterministic tests. */
   readonly now?: (() => number) | undefined;
 }
-
-export type PromptCacheWarmSkipReason =
-  | 'disabled'
-  | 'paused'
-  | 'idle-window-expired'
-  | 'budget-exceeded'
-  | 'in-flight'
-  | 'skipped'
-  | 'disposed';
 
 export interface PromptCacheWarmAttempt {
   readonly sent: boolean;
@@ -102,6 +128,8 @@ export interface PromptCacheWarmAttempt {
  * - Strictly capped at `<= 30` idle minutes after last real turn activity.
  * - Immediately refuses warm pings whenever session spend (plus estimated ping
  *   cost) meets or exceeds `behavior.budgetAlertUsd` (when > 0).
+ * - Gates pings on positive expected value and auto-disables after consecutive
+ *   cache misses until the next real user turn (`touch()`).
  * - Uses `.unref()` on timers so idle warming never prevents process exit.
  */
 export class PromptCacheWarmer {
@@ -113,6 +141,7 @@ export class PromptCacheWarmer {
   private activeAbort: AbortController | undefined;
   private unsubscribeSettings: (() => void) | undefined;
   private warmCount = 0;
+  private consecutiveMisses = 0;
   private resetGeneration = 0;
 
   constructor(private readonly options: PromptCacheWarmerOptions) {
@@ -126,8 +155,23 @@ export class PromptCacheWarmer {
     return this.options.now ? this.options.now() : Date.now();
   }
 
+  private get maxMissStreakLimit(): number {
+    if (this.options.maxMissStreak === undefined) return DEFAULT_PROMPT_CACHE_WARM_MAX_MISS_STREAK;
+    if (!Number.isFinite(this.options.maxMissStreak) || this.options.maxMissStreak <= 0) return 0;
+    return Math.floor(this.options.maxMissStreak);
+  }
+
+  private isMissStreakDisabled(): boolean {
+    const limit = this.maxMissStreakLimit;
+    return limit > 0 && this.consecutiveMisses >= limit;
+  }
+
   get pingsSent(): number {
     return this.warmCount;
+  }
+
+  get missStreak(): number {
+    return this.consecutiveMisses;
   }
 
   /** Replace the settings-change subscription (cleaned up automatically on `dispose()`). */
@@ -151,7 +195,7 @@ export class PromptCacheWarmer {
       this.activeAbort = undefined;
       return;
     }
-    if (!this.paused && !this.inFlight) {
+    if (!this.paused && !this.inFlight && !this.isMissStreakDisabled()) {
       this.scheduleNext();
     }
   }
@@ -164,6 +208,7 @@ export class PromptCacheWarmer {
     this.activeAbort?.abort();
     this.activeAbort = undefined;
     this.warmCount = 0;
+    this.consecutiveMisses = 0;
     if (options?.preservePaused !== true) {
       this.paused = false;
     }
@@ -175,6 +220,7 @@ export class PromptCacheWarmer {
     if (this.disposed) return;
     this.lastActivityAt = this.now();
     this.paused = false;
+    this.consecutiveMisses = 0;
     this.scheduleNext();
   }
 
@@ -206,6 +252,11 @@ export class PromptCacheWarmer {
     const settings = normalizePromptCacheWarmingSettings(this.options.getSettings());
     if (!settings.enabled) return { sent: false, reason: 'disabled' };
 
+    if (this.isMissStreakDisabled()) {
+      this.clearTimer();
+      return { sent: false, reason: 'miss-streak-disabled' };
+    }
+
     const idleMs = Math.max(0, this.now() - this.lastActivityAt);
     const maxIdleMs = settings.maxIdleWindowMinutes * 60_000;
     if (idleMs > maxIdleMs) {
@@ -223,6 +274,43 @@ export class PromptCacheWarmer {
       return { sent: false, reason: 'budget-exceeded' };
     }
 
+    if (this.options.shouldWarm) {
+      const verdict = this.options.shouldWarm();
+      if (!verdict.ok) {
+        return { sent: false, reason: verdict.reason ?? 'skipped' };
+      }
+    }
+
+    if (
+      typeof this.options.minCacheableTokens === 'number'
+      && Number.isFinite(this.options.minCacheableTokens)
+      && this.options.minCacheableTokens > 0
+      && this.options.getEstimatedCacheableTokens
+    ) {
+      const tokens = this.options.getEstimatedCacheableTokens();
+      if (!Number.isFinite(tokens) || tokens < this.options.minCacheableTokens) {
+        return { sent: false, reason: 'negative-ev' };
+      }
+    }
+
+    if (this.options.estimateCacheWriteSavingsUsd) {
+      const savingsUsd = this.options.estimateCacheWriteSavingsUsd();
+      if (savingsUsd !== undefined) {
+        const ratio = typeof this.options.minExpectedValueRatio === 'number'
+          && Number.isFinite(this.options.minExpectedValueRatio)
+          && this.options.minExpectedValueRatio > 0
+          ? this.options.minExpectedValueRatio
+          : 1;
+        if (
+          !Number.isFinite(savingsUsd)
+          || savingsUsd < 0
+          || (estimatedPingCost > 0 && savingsUsd <= estimatedPingCost * ratio)
+        ) {
+          return { sent: false, reason: 'negative-ev' };
+        }
+      }
+    }
+
     const gen = this.resetGeneration;
     const controller = new AbortController();
     this.activeAbort = controller;
@@ -235,6 +323,21 @@ export class PromptCacheWarmer {
       if (result === false) {
         return { sent: false, reason: 'skipped' };
       }
+      if (result !== undefined && typeof result === 'object') {
+        if (!result.sent) {
+          return { sent: false, reason: result.reason ?? 'skipped' };
+        }
+        this.warmCount += 1;
+        if (result.cacheHit === true) {
+          this.consecutiveMisses = 0;
+        } else if (result.cacheHit === false) {
+          this.consecutiveMisses += 1;
+          if (this.isMissStreakDisabled()) {
+            this.clearTimer();
+          }
+        }
+        return { sent: true };
+      }
       this.warmCount += 1;
       return { sent: true };
     } catch (error: unknown) {
@@ -245,7 +348,13 @@ export class PromptCacheWarmer {
     } finally {
       this.inFlight = false;
       if (this.activeAbort === controller) this.activeAbort = undefined;
-      if (gen === this.resetGeneration && !controller.signal.aborted && !this.disposed && !this.paused) {
+      if (
+        gen === this.resetGeneration
+        && !controller.signal.aborted
+        && !this.disposed
+        && !this.paused
+        && !this.isMissStreakDisabled()
+      ) {
         this.scheduleNext();
       }
     }
@@ -260,7 +369,7 @@ export class PromptCacheWarmer {
 
   private scheduleNext(): void {
     this.clearTimer();
-    if (this.disposed || this.paused) return;
+    if (this.disposed || this.paused || this.isMissStreakDisabled()) return;
     const settings = normalizePromptCacheWarmingSettings(this.options.getSettings());
     if (!settings.enabled) return;
     const idleMs = Math.max(0, this.now() - this.lastActivityAt);

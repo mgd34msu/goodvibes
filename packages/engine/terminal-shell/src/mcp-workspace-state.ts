@@ -349,8 +349,11 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
     this.lastError = null;
     this.publishStatus(`Starting OAuth sign-in for "${target.name}"...`);
     this.ports.requestRender(this.context);
+    const configured = this.snapshot.effectiveConfig.servers.find((entry) => entry.server.name === target.name)?.server;
     try {
       const result = await api.authenticateServerOAuth(target.name, {
+        ...(configured?.url ? { serverUrl: configured.url } : {}),
+        ...(configured?.clientMetadataUrl ? { clientMetadataUrl: configured.clientMetadataUrl } : {}),
         onAuthorizationUrl: (authorizationUrl) => {
           if (!this.context) return;
           this.publishStatus(`Open in browser to sign in to "${target.name}": ${authorizationUrl}`);

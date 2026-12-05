@@ -12,10 +12,11 @@ import type {
   McpClientNotification,
   McpClientServerRequest,
   McpClientUnhandledResponse,
+  McpRemoteStdioSpawner,
 } from './client.js';
 import type { McpElicitationHandler } from './elicitation.js';
 import { McpHttpAuthError } from './http-connection.js';
-import type { McpOAuthDiscoveryResult } from './oauth-discovery.js';
+import type { McpOAuthChallenge, McpOAuthDiscoveryResult } from './oauth-discovery.js';
 import type { McpToolPinDrift } from './tool-pinning.js';
 import type { HookDispatcher } from '../hooks/dispatcher.js';
 import type { HookEvent } from '../hooks/types.js';
@@ -173,8 +174,12 @@ export interface McpRegistryState {
   configRereading: Promise<unknown> | null;
   /** The workspace the servers start from on first use, for a product that starts none at launch. */
   workspaceRoots: McpConfigRoots | null;
-  /** Structured RFC 9728 / RFC 8414 OAuth discovery metadata captured after a 401 from an HTTP MCP server. */
+  /** Structured RFC 9728 / RFC 8414 OAuth discovery metadata captured after a 401/403 from an HTTP MCP server. */
   readonly oauthDiscoveryByServer: Map<string, McpOAuthDiscoveryResult>;
+  /** Most recent OAuth `WWW-Authenticate` Bearer challenge (401 or 403 insufficient_scope) per server. */
+  readonly oauthChallengeByServer: Map<string, McpOAuthChallenge>;
+  /** Bounded step-up OAuth scope retry counts per server (capped at 2 to prevent infinite step-up loops). */
+  readonly oauthStepUpAttemptsByServer: Map<string, number>;
   /** Drifted tool schemas detected by rug-pull hash pinning, keyed by serverName -> toolName. */
   readonly driftedToolsByServer: Map<string, Map<string, McpToolPinDrift>>;
   /** Most recent client catalogRevision verified against persisted tool pins. */
@@ -183,6 +188,8 @@ export interface McpRegistryState {
   toolPinsPathOverride: string | null;
   /** Optional SecretStore backing automatic MCP OAuth token loading and persistence. */
   secretsManager: McpSecretsStore | null;
+  /** Optional remote stdio channel spawner (e.g. SSH transport) passed to stdio McpClients. */
+  remoteStdioSpawner: McpRemoteStdioSpawner | null;
 }
 
 /** The reason a refused call names for each kind of per-tool rule. */
@@ -252,10 +259,13 @@ export function createMcpRegistryState(options: {
     configRereading: null,
     workspaceRoots: null,
     oauthDiscoveryByServer: new Map(),
+    oauthChallengeByServer: new Map(),
+    oauthStepUpAttemptsByServer: new Map(),
     driftedToolsByServer: new Map(),
     verifiedCatalogRevision: new WeakMap(),
     toolPinsPathOverride: null,
     secretsManager: options.secretsManager ?? null,
+    remoteStdioSpawner: null,
   };
   currentState = state;
   return state;

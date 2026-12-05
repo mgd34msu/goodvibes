@@ -153,10 +153,10 @@ const DECLARED: Readonly<Record<string, MethodRisk>> = {
   // role and unblocked or exempted tools of any server, are the owner's own acts; a project's own server is its project's.
   'mcp.servers.upsert': L, 'mcp.servers.remove': U, 'mcp.servers.tools.block': N, 'mcp.servers.tools.unblock': O,
   'mcp.servers.tools.exempt': O, 'mcp.servers.tools.unexempt': N, 'mcp.servers.trust.set': O, 'mcp.servers.role.set': O,
-  'mcp.servers.reload': N, 'mcp.servers.quarantine.accept': O,
+  'mcp.servers.reload': N, 'mcp.servers.quarantine.accept': O, 'mcp.servers.tools.repin': O, 'mcp.servers.oauth.authenticate': O,
   // Reading out the tool servers' stored secret values (their environment and request headers) is the user's own read from
   // every credential of theirs: no class; the scope list of a credential still limits who reaches it.
-  'mcp.servers.reveal': N,
+  'mcp.servers.reveal': N, 'mcp.tools.drifted.list': N, 'mcp.servers.oauth.discovery.get': N,
   // Remote peers and the machine group (devices.approve and devices.reject answer the owner).
   'remote.pair.requests.approve': A, 'remote.pair.requests.reject': A, 'remote.peers.token.rotate': O, 'remote.peers.token.revoke': O,
   'remote.peers.disconnect': O, 'remote.peers.invoke': N, 'remote.backends.register': O, 'remote.backends.remove': O,

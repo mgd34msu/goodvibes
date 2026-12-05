@@ -104,6 +104,57 @@ function classifyIpv4(octets: readonly number[]): ResolvedAddressRange | null {
   return null;
 }
 
+/** Extract embedded IPv4 octets from plain IPv4, IPv4-mapped (::ffff:0:0/96), NAT64 (64:ff9b::/96), or 6to4 (2002::/16). */
+function extractEmbeddedIpv4Octets(address: string): readonly number[] | null {
+  const cleaned = address.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
+  if (!cleaned) return null;
+  const plain = ipv4Octets(cleaned);
+  if (plain) return plain;
+  const mapped = mappedIpv4(cleaned);
+  if (mapped) {
+    const octets = ipv4Octets(mapped);
+    if (octets) return octets;
+  }
+  const groups = ipv6Groups(cleaned);
+  if (!groups) return null;
+  const embedded = (high: number, low: number): number[] => [high >> 8, high & 255, low >> 8, low & 255];
+  if (
+    groups[0] === 0
+    && groups[1] === 0
+    && groups[2] === 0
+    && groups[3] === 0
+    && groups[4] === 0
+    && groups[5] === 0xffff
+  ) {
+    return embedded(groups[6]!, groups[7]!);
+  }
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) {
+    return embedded(groups[6]!, groups[7]!);
+  }
+  if (groups[0] === 0x2002) {
+    return embedded(groups[1]!, groups[2]!);
+  }
+  return null;
+}
+
+/**
+ * True when `address` is a cloud instance metadata endpoint:
+ * - AWS/GCP/Azure link-local IMDS `169.254.169.254` (plain, IPv4-mapped, NAT64, or 6to4)
+ * - AWS EC2 IPv6 IMDSv2 `fd00:ec2::254`
+ * - Alibaba Cloud CGNAT metadata `100.100.100.200` (plain, IPv4-mapped, NAT64, or 6to4)
+ */
+export function isCloudMetadataAddress(address: string): boolean {
+  const cleaned = address.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
+  if (!cleaned) return false;
+  if (classifyResolvedAddress(cleaned) === 'metadata') return true;
+  const embedded = extractEmbeddedIpv4Octets(cleaned);
+  return embedded !== null
+    && embedded[0] === 100
+    && embedded[1] === 100
+    && embedded[2] === 100
+    && embedded[3] === 200;
+}
+
 /**
  * The declared range a resolved address falls in, or null for an address a
  * fetch may reach. The ranges are the address assignments themselves: IPv4
@@ -124,7 +175,31 @@ export function classifyResolvedAddress(address: string): ResolvedAddressRange |
   const lower = address.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]!;
   const groups = ipv6Groups(lower);
   if (groups) {
+    // AWS EC2 IPv6 Instance Metadata Service (IMDSv2): fd00:ec2::254
+    if (
+      groups[0] === 0xfd00
+      && groups[1] === 0x0ec2
+      && groups[2] === 0
+      && groups[3] === 0
+      && groups[4] === 0
+      && groups[5] === 0
+      && groups[6] === 0
+      && groups[7] === 0x0254
+    ) {
+      return 'metadata';
+    }
     const embedded = (high: number, low: number): number[] => [high >> 8, high & 255, low >> 8, low & 255];
+    if (
+      groups[0] === 0
+      && groups[1] === 0
+      && groups[2] === 0
+      && groups[3] === 0
+      && groups[4] === 0
+      && groups[5] === 0xffff
+    ) {
+      const range = classifyIpv4(embedded(groups[6]!, groups[7]!));
+      if (range !== null) return range;
+    }
     if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) {
       const range = classifyIpv4(embedded(groups[6]!, groups[7]!));
       if (range !== null) return range;
@@ -356,11 +431,12 @@ export async function checkDestination(url: string | URL, purpose: DestinationPu
     if (range === null) continue;
     // Loopback: a written loopback host the caller approved, or a host the owner approved by name.
     if (range === 'loopback' && rule.loopback === 'approved-written-host' && ((writtenLoopback && options.loopbackApproved === true) || writtenApproved)) continue;
-    if (range !== 'loopback' && writtenApproved && APPROVED_PRIVATE_RANGES.has(range)) continue;
-    const next = rule.privateNetwork === 'approved-hosts' && rule.approvedHostsSetting !== undefined && (APPROVED_PRIVATE_RANGES.has(range) || range === 'loopback')
+    if (range !== 'loopback' && writtenApproved && APPROVED_PRIVATE_RANGES.has(range) && !isCloudMetadataAddress(answer.address)) continue;
+    const effectiveRange: ResolvedAddressRange = writtenApproved && isCloudMetadataAddress(answer.address) ? 'metadata' : range;
+    const next = rule.privateNetwork === 'approved-hosts' && rule.approvedHostsSetting !== undefined && (APPROVED_PRIVATE_RANGES.has(effectiveRange) || effectiveRange === 'loopback') && !isCloudMetadataAddress(answer.address)
       ? `To reach it, the owner adds "${normalizeHostEntry(host)}" to ${rule.approvedHostsSetting}.`
-      : `A ${range} address is never reachable for ${purpose}.`;
-    throw new DestinationRefusedError(host, range, `host "${host}" resolves to ${answer.address}, a ${range} address`, next);
+      : `A ${effectiveRange} address is never reachable for ${purpose}.`;
+    throw new DestinationRefusedError(host, effectiveRange, `host "${host}" resolves to ${answer.address}, a ${effectiveRange} address`, next);
   }
   return Object.freeze({ url: parsed, purpose, addresses: Object.freeze([...answers]) }) as CheckedDestination;
 }

@@ -63,6 +63,8 @@ export function buildRewindReceiptBlock(receipt: RewindReceiptInput): string {
         `  Files: partly restored (${plural(receipt.files.restoredFileCount, 'file')} restored, ` +
         `${plural(receipt.files.removedFileCount, 'file')} removed); see notes below for the paths that failed.`,
       );
+    } else if (receipt.warnings.some((w) => w.includes('automatically rolled back'))) {
+      lines.push('  Files: not restored; workspace files were automatically rolled back (see notes below).');
     } else {
       lines.push('  Files: not restored; no workspace checkpoint matched this anchor.');
     }

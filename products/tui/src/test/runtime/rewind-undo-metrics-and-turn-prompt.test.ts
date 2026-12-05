@@ -14,6 +14,11 @@ import { createTuiTurnPromptResolver } from '../../runtime/turn-prompt.ts';
 
 class TestRewindConversation extends ConversationManager {
   public persistCount = 0;
+  private jsonTick = 1_700_000_000_000;
+  public override toJSON(): object {
+    this.jsonTick += 100;
+    return { ...super.toJSON(), timestamp: this.jsonTick };
+  }
   rebuildHistory(): void {}
   addTypedSystemMessage(content: string, kind: string): void {
     super.addNotice(content, { level: 'info', kind: kind as 'operational' });

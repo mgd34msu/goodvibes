@@ -112,6 +112,15 @@ interface SnapshotPair {
   readonly beforeSerialized: string;
 }
 
+/** Serializes a conversation snapshot for drift comparison, omitting volatile top-level `timestamp: Date.now()`. */
+function serializeConversationSnapshot(value: unknown): string {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const { timestamp: _ignored, ...stable } = value as Record<string, unknown>;
+    return JSON.stringify(stable);
+  }
+  return JSON.stringify(value);
+}
+
 /** A snapshot pair as written to `<undoDir>/<undoSnapshotId>.json`. */
 interface StoredSnapshot {
   readonly sessionId: string;
@@ -201,8 +210,8 @@ export function createConversationRewindPort(
     const conv = stored ? resolveConversation(stored.sessionId) : null;
     if (!stored || !conv) return undefined;
     const pair: SnapshotPair = {
-      sessionId: stored.sessionId, conv, before: stored.before, after: stored.after, afterCount: stored.afterCount, afterSerialized: JSON.stringify(stored.after),
-      beforeCount: messagesOf(stored.before)?.length ?? 0, beforeSerialized: JSON.stringify(stored.before),
+      sessionId: stored.sessionId, conv, before: stored.before, after: stored.after, afterCount: stored.afterCount, afterSerialized: serializeConversationSnapshot(stored.after),
+      beforeCount: messagesOf(stored.before)?.length ?? 0, beforeSerialized: serializeConversationSnapshot(stored.before),
     };
     snapshots.set(id, pair);
     return pair;
@@ -283,8 +292,8 @@ export function createConversationRewindPort(
       conv.rebuildHistory();
       const after = conv.toJSON() as ConversationJson;
       remember(undoSnapshotId, anchor.sessionId, {
-        sessionId: anchor.sessionId, conv, before, after, afterCount: conv.getMessageCount(), afterSerialized: JSON.stringify(after),
-        beforeCount: cut.total, beforeSerialized: JSON.stringify(before),
+        sessionId: anchor.sessionId, conv, before, after, afterCount: conv.getMessageCount(), afterSerialized: serializeConversationSnapshot(after),
+        beforeCount: cut.total, beforeSerialized: serializeConversationSnapshot(before),
       });
       const notSaved = await save(conv);
       return {
@@ -320,7 +329,7 @@ export function createConversationRewindPort(
       if (!snapshot) return null;
       const delta = snapshot.conv.getMessageCount() - snapshot.beforeCount;
       if (delta !== 0) return delta;
-      return JSON.stringify(snapshot.conv.toJSON()) === snapshot.beforeSerialized ? 0 : Number.NaN;
+      return serializeConversationSnapshot(snapshot.conv.toJSON()) === snapshot.beforeSerialized ? 0 : Number.NaN;
     },
 
     messagesSinceRewind(undoSnapshotId: string): number | null {
@@ -328,7 +337,7 @@ export function createConversationRewindPort(
       if (!snapshot) return null;
       const delta = snapshot.conv.getMessageCount() - snapshot.afterCount;
       if (delta !== 0) return delta;
-      return JSON.stringify(snapshot.conv.toJSON()) === snapshot.afterSerialized ? 0 : Number.NaN;
+      return serializeConversationSnapshot(snapshot.conv.toJSON()) === snapshot.afterSerialized ? 0 : Number.NaN;
     },
 
     snapshotSession(undoSnapshotId: string): string | null {
@@ -343,7 +352,7 @@ export function createConversationRewindPort(
         ...snapshot,
         after,
         afterCount: snapshot.conv.getMessageCount(),
-        afterSerialized: JSON.stringify(after),
+        afterSerialized: serializeConversationSnapshot(after),
       };
       remember(undoSnapshotId, snapshot.sessionId, updated);
       const notSaved = await save(snapshot.conv);

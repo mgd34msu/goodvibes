@@ -4,6 +4,7 @@ export const CODEMODE_TOOL_NAME = 'codemode';
 
 export const CODEMODE_DEFINITION: ToolDefinition = {
   name: CODEMODE_TOOL_NAME,
+  core: true,
   category: 'execute',
   sideEffects: ['exec'],
   description:

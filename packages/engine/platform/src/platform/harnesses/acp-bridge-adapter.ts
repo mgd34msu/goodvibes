@@ -166,6 +166,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
   async initialize(): Promise<void> {
     const timeoutMs = this.deps.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     const env = sanitizeHarnessEnvironment(this.harnessId, this.deps.baseEnv ?? process.env, {
+      ...(this.options.claudeConfigDir !== undefined ? { claudeConfigDir: this.options.claudeConfigDir } : {}),
       ...(this.options.env !== undefined ? { extraEnv: this.options.env } : {}),
     });
     const spawnFn: AcpBridgeSpawnFn = this.deps.spawn ?? ((cmd, opts) =>
@@ -305,11 +306,12 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
   }
 
   private failSession(stage: HostedHarnessErrorStage, message: string): void {
-    if (this.state === 'stopped') return;
+    if (this.state === 'stopped' || this.state === 'failed') return;
     this.state = 'failed';
     this.completedAt = this.now();
     this.error = { stage, message };
     this.pendingApproval = undefined;
+    this.lifetime.abort();
     const err = new Error(message);
     for (const pending of this.pendingRequests.values()) {
       pending.reject(err);

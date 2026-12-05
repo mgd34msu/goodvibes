@@ -46,6 +46,7 @@ import { resolveOpenAIClientApiKey } from './openai-compat.js';
 import { resolveProviderDefaultModel } from './provider-default-model.js';
 import { resolveEffortForRequest, resolveReasoningEffortSpec } from './reasoning-effort-families.js';
 import { computeStablePromptCacheKey } from './prompt-cache-warming.js';
+import { buildInlineReasoningEffortMarker, withInlineReasoningEffortMarker } from './inline-reasoning.js';
 import { reasoningEffortLevels } from './reasoning-effort.js';
 import { fetchOpenAISubscriptionModelIds, OpenAISubscriptionRoute, subscriptionAccountKey, type OpenAISubscriptionStore } from './openai-codex.js';
 import { logger } from '../utils/logger.js';
@@ -728,7 +729,18 @@ export class OpenAIProvider implements LLMProvider {
    * left out then.
    */
   private chatCompletionFields(params: Omit<ChatRequest, 'signal' | 'onDelta'>): Record<string, unknown> {
-    const openaiMessages = toOpenAIMessages(params.messages, params.systemPrompt);
+    const effortMarker = buildInlineReasoningEffortMarker(
+      params.reasoningEffort,
+      params.previousReasoningEffort,
+      params.messages.length >= 2,
+    );
+    const effectiveDynamicSystem = withInlineReasoningEffortMarker(params.dynamicSystemPrompt, effortMarker);
+    const openaiMessages = toOpenAIMessages(
+      params.messages,
+      params.systemPrompt,
+      effectiveDynamicSystem,
+      { trailingDynamicSystem: true },
+    );
     const openaiTools = params.tools && params.tools.length > 0 ? toOpenAITools(params.tools) : undefined;
     const resolvedEffort = resolveEffortForRequest(params.reasoningEffort, {
       provider: this.name, modelId: params.model,

@@ -2,6 +2,7 @@ import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { shellSplit } from '../utils/shell-split.js';
 import { stripDynamicLinkerEnv } from '../runtime/sandbox/backend.js';
+import { spawnContained } from '../runtime/sandbox/contained-spawn.js';
 import {
   resolveCredentialEnvScrub,
   scrubCredentialEnv,
@@ -31,7 +32,18 @@ import { OwnedScope, mergeCloseReports, NOTHING_RUNNING, type CloseReport } from
 
 export type AutomationCommandKind = 'hook-action' | 'schedule';
 
-export type AutomationCommandSpawn = typeof Bun.spawn;
+export interface AutomationCommandSpawnOptions {
+  readonly cwd?: string | undefined;
+  readonly env?: Record<string, string | undefined> | undefined;
+  readonly stdout?: 'ignore' | 'pipe' | 'inherit' | undefined;
+  readonly stderr?: 'ignore' | 'pipe' | 'inherit' | undefined;
+  readonly stdin?: 'ignore' | 'pipe' | 'inherit' | undefined;
+}
+
+export type AutomationCommandSpawn = (
+  cmd: string[],
+  options?: AutomationCommandSpawnOptions,
+) => Pick<Bun.Subprocess, 'pid' | 'exited' | 'kill' | 'signalCode'>;
 
 export interface AutomationCommandRequest {
   readonly kind: AutomationCommandKind;
@@ -47,8 +59,8 @@ export interface AutomationCommandRequest {
   readonly timeoutMs?: number | undefined;
   /** Called once with how the run ended: the exit code, or null when a signal (a kill or the timeout) ended it. */
   readonly onExit?: ((exit: AutomationCommandExit) => void) | undefined;
-  /** Starts the process. Defaults to Bun.spawn. */
-  readonly spawn?: typeof Bun.spawn | undefined;
+  /** Starts the process. Defaults to `spawnContained`. */
+  readonly spawn?: AutomationCommandSpawn | undefined;
   /** Arms the kill timer and returns its canceller. Defaults to an unref'd setTimeout. */
   readonly startTimer?: ((callback: () => void, ms: number) => () => void) | undefined;
 }
@@ -195,7 +207,6 @@ export class AutomationCommands {
       const { env } = await scrubCredentialEnv(hostEnv, this.#scrub());
       // stop() ran while the scrub was being read: nothing may start that stop() cannot kill.
       if (run.stopped || this.#closed) return { started: false, reason: 'stopped', message: 'Automation was stopped before the command started.' };
-      const spawn = request.spawn ?? Bun.spawn;
       const rawRunEnv: Record<string, string> = { ...env, ...request.env };
       const runEnv: Record<string, string> = request.sandboxed
         ? Object.fromEntries(
@@ -203,12 +214,30 @@ export class AutomationCommands {
           )
         : rawRunEnv;
       if (request.sandboxed && request.env?.PATH === undefined) runEnv.PATH = `${SANDBOX_RUNTIME_BIN}:${runEnv.PATH ?? '/usr/bin:/bin'}`;
-      const proc = spawn([...request.argv], {
-        env: runEnv,
-        ...(this.#cwd ? { cwd: this.#cwd } : {}),
-        stdout: 'ignore',
-        stderr: 'ignore',
-      });
+      const effectiveCwd = this.#cwd ?? process.cwd();
+      const proc = request.spawn
+        ? request.spawn([...request.argv], {
+            env: runEnv,
+            ...(this.#cwd ? { cwd: this.#cwd } : {}),
+            stdout: 'ignore',
+            stderr: 'ignore',
+          })
+        : spawnContained({
+            argv: [...request.argv],
+            cwd: effectiveCwd,
+            env: runEnv,
+            stdin: 'ignore',
+            stdout: 'ignore',
+            stderr: 'ignore',
+            origin: 'project',
+            sandboxPolicy: request.sandboxed ? 'pre-wrapped' : 'host',
+            containment: {
+              boundary: 'host-allowed',
+              network: request.sandboxed ? 'off' : 'on',
+              writable: [effectiveCwd],
+              reason: `workflow automation ${kind} ${key}`,
+            },
+          }).child;
       spawned = true;
       run.scope.child(label, { pid: proc.pid, kill: signal => proc.kill(signal), exited: proc.exited });
       let timedOut = false;

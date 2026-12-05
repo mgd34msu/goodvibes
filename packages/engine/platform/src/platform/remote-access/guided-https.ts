@@ -123,16 +123,28 @@ function defaultFileExists(filePath: string): boolean {
   }
 }
 
+const SAFE_HOST_RE = /^(?!-)[a-zA-Z0-9.:-]+$/;
+const SHELL_SAFE_RE = /^[a-zA-Z0-9_./:@%+=,-]+$/;
+
+function shellQuote(value: string): string {
+  if (value.length > 0 && SHELL_SAFE_RE.test(value)) return value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function normalizeHost(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return 'goodvibes.local';
+  let candidate: string;
   try {
     const parsed = trimmed.includes('://') ? new URL(trimmed) : new URL(`http://${trimmed}`);
-    const host = parsed.hostname.replace(/^\[|\]$/g, '').trim();
-    return host || 'goodvibes.local';
+    candidate = parsed.hostname.replace(/^\[|\]$/g, '').trim();
   } catch {
-    return trimmed.replace(/^\[|\]$/g, '').split(':')[0]?.trim() || 'goodvibes.local';
+    candidate = trimmed.replace(/^\[|\]$/g, '').split(':')[0]?.trim() ?? '';
   }
+  if (!candidate || candidate.length > 253 || !SAFE_HOST_RE.test(candidate) || !/[a-zA-Z0-9]/.test(candidate)) {
+    return 'goodvibes.local';
+  }
+  return candidate;
 }
 
 function findBinaryOnPath(
@@ -239,20 +251,23 @@ function resolveLocalCertOption(
     },
   ];
 
+  let fallback: GuidedHttpsLocalCertOption | undefined;
   for (const candidate of candidates) {
     if (!candidate.certFile || !candidate.keyFile) continue;
     const exists = fileExists(candidate.certFile) && fileExists(candidate.keyFile);
-    return {
+    const option: GuidedHttpsLocalCertOption = {
       configured: true,
       exists,
       source: candidate.source,
       certFile: candidate.certFile,
       keyFile: candidate.keyFile,
-      enableCommand: `goodvibes-daemon webui enable --lan --https --certificate own-files --cert-file ${candidate.certFile} --key-file ${candidate.keyFile}`,
+      enableCommand: `goodvibes-daemon webui enable --lan --https --certificate own-files --cert-file ${shellQuote(candidate.certFile)} --key-file ${shellQuote(candidate.keyFile)}`,
     };
+    if (exists) return option;
+    if (fallback === undefined) fallback = option;
   }
 
-  return {
+  return fallback ?? {
     configured: false,
     exists: false,
     source: 'none',
@@ -290,8 +305,8 @@ export function detectGuidedHttpsOptions(input: DetectGuidedHttpsInput = {}): Gu
     host,
     certFile: mkcertCertFile,
     keyFile: mkcertKeyFile,
-    generateCommand: `mkcert -cert-file ${mkcertCertFile} -key-file ${mkcertKeyFile} ${hostArgs}`,
-    enableCommand: `goodvibes-daemon webui enable --lan --https --certificate own-files --cert-file ${mkcertCertFile} --key-file ${mkcertKeyFile}`,
+    generateCommand: `mkdir -p ${shellQuote(certDir)} && mkcert -cert-file ${shellQuote(mkcertCertFile)} -key-file ${shellQuote(mkcertKeyFile)} ${hostArgs}`,
+    enableCommand: `goodvibes-daemon webui enable --lan --https --certificate own-files --cert-file ${shellQuote(mkcertCertFile)} --key-file ${shellQuote(mkcertKeyFile)}`,
   };
 
   const recommendedKind: GuidedHttpsRecommendedKind =

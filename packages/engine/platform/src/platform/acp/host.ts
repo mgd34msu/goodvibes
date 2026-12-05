@@ -39,12 +39,14 @@ import { ACP_HANDSHAKE_TIMEOUT_MS, messageChunkText, permissionOutcomeFor, readN
 import { admitExternalRequest, type ExternalPermissionHost } from '../permissions/external-request.js';
 import { withInputParty, type TurnInputParty } from '../security/turn-input-party.js';
 import { acpChildEnvironment } from './connection-party.js';
+import { sanitizeClaudeHostEnvironment, sanitizeHarnessEnvironment } from '../harnesses/env.js';
 import { captureAutonomousSource, type AutonomousToolSource } from '../permissions/autonomous.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { VERSION } from '../version.js';
 import { ACP_HOST_ERROR_STAGES, HOSTED_ACP_STATES } from './hosted-agent-states.js';
 import { DEFAULT_TERMINAL_AGENT_RETENTION } from '../tools/agent/manager.js';
+import { spawnContained } from '../runtime/sandbox/contained-spawn.js';
 
 // ── Discovery ────────────────────────────────────────────────────────────────
 
@@ -186,7 +188,7 @@ interface HostedRecord {
     sessionId?: string | undefined; progress?: string | undefined; progressAt?: number | undefined;
     error?: AcpHostError | undefined; lastRefusal?: AcpHostRefusal | undefined; promptCount: number;
   };
-  child: ReturnType<typeof Bun.spawn> | null;
+  child: Bun.Subprocess | null;
   conn: ClientSideConnection | null;
   acpSessionId: string | null;
   lifetime: AbortController;
@@ -218,8 +220,8 @@ export interface AcpHostServiceDeps {
   readonly permissionHost?: ExternalPermissionHost | undefined;
   /** Maps the hosted agent onto a daemon shared session (kind 'acp'). Optional, narrower embeds skip it. */
   readonly registerSession?: AcpSessionRegistrar | undefined;
-  /** Injectable spawn seam for tests. Defaults to Bun.spawn. */
-  readonly spawn?: ((cmd: string[], opts: { cwd: string; env?: Record<string, string | undefined> | undefined }) => ReturnType<typeof Bun.spawn>) | undefined;
+  /** Injectable spawn seam for tests. Defaults to `spawnContained`. */
+  readonly spawn?: ((cmd: string[], opts: { cwd: string; env?: Record<string, string | undefined> | undefined }) => Bun.Subprocess) | undefined;
   /** Handshake bound (spawn→initialize→session). Default 15s, a bad binary becomes a structured failure, never a hung row. */
   readonly handshakeTimeoutMs?: number | undefined;
   /**
@@ -329,7 +331,22 @@ export class AcpHostService {
     this.records.set(id, record);
     const timeoutMs = this.deps.handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS;
     const spawn = this.deps.spawn ?? ((cmd: string[], opts: { cwd: string; env?: Record<string, string | undefined> | undefined }) =>
-      Bun.spawn(cmd, { cwd: opts.cwd, ...(opts.env ? { env: opts.env } : {}), stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
+      spawnContained({
+        argv: cmd,
+        cwd: opts.cwd,
+        env: opts.env ?? process.env,
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        origin: 'plugin',
+        sandboxPolicy: 'host',
+        containment: {
+          boundary: 'host-allowed',
+          network: 'on',
+          writable: [opts.cwd],
+          reason: `hosted ACP agent '${input.agent.id}'`,
+        },
+      }).child);
 
     let stage: AcpHostError['stage'] = 'spawn';
     try {
@@ -341,8 +358,18 @@ export class AcpHostService {
       assertSpawnCurrent();
       // Started for someone else: the owner's own program (`goodvibes acp`) hosted here reads that from its environment,
       // so its session's agent is that caller's input, never the owner's turn (acp/connection-party.ts).
-      const env = acpChildEnvironment(record.inputParty);
-      record.child = spawn([input.agent.binaryPath, ...input.agent.args], { cwd: input.cwd, ...(env ? { env } : {}) });
+      // Always strip nested host-session vars and any ANTHROPIC_BASE_URL proxy injection before spawning.
+      const baseEnv = input.agent.id === 'claude-code'
+        ? sanitizeClaudeHostEnvironment(process.env)
+        : sanitizeHarnessEnvironment(
+          input.agent.id === 'codex' || input.agent.id === 'antigravity' || input.agent.id === 'opencode'
+            ? input.agent.id
+            : 'acp',
+          process.env,
+        );
+      const partyEnv = acpChildEnvironment(record.inputParty, baseEnv);
+      const env = partyEnv ?? baseEnv;
+      record.child = spawn([input.agent.binaryPath, ...input.agent.args], { cwd: input.cwd, env });
       const ownedChild = record.child;
       // An unread stderr pipe fills and blocks a chatty child; keep its tail for the exit message.
       const stderr = drainStderrTail(ownedChild.stderr);

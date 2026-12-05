@@ -157,8 +157,14 @@ export class AnthropicMessagesProvider implements LLMProvider {
         stream: true,
       };
 
-      if (params.systemPrompt) {
-        body['system'] = params.systemPrompt;
+      const trimmedDynamic = params.dynamicSystemPrompt?.trim() || undefined;
+      if (params.systemPrompt && trimmedDynamic) {
+        body['system'] = [
+          { type: 'text', text: params.systemPrompt },
+          { type: 'text', text: trimmedDynamic },
+        ];
+      } else if (params.systemPrompt || trimmedDynamic) {
+        body['system'] = params.systemPrompt ?? trimmedDynamic;
       }
 
       if (params.tools && params.tools.length > 0) {

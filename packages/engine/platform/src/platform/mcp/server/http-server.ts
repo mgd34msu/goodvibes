@@ -26,7 +26,10 @@ import {
   DEFAULT_MCP_HEARTBEAT_INTERVAL_MS,
   DEFAULT_MCP_MAX_REPLAY_EVENTS,
   DEFAULT_MCP_MAX_SESSIONS,
+  DEFAULT_MCP_MAX_SSE_STREAMS,
+  DEFAULT_MCP_MAX_SSE_STREAMS_PER_SESSION,
   DEFAULT_MCP_SESSION_TTL_MS,
+  DEFAULT_MCP_SSE_QUEUE_HIGH_WATER_MARK,
   encodeSseChunk,
   formatSseFrame,
   generateMcpSessionId,
@@ -38,6 +41,7 @@ import {
   parseAcceptHeader,
   readAndParseJsonRpcBody,
   resolveMcpServer,
+  resolveRequiredOwnerKey,
   safeHandleMcpRequest,
   SERVED_VERSIONS_SET,
   type AllowedOriginsOption,
@@ -139,6 +143,10 @@ class MonotonicEventChannel {
     this.subscribers.delete(sub);
   }
 
+  get subscriberCount(): number {
+    return this.subscribers.size;
+  }
+
   closeAll(): void {
     for (const sub of [...this.subscribers]) {
       this.subscribers.delete(sub);
@@ -150,6 +158,12 @@ class MonotonicEventChannel {
 export interface StreamableHttpMcpSessionManagerOptions {
   /** Maximum active stateful MCP sessions. Defaults to 256. */
   readonly maxSessions?: number | undefined;
+  /** Maximum total concurrent `GET /mcp` SSE streams. Defaults to 256. */
+  readonly maxStreams?: number | undefined;
+  /** Maximum concurrent `GET /mcp` SSE streams per session. Defaults to 4. */
+  readonly maxStreamsPerSession?: number | undefined;
+  /** Maximum queued SSE chunks per stream before closing a stalled consumer. */
+  readonly sseHighWaterMark?: number | undefined;
   /** Idle session expiration TTL in milliseconds. Defaults to 30 minutes. */
   readonly sessionTtlMs?: number | undefined;
   /** Maximum buffered replay events per session for `Last-Event-ID`. Defaults to 128. */
@@ -179,19 +193,30 @@ interface InternalStreamableSession extends StreamableHttpMcpSession {
 export class StreamableHttpMcpSessionManager {
   private readonly sessions = new Map<string, InternalStreamableSession>();
   private readonly maxSessions: number;
+  private readonly maxStreams: number;
+  private readonly maxStreamsPerSession: number;
+  readonly sseHighWaterMark: number;
   private readonly sessionTtlMs: number;
   private readonly maxReplayEvents: number;
   private readonly heartbeatIntervalMs: number;
   private readonly now: () => number;
   private readonly globalChannel: MonotonicEventChannel;
+  private activeStreamCount = 0;
+  private nextEphemeralSeq = 1;
 
   constructor(options: StreamableHttpMcpSessionManagerOptions = {}) {
     this.maxSessions = Math.max(1, options.maxSessions ?? DEFAULT_MCP_MAX_SESSIONS);
+    this.maxStreams = Math.max(1, options.maxStreams ?? DEFAULT_MCP_MAX_SSE_STREAMS);
+    this.maxStreamsPerSession = Math.max(1, options.maxStreamsPerSession ?? DEFAULT_MCP_MAX_SSE_STREAMS_PER_SESSION);
     this.sessionTtlMs = Math.max(1, options.sessionTtlMs ?? DEFAULT_MCP_SESSION_TTL_MS);
     this.maxReplayEvents = Math.max(0, options.maxReplayEvents ?? DEFAULT_MCP_MAX_REPLAY_EVENTS);
+    this.sseHighWaterMark = options.sseHighWaterMark !== undefined
+      ? Math.max(1, options.sseHighWaterMark)
+      : Math.max(DEFAULT_MCP_SSE_QUEUE_HIGH_WATER_MARK, this.maxReplayEvents + 16);
     this.heartbeatIntervalMs = Math.max(0, options.heartbeatIntervalMs ?? DEFAULT_MCP_HEARTBEAT_INTERVAL_MS);
     this.now = options.now ?? Date.now;
-    this.globalChannel = new MonotonicEventChannel('global', this.maxReplayEvents);
+    // Never buffer replay entries in the shared global channel so cross-principal replay is impossible.
+    this.globalChannel = new MonotonicEventChannel('global', 0);
   }
 
   /** Prune expired sessions and close their open SSE streams. */
@@ -235,7 +260,7 @@ export class StreamableHttpMcpSessionManager {
     this.pruneExpired();
     const session = this.sessions.get(sessionId);
     if (!session) return null;
-    if (session.ownerKey !== undefined && session.ownerKey !== ownerKey) {
+    if (session.ownerKey !== ownerKey) {
       return null;
     }
     session.lastActivityAt = this.now();
@@ -247,7 +272,7 @@ export class StreamableHttpMcpSessionManager {
     this.pruneExpired();
     const session = this.sessions.get(sessionId);
     if (!session) return false;
-    if (session.ownerKey !== undefined && session.ownerKey !== ownerKey) {
+    if (session.ownerKey !== ownerKey) {
       return false;
     }
     this.sessions.delete(sessionId);
@@ -255,13 +280,28 @@ export class StreamableHttpMcpSessionManager {
     return true;
   }
 
-  /** Record a `POST /mcp` SSE frame on the session's (or global) monotonic event sequence. */
-  recordResponseFrame(sessionId: string | null, data: string): { readonly id: string; readonly frame: string } {
-    const channel = sessionId !== null
-      ? (this.sessions.get(sessionId)?.channel ?? this.globalChannel)
-      : this.globalChannel;
-    const entry = channel.record(data, 'message');
-    return { id: entry.id, frame: entry.frame };
+  /**
+   * Record a `POST /mcp` SSE frame on an active owner-verified session's
+   * monotonic event sequence. For stateless requests (`sessionId === null`) or
+   * missing/terminated sessions, emits an ephemeral SSE ID without storing
+   * anything in any shared replay buffer.
+   */
+  recordResponseFrame(
+    sessionId: string | null,
+    data: string,
+    ownerKey?: string,
+  ): { readonly id: string; readonly frame: string } {
+    if (sessionId !== null) {
+      const session = this.sessions.get(sessionId);
+      if (session && session.ownerKey === ownerKey) {
+        const entry = session.channel.record(data, 'message');
+        return { id: entry.id, frame: entry.frame };
+      }
+    }
+    const seq = this.nextEphemeralSeq;
+    this.nextEphemeralSeq += 1;
+    const id = `ephemeral:${seq}`;
+    return { id, frame: formatSseFrame({ id, event: 'message', data }) };
   }
 
   /**
@@ -289,19 +329,38 @@ export class StreamableHttpMcpSessionManager {
     return ids;
   }
 
-  /** Open a `GET /mcp` standalone SSE stream with `Last-Event-ID` replay and heartbeats. */
+  /** Open a `GET /mcp` standalone SSE stream with owner-scoped `Last-Event-ID` replay, caps, backpressure, and TTL-aware heartbeats. */
   openSseStream(
     req: Request,
     sessionId: string | null,
     protocolVersion: string,
     ownerKey?: string,
   ): Response {
-    const internalSession = sessionId !== null ? this.getInternalSession(sessionId, ownerKey) : null;
+    this.pruneExpired();
+    let internalSession: InternalStreamableSession | null = null;
+    if (sessionId !== null) {
+      internalSession = this.getInternalSession(sessionId, ownerKey);
+      if (!internalSession) {
+        return jsonRpcErrorResponse(404, -32600, 'Unknown or expired MCP session.');
+      }
+    }
+
+    if (this.activeStreamCount >= this.maxStreams) {
+      return jsonRpcErrorResponse(503, -32000, 'Too many active MCP SSE streams.');
+    }
+    if (internalSession !== null && internalSession.channel.subscriberCount >= this.maxStreamsPerSession) {
+      return jsonRpcErrorResponse(503, -32000, 'Too many active MCP SSE streams for this session.');
+    }
+
     const channel = internalSession ? internalSession.channel : this.globalChannel;
     const lastEventId = req.headers.get('last-event-id');
-    const replayEntries = lastEventId !== null ? channel.eventsAfter(lastEventId) : [];
+    // Scope Last-Event-ID replay strictly to an owner-verified Mcp-Session-Id.
+    const replayEntries = internalSession !== null && lastEventId !== null
+      ? internalSession.channel.eventsAfter(lastEventId)
+      : [];
 
     let cleanupRef: (() => void) | null = null;
+    this.activeStreamCount += 1;
 
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
@@ -311,6 +370,7 @@ export class StreamableHttpMcpSessionManager {
         const cleanup = (): void => {
           if (closed) return;
           closed = true;
+          this.activeStreamCount = Math.max(0, this.activeStreamCount - 1);
           if (heartbeatTimer !== null) {
             clearInterval(heartbeatTimer);
             heartbeatTimer = null;
@@ -327,6 +387,10 @@ export class StreamableHttpMcpSessionManager {
 
         const send = (frame: string): boolean => {
           if (closed) return false;
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            cleanup();
+            return false;
+          }
           try {
             controller.enqueue(encodeSseChunk(frame));
             return true;
@@ -340,13 +404,24 @@ export class StreamableHttpMcpSessionManager {
         channel.addSubscriber(subscriber);
 
         // Prime stream headers immediately, then replay any missed events in order.
-        send(': connected\n\n');
+        if (!send(': connected\n\n')) return;
         for (const entry of replayEntries) {
           if (!send(entry.frame)) return;
         }
 
         if (this.heartbeatIntervalMs > 0) {
           heartbeatTimer = setInterval(() => {
+            if (
+              internalSession !== null
+              && (
+                this.sessions.get(internalSession.id) !== internalSession
+                || this.now() - internalSession.lastActivityAt > this.sessionTtlMs
+              )
+            ) {
+              this.pruneExpired();
+              cleanup();
+              return;
+            }
             send(': keepalive\n\n');
           }, this.heartbeatIntervalMs);
           if (typeof heartbeatTimer === 'object' && heartbeatTimer !== null && 'unref' in heartbeatTimer) {
@@ -363,7 +438,7 @@ export class StreamableHttpMcpSessionManager {
       cancel() {
         cleanupRef?.();
       },
-    });
+    }, new CountQueuingStrategy({ highWaterMark: this.sseHighWaterMark }));
 
     const headers: Record<string, string> = {
       'Content-Type': 'text/event-stream',
@@ -487,22 +562,31 @@ function buildSsePostResponse(
   protocolVersion: string,
   notifications: readonly string[],
   responses: readonly JsonRpcResponse[],
+  ownerKey?: string,
 ): Response {
   const frames: string[] = [];
   for (const notifJson of notifications) {
-    frames.push(sessionManager.recordResponseFrame(sessionId, notifJson).frame);
+    frames.push(sessionManager.recordResponseFrame(sessionId, notifJson, ownerKey).frame);
   }
   for (const resp of responses) {
-    frames.push(sessionManager.recordResponseFrame(sessionId, JSON.stringify(resp)).frame);
+    frames.push(sessionManager.recordResponseFrame(sessionId, JSON.stringify(resp), ownerKey).frame);
   }
+  let closed = false;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       for (const frame of frames) {
+        if (closed) return;
         controller.enqueue(encodeSseChunk(frame));
       }
-      controller.close();
+      if (!closed) {
+        closed = true;
+        controller.close();
+      }
     },
-  });
+    cancel() {
+      closed = true;
+    },
+  }, new CountQueuingStrategy({ highWaterMark: Math.max(1, frames.length) }));
   return new Response(stream, {
     status: 200,
     headers: {
@@ -530,6 +614,9 @@ export function createStreamableHttpMcpHandler(
   const resolveOwnerKey = options.resolveOwnerKey;
   const sessionManager = options.sessionManager ?? new StreamableHttpMcpSessionManager({
     ...(options.maxSessions !== undefined ? { maxSessions: options.maxSessions } : {}),
+    ...(options.maxStreams !== undefined ? { maxStreams: options.maxStreams } : {}),
+    ...(options.maxStreamsPerSession !== undefined ? { maxStreamsPerSession: options.maxStreamsPerSession } : {}),
+    ...(options.sseHighWaterMark !== undefined ? { sseHighWaterMark: options.sseHighWaterMark } : {}),
     ...(options.sessionTtlMs !== undefined ? { sessionTtlMs: options.sessionTtlMs } : {}),
     ...(options.maxReplayEvents !== undefined ? { maxReplayEvents: options.maxReplayEvents } : {}),
     ...(options.heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: options.heartbeatIntervalMs } : {}),
@@ -540,7 +627,9 @@ export function createStreamableHttpMcpHandler(
     const originErr = checkMcpOrigin(req, allowedOrigins);
     if (originErr) return originErr;
 
-    const ownerKey = resolveOwnerKey?.(req);
+    const ownerResult = resolveRequiredOwnerKey(req, resolveOwnerKey);
+    if (!ownerResult.ok) return ownerResult.response;
+    const ownerKey = ownerResult.ownerKey;
 
     if (req.method === 'DELETE') {
       if (req.headers.has('mcp-session-id')) {
@@ -623,13 +712,27 @@ export function createStreamableHttpMcpHandler(
       const protoVer = negotiatedVersionHeader(req, [], activeSession?.protocolVersion);
       const sessionId = activeSession?.id ?? null;
 
+      let closed = false;
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
-          let closed = false;
+          const closeStream = (): void => {
+            if (closed) return;
+            closed = true;
+            try {
+              controller.close();
+            } catch {
+              // Stream may already be closed by peer cancel.
+            }
+          };
+
           const pushFrame = (data: string): void => {
             if (closed) return;
+            if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+              closeStream();
+              return;
+            }
             try {
-              const recorded = sessionManager.recordResponseFrame(sessionId, data);
+              const recorded = sessionManager.recordResponseFrame(sessionId, data, ownerKey);
               controller.enqueue(encodeSseChunk(recorded.frame));
             } catch {
               closed = true;
@@ -657,17 +760,13 @@ export function createStreamableHttpMcpHandler(
               }
             }
           } finally {
-            if (!closed) {
-              closed = true;
-              try {
-                controller.close();
-              } catch {
-                // Stream may already be closed by peer cancel.
-              }
-            }
+            closeStream();
           }
         },
-      });
+        cancel() {
+          closed = true;
+        },
+      }, new CountQueuingStrategy({ highWaterMark: sessionManager.sseHighWaterMark }));
 
       return new Response(stream, {
         status: 200,
@@ -727,7 +826,7 @@ export function createStreamableHttpMcpHandler(
     }
 
     if (prefersSse || (acceptsSse && streamedNotifications.length > 0)) {
-      return buildSsePostResponse(sessionManager, sessionId, protoVer, streamedNotifications, responses);
+      return buildSsePostResponse(sessionManager, sessionId, protoVer, streamedNotifications, responses, ownerKey);
     }
 
     const bodyPayload = isBatch ? responses : responses[0]!;
@@ -793,6 +892,7 @@ export function createUniversalHttpMcpHandler(
     ...(options.legacyMessagesPath !== undefined ? { messagesPath: options.legacyMessagesPath } : {}),
     ...(options.legacySessionManager !== undefined ? { sessionManager: options.legacySessionManager } : {}),
     ...(options.maxSessions !== undefined ? { maxSessions: options.maxSessions } : {}),
+    ...(options.sseHighWaterMark !== undefined ? { sseHighWaterMark: options.sseHighWaterMark } : {}),
     ...(options.sessionTtlMs !== undefined ? { sessionTtlMs: options.sessionTtlMs } : {}),
     ...(options.heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: options.heartbeatIntervalMs } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),

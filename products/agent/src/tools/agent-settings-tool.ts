@@ -91,7 +91,11 @@ export function createAgentSettingsTool(deps: AgentSettingsToolDeps): Tool {
         doing: 'Adjusting', did: 'adjusted', object: 'settings',
         byAction: { read: { doing: 'Checking', did: 'checked', object: 'settings' } },
       },
-      description: 'List, inspect, change or reset settings, or give the Agent the settings the terminal app has (import: the capability settings.copy-from-terminal-app).',
+      description: 'List, inspect, change, reset, or import settings across Agent and daemon configuration stores.'
+        + ' When the owner supplies a concrete value (bot username, chat id, host, port, model, path), apply it in the same turn and report the key plus the `persistedTo` store; if the key is ambiguous, ask one short question and never guess.'
+        + ' Routing: reads and writes go to the owning runtime — daemon-owned settings (`surfaces.*`, control-plane binding, watchers/triggers, device pairing, provisioning, retention) live in the daemon config, Agent-owned settings in the Agent config; report the store each value came from, and if the daemon is unreachable say so for daemon-owned keys rather than reporting unset or presenting a default as current.'
+        + ' Change only what the owner asked this turn (`confirm`/`explicitUserRequest` never grant authority); owner-only settings (payment card details, credential destination URL, cross-owner secret references) are refused with key and reason so the owner can change them directly.'
+        + ' action:"import" runs settings.copy-from-terminal-app (looser protections require security:"yes").',
       parameters: {
         type: 'object',
         properties: {

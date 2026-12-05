@@ -127,6 +127,12 @@ export interface RuntimePromptCompositionInput {
    *  Null/undefined when there is no active turn (e.g. a follow-up composition). */
   readonly turnText?: string | null | undefined;
   /**
+   * Optional active upcoming-occasion prompt (from `occasions.pending`).
+   * Placed into `dynamicSystemSuffix` alongside concise reminder-handling
+   * guidance only when an occasion prompt is active, never on ordinary turns.
+   */
+  readonly activeOccasionPrompt?: string | null | undefined;
+  /**
    * The memory spine's cached recall snapshot (platform 1.2.0 sync-recall seam), when the
    * caller has one to offer.
    *
@@ -539,9 +545,22 @@ function buildRuntimePromptReceiptSegments(
   ];
 }
 
+export interface ComposedRuntimePromptResult {
+  /** Combined fallback prompt (`staticSystemPrompt` + `dynamicSystemSuffix`) for providers without split-system support. */
+  readonly prompt: string;
+  /** Turn-invariant prefix (`runtimePrompt`, `operatorPolicy`, `vibe`, `projectContext`, `routines`, `skills`, `persona`, `supplement`) cached behind BP1. */
+  readonly staticSystemPrompt: string;
+  /** Turn-varying trailing block (per-turn ranked memory, dynamic capability summary, active occasion prompt) sent uncached after BP1. */
+  readonly dynamicSystemSuffix: string;
+  readonly receipt: PromptContextReceiptDraft;
+}
+
+const ACTIVE_OCCASION_GUIDANCE =
+  'Occasion reminder active: use the wording verbatim (never add a date or day count), relay yes/no/later via `occasions action:"answer"` (`later` is never `no`), and if `yes` opens a gift interview, ask questions one at a time via `interview_answer` and close with `interview_record`.';
+
 export async function composeRuntimePromptWithReceipt(
   input: RuntimePromptCompositionInput,
-): Promise<{ readonly prompt: string; readonly receipt: PromptContextReceiptDraft }> {
+): Promise<ComposedRuntimePromptResult> {
   // Memory is one store for every project: this program's project's records and the person's own, never another
   // project's (memory-project.ts). The prompt and the receipt are both derived from this set.
   const project = memoryProjectOf(input.shellPaths.workingDirectory);
@@ -582,23 +601,32 @@ export async function composeRuntimePromptWithReceipt(
     skillStoreError,
     personaSnapshot,
   };
-  const prompt = joinPromptParts(
+  const staticSystemPrompt = joinPromptParts(
     input.runtimePrompt,
-    capabilitySummary,
+    input.operatorPolicy,
     composed.vibe,
     composed.projectContext,
-    input.operatorPolicy,
-    memoryPrompt,
     composed.routines,
     composed.skills,
     composed.persona,
     supplement,
   );
+  const activeOccasionBlock = input.activeOccasionPrompt?.trim()
+    ? joinPromptParts(input.activeOccasionPrompt.trim(), ACTIVE_OCCASION_GUIDANCE)
+    : '';
+  const dynamicSystemSuffix = joinPromptParts(
+    memoryPrompt,
+    capabilitySummary,
+    activeOccasionBlock,
+  );
+  const prompt = joinPromptParts(staticSystemPrompt, dynamicSystemSuffix);
   const segments = buildRuntimePromptReceiptSegments(input, memoryRecords, memoryRanking, memoryPrompt, composed);
   const activeRecords = segments.reduce((total, segment) => total + segment.activeCount, 0);
   const suppressedRecords = segments.reduce((total, segment) => total + segment.suppressedCount, 0);
   return {
     prompt,
+    staticSystemPrompt,
+    dynamicSystemSuffix,
     receipt: {
       sessionId: input.sessionId,
       turnId: input.turnId ?? null,

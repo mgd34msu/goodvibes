@@ -30,7 +30,10 @@ export function acpConnectionParty(env: Readonly<Record<string, string | undefin
  * someone else's (a third-party agent ignores it; the owner's own program reads it). Undefined for the owner's: the
  * child inherits the environment as before.
  */
-export function acpChildEnvironment(party: TurnInputParty | undefined): Record<string, string | undefined> | undefined {
+export function acpChildEnvironment(
+  party: TurnInputParty | undefined,
+  baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> | undefined {
   if (party?.party === 'owner') return undefined;
-  return { ...process.env, [ACP_STARTED_FOR_ENV]: party?.who ?? 'a caller the daemon started this agent for' };
+  return { ...baseEnv, [ACP_STARTED_FOR_ENV]: party?.who ?? 'a caller the daemon started this agent for' };
 }

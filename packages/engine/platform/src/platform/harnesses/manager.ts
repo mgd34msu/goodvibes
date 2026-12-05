@@ -120,19 +120,25 @@ export class HostedHarnessManager {
     };
 
     const session = this.createSession(discovered, effectiveOptions);
+    let slotReleased = false;
+    const releaseSlotOnce = (): void => {
+      if (slotReleased) return;
+      slotReleased = true;
+      try {
+        this.deps.onSlotReleased?.();
+      } catch (error) {
+        logger.warn('HostedHarnessManager: slot release listener failed', {
+          id: session.id,
+          error: summarizeError(error),
+        });
+      }
+    };
     const unsubscribe = session.subscribe((event) => {
       this.emit(event);
       if (event.type === 'session.stopped' || event.type === 'session.error') {
         const snap = session.snapshot();
         if (snap.state === 'stopped' || snap.state === 'failed') {
-          try {
-            this.deps.onSlotReleased?.();
-          } catch (error) {
-            logger.warn('HostedHarnessManager: slot release listener failed', {
-              id: session.id,
-              error: summarizeError(error),
-            });
-          }
+          releaseSlotOnce();
         }
       }
     });

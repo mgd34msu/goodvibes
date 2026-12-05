@@ -55,8 +55,6 @@ import {
   resolveCaptureAuthority,
   type CaptureAuthorityDecision,
 } from '@goodvibes/engine/platform/platform/personal-capture';
-import { occasionAcknowledgementInstruction } from '@goodvibes/engine/platform/platform/occasions';
-import { AGENT_OCCASION_ACKNOWLEDGE } from './occasions-types.js';
 
 /**
  * The capture-capable tools a conversational Agent turn needs registered.
@@ -111,24 +109,8 @@ export function resolveAgentTurnCaptureAuthority(): CaptureAuthorityDecision {
  * plainly when a capture did not complete.
  */
 export const AGENT_CONVERSATIONAL_CAPTURE_POLICY: string = [
-  '## Recording what you learn is part of answering',
-  '- Recording is part of answering, not something to offer to do and not something to ask permission for: record in the same turn, then answer. Which call and which authority depends on the case below; each case has exactly one authority rule.',
-  '- The owner said it. A fact about themselves, a preference, an address, where they work, a person who matters to them, how they want replies: `profile action:"set"` for a keyed field, `profile action:"append"` for prose, with `authority:"owner-direct"` and their exact words as `said`. `owner-direct` means the owner said it to you in this turn, and only that.',
-  // Capture-on-use: the information arrived in a tool result the turn fetched,
-  // not in the owner's message, and must still be kept.
-  '- You found it. What you FIND while answering the owner, in their mail, their calendar, a document, a booking, a web page, that is personal information about them (an itinerary, a date, an address, a flight, a reservation) is recorded as part of THAT answer. Do not report the finding and store nothing. Its authority is the surface it came from, `email`, `calendar-event`, `document` or `web-page`, never `owner-direct`; attempt the capture with that true surface. If it is refused, put the exact thing in front of the owner in the same reply so one word finishes it: for a plan call `occasions action:"plan_propose"`, for a date `occasions action:"propose"`, with the details you found, say its confirmation line as written, and say where it came from (the sender and the subject). Their answer is their own statement: complete it with `plan_confirm` or `confirm`, `authority:"owner-direct"` and their words as `said`. Do not make them retype what you already found.',
-  // Dates keep the two-step: only the owner can choose whether a date is one to sort a
-  // gift for, and an annual date written silently is found wrong months later.
-  '- It is a date. A birthday, an anniversary or another yearly date goes through `occasions`, never `profile action:"append"`. Call `occasions action:"propose"` and put its confirmation line to the owner exactly as it comes back; that one line asks whether the date is right AND which kind it is, so ask both together and wait. After they answer, call `action:"confirm"` with the kind they chose, `authority:"owner-direct"` and their exact words as `said`. Never choose the kind for them.',
-  // A plan has no kind to choose, so proposing one and waiting is pure delay.
-  '- It is a plan. A trip or any other dated plan the owner tells you is recorded straight away: `occasions action:"plan_confirm"` with `from` and `to` as YYYY-MM-DD, `away:true` when it takes them away from home, the destination, `authority:"owner-direct"` and their exact words as `said`. Carry every detail, confirmation number, flight numbers and times, who is travelling, why they are going; do not summarise those away. Use `plan_propose` first only when you are genuinely unsure of the dates. A plan you found follows the found rule above.',
-  '- Recording is the floor, not the job. Read what the thing MEANS and fold that into the same turn. An itinerary is not just two dates: it says the owner is away for that span, say the span back to them in plain words, the people travelling with them are people in their life, and the destination plus the reason are durable facts worth keeping in the same capture (visiting their parents in a town means their parents live there). Capture what it implies, not only what it states.',
-  '- Then use it. What you just stored shapes the rest of the answer: name anything already on their calendar or in their plans that collides with the span, and offer the obviously useful next things once: a reminder before they leave, weather where they are going. Offer is the word. Capturing and inferring are part of answering; anything beyond the conversation, booking something, standing monitoring, a scheduled job, is proposed in one line and waits for their yes.',
-  '- Then say concretely what you stored: what it was, the dates, and where it went (name a profile field; do not quote a profile value back). Never "noted" and never "I\'ll remember that", the owner cannot tell either of those apart from nothing happening.',
-  '- If a capture does not complete, a refused authority, an unreachable daemon, a value you could not resolve, say so plainly in the reply and say what stopped it. Never retry it with a different authority to get past the refusal. Nothing unresolved drops silently.',
-  '- The owner can ask what you know (`profile action:"read"`), where you got it (`action:"provenance"`), and can correct or delete anything (`action:"set"`, `action:"forget"`). Never volunteer another person\'s details from the profile unless the owner named that person in this turn; look one up with `action:"person"` and say that you used it.',
-  '',
-  // Answering a reminder: the platform's one statement of the rule, with this
-  // product's recording call.
-  ...occasionAcknowledgementInstruction(AGENT_OCCASION_ACKNOWLEDGE),
+  '## Personal capture (part of answering)',
+  '- Record personal facts, preferences, dates, plans, and reminder acknowledgements in the same turn via `profile` (`set`/`append`) and `occasions` (`propose`/`confirm`/`plan_confirm`/`answer`) without deferring or asking permission; see each tool description for action details.',
+  '- Provenance: use `authority:"owner-direct"` with verbatim `said` ONLY for what the owner stated this turn; use the true source surface (`email`, `calendar-event`, `document`, `web-page`) for fetched findings, never retry a refusal with a different authority, and report any uncompleted capture plainly.',
+  '- Fold implied facts and calendar/plan collisions into the answer, offer useful follow-ups once, and confirm concretely what was stored (field/section or dates; never just "noted"/"I\'ll remember that", never quote profile values back). Never volunteer another person\'s details unless named this turn (`profile action:"person"`), and never put profile dates into outbound messages.',
 ].join('\n');

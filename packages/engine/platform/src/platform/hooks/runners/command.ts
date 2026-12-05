@@ -18,6 +18,7 @@ import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { hookTimeoutSeconds, type HookExecutionOptions } from '../execution.js';
 import { OwnedProcessGroupUnsupportedError, runProcess } from '../../utils/process-runner.js';
+import { spawnContained } from '../../runtime/sandbox/contained-spawn.js';
 
 const VALID_HOOK_DECISIONS: ReadonlySet<string> = new Set(['allow', 'deny', 'ask']);
 
@@ -109,18 +110,30 @@ export async function run(
     // Its own process group, so a deadline stops the shell and anything it
     // started, which would otherwise keep the output pipes open.
     const groupLeader = process.platform !== 'win32';
-    const proc = Bun.spawn(['/bin/sh', '-c', command], {
-      ...(cwd === undefined ? {} : { cwd }),
+    const effectiveCwd = cwd ?? process.cwd();
+    const proc = spawnContained({
+      argv: ['/bin/sh', '-c', command],
+      cwd: effectiveCwd,
+      env: process.env,
       stdin: 'pipe',
       stdout: 'pipe',
       stderr: 'pipe',
       detached: groupLeader,
-    });
+      origin: 'project',
+      sandboxPolicy: 'host',
+      containment: {
+        boundary: 'host-allowed',
+        network: 'on',
+        writable: [effectiveCwd],
+        reason: 'owner-authored command hook',
+      },
+    }).child;
 
     // Write event JSON to stdin then close
     const encoder = new TextEncoder();
-    proc.stdin.write(encoder.encode(eventJson));
-    proc.stdin.end();
+    const stdinSink = proc.stdin as import('bun').FileSink;
+    stdinSink.write(encoder.encode(eventJson));
+    stdinSink.end();
 
     // The deadline covers the output drain as well as the shell's exit: a
     // grandchild holding a pipe past the shell's own exit is still the hook
@@ -136,8 +149,8 @@ export async function run(
     // read after exit, a hook that writes more than the OS pipe buffer (~64KB)
     // blocks on write, the child never exits and `await retainHookWork(proc.exited)` deadlocks
     // until the timeout kills it, discarding the hook's intended output.
-    const stdoutPromise = retainHookWork(new Response(proc.stdout).text());
-    const stderrPromise = retainHookWork(new Response(proc.stderr).text());
+    const stdoutPromise = retainHookWork(new Response(proc.stdout as ReadableStream<Uint8Array>).text());
+    const stderrPromise = retainHookWork(new Response(proc.stderr as ReadableStream<Uint8Array>).text());
 
     let exitCode: number;
     let stdout: string;
@@ -181,7 +194,7 @@ export async function run(
   }
 }
 
-function killHookProcess(proc: ReturnType<typeof Bun.spawn>, command: string, reason: string, groupLeader: boolean): void {
+function killHookProcess(proc: Bun.Subprocess, command: string, reason: string, groupLeader: boolean): void {
   try {
     if (groupLeader && proc.pid > 0) process.kill(-proc.pid, 'SIGKILL');
   } catch {

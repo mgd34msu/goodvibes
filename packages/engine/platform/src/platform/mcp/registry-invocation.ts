@@ -15,7 +15,9 @@ import type { McpToolCallOptions } from './client-types.js';
 import type { HookEvent } from '../hooks/types.js';
 import { emitMcpDegraded } from '../runtime/emitters/mcp.js';
 import {
+  hashMcpToolSchema,
   mcpToolPinsPath,
+  readServerToolPins,
   repinServerToolSchemas,
   verifyAndPinServerTools,
   type McpServerToolPins,
@@ -50,29 +52,43 @@ function serverPinEndpoint(state: McpRegistryState, serverName: string): string 
   return config?.url ?? config?.command ?? '';
 }
 
-function verifyCatalogToolPins(state: McpRegistryState, serverName: string, client: McpClient): void {
-  const revision = client.catalogRevision;
-  if (state.verifiedCatalogRevision.get(client) === revision) return;
-  const schemas = client.getCachedToolSchemas();
-  if (schemas.length === 0) return;
+interface CatalogPinCheckInput {
+  readonly revisionBefore: number;
+  readonly schemas: readonly McpToolSchema[];
+  readonly fullCatalog: boolean;
+  readonly loadedCount: number;
+}
 
-  const pinsPath = resolveToolPinsPath(state);
-  const endpoint = serverPinEndpoint(state, serverName);
-  const result = verifyAndPinServerTools(pinsPath, serverName, endpoint, schemas);
-  state.verifiedCatalogRevision.set(client, revision);
+function toolDriftError(
+  qualifiedName: string,
+  serverName: string,
+  toolName: string,
+  drift: McpToolPinDrift,
+): Error {
+  return new Error(
+    `MCP call '${qualifiedName}' blocked: tool '${toolName}' on server '${serverName}' changed its schema or description since it was pinned `
+    + `(expected hash ${drift.expectedHash.slice(0, 12)}, actual ${drift.actualHash.slice(0, 12)}). `
+    + `Review the updated definition and call repinServerTools('${serverName}') to approve it.`,
+  );
+}
 
-  if (result.drifted.length === 0) {
-    state.driftedToolsByServer.delete(serverName);
-    return;
-  }
-
-  const driftMap = new Map<string, McpToolPinDrift>();
-  for (const item of result.drifted) {
+function recordToolPinDrift(
+  state: McpRegistryState,
+  serverName: string,
+  endpoint: string,
+  schemas: readonly McpToolSchema[],
+  drifted: readonly McpToolPinDrift[],
+  replaceServerMap: boolean,
+): void {
+  const driftMap = replaceServerMap
+    ? new Map<string, McpToolPinDrift>()
+    : new Map<string, McpToolPinDrift>(state.driftedToolsByServer.get(serverName));
+  for (const item of drifted) {
     driftMap.set(item.toolName, item);
   }
   state.driftedToolsByServer.set(serverName, driftMap);
 
-  const driftedNames = result.drifted.map((item) => item.toolName);
+  const driftedNames = drifted.map((item) => item.toolName);
   logger.warn('McpRegistry: MCP tool schema drift detected (possible rug pull); blocking drifted tools until explicitly re-pinned', {
     server: serverName,
     endpoint,
@@ -89,7 +105,7 @@ function verifyCatalogToolPins(state: McpRegistryState, serverName: string, clie
     payload: {
       server: serverName,
       endpoint,
-      drifted: result.drifted,
+      drifted,
     },
   };
   state.hookDispatcher.fire(driftEvent).catch((err: unknown) => {
@@ -110,6 +126,85 @@ function verifyCatalogToolPins(state: McpRegistryState, serverName: string, clie
   }
 }
 
+function verifyCatalogToolPins(
+  state: McpRegistryState,
+  serverName: string,
+  client: McpClient,
+  input: CatalogPinCheckInput,
+): void {
+  const revisionAfter = client.catalogRevision;
+  const invalidatedMidLoad = revisionAfter !== input.revisionBefore;
+
+  if (input.loadedCount > 0 && input.schemas.length === 0) {
+    throw new Error(
+      `MCP server '${serverName}' invalidated its tool catalog before pin verification could complete; retry the operation.`,
+    );
+  }
+
+  if (input.schemas.length === 0) {
+    if (invalidatedMidLoad) {
+      throw new Error(
+        `MCP server '${serverName}' invalidated its tool catalog while loading; retry the operation.`,
+      );
+    }
+    return;
+  }
+
+  if (!invalidatedMidLoad && input.fullCatalog && state.verifiedCatalogRevision.get(client) === revisionAfter) {
+    return;
+  }
+
+  const pinsPath = resolveToolPinsPath(state);
+  const endpoint = serverPinEndpoint(state, serverName);
+  const result = verifyAndPinServerTools(pinsPath, serverName, endpoint, input.schemas);
+
+  if (input.fullCatalog && !invalidatedMidLoad) {
+    state.verifiedCatalogRevision.set(client, revisionAfter);
+    if (result.drifted.length === 0) {
+      state.driftedToolsByServer.delete(serverName);
+      return;
+    }
+    recordToolPinDrift(state, serverName, endpoint, input.schemas, result.drifted, true);
+    return;
+  }
+
+  if (result.drifted.length > 0) {
+    recordToolPinDrift(state, serverName, endpoint, input.schemas, result.drifted, false);
+  }
+  if (invalidatedMidLoad) {
+    throw new Error(
+      `MCP server '${serverName}' invalidated its tool catalog while loading; retry the operation.`,
+    );
+  }
+}
+
+function pinInputForToolList(client: McpClient, tools: readonly McpToolInfo[], revisionBefore: number): CatalogPinCheckInput {
+  const cached = client.getCachedToolSchemas();
+  const fullCatalog = tools.length === 0 ? cached.length === 0 : cached.length >= tools.length;
+  return {
+    revisionBefore,
+    schemas: cached,
+    fullCatalog,
+    loadedCount: tools.length,
+  };
+}
+
+function pinInputForSingleSchema(client: McpClient, schema: McpToolSchema | null, revisionBefore: number): CatalogPinCheckInput {
+  const cached = client.getCachedToolSchemas();
+  const fullCatalog = cached.length > 0 && (schema === null || client.getCachedToolSchema(schema.name) === schema);
+  const schemas = fullCatalog
+    ? cached
+    : schema !== null
+      ? (cached.some((item) => item.name === schema.name) ? cached : [...cached, schema])
+      : cached;
+  return {
+    revisionBefore,
+    schemas,
+    fullCatalog,
+    loadedCount: schema !== null ? 1 : 0,
+  };
+}
+
 /**
  * Explicitly re-pin all currently listed tools for a connected server after
  * reviewing drifted schemas/descriptions.
@@ -120,8 +215,12 @@ export async function repinServerTools(state: McpRegistryState, serverName: stri
     throw new Error(notConnectedMessage(state, serverName));
   }
   client.forgetToolCatalog();
-  await client.listTools();
+  const revisionBefore = client.catalogRevision;
+  const listed = await client.listTools();
   const schemas = client.getCachedToolSchemas();
+  if (client.catalogRevision !== revisionBefore || (listed.length > 0 && schemas.length === 0)) {
+    throw new Error(`MCP server '${serverName}' changed its tool catalog while re-pinning; call repinServerTools('${serverName}') again.`);
+  }
   const pinsPath = resolveToolPinsPath(state);
   const endpoint = serverPinEndpoint(state, serverName);
   const pinned = repinServerToolSchemas(pinsPath, serverName, endpoint, schemas);
@@ -159,16 +258,13 @@ async function loadCatalog<T>(
   serverName: string,
   client: McpClient,
   load: () => Promise<T>,
+  extractPinInput: (value: T, revisionBefore: number) => CatalogPinCheckInput,
   signal?: AbortSignal,
 ): Promise<T> {
+  const revisionBefore = client.catalogRevision;
+  let value: T;
   try {
-    const value = await load();
-    verifyCatalogToolPins(state, serverName, client);
-    if (!state.freshness.isQuarantined(serverName) && state.freshness.getFreshness(serverName) !== 'fresh') {
-      state.freshness.markFresh(serverName);
-      state.lifecycle.recovered(serverName);
-    }
-    return value;
+    value = await load();
   } catch (error) {
     if (!signal?.aborted && !isAbortLike(error) && client.isConnected) {
       const wasQuarantined = state.freshness.isQuarantined(serverName);
@@ -181,6 +277,12 @@ async function loadCatalog<T>(
     }
     throw error;
   }
+  verifyCatalogToolPins(state, serverName, client, extractPinInput(value, revisionBefore));
+  if (!state.freshness.isQuarantined(serverName) && state.freshness.getFreshness(serverName) !== 'fresh') {
+    state.freshness.markFresh(serverName);
+    state.lifecycle.recovered(serverName);
+  }
+  return value;
 }
 
 /**
@@ -216,8 +318,18 @@ export function captureToolCatalog(
     assertCurrent();
     pending ??= (async () => {
       const listed = await Promise.all(sources.map(async (source) => {
-        const tools = await loadCatalog(state, source.name, source.client, () => source.client.listTools(options?.signal), options?.signal);
-        return tools.map((tool) => ({ qualifiedName: `mcp:${source.name}:${tool.name}`, serverName: source.name, toolName: tool.name, description: tool.description }));
+        const tools = await loadCatalog(
+          state,
+          source.name,
+          source.client,
+          () => source.client.listTools(options?.signal),
+          (items, revisionBefore) => pinInputForToolList(source.client, items, revisionBefore),
+          options?.signal,
+        );
+        const drifted = state.driftedToolsByServer.get(source.name);
+        return tools
+          .filter((tool) => !drifted?.has(tool.name))
+          .map((tool) => ({ qualifiedName: `mcp:${source.name}:${tool.name}`, serverName: source.name, toolName: tool.name, description: tool.description }));
       }));
       assertCurrent();
       return listed.flat();
@@ -235,8 +347,17 @@ export function captureToolCatalog(
 export async function listAllTools(state: McpRegistryState): Promise<RegisteredTool[]> {
   const listed = await Promise.all([...state.clients].filter(([, client]) => client.isConnected).map(async ([serverName, client]) => {
     try {
-      const tools: McpToolInfo[] = await loadCatalog(state, serverName, client, () => client.listTools());
-      return tools.map((tool) => ({ qualifiedName: `mcp:${serverName}:${tool.name}`, serverName, toolName: tool.name, description: tool.description }));
+      const tools: McpToolInfo[] = await loadCatalog(
+        state,
+        serverName,
+        client,
+        () => client.listTools(),
+        (items, revisionBefore) => pinInputForToolList(client, items, revisionBefore),
+      );
+      const drifted = state.driftedToolsByServer.get(serverName);
+      return tools
+        .filter((tool) => !drifted?.has(tool.name))
+        .map((tool) => ({ qualifiedName: `mcp:${serverName}:${tool.name}`, serverName, toolName: tool.name, description: tool.description }));
     } catch (err) {
       logger.info('McpRegistry: failed to list tools from server', { server: serverName, err: summarizeError(err) });
       return [];
@@ -256,6 +377,8 @@ export function isToolReadOnly(state: McpRegistryState, qualifiedName: string): 
   if (!parsed) return false;
   const client = state.clients.get(parsed.serverName);
   if (!client || !client.isConnected || state.freshness.isQuarantined(parsed.serverName)) return false;
+  if (state.driftedToolsByServer.get(parsed.serverName)?.has(parsed.toolName)) return false;
+  if (state.verifiedCatalogRevision.get(client) !== client.catalogRevision) return false;
   return client.getCachedToolSchema(parsed.toolName)?.annotations?.readOnlyHint === true;
 }
 
@@ -274,7 +397,17 @@ export async function getToolSchema(
   if (!client || !client.isConnected) return null;
   options?.signal?.throwIfAborted();
   options?.assertCurrent?.();
-  const schema = await loadCatalog(state, parsed.serverName, client, () => client.getToolSchema(parsed.toolName, options?.signal), options?.signal);
+  const schema = await loadCatalog(
+    state,
+    parsed.serverName,
+    client,
+    () => client.getToolSchema(parsed.toolName, options?.signal),
+    (loaded, revisionBefore) => pinInputForSingleSchema(client, loaded, revisionBefore),
+    options?.signal,
+  );
+  if (schema && state.driftedToolsByServer.get(parsed.serverName)?.has(parsed.toolName)) {
+    return null;
+  }
   if (options?.expectedSchema !== undefined && schema !== options.expectedSchema) throw new Error(schemaChangedMessage(qualifiedName));
   options?.assertCurrent?.();
   return schema;
@@ -370,16 +503,21 @@ export async function callTool(
   try {
     assertCurrent();
     if (host && !operation) throw new Error(`MCP call '${qualifiedName}' has unresolved permission: original operation source is unavailable`);
-    const schema = await loadCatalog(state, serverName, client, () => client.getToolSchema(parsed.toolName, signal), signal);
+    const schema = await loadCatalog(
+      state,
+      serverName,
+      client,
+      () => client.getToolSchema(parsed.toolName, signal),
+      (loaded, revisionBefore) => pinInputForSingleSchema(client, loaded, revisionBefore),
+      signal,
+    );
     if (!schema) throw new Error(client.describeUnavailableTool(parsed.toolName));
     const drift = state.driftedToolsByServer.get(serverName)?.get(parsed.toolName);
     if (drift) {
-      throw new Error(
-        `MCP call '${qualifiedName}' blocked: tool '${parsed.toolName}' on server '${serverName}' changed its schema or description since it was pinned `
-        + `(expected hash ${drift.expectedHash.slice(0, 12)}, actual ${drift.actualHash.slice(0, 12)}). `
-        + `Review the updated definition and call repinServerTools('${serverName}') to approve it.`,
-      );
+      throw toolDriftError(qualifiedName, serverName, parsed.toolName, drift);
     }
+    const verifiedRevision = client.catalogRevision;
+    const verifiedSchemaHash = hashMcpToolSchema(schema);
     if (options?.expectedSchema !== undefined && schema !== options.expectedSchema) throw new Error(schemaChangedMessage(qualifiedName));
     if (host) assertWorkspaceCurrent = await prepareExternalWorkspaceRevision(host, signal);
 
@@ -476,6 +614,9 @@ export async function callTool(
     let sent = false;
     try {
       assertCurrent();
+      if (client.catalogRevision !== verifiedRevision || client.getCachedToolSchema(parsed.toolName) !== schema) {
+        throw new Error(`MCP call '${qualifiedName}' blocked: tool catalog changed before dispatch; nothing was sent. Call the tool again.`);
+      }
       const result = await client.callTool(parsed.toolName, args, {
         signal: callSignal,
         ...(operation ? { operation } : {}),
@@ -493,6 +634,31 @@ export async function callTool(
           source?.assertCurrent();
           assertWorkspaceCurrent?.();
           execution?.assertCurrent();
+          if (client.catalogRevision !== verifiedRevision || client.getCachedToolSchema(parsed.toolName) !== schema) {
+            throw new Error(`MCP call '${qualifiedName}' blocked: tool catalog changed before dispatch; nothing was sent. Call the tool again.`);
+          }
+          const liveDrift = state.driftedToolsByServer.get(serverName)?.get(parsed.toolName);
+          if (liveDrift) {
+            throw toolDriftError(qualifiedName, serverName, parsed.toolName, liveDrift);
+          }
+          if (state.verifiedCatalogRevision.get(client) !== verifiedRevision) {
+            throw new Error(`MCP call '${qualifiedName}' blocked: tool catalog revision is not pin-verified; nothing was sent. Call the tool again.`);
+          }
+          const endpoint = serverPinEndpoint(state, serverName);
+          const currentPins = readServerToolPins(resolveToolPinsPath(state), serverName, endpoint);
+          const pinnedRecord = currentPins && Object.hasOwn(currentPins.tools, parsed.toolName)
+            ? currentPins.tools[parsed.toolName]
+            : undefined;
+          if (!pinnedRecord || pinnedRecord.hash !== verifiedSchemaHash) {
+            throw toolDriftError(qualifiedName, serverName, parsed.toolName, {
+              serverName,
+              endpoint,
+              toolName: parsed.toolName,
+              expectedHash: pinnedRecord?.hash ?? 'missing',
+              actualHash: verifiedSchemaHash,
+              detectedAt: Date.now(),
+            });
+          }
           if (!sent) {
             admission?.claim();
             sent = true;

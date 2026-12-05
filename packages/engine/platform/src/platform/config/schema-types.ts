@@ -223,7 +223,7 @@ export interface GoodVibesConfig {
   };
   cache: {
     enabled: boolean;                    // default: true
-    stableTtl: '5m' | '1h';          // default: '1h' (for stable content like system+tools)
+    stableTtl: '5m' | '1h';          // default: '5m' (1.25x write cost; '1h' explicitly selectable for long pauses)
     monitorHitRate: boolean;             // default: true
     hitRateWarningThreshold: number;     // default: 0.3
   };

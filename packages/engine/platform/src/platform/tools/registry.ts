@@ -204,6 +204,7 @@ export class ToolRegistry {
   /** Whether a model request carries this tool's full definition: it is core in the active profile, or it was loaded. */
   private sentInFull(definition: ToolDefinition, profileOverride?: 'full' | 'codemode-first' | undefined): boolean {
     if (this.loadedTools.has(definition.name)) return true;
+    if (definition.name === 'codemode') return true;
     if (this.isCodemodeFirstActive(profileOverride)) {
       return CODEMODE_FIRST_CORE_TOOLS.has(definition.name);
     }

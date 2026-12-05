@@ -6,7 +6,7 @@
  * exit codes say whether it finished (docs/exit-codes.md): 0 finished; 124 the
  * timeout stopped it; anything else failed, with the reason from its output.
  */
-import { spawn } from 'node:child_process';
+import { spawnContained } from '../sandbox/contained-spawn.js';
 import type { TaskSessionExecutor, TaskSessionTelemetry } from './task-suite.js';
 
 function numField(obj: Record<string, unknown> | undefined, ...keys: string[]): number | undefined {
@@ -131,51 +131,84 @@ function lastJson(stdout: string): Record<string, unknown> | undefined {
 /** A task executor that runs each instruction through the headless `goodvibes run`. */
 export function createHeadlessRunExecutor(options: HeadlessRunExecutorOptions = {}): TaskSessionExecutor {
   const [program, ...lead] = options.command && options.command.length > 0 ? options.command : ['goodvibes'];
-  return (ctx) => new Promise((resolve) => {
+  return async (ctx) => {
     const timeoutMs = ctx.timeoutMs ?? options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     const args = [...lead, 'run', '--output', 'json', '--timeout', `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, '--', ctx.instruction];
     if (ctx.signal?.aborted) {
-      resolve({ completed: false, summary: 'stopped by the owner' });
-      return;
+      return { completed: false, summary: 'stopped by the owner' };
+    }
+    let child: ReturnType<typeof spawnContained>;
+    try {
+      child = spawnContained({
+        argv: [program!, ...args],
+        cwd: ctx.taskDir,
+        env: options.env ?? process.env,
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        origin: 'project',
+        sandboxPolicy: 'host',
+        containment: {
+          boundary: 'host-allowed',
+          network: 'on',
+          writable: [ctx.taskDir],
+          reason: 'eval task headless goodvibes run',
+        },
+      });
+    } catch (error: unknown) {
+      if (ctx.signal?.aborted) {
+        return { completed: false, summary: 'stopped by the owner' };
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return { completed: false, summary: `could not start ${program}: ${message}` };
     }
     // The owner stopping the suite ends the run with SIGTERM, which it answers by stopping its turn.
-    const child = spawn(program!, args, {
-      cwd: ctx.taskDir,
-      env: options.env ?? process.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      ...(ctx.signal ? { signal: ctx.signal, killSignal: 'SIGTERM' as const } : {}),
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
-    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+    const onAbort = (): void => {
+      try { child.kill('SIGTERM'); } catch { /* already exited */ }
+    };
+    ctx.signal?.addEventListener('abort', onAbort, { once: true });
+    if (ctx.signal?.aborted) onAbort();
     // The run stops itself at --timeout; this only ends a run that ignored it.
-    const backstop = setTimeout(() => child.kill('SIGKILL'), timeoutMs + 30_000);
-    child.on('error', (error) => {
-      // An abort reports here as well; the run's own end is awaited on 'close'.
-      if (ctx.signal?.aborted) return;
-      clearTimeout(backstop);
-      resolve({ completed: false, summary: `could not start ${program}: ${error.message}` });
-    });
-    child.on('close', (code, signal) => {
-      clearTimeout(backstop);
+    const backstop = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* already exited */ }
+    }, timeoutMs + 30_000);
+    backstop.unref?.();
+    const stdoutPromise = child.stdout && typeof child.stdout !== 'number'
+      ? new Response(child.stdout).text().catch(() => '')
+      : Promise.resolve('');
+    const stderrPromise = child.stderr && typeof child.stderr !== 'number'
+      ? new Response(child.stderr).text().catch(() => '')
+      : Promise.resolve('');
+    let code: number;
+    let stdout: string;
+    let stderr: string;
+    try {
+      [code, stdout, stderr] = await Promise.all([child.exited, stdoutPromise, stderrPromise]);
+    } catch (error: unknown) {
       if (ctx.signal?.aborted) {
-        resolve({ completed: false, summary: 'stopped by the owner' });
-        return;
+        return { completed: false, summary: 'stopped by the owner' };
       }
-      const result = lastJson(stdout);
-      const telemetry = extractTelemetry(result);
-      const reported = result?.['stopReason'];
-      const stopReason = typeof reported === 'string' ? reported : undefined;
-      if (code === 0) {
-        resolve({ completed: true, ...(stopReason ? { summary: stopReason } : {}), ...(telemetry ? { telemetry } : {}) });
-        return;
-      }
-      const why = code === 124 ? `the run reached its ${timeoutMs} ms limit`
-        : signal ? `the run was stopped (${signal})`
-          : `the run exited ${code}${stopReason ? ` (${stopReason})` : ''}`;
-      const detail = stderr.trim().split('\n').at(-1);
-      resolve({ completed: false, summary: detail ? `${why}: ${detail}` : why, ...(telemetry ? { telemetry } : {}) });
-    });
-  });
+      const message = error instanceof Error ? error.message : String(error);
+      return { completed: false, summary: `could not start ${program}: ${message}` };
+    } finally {
+      clearTimeout(backstop);
+      ctx.signal?.removeEventListener('abort', onAbort);
+    }
+    if (ctx.signal?.aborted) {
+      return { completed: false, summary: 'stopped by the owner' };
+    }
+    const signal = child.signalCode;
+    const result = lastJson(stdout);
+    const telemetry = extractTelemetry(result);
+    const reported = result?.['stopReason'];
+    const stopReason = typeof reported === 'string' ? reported : undefined;
+    if (code === 0 && signal === null) {
+      return { completed: true, ...(stopReason ? { summary: stopReason } : {}), ...(telemetry ? { telemetry } : {}) };
+    }
+    const why = code === 124 ? `the run reached its ${timeoutMs} ms limit`
+      : signal ? `the run was stopped (${signal})`
+        : `the run exited ${code}${stopReason ? ` (${stopReason})` : ''}`;
+    const detail = stderr.trim().split('\n').at(-1);
+    return { completed: false, summary: detail ? `${why}: ${detail}` : why, ...(telemetry ? { telemetry } : {}) };
+  };
 }

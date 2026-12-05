@@ -527,45 +527,31 @@ function createRunHandler(deps: CapabilityRouteDeps, methods: Pick<GatewayMethod
     const handedMethod = handed && handedDescriptor ? { ...methodCallEntry(handedDescriptor, handed), call: handed } : undefined;
     const entry = handedMethod ? handedMethod.entry : id ? catalog.get(id) : undefined;
     if (!entry) throw new GatewayVerbError(`No capability ${id || '(no id given)'}.`, 'CAPABILITY_NOT_FOUND', 404, 'id', { next: ['Say what you need to capabilities.find; it names the capabilities that do it.'] });
+    let liveSessionRestore: {
+      readonly sessionId: string;
+      readonly controls: NonNullable<ReturnType<NonNullable<CapabilityRouteDeps['sessionLiveTurnControls']>['getSession']>>;
+      readonly owners: readonly string[];
+    } | undefined;
     if (entry.id === 'session.compactions.restore' && deps.sessionLiveTurnControls) {
       const targetSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'].trim() : '';
-      const controls = targetSessionId
-        ? deps.sessionLiveTurnControls.getSession(targetSessionId)
-        : deps.sessionLiveTurnControls.get();
+      if (!targetSessionId) {
+        throw new GatewayVerbError(
+          'session.compactions.restore requires a target sessionId.',
+          'CAPABILITY_INPUT_INVALID',
+          400,
+          'sessionId',
+        );
+      }
+      const controls = deps.sessionLiveTurnControls.getSession(targetSessionId);
       if (controls?.restoreCompactionSnapshot) {
-        const checkedRestore = checkCapabilityInputs(entry, params['inputs']);
-        if (!checkedRestore.ok) {
-          throw new GatewayVerbError(checkedRestore.problem, 'CAPABILITY_INPUT_INVALID', 400, checkedRestore.input ? `inputs.${checkedRestore.input}` : 'inputs');
-        }
-        const owners = targetSessionId ? deps.sessionLiveTurnControls.ownersOf(targetSessionId) : [];
-        admitOnSession(invocation, ['session.steer'], owners);
-        const snapshotRef = (checkedRestore.values['snapshot'] ?? '').trim() || 'latest';
-        const outcome = controls.restoreCompactionSnapshot(snapshotRef);
-        if (!outcome.restored) {
-          throw new GatewayVerbError(
-            outcome.reason ?? `No pre-compaction snapshot matched "${snapshotRef}".`,
-            'COMPACTION_RESTORE_FAILED',
-            409,
-          );
-        }
-        const restoredText = `Restored pre-compaction snapshot ${outcome.snapshotId ?? snapshotRef} (${outcome.messagesBefore ?? 0} messages, ~${(outcome.tokensBeforeEstimate ?? 0).toLocaleString()} tok).`;
-        return {
-          id: entry.id,
-          ok: true,
-          text: restoredText,
-          detail: restoredText,
-          data: {
-            ...(targetSessionId ? { sessionId: targetSessionId } : {}),
-            snapshotId: outcome.snapshotId ?? snapshotRef,
-            messagesBefore: outcome.messagesBefore ?? 0,
-            tokensBeforeEstimate: outcome.tokensBeforeEstimate ?? 0,
-          },
-          risk: entry.risk,
-          ...(entry.repeat ? { repeat: entry.repeat } : {}),
+        liveSessionRestore = {
+          sessionId: targetSessionId,
+          controls,
+          owners: deps.sessionLiveTurnControls.ownersOf(targetSessionId),
         };
       }
     }
-    if (entry.home !== 'daemon') throw new GatewayVerbError(where(entry), 'CAPABILITY_ELSEWHERE', 409, 'id', {
+    if (entry.home !== 'daemon' && !liveSessionRestore) throw new GatewayVerbError(where(entry), 'CAPABILITY_ELSEWHERE', 409, 'id', {
       next: [entry.home === 'session' ? 'Run it in the terminal app or the Agent, from its place there.' : `Run it in the terminal app or the Agent: /${entry.command}${entry.word ? ` ${entry.word}` : ''}.`],
     });
     const checked = handedMethod ? { ok: true as const, values: handedMethod.values } : checkCapabilityInputs(entry, params['inputs']);
@@ -641,6 +627,7 @@ function createRunHandler(deps: CapabilityRouteDeps, methods: Pick<GatewayMethod
         ?? (methodDescriptor && riskOfDescriptor(methodDescriptor) === 'owner-act' ? ownerOnlyMethodArea(methodDescriptor.id) : undefined);
     })();
     const ownerDecides = ownerOnlyArea !== undefined
+      || liveSessionRestore !== undefined
       || commandLineHoldReason(entry, judged, definition?.loosensIf ?? methodCapability(entry.id)?.loosensIf, definition?.steersModel === true) !== undefined;
     // The classes of the one owner decision this run's own decision covers (method-risk.ts names), read by the dispatch
     // for each method the run calls (owner-approved-call.ts `markRunCovers`).
@@ -677,7 +664,7 @@ function createRunHandler(deps: CapabilityRouteDeps, methods: Pick<GatewayMethod
     const callerActor = invocation.context.actor ?? systemActor('in-process');
     const daemonTurnCall = invocation.context.clientKind === 'daemon-turn' && !invocation.context.authToken;
     const modelCall = callerActor.agentFor !== undefined || invocation.context.credentialKind === 'agent' || daemonTurnCall;
-    if (!handedMethod && modelCall && !answers && (capabilityEffects(entry, judged).some(modelNeverMakes) || namesPermissionSetting(entry.id, judged))) {
+    if (!handedMethod && modelCall && !answers && (liveSessionRestore !== undefined || capabilityEffects(entry, judged).some(modelNeverMakes) || namesPermissionSetting(entry.id, judged))) {
       throw new GatewayVerbError(modelNeverWords(`${entry.label} (${entry.id})`), MODEL_NEVER, 403, 'id', { state: 'nothing ran' });
     }
     // An act only the owner makes (`ownerOnlyArea`): refused for anyone but the owner in person, the owner's own command line
@@ -723,6 +710,9 @@ function createRunHandler(deps: CapabilityRouteDeps, methods: Pick<GatewayMethod
     // (the gate is asked with work.delegate not taken as the owner's own act), the work carrying that conversation's party.
     const conversation = entry.id === 'work.delegate' ? conversationDelegation(params, invocation, deps) : undefined;
     // A capability with its own method is admitted by that method; a moved one by its own effects.
+    if (liveSessionRestore) {
+      admitOnSession(invocation, ['session.steer'], liveSessionRestore.owners);
+    }
     if (definition) {
       const actor = invocation.context.actor ?? systemActor('in-process');
       const effects = capabilityEffects(entry, values);
@@ -864,6 +854,32 @@ function createRunHandler(deps: CapabilityRouteDeps, methods: Pick<GatewayMethod
     // And the owner-decision classes this run's own decision covered: a method it calls of a class outside them (a
     // setting write that stores a credential through credentials.set) is decided by the method's own class.
     markRunCovers(at, coveredClasses);
+    if (liveSessionRestore) {
+      const snapshotRef = (values['snapshot'] ?? '').trim() || 'latest';
+      const outcome = liveSessionRestore.controls.restoreCompactionSnapshot!(snapshotRef);
+      if (!outcome.restored) {
+        throw new GatewayVerbError(
+          outcome.reason ?? `No pre-compaction snapshot matched "${snapshotRef}".`,
+          'COMPACTION_RESTORE_FAILED',
+          409,
+        );
+      }
+      const restoredText = `Restored pre-compaction snapshot ${outcome.snapshotId ?? snapshotRef} (${outcome.messagesBefore ?? 0} messages, ~${(outcome.tokensBeforeEstimate ?? 0).toLocaleString()} tok).`;
+      return {
+        id: entry.id,
+        ok: true,
+        text: restoredText,
+        detail: restoredText,
+        data: {
+          sessionId: liveSessionRestore.sessionId,
+          snapshotId: outcome.snapshotId ?? snapshotRef,
+          messagesBefore: outcome.messagesBefore ?? 0,
+          tokensBeforeEstimate: outcome.tokensBeforeEstimate ?? 0,
+        },
+        risk,
+        ...(entry.repeat ? { repeat: entry.repeat } : {}),
+      };
+    }
     if (definition) {
       try {
         // A handler whose act a daemon method does calls that method as this same caller.

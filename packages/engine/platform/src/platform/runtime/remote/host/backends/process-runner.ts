@@ -1,5 +1,6 @@
 // Owned subprocess runner for the daemon's local/docker/ssh/cloud backends.
 // Credential material is supplied by callers via files or env, never argv.
+import { spawnContained, type ContainedProcess } from '../../../sandbox/contained-spawn.js';
 
 export interface RunOptions {
   args: string[];
@@ -17,34 +18,6 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
-}
-
-interface BunSubprocessLike {
-  readonly pid?: number;
-  readonly stdout: ReadableStream<Uint8Array> | null;
-  readonly stderr: ReadableStream<Uint8Array> | null;
-  readonly stdin: { write(chunk: string): void; end(): void | Promise<void> } | null;
-  readonly exited: Promise<number>;
-  kill(signal?: number | string): void;
-}
-
-interface BunSpawnOptions {
-  cwd?: string;
-  env?: Record<string, string | undefined>;
-  stdin?: 'pipe' | 'ignore';
-  stdout: 'pipe';
-  stderr: 'pipe';
-  detached?: boolean;
-}
-
-type BunSpawn = (cmd: string[], options: BunSpawnOptions) => BunSubprocessLike;
-
-function getBunSpawn(): BunSpawn {
-  const globalBun = (globalThis as { Bun?: { spawn?: unknown } }).Bun;
-  if (!globalBun || typeof globalBun.spawn !== 'function') {
-    throw new Error('Bun.spawn is unavailable in this runtime.');
-  }
-  return globalBun.spawn as unknown as BunSpawn;
 }
 
 interface CapturedStream {
@@ -93,7 +66,7 @@ function captureStream(stream: ReadableStream<Uint8Array> | null): CapturedStrea
   };
 }
 
-function stopOwnedProcess(child: BunSubprocessLike): void {
+function stopOwnedProcess(child: ContainedProcess): void {
   // Bun's detached POSIX child is its own process-group leader. Stop that
   // group, including descendants retaining its pipes, even if the leader has
   // already exited. Children that deliberately create a new session escape
@@ -118,18 +91,27 @@ export async function runProcess(options: RunOptions): Promise<RunResult> {
     throw new Error('runProcess requires at least one argument (the executable).');
   }
   if (options.signal?.aborted) throw new DOMException('Process execution aborted.', 'AbortError');
-  const spawn = getBunSpawn();
   const inherit = options.inheritEnv;
   const inherited = inherit === undefined
     ? process.env
     : Object.fromEntries(Object.entries(process.env).filter(([name]) => inherit(name)));
-  const child = spawn(options.args, {
-    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+  const effectiveCwd = options.cwd ?? process.cwd();
+  const child = spawnContained({
+    argv: options.args,
+    cwd: effectiveCwd,
     env: { ...inherited, ...(options.env ?? {}) },
     stdin: options.stdin !== undefined ? 'pipe' : 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
     detached: process.platform !== 'win32',
+    origin: 'project',
+    sandboxPolicy: 'host',
+    containment: {
+      boundary: 'host-allowed',
+      network: 'on',
+      writable: [effectiveCwd],
+      reason: 'remote host backend subprocess',
+    },
   });
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -144,10 +126,10 @@ export async function runProcess(options: RunOptions): Promise<RunResult> {
   let stderr: CapturedStream | undefined;
   try {
     if (options.signal?.aborted) throw new DOMException('Process execution aborted.', 'AbortError');
-    stdout = captureStream(child.stdout);
-    stderr = captureStream(child.stderr);
+    stdout = captureStream(child.stdout && typeof child.stdout !== 'number' ? child.stdout : null);
+    stderr = captureStream(child.stderr && typeof child.stderr !== 'number' ? child.stderr : null);
     const input = (async () => {
-      if (options.stdin !== undefined && child.stdin) {
+      if (options.stdin !== undefined && child.stdin && typeof child.stdin === 'object') {
         child.stdin.write(options.stdin);
         await child.stdin.end();
       }

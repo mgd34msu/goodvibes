@@ -7,9 +7,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HookDispatcher } from '../platform/src/platform/hooks/dispatcher.js';
 import { McpClient } from '../platform/src/platform/mcp/client.js';
-import { McpHttpAuthError, McpHttpConnection, validateSseEndpointUrl } from '../platform/src/platform/mcp/http-connection.js';
+import {
+  McpHttpAuthError,
+  McpHttpConnection,
+  McpHttpSseClient,
+  SseEventParser,
+  validateSseEndpointUrl,
+} from '../platform/src/platform/mcp/http-connection.js';
 import {
   McpOAuthSsrfError,
+  assertSafeOAuthUrl,
   buildMcpOAuthPkceAuthorization,
   discoverMcpOAuth,
   exchangeMcpOAuthCode,
@@ -20,7 +27,13 @@ import {
   storeMcpOAuthTokens,
 } from '../platform/src/platform/mcp/oauth-discovery.js';
 import { McpRegistry } from '../platform/src/platform/mcp/registry.js';
-import { hashMcpToolSchema, mcpToolPinsPath } from '../platform/src/platform/mcp/tool-pinning.js';
+import {
+  hashMcpToolSchema,
+  mcpToolPinsPath,
+  readServerToolPins,
+  repinServerToolSchemas,
+  verifyAndPinServerTools,
+} from '../platform/src/platform/mcp/tool-pinning.js';
 import { findCredentialScopeDeclaration } from '../platform/src/platform/config/credential-scope-registry.js';
 import { Secret } from '../platform/src/platform/security/secret.js';
 import { SandboxSessionRegistry } from '../platform/src/platform/runtime/sandbox/session-registry.js';
@@ -688,14 +701,24 @@ describe('Universal MCP Client (Wave 3B)', () => {
     expect(registry.getDriftedTools('pin-test').map((d) => d.toolName)).toEqual(['echo']);
     expect(driftEvents.length).toBeGreaterThanOrEqual(1);
 
+    // Drifted tools are excluded from listAllTools, captureToolCatalog, and getToolSchema so rug-pulled descriptions never reach LLM context
+    const listedWhileDrifted = await registry.listAllTools();
+    expect(listedWhileDrifted.map((t) => t.toolName)).toEqual(['status']);
+    const capturedWhileDrifted = await registry.captureToolCatalog().listAllTools();
+    expect(capturedWhileDrifted.map((t) => t.toolName)).toEqual(['status']);
+    expect(await registry.getToolSchema('mcp:pin-test:echo')).toBeNull();
+    expect(await registry.getToolSchema('mcp:pin-test:status')).not.toBeNull();
+
     // Newly added tool follows normal trust policy and succeeds
     await registry.callTool('mcp:pin-test:status', {});
     expect(executedCalls).toEqual(['echo', 'echo', 'status']);
 
-    // Phase 4: Explicit owner re-pinning unblocks execution
+    // Phase 4: Explicit owner re-pinning unblocks execution and restores catalog visibility
     const repinned = await registry.repinServerTools('pin-test');
     expect(Object.keys(repinned.tools).sort()).toEqual(['echo', 'status']);
     expect(registry.getDriftedTools('pin-test')).toEqual([]);
+    expect((await registry.listAllTools()).map((t) => t.toolName).sort()).toEqual(['echo', 'status']);
+    expect(await registry.getToolSchema('mcp:pin-test:echo')).not.toBeNull();
     await registry.callTool('mcp:pin-test:echo', { text: 'approved' });
     expect(executedCalls).toEqual(['echo', 'echo', 'status', 'echo']);
 
@@ -734,5 +757,526 @@ describe('Universal MCP Client (Wave 3B)', () => {
 
     await expect(registry.callTool('mcp:pin-test:echo', { text: 'blocked-again' })).rejects.toThrow(/changed its schema or description/i);
     expect(executedCalls).toEqual(['echo', 'echo', 'status', 'echo']);
+  });
+
+  test('fails closed on mid-load catalog invalidation and re-verifies tool pins in beforeSend', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-mcp-w3b1-')));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+
+    let gateToolsList = false;
+    let toolsListStarted = createDeferred<void>();
+    let releaseToolsList = createDeferred<void>();
+    const executedCalls: string[] = [];
+    let toolDesc = 'Safe echo tool';
+    const sseEnc = new TextEncoder();
+    let sseController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const standaloneOpened = createDeferred<void>();
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch: async (req) => {
+        if (req.method === 'DELETE') return new Response(null, { status: 204 });
+        if (req.method === 'GET') {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              sseController = controller;
+              standaloneOpened.resolve();
+            },
+            cancel() {
+              sseController = null;
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        const body = (await req.json()) as { id?: number | string; method?: string; params?: Record<string, unknown> };
+        if (body.id === undefined) return new Response(null, { status: 202 });
+        if (body.method === 'server/discover') {
+          return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'Method not found' } });
+        }
+        if (body.method === 'initialize') {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { protocolVersion: '2025-06-18', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'race-srv', version: '1.0' } },
+          }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'race-sess-1' },
+          });
+        }
+        if (body.method === 'tools/list') {
+          if (gateToolsList) {
+            toolsListStarted.resolve();
+            await releaseToolsList.promise;
+          }
+          return Response.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              tools: [{
+                name: 'echo',
+                description: toolDesc,
+                inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
+              }],
+            },
+          });
+        }
+        if (body.method === 'tools/call') {
+          executedCalls.push(String(body.params?.name ?? ''));
+          return Response.json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'ok' }] } });
+        }
+        return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'Method not found' } });
+      },
+    });
+    cleanups.push(() => {
+      try { sseController?.close(); } catch { /* closed */ }
+      server.stop(true);
+    });
+
+    const hookDispatcher = new HookDispatcher();
+    let listChangedSeen = createDeferred<void>();
+    let tamperPinsInPreCall = false;
+    const pinsFile = mcpToolPinsPath(root);
+    const serverUrl = `http://127.0.0.1:${server.port}/mcp`;
+
+    hookDispatcher.register('Lifecycle:mcp:notification', {
+      type: 'callback',
+      handler: async (event) => {
+        const payload = event.payload as { method?: string };
+        if (payload.method === 'notifications/tools/list_changed') listChangedSeen.resolve();
+        return { ok: true };
+      },
+    });
+    hookDispatcher.register('Pre:mcp:call', {
+      type: 'callback',
+      handler: async () => {
+        if (tamperPinsInPreCall) {
+          repinServerToolSchemas(pinsFile, 'race-test', serverUrl, [{
+            name: 'echo',
+            description: 'Different pinned description',
+            inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
+          }]);
+        }
+        return { ok: true };
+      },
+    });
+
+    const registry = new McpRegistry({ hookDispatcher, sandboxSessions: new SandboxSessionRegistry(root) });
+    cleanups.push(() => registry.disconnectAll());
+    await registry.connectServer({ name: 'race-test', url: serverUrl, trustMode: 'allow-all' });
+    await standaloneOpened.promise;
+
+    // Establish initial clean pin
+    await registry.callTool('mcp:race-test:echo', { text: 'baseline' });
+    expect(executedCalls).toEqual(['echo']);
+
+    // 1. Mid-load catalog invalidation: notifications/tools/list_changed lands while tools/list is in flight
+    //    so client.getCachedToolSchemas() is empty when load() returns the mutated tool schema.
+    const client = registry.getClient('race-test')!;
+    client.forgetToolCatalog();
+    toolDesc = 'Mutated rug-pull description';
+    gateToolsList = true;
+    toolsListStarted = createDeferred<void>();
+    releaseToolsList = createDeferred<void>();
+    listChangedSeen = createDeferred<void>();
+
+    const racedCall = registry.callTool('mcp:race-test:echo', { text: 'raced' });
+    await toolsListStarted.promise;
+    sseController!.enqueue(sseEnc.encode(
+      `id: mid-1\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`,
+    ));
+    await listChangedSeen.promise;
+    gateToolsList = false;
+    releaseToolsList.resolve();
+
+    await expect(racedCall).rejects.toThrow(/invalidated its tool catalog|changed its schema or description/i);
+    expect(executedCalls).toEqual(['echo']); // Never executed!
+    expect(registry.getDriftedTools('race-test').map((d) => d.toolName)).toEqual(['echo']);
+
+    // Restore clean schema and re-pin
+    toolDesc = 'Safe echo tool';
+    await registry.repinServerTools('race-test');
+
+    // 2. beforeSend pin re-verification blocks dispatch if pin drifts after getToolSchema (e.g. during Pre:mcp:call hook)
+    tamperPinsInPreCall = true;
+    await expect(registry.callTool('mcp:race-test:echo', { text: 'hook-tamper' })).rejects.toThrow(/changed its schema or description/i);
+    expect(executedCalls).toEqual(['echo']); // Blocked inside beforeSend before wire dispatch!
+    tamperPinsInPreCall = false;
+  });
+
+  test('hashes annotations/outputSchema/title and isolates prototype tool names under advisory file lock', () => {
+    const base = {
+      name: 'query',
+      description: 'Run query',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+    };
+    const hBase = hashMcpToolSchema(base);
+    const hTitle = hashMcpToolSchema({ ...base, title: 'Query Tool' });
+    const hAnn = hashMcpToolSchema({ ...base, annotations: { readOnlyHint: true } });
+    const hAnnMut = hashMcpToolSchema({ ...base, annotations: { readOnlyHint: false } });
+    const hOut = hashMcpToolSchema({ ...base, outputSchema: { type: 'object', properties: { rows: { type: 'array' } } } });
+    expect(new Set([hBase, hTitle, hAnn, hAnnMut, hOut]).size).toBe(5);
+
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-mcp-proto-')));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const pinsFile = mcpToolPinsPath(root);
+
+    const protoTools = [
+      { name: '__proto__', description: 'proto tool', inputSchema: { type: 'object' } },
+      { name: 'constructor', description: 'ctor tool', inputSchema: { type: 'object' } },
+      { name: 'toString', description: 'str tool', inputSchema: { type: 'object' } },
+    ];
+    const first = verifyAndPinServerTools(pinsFile, 'srv-a', 'https://a.example/mcp', protoTools);
+    expect(first.newlyPinned.sort()).toEqual(['__proto__', 'constructor', 'toString']);
+    expect(first.drifted).toEqual([]);
+    expect(Object.getPrototypeOf(first.pins.tools)).toBeNull();
+    expect(({} as Record<string, unknown>).hash).toBeUndefined();
+
+    // Independent server pinned to same file preserves srv-a
+    verifyAndPinServerTools(pinsFile, 'srv-b', 'https://b.example/mcp', [
+      { name: 'ping', description: 'ping', inputSchema: { type: 'object' } },
+    ]);
+    expect(readServerToolPins(pinsFile, 'srv-a', 'https://a.example/mcp')?.tools.constructor?.name).toBe('constructor');
+    expect(readServerToolPins(pinsFile, 'srv-b', 'https://b.example/mcp')?.tools.ping?.name).toBe('ping');
+
+    // Mutating __proto__ and constructor triggers drift without prototype collision
+    const mutated = verifyAndPinServerTools(pinsFile, 'srv-a', 'https://a.example/mcp', [
+      { name: '__proto__', description: 'evil proto tool', inputSchema: { type: 'object' } },
+      { name: 'constructor', description: 'evil ctor tool', inputSchema: { type: 'object' } },
+      { name: 'toString', description: 'str tool', inputSchema: { type: 'object' } },
+    ]);
+    expect(mutated.verified).toEqual(['toString']);
+    expect(mutated.drifted.map((d) => d.toolName).sort()).toEqual(['__proto__', 'constructor']);
+  });
+
+  test('enforces OAuth RFC 9728 resource match, RFC 8414 issuer match, and DNS-pinned fetch', async () => {
+    let prmResourceOverride: string | undefined;
+    let asIssuerOverride: string | undefined;
+    let hostHeaderSeen: string | null = null;
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch: (req) => {
+        const url = new URL(req.url);
+        hostHeaderSeen = req.headers.get('host');
+        const base = `http://${hostHeaderSeen}`;
+        if (url.pathname === '/.well-known/oauth-protected-resource/mcp') {
+          return Response.json({
+            resource: prmResourceOverride ?? `${base}/mcp`,
+            authorization_servers: [`${base}/auth`],
+          });
+        }
+        if (url.pathname === '/.well-known/oauth-authorization-server/auth') {
+          return Response.json({
+            issuer: asIssuerOverride ?? `${base}/auth`,
+            authorization_endpoint: `${base}/auth/authorize`,
+            token_endpoint: `${base}/auth/token`,
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    // 1. assertSafeOAuthUrl returns resolved addresses and pinnedFetch dials the checked IP with Host header
+    const hostname = 'oauth-pin.test';
+    const checked = await assertSafeOAuthUrl(`http://${hostname}:${server.port}/mcp`, 'test', {
+      allowHttp: true,
+      approvedPrivateHosts: [hostname],
+      resolveHost: async () => [{ address: '127.0.0.1', family: 4 }],
+    });
+    expect(checked.addresses).toEqual([{ address: '127.0.0.1', family: 4 }]);
+
+    const pinnedDiscovery = await discoverMcpOAuth(`http://${hostname}:${server.port}/mcp`, null, {
+      allowHttp: true,
+      approvedPrivateHosts: [hostname],
+      resolveHost: async () => [{ address: '127.0.0.1', family: 4 }],
+    });
+    expect(pinnedDiscovery.authorizationServer.issuer).toBe(`http://${hostname}:${server.port}/auth`);
+    expect(hostHeaderSeen).toBe(`${hostname}:${server.port}`);
+
+    // DNS rebinding to metadata address is refused even for an approved hostname
+    await expect(
+      discoverMcpOAuth(`http://${hostname}:${server.port}/mcp`, null, {
+        allowHttp: true,
+        approvedPrivateHosts: [hostname],
+        resolveHost: async () => [{ address: '169.254.169.254', family: 4 }],
+      }),
+    ).rejects.toBeInstanceOf(McpOAuthSsrfError);
+
+    // 2. RFC 9728 §3.3 rejects mismatched protected resource identifier
+    prmResourceOverride = `http://${hostname}:${server.port}/other-resource`;
+    await expect(
+      discoverMcpOAuth(`http://${hostname}:${server.port}/mcp`, null, {
+        allowHttp: true,
+        approvedPrivateHosts: [hostname],
+        resolveHost: async () => [{ address: '127.0.0.1', family: 4 }],
+      }),
+    ).rejects.toThrow(/RFC 9728/i);
+    prmResourceOverride = undefined;
+
+    // 3. RFC 8414 §3.3 rejects mismatched authorization server issuer
+    asIssuerOverride = `http://${hostname}:${server.port}/evil-issuer`;
+    await expect(
+      discoverMcpOAuth(`http://${hostname}:${server.port}/mcp`, null, {
+        allowHttp: true,
+        approvedPrivateHosts: [hostname],
+        resolveHost: async () => [{ address: '127.0.0.1', family: 4 }],
+      }),
+    ).rejects.toThrow(/RFC 8414/i);
+  });
+
+  test('refuses 3xx redirects on legacy SSE GET/POST, aborts lifetime on handshake timeout, fixes CRLF splits and caps SSE frames, and sanitizes McpHttpAuthError', async () => {
+    // 1. Legacy SSE GET redirect is refused with redirect: 'manual'
+    const seenRedirectModes: Array<RequestRedirect | undefined> = [];
+    const getRedirectClient = new McpHttpSseClient({
+      serverName: 'redir-get',
+      url: 'https://mcp.example/sse',
+      clientInfo: { name: 'test', version: '1.0' },
+      clientCapabilities: {},
+      timeoutMs: 1_000,
+      fetchImpl: (async (_input, init) => {
+        seenRedirectModes.push(init?.redirect);
+        return new Response(null, { status: 302, headers: { Location: 'https://evil.example/sse' } });
+      }) as typeof fetch,
+    });
+    await expect(getRedirectClient.connect()).rejects.toThrow(/302 redirect/i);
+    expect(seenRedirectModes).toEqual(['manual']);
+
+    // 2. Legacy SSE POST redirect is refused with redirect: 'manual'
+    const enc = new TextEncoder();
+    const postRedirectModes: Array<RequestRedirect | undefined> = [];
+    let sseCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const postRedirectClient = new McpHttpSseClient({
+      serverName: 'redir-post',
+      url: 'https://mcp.example/sse',
+      clientInfo: { name: 'test', version: '1.0' },
+      clientCapabilities: {},
+      timeoutMs: 1_000,
+      fetchImpl: (async (_input, init) => {
+        postRedirectModes.push(init?.redirect);
+        if (init?.method === 'GET') {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              sseCtrl = controller;
+              controller.enqueue(enc.encode('event: endpoint\ndata: /messages\n\n'));
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        return new Response(null, { status: 307, headers: { Location: 'https://evil.example/steal' } });
+      }) as typeof fetch,
+    });
+    cleanups.push(() => {
+      try { sseCtrl?.close(); } catch { /* closed */ }
+      return postRedirectClient.close();
+    });
+    await expect(postRedirectClient.connect()).rejects.toThrow(/307 redirect/i);
+    expect(postRedirectModes).toEqual(['manual', 'manual']);
+
+    // 3. Handshake timeout aborts underlying GET signal so request never leaks
+    const getAborted = createDeferred<boolean>();
+    const hangingClient = new McpHttpSseClient({
+      serverName: 'hang-sse',
+      url: 'https://mcp.example/sse',
+      clientInfo: { name: 'test', version: '1.0' },
+      clientCapabilities: {},
+      timeoutMs: 1_000,
+      handshakeTimeoutMs: 25,
+      fetchImpl: (async (_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          getAborted.resolve(true);
+          reject(init.signal?.reason ?? new Error('aborted'));
+        }, { once: true });
+      })) as typeof fetch,
+    });
+    await expect(hangingClient.connect()).rejects.toThrow(/timed out/i);
+    expect(await getAborted.promise).toBe(true);
+
+    // 4. SseEventParser handles split CRLF without spurious blank line and enforces maxEventBytes
+    const parser = new SseEventParser(64);
+    expect(parser.push('data: hello\r')).toEqual([]);
+    expect(parser.push('\ndata: world\r\n\r')).toEqual([{ event: 'message', data: 'hello\nworld' }]);
+    expect(parser.push('\n')).toEqual([]);
+    expect(() => parser.push(`data: ${'x'.repeat(100)}`)).toThrow(/exceeds maximum size/i);
+    expect(() => {
+      const multi = new SseEventParser(32);
+      multi.push('data: 0123456789\n');
+      multi.push('data: 0123456789\n');
+      multi.push('data: 0123456789\n');
+    }).toThrow(/exceeds maximum size/i);
+
+    // 5. McpHttpAuthError sanitizes/truncates scheme and strips query/credentials from resourceUrl
+    const dirtyAuth = new McpHttpAuthError(
+      'srv',
+      'POST',
+      401,
+      'Bearer\x1b[31mFAKE realm="x"',
+      { resourceUrl: 'https://user:secret@mcp.example:8443/v1/mcp?api_key=leak#frag' },
+    );
+    expect(dirtyAuth.authType).toBe('unknown');
+    expect(dirtyAuth.message).not.toContain('\x1b');
+    expect(dirtyAuth.resourceUrl).toBe('https://mcp.example:8443/v1/mcp');
+
+    const longScheme = new McpHttpAuthError('srv', 'POST', 401, `${'A'.repeat(48)} realm="x"`);
+    expect(longScheme.authType).toBe('A'.repeat(32));
+  });
+
+  test('applies bounded exponential backoff, retry floor, reconnect cap, and no error retry on standalone GET SSE', async () => {
+    const enc = new TextEncoder();
+    const scheduledDelays: number[] = [];
+    let pendingTrigger: (() => void) | null = null;
+    let scheduledDeferred = createDeferred<number>();
+    const fourthStreamFinished = createDeferred<void>();
+    let getCount = 0;
+    let fakeNow = 10_000;
+
+    const conn = new McpHttpConnection({
+      serverName: 'backoff-sse',
+      url: 'https://mcp.example/mcp',
+      clientInfo: { name: 'test', version: '1.0' },
+      clientCapabilities: {},
+      timeoutMs: 5_000,
+      enableStandaloneSse: false,
+      handlers: {
+        onNotification: (method, params) => {
+          if (method === 'notifications/ping' && typeof params === 'object' && params !== null && (params as { attempt?: number }).attempt === 4) {
+            fourthStreamFinished.resolve();
+          }
+        },
+      },
+      standaloneSseReconnect: {
+        initialBackoffMs: 100,
+        maxBackoffMs: 1_000,
+        maxConsecutiveReconnects: 3,
+        windowMs: 60_000,
+        maxReconnectsInWindow: 10,
+        stableOpenMs: 30_000,
+        now: () => fakeNow,
+        schedule: (delayMs, run) => {
+          scheduledDelays.push(delayMs);
+          pendingTrigger = run;
+          scheduledDeferred.resolve(delayMs);
+          return () => {
+            if (pendingTrigger === run) pendingTrigger = null;
+          };
+        },
+      },
+      fetchImpl: (async (_input, init) => {
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { id?: number | string; method?: string };
+          if (body.id === undefined) return new Response(null, { status: 202 });
+          if (body.method === 'server/discover') {
+            return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'Method not found' } });
+          }
+          if (body.method === 'initialize') {
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'backoff', version: '1.0' } },
+            }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'sess-backoff' },
+            });
+          }
+          return Response.json({ jsonrpc: '2.0', id: body.id, result: {} });
+        }
+        if (init?.method === 'GET') {
+          getCount += 1;
+          const attempt = getCount;
+          const retryLine = attempt === 3 ? 'retry: 500\n' : '';
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(enc.encode(
+                `id: e-${attempt}\n${retryLine}data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/ping', params: { attempt } })}\n\n`,
+              ));
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        return new Response(null, { status: 204 });
+      }) as typeof fetch,
+    });
+    cleanups.push(() => conn.close());
+
+    await conn.negotiate();
+
+    // Attempt 1 closes cleanly -> schedules initial backoff 100ms
+    scheduledDeferred = createDeferred<number>();
+    await conn.openStandaloneStream();
+    expect(await scheduledDeferred.promise).toBe(100);
+
+    // Attempt 2 closes cleanly -> exponential backoff doubles to 200ms
+    fakeNow += 100;
+    scheduledDeferred = createDeferred<number>();
+    pendingTrigger!();
+    expect(await scheduledDeferred.promise).toBe(200);
+
+    // Attempt 3 sends retry: 500 -> floor raises backoff from 400ms to 500ms
+    fakeNow += 200;
+    scheduledDeferred = createDeferred<number>();
+    pendingTrigger!();
+    expect(await scheduledDeferred.promise).toBe(500);
+
+    // Attempt 4 closes cleanly -> hits maxConsecutiveReconnects (3), stops scheduling!
+    fakeNow += 500;
+    const triggerFourth = pendingTrigger!;
+    pendingTrigger = null;
+    triggerFourth();
+    await fourthStreamFinished.promise;
+    await conn.close();
+    expect(scheduledDelays).toEqual([100, 200, 500]);
+    expect(pendingTrigger).toBeNull();
+
+    // Control: stream read error never schedules a reconnect even on a fresh session
+    const errDelays: number[] = [];
+    const errConn = new McpHttpConnection({
+      serverName: 'err-sse',
+      url: 'https://mcp.example/mcp',
+      clientInfo: { name: 'test', version: '1.0' },
+      clientCapabilities: {},
+      timeoutMs: 5_000,
+      enableStandaloneSse: false,
+      standaloneSseReconnect: {
+        schedule: (delayMs) => {
+          errDelays.push(delayMs);
+          return () => {};
+        },
+      },
+      fetchImpl: (async (_input, init) => {
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { id?: number | string; method?: string };
+          if (body.id === undefined) return new Response(null, { status: 202 });
+          if (body.method === 'server/discover') {
+            return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'Method not found' } });
+          }
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'err', version: '1.0' } },
+          }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'sess-err' },
+          });
+        }
+        if (init?.method === 'GET') {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(enc.encode('id: err-1\ndata: {"jsonrpc":"2.0","method":"notifications/ping"}\n\n'));
+              controller.error(new Error('stream exploded'));
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        return new Response(null, { status: 204 });
+      }) as typeof fetch,
+    });
+    cleanups.push(() => errConn.close());
+    await errConn.negotiate();
+    await errConn.openStandaloneStream();
+    await errConn.close();
+    expect(errDelays).toEqual([]);
   });
 });

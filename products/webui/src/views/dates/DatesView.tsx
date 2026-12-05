@@ -1141,7 +1141,7 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
         icon={<Cake />}
         title="Occasions aren’t available on this daemon yet"
         role="status"
-        action={<Button variant="outline" onClick={() => openSettingsSection('about')}>Update daemon</Button>}
+        action={<Button variant="outline" onClick={() => openSettingsSection('daemon')}>Update daemon</Button>}
       >
         This daemon build has no occasions handler wired up. Updating the daemon adds occasions and plans here.
       </EmptyState>

@@ -33,7 +33,7 @@ import { DaemonRequestRouter, isMarkedForAdmission } from './request-router.js';
 import { assertDaemonRouteManifest, catalogPathname } from './route-manifest.js';
 import { buildDaemonRouteTable } from './route-table.js';
 import { createRouterAdmission, type RouterAdmission } from './router-admission.js';
-import { createOwnRouteDispatcher } from './router-own-routes.js';
+import { createOwnRouteDispatcher, type DisposableOwnRouteDispatcher } from './router-own-routes.js';
 import {
   dispatchPreAuthRoutes,
   handleRouterLogin,
@@ -80,6 +80,7 @@ export class DaemonHttpRouter {
   /** A knowledge call's maker (its caller, the project it named, checked), from its admission to its route. */
   private readonly knowledgeMakers = new WeakMap<Request, ArtifactTurnMaker>();
   private readonly admission: RouterAdmission;
+  private ownRouteDispatcher: DisposableOwnRouteDispatcher | null = null;
 
   constructor(private readonly context: DaemonHttpRouterContext) {
     // Every uncataloged route is declared with its effect or its reason; a manifest that is not sound stops the router here.
@@ -130,14 +131,14 @@ export class DaemonHttpRouter {
         parseJsonText: (raw) => this.parseJsonText(raw),
         recordApiResponse: (req, path, response, clientKind) => this.recordApiResponse(req, path, response, clientKind),
         handleLogin: (req) => handleRouterLogin({ context, signInLimiter: this.signInLimiter }, req),
-        ownDispatcher: createOwnRouteDispatcher({
+        ownDispatcher: (this.ownRouteDispatcher = createOwnRouteDispatcher({
           context,
           admission: this.admission,
           getConfigValue: (key) => this.getConfigValue(key),
           parseJsonBody: (req) => this.parseJsonBody(req),
           parseOptionalJsonBody: (req) => this.parseOptionalJsonBody(req),
           recordApiResponse: (req, path, response, clientKind) => this.recordApiResponse(req, path, response, clientKind),
-        }),
+        })),
       })),
       preAuth: (req) => dispatchPreAuthRoutes({
         context,
@@ -197,6 +198,8 @@ export class DaemonHttpRouter {
 
   /** Resolves once the tunnel connector's child exited; rejects naming it when its exit could not be seen. */
   async dispose(): Promise<void> {
+    this.ownRouteDispatcher?.dispose();
+    this.ownRouteDispatcher = null;
     this.programSocket?.stop();
     this.telemetryApi?.dispose();
     this.context.batchManager?.dispose();

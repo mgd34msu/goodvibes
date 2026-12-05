@@ -81,6 +81,12 @@ export interface HostedPlatformToolAdmission {
   readonly settingsAdmissionPolicy?: 'agent-main-conversation' | undefined;
 }
 
+/** Split static/dynamic system prompt for prompt-cache-stable hosted turns. */
+export interface HostedSurfaceSplitPrompt {
+  readonly staticSystemPrompt: string;
+  readonly dynamicSystemSuffix?: string | undefined;
+}
+
 /** A product's turn for sessions created for its surface. */
 export interface HostedSurfaceTurn {
   /** How the session's platform read and settings tools are built; omitted, the platform's own hosted policy. */
@@ -97,6 +103,8 @@ export interface HostedSurfaceTurn {
   readonly decorateWorkerRegistry?: ((registry: ToolRegistry) => void) | undefined;
   /** The system prompt for one model request of a session. */
   systemPrompt(input: HostedSurfacePromptInput): string | Promise<string>;
+  /** Optional split static/dynamic system prompt so per-turn memory stays outside the cached prefix. */
+  splitSystemPrompt?(input: HostedSurfacePromptInput): HostedSurfaceSplitPrompt | Promise<HostedSurfaceSplitPrompt>;
 }
 
 /** The surface turns a host offers, by origin surface (`agent`, `tui`, `webui`). */

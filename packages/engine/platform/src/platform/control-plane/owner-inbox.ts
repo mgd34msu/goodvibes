@@ -470,14 +470,16 @@ export class OwnerInbox implements RevisionSource, OwnerInboxPort, OwnerAnswerRe
     for (const row of actions.list(viewer, MAX_LIST_LIMIT)) {
       const { record } = row;
       if (record.status !== 'pending' && record.status !== 'claimed') continue;
-      const matchesSession = options.sessionId !== undefined && record.sessionId === options.sessionId;
       const attribution = record.request.attribution;
-      const matchesAgent = options.agentIds !== undefined
-        && attribution !== undefined
+      const attributedAgentId = attribution !== undefined
         && 'agentId' in attribution
         && typeof attribution.agentId === 'string'
-        && options.agentIds.has(attribution.agentId);
-      if (!matchesSession && !matchesAgent) continue;
+        ? attribution.agentId
+        : undefined;
+      const matches = attributedAgentId !== undefined
+        ? (options.agentIds?.has(attributedAgentId) === true)
+        : (options.sessionId !== undefined && record.sessionId === options.sessionId);
+      if (!matches) continue;
       try {
         const outcome = await actions.cancel(record.id, {
           actor: 'owner-inbox',

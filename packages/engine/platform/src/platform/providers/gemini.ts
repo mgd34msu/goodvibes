@@ -331,20 +331,36 @@ export class GeminiProvider implements LLMProvider {
   }
 
   async chat(params: ChatRequest): Promise<ChatResponse> {
-    const { messages, tools, model, maxTokens, signal, systemPrompt, onRetry } = params;
+    const { messages, tools, model, maxTokens, signal, systemPrompt, dynamicSystemPrompt, onRetry } = params;
     const { onDelta, canRetry } = trackDeliveredOutput(params.onDelta);
 
     return (await instrumentedLlmCall(() => withRetry(async () => {
+      const trimmedDynamic = dynamicSystemPrompt?.trim() || undefined;
+      const combinedSystemPrompt = [systemPrompt, trimmedDynamic].filter(Boolean).join('\n\n') || undefined;
       // Gemini thinking models require each call's signature on both sides of the round-trip.
-      const { contents, systemInstruction } = toGeminiContents(messages, systemPrompt, (callId) => this.thoughtSignatures.get(callId));
+      const { contents, systemInstruction } = toGeminiContents(messages, combinedSystemPrompt, (callId) => this.thoughtSignatures.get(callId));
 
       const body: Record<string, unknown> = { contents };
 
       const cachedName = await this.ensureCachedContent(systemPrompt, tools, model, params.beforeAttempt);
 
       if (cachedName) {
-        // Cached content already contains systemInstruction and tools, do NOT resend them
+        // Cached content already contains static systemInstruction and tools, do NOT resend them.
+        // If per-turn dynamicSystemPrompt is present, inject it ahead of the last user turn so
+        // cachedContent stays valid without busting the cached static prefix.
         body['cachedContent'] = cachedName;
+        if (trimmedDynamic && contents.length > 0) {
+          const lastIdx = contents.length - 1;
+          const lastContent = contents[lastIdx];
+          if (lastContent && lastContent.role === 'user') {
+            contents[lastIdx] = {
+              ...lastContent,
+              parts: [{ text: trimmedDynamic }, ...lastContent.parts],
+            };
+          } else {
+            contents.push({ role: 'user', parts: [{ text: trimmedDynamic }] });
+          }
+        }
       } else {
         if (systemInstruction) {
           body['systemInstruction'] = systemInstruction;

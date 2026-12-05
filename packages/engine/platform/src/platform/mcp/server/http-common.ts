@@ -17,6 +17,9 @@ import {
 export const MAX_HTTP_MCP_BODY_BYTES = 1024 * 1024;
 export const MAX_HTTP_MCP_BATCH_SIZE = 64;
 export const DEFAULT_MCP_MAX_SESSIONS = 256;
+export const DEFAULT_MCP_MAX_SSE_STREAMS = 256;
+export const DEFAULT_MCP_MAX_SSE_STREAMS_PER_SESSION = 4;
+export const DEFAULT_MCP_SSE_QUEUE_HIGH_WATER_MARK = 64;
 export const DEFAULT_MCP_SESSION_TTL_MS = 30 * 60 * 1000;
 export const DEFAULT_MCP_HEARTBEAT_INTERVAL_MS = 30_000;
 export const DEFAULT_MCP_MAX_REPLAY_EVENTS = 128;
@@ -78,23 +81,76 @@ export function jsonRpcErrorResponse(
   );
 }
 
+function deriveAllowedHosts(allowed: ReadonlySet<string>): ReadonlySet<string> {
+  const hosts = new Set<string>();
+  for (const origin of allowed) {
+    try {
+      const parsed = new URL(origin);
+      hosts.add(parsed.host.toLowerCase());
+      if (parsed.port === '') {
+        const defaultPort = parsed.protocol === 'https:' ? '443' : parsed.protocol === 'http:' ? '80' : '';
+        if (defaultPort !== '') {
+          hosts.add(`${parsed.hostname.toLowerCase()}:${defaultPort}`);
+        }
+      }
+    } catch {
+      // Ignore malformed origin entries.
+    }
+  }
+  return hosts;
+}
+
 /**
- * Enforce the MCP Streamable HTTP / HTTP+SSE `Origin` DNS-rebinding defense.
- * When `allowedOrigins` is configured, requests carrying an `Origin` header not
- * in the allowed set (or `"null"`) are refused with HTTP 403.
+ * Enforce the MCP Streamable HTTP / HTTP+SSE `Origin` & `Host` DNS-rebinding defense.
+ * - When `allowedOrigins` is configured and `Origin` is present, requests whose
+ *   `Origin` is `"null"` or not in the allowed set are refused with HTTP 403.
+ * - When `allowedOrigins` is configured and `Origin` is absent, if a `Host`
+ *   header is present it is validated against the hosts derived from
+ *   `allowedOrigins`, returning HTTP 403 on mismatch.
  */
 export function checkMcpOrigin(
   req: Request,
   allowedOrigins: AllowedOriginsOption | undefined,
 ): Response | null {
   if (allowedOrigins === undefined) return null;
-  const origin = req.headers.get('origin');
-  if (origin === null) return null;
   const allowed = typeof allowedOrigins === 'function' ? allowedOrigins() : allowedOrigins;
-  if (origin === 'null' || !allowed.has(origin)) {
-    return jsonRpcErrorResponse(403, -32600, 'Origin not allowed.');
+  const origin = req.headers.get('origin');
+  if (origin !== null) {
+    if (origin === 'null' || !allowed.has(origin)) {
+      return jsonRpcErrorResponse(403, -32600, 'Origin not allowed.');
+    }
+    return null;
+  }
+  const host = req.headers.get('host');
+  if (host !== null) {
+    const normalizedHost = host.trim().toLowerCase();
+    const allowedHosts = deriveAllowedHosts(allowed);
+    if (normalizedHost.length === 0 || !allowedHosts.has(normalizedHost)) {
+      return jsonRpcErrorResponse(403, -32600, 'Host not allowed.');
+    }
   }
   return null;
+}
+
+/**
+ * Resolve the caller's principal/owner key. When `resolveOwnerKey` is
+ * configured, fails closed with HTTP 401 if no owner key can be resolved.
+ */
+export function resolveRequiredOwnerKey(
+  req: Request,
+  resolveOwnerKey: OwnerKeyResolver | undefined,
+): { readonly ok: true; readonly ownerKey: string | undefined } | { readonly ok: false; readonly response: Response } {
+  if (resolveOwnerKey === undefined) {
+    return { ok: true, ownerKey: undefined };
+  }
+  const ownerKey = resolveOwnerKey(req);
+  if (ownerKey === undefined || ownerKey.trim().length === 0) {
+    return {
+      ok: false,
+      response: jsonRpcErrorResponse(401, -32600, 'Authentication required.'),
+    };
+  }
+  return { ok: true, ownerKey };
 }
 
 /**

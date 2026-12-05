@@ -437,7 +437,7 @@ export function createAgentHostedTurn(deps: AgentHostedTurnDeps): HostedSurfaceT
       installAgentToolPolicy(registry);
       return undefined;
     },
-    async systemPrompt(input) {
+    async splitSystemPrompt(input) {
       const signal = input.signal;
       signal?.throwIfAborted();
       const providerRegistry = input.providerRegistry;
@@ -474,7 +474,14 @@ export function createAgentHostedTurn(deps: AgentHostedTurnDeps): HostedSurfaceT
         // The receipt describes the prompt; failing to keep it must not fail the turn.
         logger.warn('Hosted Agent prompt receipt was not recorded', { sessionId: input.sessionId, error: summarizeError(error) });
       }
-      return composed.prompt;
+      return {
+        staticSystemPrompt: composed.staticSystemPrompt,
+        dynamicSystemSuffix: composed.dynamicSystemSuffix || undefined,
+      };
+    },
+    async systemPrompt(input) {
+      const split = await this.splitSystemPrompt!(input);
+      return joinPromptParts(split.staticSystemPrompt, split.dynamicSystemSuffix);
     },
   };
 }

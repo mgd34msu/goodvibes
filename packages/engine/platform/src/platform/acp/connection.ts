@@ -2,7 +2,7 @@ import { isProxy } from 'node:util/types';
 /**
  * AcpConnection, Per-subagent ACP connection.
  *
- * Spawns a child process via Bun.spawn and connects to it via ClientSideConnection
+ * Spawns a child process via spawnContained and connects to it via ClientSideConnection
  * using ndJsonStream over stdio. Implements the ACP Client interface so the
  * subagent can request permissions and send session updates.
  */
@@ -51,6 +51,7 @@ import { announceTransport, type TransportAnnouncement } from '../runtime/emitte
 import type { HookDispatcher } from '../hooks/index.js';
 import { summarizeError } from '../utils/error-display.js';
 import type { AgentUsage } from '../../events/agents.js';
+import { spawnContained } from '../runtime/sandbox/contained-spawn.js';
 
 /** Most streamed text kept as the run's `output`; beyond it the text is cut and says so. */
 const OUTPUT_CAP_CHARS = 64_000;
@@ -109,7 +110,7 @@ export class AcpConnection {
   private runtimeBus: RuntimeEventBus | null;
   private conn: ClientSideConnection | null = null;
   private sessionId: string | null = null;
-  private childProcess: ReturnType<typeof Bun.spawn> | null = null;
+  private childProcess: Bun.Subprocess | null = null;
   private toolCallsMade = 0;
   /** Tail of the streamed text, for progress display only. */
   private lastProgressText = '';
@@ -190,14 +191,24 @@ export class AcpConnection {
       // A runner started for someone else: the owner's own program (`goodvibes acp`) reads that from its environment,
       // so its session's agent is that caller's input, never the owner's turn (acp/connection-party.ts).
       const childEnv = acpChildEnvironment(this.task.inputParty ?? turnInputParty());
-      const spawned = Bun.spawn(this.spawnCmd, {
+      const cwd = this.task.workingDirectory || process.cwd();
+      const spawned = spawnContained({
+        argv: this.spawnCmd,
         // In the runner's project folder, never the folder the starting process runs in.
-        ...(this.task.workingDirectory ? { cwd: this.task.workingDirectory } : {}),
-        ...(childEnv ? { env: childEnv } : {}),
+        cwd,
+        env: childEnv ?? process.env,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
-      });
+        origin: 'plugin',
+        sandboxPolicy: 'host',
+        containment: {
+          boundary: 'host-allowed',
+          network: 'on',
+          writable: [cwd],
+          reason: `configured ACP subagent ${this.id}`,
+        },
+      }).child;
       this.childProcess = spawned;
       // A cancel that already closed the scope kills it here and the run fails as cancelled.
       this.#scope.child(`ACP subagent ${this.id}`, { pid: spawned.pid, kill: signal => spawned.kill(signal), exited: spawned.exited });

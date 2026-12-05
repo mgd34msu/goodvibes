@@ -20,6 +20,8 @@ import {
   type ProviderModelRefreshOptions,
 } from './live-model-discovery.js';
 import { applyAnthropicReasoning, isAnthropicThinkingEnabled } from './anthropic-stream.js';
+import { buildInlineReasoningEffortMarker, withInlineReasoningEffortMarker } from './inline-reasoning.js';
+import { resolveEffortForRequest } from './reasoning-effort-families.js';
 import { documentedMaxOutput } from './anthropic-output-caps.js';
 import { reasoningRejectionHint } from './reasoning-rejection-hint.js';
 import { getCacheCapability } from './cache-capability.js';
@@ -69,6 +71,206 @@ const NOOP_CACHE_HIT_TRACKER: Pick<CacheHitTracker, 'getHitRate' | 'recordTurn'>
 };
 
 export { documentedMaxOutput } from './anthropic-output-caps.js';
+
+export interface BuiltAnthropicRequest {
+  readonly body: Record<string, unknown>;
+  readonly resolvedModel: string;
+  readonly strategy: { readonly breakpoints: readonly { readonly position: string; readonly ttl: string }[] };
+  readonly breakpointsPlaced: number;
+  readonly resolvedEffort: ReturnType<typeof applyAnthropicReasoning>;
+}
+
+/**
+ * Pure request-body builder for Anthropic Messages API calls.
+ * Places BP1 `cache_control` strictly on the static `systemPrompt` block (index 0)
+ * and appends `dynamicSystemPrompt` (plus any inline mid-conversation thinking-effort
+ * marker) as an uncached trailing system block so per-turn memory updates and
+ * mid-conversation effort toggles never invalidate BP1.
+ */
+export function buildAnthropicChatRequestBody(
+  providerName: string,
+  params: Pick<
+    ChatRequest,
+    | 'messages'
+    | 'tools'
+    | 'toolChoice'
+    | 'model'
+    | 'maxTokens'
+    | 'systemPrompt'
+    | 'dynamicSystemPrompt'
+    | 'reasoningEffort'
+    | 'previousReasoningEffort'
+    | 'reasoningEffortSpec'
+    | 'noCacheWrite'
+  >,
+  options: {
+    readonly clampMaxTokens: (model: string, requested: number) => number;
+    readonly recentCacheHitRate?: number | undefined;
+    readonly cachePolicy?: CachePolicyReader | undefined;
+  },
+): BuiltAnthropicRequest {
+  const { messages, tools, model, maxTokens, systemPrompt, dynamicSystemPrompt, reasoningEffort } = params;
+  const resolvedModel = normalizeAnthropicModel(model);
+  const anthropicMessages = toAnthropicMessages(messages);
+  const anthropicTools = (tools && tools.length > 0) ? toAnthropicTools(tools) : null;
+
+  const effortMarker = buildInlineReasoningEffortMarker(
+    reasoningEffort,
+    params.previousReasoningEffort,
+    messages.length >= 2,
+  );
+  const effectiveDynamicSystem = withInlineReasoningEffortMarker(dynamicSystemPrompt, effortMarker);
+
+  const body: Record<string, unknown> = {
+    model: resolvedModel,
+    max_tokens: options.clampMaxTokens(resolvedModel, maxTokens ?? Number.POSITIVE_INFINITY),
+    stream: true,
+  };
+
+  const systemBlocks: Array<Record<string, unknown>> = [];
+  if (systemPrompt) {
+    systemBlocks.push({ type: 'text', text: systemPrompt });
+  }
+  if (effectiveDynamicSystem) {
+    systemBlocks.push({ type: 'text', text: effectiveDynamicSystem });
+  }
+  if (systemBlocks.length > 0) {
+    body['system'] = systemBlocks;
+  }
+
+  if (anthropicTools && anthropicTools.length > 0) {
+    body['tools'] = anthropicTools;
+    if (params.toolChoice === 'none') body['tool_choice'] = { type: 'none' };
+  }
+
+  // Multi-breakpoint prompt caching (up to 4 breakpoints).
+  // Size BP1 against the STATIC systemPrompt + tools prefix only.
+  const cacheContext: CacheContext = {
+    providerName: 'anthropic',
+    systemPromptTokens: Math.ceil((systemPrompt?.length ?? 0) / 4),
+    toolCount: tools?.length ?? 0,
+    toolTokens: Math.ceil(JSON.stringify(tools ?? []).length / 4),
+    conversationTurns: Math.floor(messages.length / 2),
+    // Token estimates use length/4 as an approximation (actual tokenization varies by content).
+    conversationTokens: Math.ceil(
+      messages.reduce((sum, m) =>
+        sum + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content).length), 0) / 4,
+    ),
+    recentCacheHitRate: options.recentCacheHitRate || undefined,
+  };
+
+  const strategy = params.noCacheWrite
+    ? { breakpoints: [] }
+    : resolveCacheStrategy(cacheContext, options.cachePolicy);
+  let breakpointsPlaced = 0;
+
+  if (strategy.breakpoints.length > 0) {
+    // BP1: Static system prompt + tools. A cache breakpoint covers everything
+    // before it, and the request prefix is tools -> static system -> dynamic system
+    // -> messages. Placing BP1 on systemBlocks[0] (the static block) covers tools
+    // + static system while leaving trailing dynamicSystemPrompt uncached.
+    const bp1 = strategy.breakpoints.find(b => b.position === 'system_and_tools');
+    if (bp1) {
+      const bp1Control = bp1.ttl !== '5m'
+        ? { type: 'ephemeral', ttl: bp1.ttl }
+        : { type: 'ephemeral' };
+      const sysBlocks = systemPrompt ? body['system'] as Array<Record<string, unknown>> : undefined;
+      if (sysBlocks?.length) {
+        sysBlocks[0]!['cache_control'] = bp1Control;
+        breakpointsPlaced++;
+      } else if (anthropicTools && anthropicTools.length > 0) {
+        toRecord(anthropicTools[anthropicTools.length - 1])['cache_control'] = bp1Control;
+        breakpointsPlaced++;
+      }
+    }
+
+    // BP2: Conversation history prefix, last assistant message before the final user message.
+    // Anthropic forbids cache_control on thinking / redacted_thinking blocks; walk back to a cacheable block.
+    const bp2 = strategy.breakpoints.find(b => b.position === 'conversation_prefix');
+    let bp2MessageIdx = -1;
+    if (bp2 && anthropicMessages.length >= 3) {
+      for (let i = anthropicMessages.length - 2; i >= 0; i--) {
+        const msg = anthropicMessages[i]!;
+        if (msg.role === 'assistant') {
+          let cacheable: typeof msg.content[number] | undefined;
+          for (let j = msg.content.length - 1; j >= 0; j--) {
+            const candidate = msg.content[j]!;
+            if (candidate.type !== 'thinking' && candidate.type !== 'redacted_thinking') {
+              cacheable = candidate;
+              break;
+            }
+          }
+          if (cacheable) {
+            cacheable.cache_control = { type: 'ephemeral' };
+            bp2MessageIdx = i;
+            breakpointsPlaced++;
+          }
+          break;
+        }
+      }
+    }
+
+    // BP3: Largest tool result in conversation history.
+    // Skip messages within 2 indices of BP2 to avoid wasting breakpoints on overlapping prefix regions.
+    const bp3 = strategy.breakpoints.find(b => b.position === 'last_tool_result');
+    if (bp3) {
+      let largestIdx = -1;
+      let largestBlockIdx = -1;
+      let largestSize = 0;
+      for (let i = 0; i < anthropicMessages.length - 1; i++) {
+        if (bp2MessageIdx >= 0 && Math.abs(i - bp2MessageIdx) <= 2) continue;
+        const msg = anthropicMessages[i]!;
+        if (msg.role !== 'user') continue;
+        if (msg.content.some((block) => block.cache_control != null)) continue;
+        for (let j = 0; j < msg.content.length; j++) {
+          const block = msg.content[j]!;
+          if (block.type === 'tool_result' && block.content.length > largestSize) {
+            largestSize = block.content.length;
+            largestIdx = i;
+            largestBlockIdx = j;
+          }
+        }
+      }
+      if (largestIdx >= 0 && largestBlockIdx >= 0 && largestSize > 500) {
+        anthropicMessages[largestIdx]!.content[largestBlockIdx]!.cache_control = { type: 'ephemeral' };
+        breakpointsPlaced++;
+      }
+    }
+  }
+
+  body['messages'] = anthropicMessages;
+
+  // On budget-based Claude models, mutating top-level `thinking.budget_tokens`
+  // mid-conversation invalidates the prompt cache; anchor top-level `thinking`
+  // to the conversation baseline when caching is active and rely on the inline
+  // effort marker in the uncached trailing system block. Effort-based models
+  // (`output_config.effort`) keep the cached prefix stable on top-level changes.
+  const requestedResolution = resolveEffortForRequest(reasoningEffort, {
+    provider: providerName,
+    modelId: resolvedModel,
+    ...(params.reasoningEffortSpec ? { spec: params.reasoningEffortSpec } : {}),
+  });
+  const effectiveTopLevelEffort = (
+    effortMarker !== null
+    && strategy.breakpoints.length > 0
+    && requestedResolution.spec.kind === 'budget_tokens'
+  )
+    ? effortMarker.baselineEffort
+    : reasoningEffort;
+
+  const resolvedEffort = applyAnthropicReasoning(
+    body,
+    {
+      provider: providerName,
+      model: resolvedModel,
+      reasoningEffort: effectiveTopLevelEffort,
+      ...(params.reasoningEffortSpec ? { reasoningEffortSpec: params.reasoningEffortSpec } : {}),
+    },
+    options.clampMaxTokens(resolvedModel, Infinity),
+  );
+
+  return { body, resolvedModel, strategy, breakpointsPlaced, resolvedEffort };
+}
 
 /**
  * AnthropicProvider, calls the Anthropic Messages API directly via fetch.
@@ -140,138 +342,18 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   async chat(params: ChatRequest): Promise<ChatResponse> {
-    const { messages, tools, model, maxTokens, signal, systemPrompt, onRetry, reasoningEffort } = params;
+    const { signal, onRetry } = params;
     const { onDelta, canRetry } = trackDeliveredOutput(params.onDelta);
 
     return (await instrumentedLlmCall(() => withRetry(async () => {
-      const resolvedModel = normalizeAnthropicModel(model);
-      // Build Anthropic-formatted messages and tools early so we can inject cache_control.
-      const anthropicMessages = toAnthropicMessages(messages);
-      const anthropicTools = (tools && tools.length > 0) ? toAnthropicTools(tools) : null;
-
-      const body: Record<string, unknown> = {
-        model: resolvedModel,
-        max_tokens: this.clampMaxTokens(resolvedModel, maxTokens ?? Number.POSITIVE_INFINITY),
-        stream: true,
-      };
-
-      if (systemPrompt) {
-        body['system'] = [
-          { type: 'text', text: systemPrompt },
-        ];
-      }
-
-      if (anthropicTools && anthropicTools.length > 0) {
-        body['tools'] = anthropicTools;
-        if (params.toolChoice === 'none') body['tool_choice'] = { type: 'none' };
-      }
-
-      // Multi-breakpoint prompt caching (up to 4 breakpoints).
-      const cacheContext: CacheContext = {
-        providerName: 'anthropic',
-        systemPromptTokens: Math.ceil((systemPrompt?.length ?? 0) / 4),
-        toolCount: tools?.length ?? 0,
-        toolTokens: Math.ceil(JSON.stringify(tools ?? []).length / 4),
-        conversationTurns: Math.floor(messages.length / 2),
-        // Token estimates use length/4 as an approximation (actual tokenization varies by content).
-        conversationTokens: Math.ceil(
-          messages.reduce((sum, m) =>
-            sum + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content).length), 0) / 4,
-        ),
-        recentCacheHitRate: this.cacheHitTracker.getHitRate() || undefined,
-      };
-
-      const strategy = params.noCacheWrite
-        ? { breakpoints: [] }
-        : resolveCacheStrategy(cacheContext, this.cachePolicy);
-      let breakpointsPlaced = 0;
-
-      if (strategy.breakpoints.length > 0) {
-        // BP1: System prompt + tools (1h TTL for stable content). A cache
-        // breakpoint covers everything before it, and the request prefix is
-        // tools, then system, then messages: the marker goes on the LAST SYSTEM
-        // block so it covers tools and system together (the strategy sized it
-        // for both). On the last tool it would cover the tools alone, leaving
-        // the system prompt to be re-billed in full until a later breakpoint.
-        const bp1 = strategy.breakpoints.find(b => b.position === 'system_and_tools');
-        if (bp1) {
-          const bp1Control = bp1.ttl !== '5m'
-            ? { type: 'ephemeral', ttl: bp1.ttl }
-            : { type: 'ephemeral' };
-          const sysBlocks = systemPrompt ? body['system'] as Array<Record<string, unknown>> : undefined;
-          if (sysBlocks?.length) {
-            sysBlocks[sysBlocks.length - 1]!['cache_control'] = bp1Control;
-            breakpointsPlaced++;
-          } else if (anthropicTools && anthropicTools.length > 0) {
-            toRecord(anthropicTools[anthropicTools.length - 1])['cache_control'] = bp1Control;
-            breakpointsPlaced++;
-          }
-        }
-
-        // BP2: Conversation history prefix, last assistant message before the final user message.
-        // Anthropic forbids cache_control on thinking / redacted_thinking blocks; walk back to a cacheable block.
-        const bp2 = strategy.breakpoints.find(b => b.position === 'conversation_prefix');
-        let bp2MessageIdx = -1;
-        if (bp2 && anthropicMessages.length >= 3) {
-          for (let i = anthropicMessages.length - 2; i >= 0; i--) {
-            const msg = anthropicMessages[i]!;
-            if (msg.role === 'assistant') {
-              let cacheable: typeof msg.content[number] | undefined;
-              for (let j = msg.content.length - 1; j >= 0; j--) {
-                const candidate = msg.content[j]!;
-                if (candidate.type !== 'thinking' && candidate.type !== 'redacted_thinking') {
-                  cacheable = candidate;
-                  break;
-                }
-              }
-              if (cacheable) {
-                cacheable.cache_control = { type: 'ephemeral' };
-                bp2MessageIdx = i;
-                breakpointsPlaced++;
-              }
-              break;
-            }
-          }
-        }
-
-        // BP3: Largest tool result in conversation history.
-        // Skip messages within 2 indices of BP2 to avoid wasting breakpoints on overlapping prefix regions.
-        const bp3 = strategy.breakpoints.find(b => b.position === 'last_tool_result');
-        if (bp3) {
-          let largestIdx = -1;
-          let largestBlockIdx = -1;
-          let largestSize = 0;
-          for (let i = 0; i < anthropicMessages.length - 1; i++) {
-            // Skip messages too close to BP2 to avoid proximity waste.
-            if (bp2MessageIdx >= 0 && Math.abs(i - bp2MessageIdx) <= 2) continue;
-            const msg = anthropicMessages[i]!;
-            if (msg.role !== 'user') continue;
-            // Skip messages that already have cache_control on any content block.
-            if (msg.content.some((block) => block.cache_control != null)) continue;
-            for (let j = 0; j < msg.content.length; j++) {
-              const block = msg.content[j]!;
-              if (block.type === 'tool_result' && block.content.length > largestSize) {
-                largestSize = block.content.length;
-                largestIdx = i;
-                largestBlockIdx = j;
-              }
-            }
-          }
-          // Only place BP3 if the tool result is substantial (>500 chars ~ 125 tokens).
-          if (largestIdx >= 0 && largestBlockIdx >= 0 && largestSize > 500) {
-            // Target the specific tool_result block, not the last block in the message.
-            anthropicMessages[largestIdx]!.content[largestBlockIdx]!.cache_control = { type: 'ephemeral' };
-            breakpointsPlaced++;
-          }
-        }
-      }
-
-      body['messages'] = anthropicMessages;
-
-      const resolvedEffort = applyAnthropicReasoning(
-        body,
-        { provider: this.name, model: resolvedModel, reasoningEffort, ...(params.reasoningEffortSpec ? { reasoningEffortSpec: params.reasoningEffortSpec } : {}) },
-        this.clampMaxTokens(resolvedModel, Infinity),
+      const { body, resolvedModel, strategy, breakpointsPlaced, resolvedEffort } = buildAnthropicChatRequestBody(
+        this.name,
+        params,
+        {
+          clampMaxTokens: (m, requested) => this.clampMaxTokens(m, requested),
+          recentCacheHitRate: this.cacheHitTracker.getHitRate() || undefined,
+          cachePolicy: this.cachePolicy,
+        },
       );
 
       const headers: Record<string, string> = {
@@ -373,7 +455,7 @@ export class AnthropicProvider implements LLMProvider {
         },
         ...(rateLimit ? { rateLimit } : {}),
       };
-    }, { ...(signal ? { signal } : {}), ...(params.beforeAttempt ? { beforeAttempt: params.beforeAttempt } : {}), ...(params.maxRetries !== undefined ? { maxRetries: params.maxRetries } : {}), canRetry }, onRetry), { provider: 'anthropic', model: model })).result;
+    }, { ...(signal ? { signal } : {}), ...(params.beforeAttempt ? { beforeAttempt: params.beforeAttempt } : {}), ...(params.maxRetries !== undefined ? { maxRetries: params.maxRetries } : {}), canRetry }, onRetry), { provider: 'anthropic', model: params.model })).result;
   }
 
   async describeRuntime(deps: ProviderRuntimeMetadataDeps): Promise<ProviderRuntimeMetadata> {
@@ -591,8 +673,12 @@ export class AnthropicProvider implements LLMProvider {
       max_tokens: this.clampMaxTokens(resolvedModel, params.maxTokens ?? Number.POSITIVE_INFINITY),
       messages: toAnthropicMessages(params.messages),
     };
-    if (params.systemPrompt) {
-      body['system'] = [{ type: 'text', text: params.systemPrompt }];
+    const trimmedDynamic = params.dynamicSystemPrompt?.trim() || undefined;
+    const systemBlocks: Array<Record<string, unknown>> = [];
+    if (params.systemPrompt) systemBlocks.push({ type: 'text', text: params.systemPrompt });
+    if (trimmedDynamic) systemBlocks.push({ type: 'text', text: trimmedDynamic });
+    if (systemBlocks.length > 0) {
+      body['system'] = systemBlocks;
     }
     if (params.tools && params.tools.length > 0) {
       body['tools'] = toAnthropicTools(params.tools);

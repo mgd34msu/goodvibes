@@ -221,7 +221,8 @@ export class OllamaProvider implements LLMProvider {
     params: ChatRequest,
     model: string,
   ): Promise<ChatResponse> {
-    const messages = toOllamaMessages(params.messages, params.systemPrompt);
+    const combinedSystemPrompt = [params.systemPrompt, params.dynamicSystemPrompt?.trim()].filter(Boolean).join('\n\n') || undefined;
+    const messages = toOllamaMessages(params.messages, combinedSystemPrompt);
     const think = mapOllamaThinking(params.reasoningEffort);
     const body: Record<string, unknown> = {
       model,

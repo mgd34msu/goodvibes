@@ -498,8 +498,9 @@ export class SessionUnionCache implements SessionReadFacade {
   }
 
   dispose(): void {
-    this.stopTimer();
-    this.abortActiveProbe('session union cache disposed');
+    this.generation += 1;
+    this.deactivate('session union cache disposed');
+    this.onTransition = null;
   }
 
   private abortActiveProbe(reason: string): void {

@@ -58,7 +58,7 @@ import {
 } from './jsonrpc.js';
 import { buildParamHeaders, hasValidHeaderAnnotations } from './http-headers.js';
 import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
-import { stripDynamicLinkerEnv } from '../runtime/sandbox/backend.js';
+import { spawnContained } from '../runtime/sandbox/contained-spawn.js';
 import {
   buildModernMeta,
   isInputRequiredResult,
@@ -229,7 +229,7 @@ export class McpClient {
     }
   }
 
-  private proc: ReturnType<typeof Bun.spawn> | null = null;
+  private proc: Bun.Subprocess | null = null;
   private nextId = 1;
   private pendingRequests = new Map<string, PendingRequest>();
   private buffer = '';
@@ -238,15 +238,15 @@ export class McpClient {
    * flag: a loop still blocked on an old process's pipe (a grandchild holding
    * it open) must not stop the next process from getting its own reader.
    */
-  private readLoopProc: ReturnType<typeof Bun.spawn> | null = null;
+  private readLoopProc: Bun.Subprocess | null = null;
   /**
    * Every server process this client started and has not yet seen exit, each
    * owned by its own scope. An earlier process stays here until its exit is
    * observed, so disconnect() stops it too and never forgets one.
    */
-  readonly #processScopes = new Map<ReturnType<typeof Bun.spawn>, OwnedScope>();
+  readonly #processScopes = new Map<Bun.Subprocess, OwnedScope>();
   /** Each stdio process's stderr, read to its end (an unread pipe blocks the server) with its last lines kept to explain an exit. */
-  readonly #stderrTails = new WeakMap<ReturnType<typeof Bun.spawn>, { tail(): string }>();
+  readonly #stderrTails = new WeakMap<Bun.Subprocess, { tail(): string }>();
   #phase: McpClientPhase = 'idle';
   #lastError: string | null = null;
   private initialized = false;
@@ -392,7 +392,7 @@ export class McpClient {
   }
 
   /** `reason`, followed by the last lines the process wrote to stderr when it wrote any. */
-  #withStderr(reason: string, proc: ReturnType<typeof Bun.spawn>): string {
+  #withStderr(reason: string, proc: Bun.Subprocess): string {
     const tail = this.#stderrTails.get(proc)?.tail() ?? '';
     if (!tail) return reason;
     const lines = tail.split('\n').map(line => line.trim()).filter(line => line.length > 0).slice(-5).join(' | ');
@@ -662,18 +662,37 @@ export class McpClient {
     // only what its own configuration gives it (tools/exec/credential-env.ts).
     const rawEnv = { ...inheritedEnvWithoutCredentials(), ...(this.config.env ?? {}), ...(processSpec?.env ?? {}) };
     const wrapper = processSpec?.wrapper ?? [];
-    const env = wrapper.length > 0 ? stripDynamicLinkerEnv(rawEnv) : rawEnv;
-    const cwd = processSpec?.cwd;
+    const cwd = processSpec?.cwd ?? process.cwd();
+    const preWrapped = wrapper.length > 0;
+    const sandboxCfg = typeof this.config.sandbox === 'object' && this.config.sandbox !== null ? this.config.sandbox : undefined;
+    const explicitContainment = !preWrapped && (this.config.sandbox === true || sandboxCfg !== undefined);
+    const sandboxPolicy = preWrapped ? 'pre-wrapped' : explicitContainment ? 'contain' : 'host';
+    const network: 'off' | 'on' = preWrapped
+      ? (sandboxCfg?.network === 'off' ? 'off' : 'on')
+      : explicitContainment
+        ? (sandboxCfg?.network ?? 'off')
+        : 'on';
+    const writable = sandboxCfg?.writable ? [cwd, ...sandboxCfg.writable] : [cwd];
 
     try {
       this.options?.beforeProcessStart?.();
-      const proc = Bun.spawn([...wrapper, cmd, ...args], {
+      const proc = spawnContained({
+        argv: [...wrapper, cmd, ...args],
+        cwd,
+        env: rawEnv,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
-        env,
-        ...(cwd ? { cwd } : {}),
-      });
+        origin: 'plugin',
+        sandboxPolicy,
+        containment: {
+          boundary: explicitContainment ? 'required' : 'host-allowed',
+          network,
+          writable,
+          ...(sandboxCfg?.readOnly ? { readOnly: sandboxCfg.readOnly } : {}),
+          reason: `configured MCP server '${this.config.name}'`,
+        },
+      }).child;
       this.proc = proc;
       this.#stderrTails.set(proc, drainStderrTail(proc.stderr));
       const label = `MCP server ${this.config.name}`;
@@ -881,7 +900,7 @@ export class McpClient {
     })();
   }
 
-  #onProcessExit(proc: ReturnType<typeof Bun.spawn>): void {
+  #onProcessExit(proc: Bun.Subprocess): void {
     // Reject remaining pending requests before retiring the connection, so
     // callers learn the process exited rather than a bare abort.
     const exited = this.#withStderr('the server process exited unexpectedly', proc);

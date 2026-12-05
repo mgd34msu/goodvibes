@@ -111,7 +111,7 @@ const commands = createSessionCommands<CommandContext>({
     restoreCompaction(ctx, ref) {
       refuseWhileGenerating(ctx, 'nothing was restored');
       const sessionId = ctx.session.runtime.sessionId;
-      const snapshot = getCompactionSnapshot(ref, sessionId) ?? getCompactionSnapshot(ref);
+      const snapshot = getCompactionSnapshot(ref, sessionId);
       if (!snapshot) {
         throw commandRefusal(
           `No pre-compaction snapshot matched "${ref}".`,

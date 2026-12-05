@@ -310,6 +310,7 @@ export class GitHubCopilotProvider implements LLMProvider {
         },
         reasoningFormat: 'reasoning-effort',
         enablePromptCacheKey: openAiModel,
+        trailingDynamicSystem: openAiModel,
         authEnvVars: COPILOT_TOKEN_ENV_VARS,
         serviceNames: ['github-copilot'],
         aliases: ['copilot'],

@@ -78,6 +78,7 @@ export interface OrchestratorTurnExecutionHost extends Omit<OrchestratorTurnErro
   readonly getViewportHeight: () => number;
   readonly scrollToEnd: (vHeight: number) => void;
   readonly getSystemPrompt: (signal?: AbortSignal) => string | Promise<string>;
+  readonly getDynamicSystemPrompt?: ((signal?: AbortSignal) => string | undefined | Promise<string | undefined>) | undefined;
   readonly hookDispatcher: HookDispatcherLike | null;
   readonly flagManager: FeatureFlagManager | null;
   readonly agentManager: Pick<AgentManager, 'list' | 'spawn'> & Partial<Pick<AgentManager, 'join'>>;
@@ -165,6 +166,7 @@ function buildContextMaintenanceDeps(
     modelContextWarning: host.state.modelContextWarning,
     clearModelContextWarning: () => { host.state.modelContextWarning = null; },
     getSystemPrompt: host.getSystemPrompt,
+    ...(host.getDynamicSystemPrompt ? { getDynamicSystemPrompt: host.getDynamicSystemPrompt } : {}),
     signal: host.getAbortSignal(),
     compactionManager: host.getCompactionManager(),
     helperModel: host.getHelperModel(),
@@ -399,6 +401,7 @@ async function runOrchestratorTurnStream(
     conversation: host.conversation,
     toolRegistry: host.toolRegistry,
     getSystemPrompt: host.getSystemPrompt,
+    ...(host.getDynamicSystemPrompt ? { getDynamicSystemPrompt: host.getDynamicSystemPrompt } : {}),
     getAbortSignal: () => host.getAbortSignal(),
     hookDispatcher: bindTurnHookDispatcher(host.hookDispatcher, host.state.turnHookOwner),
     requestRender: host.requestRender,

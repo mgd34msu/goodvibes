@@ -346,12 +346,27 @@ export interface ChatRequest {
   signal?: AbortSignal | undefined;
   systemPrompt?: string | undefined;
   /**
+   * Optional per-turn dynamic system suffix (e.g. turn-ranked memory, live
+   * capability summary, active occasion reminder). Split-system providers send
+   * this after the cached static `systemPrompt` without cache breakpoints and
+   * exclude it from `computeStablePromptCacheKey`; single-string providers
+   * append it at the tail of the system prompt.
+   */
+  dynamicSystemPrompt?: string | undefined;
+  /**
    * Requested reasoning depth. Which levels a model really accepts is
    * per-model, not a fixed union, see `reasoning-effort.ts`. Adapters resolve
    * this against the model's own options before it reaches the wire, so a
    * level the model does not offer snaps down rather than earning a 400.
    */
   reasoningEffort?: string | undefined;
+  /**
+   * Baseline reasoning effort established on an earlier turn of the same
+   * conversation. When present and different from `reasoningEffort`, adapters
+   * emit an inline mid-conversation thinking-effort marker so the top-level
+   * cached prompt prefix remains stable.
+   */
+  previousReasoningEffort?: string | undefined;
   /**
    * The resolved options for this exact model, when the caller already has
    * them (it holds the `ModelDefinition`). Adapters fall back to resolving

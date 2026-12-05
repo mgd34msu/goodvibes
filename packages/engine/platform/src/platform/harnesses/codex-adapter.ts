@@ -56,6 +56,7 @@ export interface CodexAdapterDeps {
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_STOP_INTERRUPT_TIMEOUT_MS = 2_000;
 const PROGRESS_TAIL_CHARS = 400;
 
 interface PendingRpcRequest {
@@ -271,7 +272,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
         this.sendRequest('thread/start', {
           cwd: this.options.cwd,
           ...(this.options.model !== undefined ? { model: this.options.model } : {}),
-          approvalPolicy: this.options.permissionMode === 'yolo' ? 'never' : 'on-request',
+          approvalPolicy: 'on-request',
           ...(developerInstructions ? { developerInstructions } : {}),
         }),
         timeoutMs,
@@ -342,11 +343,12 @@ export class CodexAppServerSession implements HostedHarnessSession {
   }
 
   private failSession(stage: HostedHarnessErrorStage, message: string): void {
-    if (this.state === 'stopped') return;
+    if (this.state === 'stopped' || this.state === 'failed') return;
     this.state = 'failed';
     this.completedAt = this.now();
     this.error = { stage, message };
     this.pendingApproval = undefined;
+    this.lifetime.abort();
     const err = new Error(message);
     for (const pending of this.pendingRequests.values()) {
       pending.reject(err);
@@ -703,6 +705,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
       resolveTurn = resolve;
       rejectTurn = reject;
     });
+    turnPromise.catch(() => {});
     this.activeTurn = {
       output: '',
       resolve: resolveTurn,
@@ -786,13 +789,21 @@ export class CodexAppServerSession implements HostedHarnessSession {
     this.pendingApproval = undefined;
     this.lifetime.abort();
     if (this.threadId && this.activeTurnId && this.stdinSink) {
+      const interruptTimeoutMs = Math.min(
+        this.deps.handshakeTimeoutMs ?? DEFAULT_STOP_INTERRUPT_TIMEOUT_MS,
+        DEFAULT_STOP_INTERRUPT_TIMEOUT_MS,
+      );
       try {
-        await this.sendRequest('turn/interrupt', {
-          threadId: this.threadId,
-          turnId: this.activeTurnId,
-        });
+        await withHandshakeTimeout(
+          this.sendRequest('turn/interrupt', {
+            threadId: this.threadId,
+            turnId: this.activeTurnId,
+          }),
+          interruptTimeoutMs,
+          'codex app-server turn/interrupt',
+        );
       } catch {
-        // Best-effort interrupt before teardown.
+        // Best-effort interrupt before teardown (ignore timeout/error).
       }
     }
     const stoppedErr = new Error('Codex CLI harness session stopped.');

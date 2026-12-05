@@ -175,11 +175,12 @@ export function oneHourWriteCostMultiplier(providerName: string): number | undef
   return cap.ttlOptions.find((option) => option.label === '1h')?.writeCostMultiplier;
 }
 
-/** Get the best TTL option for stable content (system prompt + tools). */
+/** Get the default TTL option for stable content (system prompt + tools): prefers 5m (1.25x write cost); 1h remains explicitly selectable. */
 export function getStableTtl(cap: ProviderCacheCapability): { label: string; seconds: number } | null {
   if (cap.type !== 'explicit') return null;
-  // Prefer the longest TTL for stable content
-  const sorted = [...cap.ttlOptions].sort((a, b) => b.seconds - a.seconds);
+  const fiveMin = cap.ttlOptions.find((option) => option.label === '5m');
+  if (fiveMin) return { label: fiveMin.label, seconds: fiveMin.seconds };
+  const sorted = [...cap.ttlOptions].sort((a, b) => a.seconds - b.seconds);
   return sorted[0] ? { label: sorted[0].label, seconds: sorted[0].seconds } : null;
 }
 

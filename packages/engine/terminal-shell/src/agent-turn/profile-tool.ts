@@ -518,16 +518,13 @@ export function createAgentProfileTool(deps: AgentProfileToolDeps): Tool {
   return {
     definition: {
       name: 'profile',
-      description: 'Read and record what GoodVibes knows about the owner.'
-        + ' Two kinds of content, and which one it is decides the action.'
-        + ' A MECHANICAL FIELD holds one keyed fact: action:"set" with a'
-        + ' fieldId from the list on that parameter, and nothing else is a field.'
-        + ' A PROSE SECTION holds lines in the owner\'s own words: action:"append" with'
-        + ` section and text. The prose sections are ${PROSE_SECTION_LIST}.`
-        + ' No field id exists for a relationship, a person, or a birthday, and'
-        + ' that is by design: people belong in People prose, dates in'
-        + ' Important dates prose, which is where occasions reads them.'
-        + ' An invented fieldId is refused; append the fact instead.',
+      description: 'Read and record what GoodVibes knows about the owner (keyed fields via set, prose via append).'
+        + ' Record personal facts, preferences, addresses, people, and implied durable facts in the same turn without deferring or asking permission.'
+        + ' MECHANICAL FIELDS hold one keyed fact: action:"set" with a fieldId from the enum (invented fieldIds are refused; append prose instead).'
+        + ` PROSE SECTIONS (${PROSE_SECTION_LIST}) hold lines in the owner's words via action:"append" (people belong in People; birthdays/annual dates go through the occasions tool, never profile append).`
+        + ' Authority: use authority:"owner-direct" with verbatim said ONLY when the owner stated it directly this turn; use the true source surface (email, calendar-event, document, web-page) for fetched findings, never retry a refusal with a different authority, and report any uncompleted capture plainly.'
+        + ' Confirm concretely what was stored (field or section; never quote a profile value back and never just say "noted" or "I\'ll remember that").'
+        + ' Never volunteer another person\'s details unless named this turn (look up via action:"person" and say you used it); owner may inspect (read), check provenance, or correct/delete (set, forget).',
       parameters: {
         type: 'object',
         properties: {

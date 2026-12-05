@@ -94,6 +94,7 @@ export class TerminalBuffer {
       for (let y = 0; y < this.height; y++) {
         this.cells[y] = source.cells[y]!;
         this.sharedRows[y] = true;
+        source.sharedRows[y] = true;
         this.dirtyRows[y] = false;
       }
       return;

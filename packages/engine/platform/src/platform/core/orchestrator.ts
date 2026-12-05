@@ -167,7 +167,7 @@ export class Orchestrator {
   private nativeAdmissionAbort: AbortController | null = null;
   private acpManager: AcpManager | null = null;
   /** Whether auto-compaction is currently in progress (prevents re-entry). */
-  private get isCompacting(): boolean { return phaseIsCompacting(this.phase); }
+  public get isCompacting(): boolean { return phaseIsCompacting(this.phase); }
 
   /** Session ID for runtime and hook events. */
   private readonly sessionId: string;
@@ -234,6 +234,7 @@ export class Orchestrator {
   private toolRegistry: ToolRegistry;
   private permissionManager: PermissionManager;
   private getSystemPrompt: (signal?: AbortSignal) => string | Promise<string>;
+  private getDynamicSystemPrompt: ((signal?: AbortSignal) => string | undefined | Promise<string | undefined>) | undefined;
   private hookDispatcher: HookDispatcherLike | null;
   private readonly passiveKnowledgeInjectionBudgetTokens: number | undefined;
   private readonly passiveKnowledgeInjectionRelevanceFloor: number | undefined;
@@ -247,6 +248,7 @@ export class Orchestrator {
       toolRegistry,
       permissionManager,
       getSystemPrompt = () => '',
+      getDynamicSystemPrompt,
       hookDispatcher = null,
       flagManager = null,
       requestRender = null,
@@ -267,6 +269,7 @@ export class Orchestrator {
     this.toolRegistry = toolRegistry;
     this.permissionManager = permissionManager;
     this.getSystemPrompt = buildOrchestratorSystemPromptResolver(permissionManager, getSystemPrompt);
+    this.getDynamicSystemPrompt = getDynamicSystemPrompt;
     this.hookDispatcher = hookDispatcher;
     this.flagManager = flagManager;
     this.requestRender = requestRender ?? (() => {});
@@ -788,6 +791,7 @@ export class Orchestrator {
       getViewportHeight: this.getViewportHeight,
       scrollToEnd: this.scrollToEnd,
       getSystemPrompt: this.getSystemPrompt,
+      ...(this.getDynamicSystemPrompt ? { getDynamicSystemPrompt: this.getDynamicSystemPrompt } : {}),
       hookDispatcher: this.hookDispatcher,
       flagManager: this.flagManager,
       agentManager: this.agentManager,

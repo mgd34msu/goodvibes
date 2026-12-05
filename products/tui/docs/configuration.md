@@ -109,7 +109,7 @@ for it to read when it starts.
 | `tools.autoHeal` | `false` | Auto-fix syntax errors on write/edit |
 | `tools.hooksFile` | `hooks.json` | Hook configuration file name, relative to the project working directory (the default is `<project>/hooks.json`) |
 | `cache.enabled` | `true` | Enable provider-aware prompt caching |
-| `cache.stableTtl` | `1h` | TTL for stable content (system prompt + tools) |
+| `cache.stableTtl` | `5m` | TTL for stable content (system prompt + tools; `5m` default at 1.25× write cost, `1h` selectable) |
 | `cache.monitorHitRate` | `true` | Track and warn on low cache hit rates |
 | `helper.enabled` | `false` | Send supporting work (compaction and resume summaries, session titles) to a cheaper helper model; off, it stays on the main model (titles on the tool LLM) |
 | `helper.globalProvider` | `` | Helper model provider (e.g., `ollama`); empty means the tool LLM when it is enabled, else the main model |

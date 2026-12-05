@@ -163,7 +163,7 @@ export const coreConfigDefaults = {
   },
   cache: {
     enabled: true,
-    stableTtl: '1h',
+    stableTtl: '5m',
     monitorHitRate: true,
     hitRateWarningThreshold: 0.3,
   },

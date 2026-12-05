@@ -122,21 +122,21 @@ function unconfiguredNote(error: unknown): CalendarNote | null {
     return {
       title,
       description: description || 'Connect Google on the Google tab of Mail, calendar and channels, or set the CalDAV settings.',
-      settings: 'all',
+      settings: 'mail',
     };
   }
   if (isMethodUnavailableError(error) || isMethodNotInvokableError(error)) {
     return {
       title: 'Calendar isn’t available on this daemon yet',
       description: 'This daemon has no calendar service yet, and updating the daemon turns it on.',
-      settings: 'about',
+      settings: 'daemon',
     };
   }
   if (isCalendarAuthFailedError(error)) {
     return {
       title: 'The calendar server refused the saved password',
       description: 'Replace the calendar password in Settings and your events show up here.',
-      settings: 'all',
+      settings: 'mail',
     };
   }
   return null;
@@ -634,7 +634,7 @@ export function CalendarView({ tabs }: CalendarViewProps = {}) {
         role="status"
         action={honestNote.settings
           ? <Button variant="outline" onClick={() => openSettingsSection(honestNote.settings ?? 'general')}>
-              {honestNote.settings === 'about' ? 'Update daemon' : 'Open settings'}
+              {honestNote.settings === 'daemon' ? 'Update daemon' : 'Open settings'}
             </Button>
           : undefined}
       >

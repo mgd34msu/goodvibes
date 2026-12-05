@@ -21,6 +21,7 @@ import {
   type ProviderModelRefreshOptions,
 } from './live-model-discovery.js';
 import { applyAnthropicReasoning, isAnthropicThinkingEnabled } from './anthropic-stream.js';
+import { buildInlineReasoningEffortMarker, withInlineReasoningEffortMarker } from './inline-reasoning.js';
 import { reasoningRejectionHint } from './reasoning-rejection-hint.js';
 import { ProviderError } from '../types/errors.js';
 import { processSecretStoreUnreadable } from '../config/secret-store-unreadable.js';
@@ -327,10 +328,33 @@ export class AnthropicCompatProvider implements LLMProvider {
         stream: true,
       };
 
-      if (systemPrompt) {
-        body['system'] = this.enablePromptCaching && systemPrompt.trim().length > 0
-          ? [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }]
-          : systemPrompt;
+      const effortMarker = buildInlineReasoningEffortMarker(
+        reasoningEffort,
+        params.previousReasoningEffort,
+        messages.length >= 2,
+      );
+      const effectiveDynamicSystem = withInlineReasoningEffortMarker(params.dynamicSystemPrompt, effortMarker);
+
+      if (systemPrompt || effectiveDynamicSystem) {
+        if (this.enablePromptCaching) {
+          const sysBlocks: Array<Record<string, unknown>> = [];
+          if (systemPrompt && systemPrompt.trim().length > 0) {
+            sysBlocks.push({ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } });
+          } else if (systemPrompt) {
+            sysBlocks.push({ type: 'text', text: systemPrompt });
+          }
+          if (effectiveDynamicSystem) {
+            sysBlocks.push({ type: 'text', text: effectiveDynamicSystem });
+          }
+          body['system'] = sysBlocks;
+        } else if (systemPrompt && effectiveDynamicSystem) {
+          body['system'] = [
+            { type: 'text', text: systemPrompt },
+            { type: 'text', text: effectiveDynamicSystem },
+          ];
+        } else {
+          body['system'] = systemPrompt ?? effectiveDynamicSystem;
+        }
       }
 
       if (anthropicTools && anthropicTools.length > 0) {

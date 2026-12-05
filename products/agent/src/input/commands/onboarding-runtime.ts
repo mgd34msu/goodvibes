@@ -197,12 +197,9 @@ export function runLiveAgentSetupPreflight(
 }
 
 function peekLiveAgentSetupPreflight(ctx: CommandContext): AgentSetupPreflightReport | null {
-  const configManager = ctx.platform.configManager;
-  const shellPaths = ctx.workspace?.shellPaths;
-  const homeDirectory = shellPaths?.homeDirectory ?? configManager.getHomeDirectory?.() ?? '';
-  const workingDirectory = shellPaths?.workingDirectory ?? configManager.getWorkingDirectory?.() ?? process.cwd();
-  if (!homeDirectory) return null;
-  return peekAgentSetupPreflight({ configManager, workingDirectory, homeDirectory });
+  const inputs = livePreflightInputs(ctx);
+  if (!inputs.homeDirectory) return null;
+  return peekAgentSetupPreflight(inputs);
 }
 
 const SETUP_OPTIONS: SetupCommandOptions<CommandContext> = {

@@ -319,61 +319,71 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
   // Mutable function refs so main.ts can patch these after constructing the scroll/viewport state.
   // The orchestrator closes over these refs, so patching them in main.ts takes immediate effect.
 
-  const systemPromptBySignal = new WeakMap<AbortSignal, Promise<string>>();
+  const systemPromptBySignal = new WeakMap<
+    AbortSignal,
+    Promise<{ readonly staticSystemPrompt: string; readonly dynamicSystemSuffix: string }>
+  >();
+  const resolveAgentTurnPrompt = (
+    signal?: AbortSignal,
+  ): Promise<{ readonly staticSystemPrompt: string; readonly dynamicSystemSuffix: string }> => {
+    const existing = signal ? systemPromptBySignal.get(signal) : undefined;
+    if (existing) return existing;
+    const currentModel = providerRegistry.getCurrentModel();
+    const turnId = activePromptTurnId;
+    const captured = {
+      sessionId: runtime.sessionId,
+      turnId,
+      source: turnId ? ('turn' as const) : ('follow_up' as const),
+      provider: runtime.provider,
+      model: currentModel,
+      contextWindow: providerRegistry.getKnownContextWindowForModel(currentModel),
+      runtimePrompt: runtime.systemPrompt,
+      operatorPolicy: GOODVIBES_AGENT_OPERATOR_POLICY,
+      shellPaths: services.shellPaths,
+      memoryRegistry: services.memoryRegistry,
+      turnText: activePromptTurnText,
+      // Resolved once per turn (in-memory lookups and a handful of stats), so a credential
+      // connected or removed mid-session is what this turn's prompt says.
+      capabilityIndex: refreshCapabilityIndex() ?? capabilitySnapshot(),
+    };
+    const composedPrompt = (async () => {
+      signal?.throwIfAborted();
+      // The turn's prompt carries memory as it is now: a memory saved during
+      // the last turn is in this one. The refresh runs beside the tier
+      // reading, bounded by its own deadline and the turn's signal; when it
+      // fails the last snapshot is used, with its own staleness note.
+      const [tierPrompt, memoryRecallSnapshot] = await Promise.all([
+        readTierPromptSupplement(
+          factsFor({ catalog: providerRegistry }, currentModel),
+          providerRegistry.modelTiers,
+          'agent.conversation-system-prompt',
+          { audience: 'conversation', signal },
+        ),
+        services.memorySpineClient.refreshRecallSnapshot(undefined, { recall: false, signal }).catch((error: unknown) => {
+          logger.debug('Per-turn memory recall snapshot refresh failed', { error: summarizeError(error) });
+          return services.memorySpineClient.recallSnapshot();
+        }),
+      ]);
+      signal?.throwIfAborted();
+      const composed = await composeRuntimePromptWithReceipt({ ...captured, memoryRecallSnapshot, tierPrompt });
+      signal?.throwIfAborted();
+      promptContextReceipts.record(composed.receipt);
+      recordComposedPromptUsage(() => services.memoryUsageTracker.onComposed(turnId, extractInjectedMemoryIds(composed.receipt)));
+      return {
+        staticSystemPrompt: composed.staticSystemPrompt,
+        dynamicSystemSuffix: composed.dynamicSystemSuffix,
+      };
+    })();
+    if (signal) systemPromptBySignal.set(signal, composedPrompt);
+    return composedPrompt;
+  };
   const { orchestrator, orchestratorRefs } = createTerminalOrchestrator(
     {
       conversation,
       toolRegistry,
       permissionManager,
-      getSystemPrompt: (signal) => {
-        const existing = signal ? systemPromptBySignal.get(signal) : undefined;
-        if (existing) return existing;
-        const currentModel = providerRegistry.getCurrentModel();
-        const turnId = activePromptTurnId;
-        const captured = {
-          sessionId: runtime.sessionId,
-          turnId,
-          source: turnId ? ('turn' as const) : ('follow_up' as const),
-          provider: runtime.provider,
-          model: currentModel,
-          contextWindow: providerRegistry.getKnownContextWindowForModel(currentModel),
-          runtimePrompt: runtime.systemPrompt,
-          operatorPolicy: GOODVIBES_AGENT_OPERATOR_POLICY,
-          shellPaths: services.shellPaths,
-          memoryRegistry: services.memoryRegistry,
-          turnText: activePromptTurnText,
-          // Resolved once per turn (in-memory lookups and a handful of stats), so a credential
-          // connected or removed mid-session is what this turn's prompt says.
-          capabilityIndex: refreshCapabilityIndex() ?? capabilitySnapshot(),
-        };
-        const composedPrompt = (async () => {
-          signal?.throwIfAborted();
-          // The turn's prompt carries memory as it is now: a memory saved during
-          // the last turn is in this one. The refresh runs beside the tier
-          // reading, bounded by its own deadline and the turn's signal; when it
-          // fails the last snapshot is used, with its own staleness note.
-          const [tierPrompt, memoryRecallSnapshot] = await Promise.all([
-            readTierPromptSupplement(
-              factsFor({ catalog: providerRegistry }, currentModel),
-              providerRegistry.modelTiers,
-              'agent.conversation-system-prompt',
-              { audience: 'conversation', signal },
-            ),
-            services.memorySpineClient.refreshRecallSnapshot(undefined, { recall: false, signal }).catch((error: unknown) => {
-              logger.debug('Per-turn memory recall snapshot refresh failed', { error: summarizeError(error) });
-              return services.memorySpineClient.recallSnapshot();
-            }),
-          ]);
-          signal?.throwIfAborted();
-          const composed = await composeRuntimePromptWithReceipt({ ...captured, memoryRecallSnapshot, tierPrompt });
-          signal?.throwIfAborted();
-          promptContextReceipts.record(composed.receipt);
-          recordComposedPromptUsage(() => services.memoryUsageTracker.onComposed(turnId, extractInjectedMemoryIds(composed.receipt)));
-          return composed.prompt;
-        })();
-        if (signal) systemPromptBySignal.set(signal, composedPrompt);
-        return composedPrompt;
-      },
+      getSystemPrompt: async (signal) => (await resolveAgentTurnPrompt(signal)).staticSystemPrompt,
+      getDynamicSystemPrompt: async (signal) => (await resolveAgentTurnPrompt(signal)).dynamicSystemSuffix || undefined,
       hookDispatcher,
       flagManager: services.featureFlags,
       runtimeBus,

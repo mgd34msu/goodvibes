@@ -177,8 +177,10 @@ export interface OrchestratorOptions {
   toolRegistry: ToolRegistry;
   /** Manages tool-use permission grants and denials. */
   permissionManager: PermissionManager;
-  /** Resolves the current system prompt before each request. Receives the operation's cancellation signal. Defaults to `() => ''`. */
+  /** Resolves the current static system prompt before each request. Receives the operation's cancellation signal. Defaults to `() => ''`. */
   getSystemPrompt?: ((signal?: AbortSignal) => string | Promise<string>) | undefined;
+  /** Optional per-turn dynamic system suffix (e.g. turn-ranked memory, live capability summary) sent uncached after the static prefix. */
+  getDynamicSystemPrompt?: ((signal?: AbortSignal) => string | undefined | Promise<string | undefined>) | undefined;
   /** Optional hook dispatcher for lifecycle events. */
   hookDispatcher?: HookDispatcherLike | null | undefined;
   /** Optional capability-gate manager. */

@@ -179,25 +179,30 @@ export function MessageList({
     if (messageTone(nodes[index].message) === 'assistant') { lastReply = index; break; }
   }
 
-  // Pair compaction handoff messages in order with applied compaction receipts;
-  // any remaining live receipts (e.g. before a handoff message reloads, or a
-  // kept-original / failed receipt) render inline beneath the message list.
+  // Collect all compaction handoff node indices in order, then align applied
+  // receipts from the end so live receipts pair with the newest handoff
+  // messages even when older historical handoffs have no in-memory receipt.
+  // Any non-applied receipts or excess applied receipts beyond
+  // handoffIndices.length render inline beneath the message list.
   const appliedReceipts = compactionReceipts.filter((receipt) => receipt.outcome === 'applied');
-  let handoffCount = 0;
-  const handoffReceiptByIndex = new Map<number, CompactionReceipt>();
+  const handoffIndices: number[] = [];
   for (let index = 0; index < nodes.length; index += 1) {
     const node = nodes[index];
     if (messageTone(node.message) === 'user' && isCompactionHandoffMessage(messageText(node.message))) {
-      const matched = appliedReceipts[handoffCount];
-      if (matched) handoffReceiptByIndex.set(index, matched);
-      handoffCount += 1;
+      handoffIndices.push(index);
     }
   }
-  const trailingReceipts = compactionReceipts.filter((receipt) => {
-    if (receipt.outcome !== 'applied') return true;
-    const appliedIdx = appliedReceipts.indexOf(receipt);
-    return appliedIdx >= handoffCount;
-  });
+  const handoffReceiptByIndex = new Map<number, CompactionReceipt>();
+  const pairedReceipts = new Set<CompactionReceipt>();
+  const handoffOffset = Math.max(0, handoffIndices.length - appliedReceipts.length);
+  const receiptOffset = Math.max(0, appliedReceipts.length - handoffIndices.length);
+  const pairCount = Math.min(handoffIndices.length, appliedReceipts.length);
+  for (let i = 0; i < pairCount; i += 1) {
+    const receipt = appliedReceipts[receiptOffset + i];
+    handoffReceiptByIndex.set(handoffIndices[handoffOffset + i], receipt);
+    pairedReceipts.add(receipt);
+  }
+  const trailingReceipts = compactionReceipts.filter((receipt) => !pairedReceipts.has(receipt));
 
   return (
     <div className="chat-thread">

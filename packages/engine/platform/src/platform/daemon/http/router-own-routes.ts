@@ -39,12 +39,17 @@ export interface OwnRouteDispatcherDeps {
   readonly recordApiResponse: (req: Request, path: string, response: Response, clientKind?: RouterApiClientKind) => Response;
 }
 
+export interface DisposableOwnRouteDispatcher extends DaemonRouteDispatcher {
+  readonly close: () => void;
+  readonly dispose: () => void;
+}
+
 /**
  * The route families served by their own dispatchers, tried before the
  * handler table. Their contexts are built here, once, with the table; a
  * request only reads the settings that switch a family on or move its path.
  */
-export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): DaemonRouteDispatcher {
+export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): DisposableOwnRouteDispatcher {
   const { context, admission, getConfigValue, parseJsonBody, parseOptionalJsonBody, recordApiResponse } = deps;
   const requireAdmin = (request: Request) => context.requireAdmin(request);
 
@@ -225,7 +230,7 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): DaemonRo
     },
   );
 
-  return async (req) => {
+  const dispatch: DaemonRouteDispatcher = async (req) => {
     const url = new URL(req.url);
     if (getConfigValue('controlPlane.openaiCompatible.enabled') !== false) {
       const pathPrefix = getConfigValue('controlPlane.openaiCompatible.pathPrefix');
@@ -323,4 +328,13 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): DaemonRo
 
     return null;
   };
+
+  const close = (): void => {
+    universalMcp.close();
+  };
+
+  return Object.assign(dispatch, {
+    close,
+    dispose: close,
+  });
 }

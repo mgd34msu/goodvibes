@@ -296,12 +296,54 @@ export function seedConnectedHostPreflightProbe(
   hostProbeCache.set(key, { value: probe, capturedAt: probe.checkedAt });
 }
 
+interface ResolvedHostProbeIdentity {
+  readonly baseUrl: string;
+  readonly refusal: string | null;
+  readonly tokenPath: string;
+  readonly effectiveToken: string | null;
+  readonly tokenPresent: boolean;
+  readonly tokenSource: ConnectedHostSource | null;
+}
+
+function resolveHostProbeIdentity(
+  configManager: PreflightConfigReader,
+  homeDirectory: string,
+): ResolvedHostProbeIdentity {
+  const { baseUrl, refusal } = resolveConnectedHostAddress(configManager);
+  const resolvedConnection = resolveConnectedHost({
+    configManager,
+    homeDirectory,
+  });
+  const token = readConnectedHostOperatorToken(homeDirectory, baseUrl);
+  const effectiveToken = resolvedConnection.token ?? token.token;
+  const tokenPresent = Boolean(effectiveToken);
+  const tokenPath = resolvedConnection.credential || token.path;
+  const tokenSource = resolvedConnection.source ?? null;
+  return { baseUrl, refusal, tokenPath, effectiveToken, tokenPresent, tokenSource };
+}
+
 function hostProbeKey(baseUrl: string, tokenPath: string, tokenPresent: boolean): string {
   return `${baseUrl}\u0000${tokenPath}\u0000${tokenPresent ? '1' : '0'}`;
 }
 
-function preflightKey(homeDirectory: string, workingDirectory: string, baseUrl: string, tokenPath: string): string {
-  return `${homeDirectory}\u0000${workingDirectory}\u0000${baseUrl}\u0000${tokenPath}`;
+function preflightKey(options: Pick<
+  AgentSetupPreflightOptions,
+  'configManager' | 'workingDirectory' | 'homeDirectory' | 'modelInUse' | 'activeModelReady'
+>): string {
+  const identity = resolveHostProbeIdentity(options.configManager, options.homeDirectory);
+  const dialEnabled = resolveConnectedHostDialEnabled(options.configManager);
+  const configuredModel = options.modelInUse?.registryKey ?? readConfigString(options.configManager, 'provider.model');
+  const activeReady = options.activeModelReady === undefined ? 'auto' : options.activeModelReady ? '1' : '0';
+  return [
+    options.homeDirectory,
+    options.workingDirectory,
+    identity.baseUrl,
+    identity.tokenPath,
+    identity.tokenPresent ? '1' : '0',
+    dialEnabled ? '1' : '0',
+    configuredModel,
+    activeReady,
+  ].join('\u0000');
 }
 
 function readConfigString(config: PreflightConfigReader, key: string): string {
@@ -375,9 +417,8 @@ export function peekConnectedHostKnowledgeProbe(
   options: Pick<ConnectedHostKnowledgeProbeOptions, 'configManager' | 'homeDirectory' | 'freshMs'>,
   now: () => number = Date.now,
 ): ConnectedHostKnowledgeProbe | null {
-  const { baseUrl } = resolveConnectedHostAddress(options.configManager);
-  const token = readConnectedHostOperatorToken(options.homeDirectory, baseUrl);
-  const entry = hostProbeCache.get(hostProbeKey(baseUrl, token.path, Boolean(token.token)));
+  const { baseUrl, tokenPath, tokenPresent } = resolveHostProbeIdentity(options.configManager, options.homeDirectory);
+  const entry = hostProbeCache.get(hostProbeKey(baseUrl, tokenPath, tokenPresent));
   if (!entry?.value) return null;
   const freshMs = options.freshMs ?? DEFAULT_FRESH_MS;
   return now() - entry.capturedAt <= freshMs ? entry.value : null;
@@ -390,16 +431,14 @@ export function peekConnectedHostKnowledgeProbe(
 export async function probeConnectedHostAndKnowledge(
   options: ConnectedHostKnowledgeProbeOptions,
 ): Promise<ConnectedHostKnowledgeProbe> {
-  const { baseUrl, refusal } = resolveConnectedHostAddress(options.configManager);
-  const resolvedConnection = resolveConnectedHost({
-    configManager: options.configManager,
-    homeDirectory: options.homeDirectory,
-  });
-  const token = readConnectedHostOperatorToken(options.homeDirectory, baseUrl);
-  const effectiveToken = resolvedConnection.token ?? token.token;
-  const tokenPresent = Boolean(effectiveToken);
-  const tokenPath = resolvedConnection.credential || token.path;
-  const tokenSource = resolvedConnection.source ?? null;
+  const {
+    baseUrl,
+    refusal,
+    tokenPath,
+    effectiveToken,
+    tokenPresent,
+    tokenSource,
+  } = resolveHostProbeIdentity(options.configManager, options.homeDirectory);
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const freshMs = options.freshMs ?? DEFAULT_FRESH_MS;
   const key = hostProbeKey(baseUrl, tokenPath, tokenPresent);
@@ -1349,11 +1388,12 @@ function buildNextSteps(report: {
  * Peek at the last cached unified preflight report without triggering any probe.
  */
 export function peekAgentSetupPreflight(
-  options: Pick<AgentSetupPreflightOptions, 'configManager' | 'workingDirectory' | 'homeDirectory' | 'freshMs' | 'now'>,
+  options: Pick<
+    AgentSetupPreflightOptions,
+    'configManager' | 'workingDirectory' | 'homeDirectory' | 'freshMs' | 'now' | 'modelInUse' | 'activeModelReady'
+  >,
 ): AgentSetupPreflightReport | null {
-  const { baseUrl } = resolveConnectedHostAddress(options.configManager);
-  const token = readConnectedHostOperatorToken(options.homeDirectory, baseUrl);
-  const entry = preflightCache.get(preflightKey(options.homeDirectory, options.workingDirectory, baseUrl, token.path));
+  const entry = preflightCache.get(preflightKey(options));
   if (!entry?.value) return null;
   const freshMs = options.freshMs ?? DEFAULT_FRESH_MS;
   const now = options.now ?? Date.now;
@@ -1369,9 +1409,7 @@ export async function runAgentSetupPreflight(
 ): Promise<AgentSetupPreflightReport> {
   const now = options.now ?? Date.now;
   const freshMs = options.freshMs ?? DEFAULT_FRESH_MS;
-  const { baseUrl } = resolveConnectedHostAddress(options.configManager);
-  const token = readConnectedHostOperatorToken(options.homeDirectory, baseUrl);
-  const key = preflightKey(options.homeDirectory, options.workingDirectory, baseUrl, token.path);
+  const key = preflightKey(options);
 
   if (options.force !== true) {
     const existing = preflightCache.get(key);

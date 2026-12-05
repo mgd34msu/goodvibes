@@ -487,19 +487,29 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
   try { options.floor.hostTools?.decorateRegistry?.(toolRegistry); }
   catch (error) { logger.warn('[hosted-sessions] the host\'s own tools were not added to a session; it runs without them', { sessionId, error: summarizeError(error) }); }
   // One composition per model-request signal: a turn's retries and tool rounds share it.
-  const surfacePromptBySignal = new WeakMap<AbortSignal, Promise<string>>();
-  const getSystemPrompt = surfaceTurn
-    ? (signal?: AbortSignal): string | Promise<string> => {
-      const existing = signal ? surfacePromptBySignal.get(signal) : undefined;
-      if (existing) return existing;
-      const composed = Promise.resolve(surfaceTurn.systemPrompt({
-        sessionId, workspaceRoot: options.workspaceRoot, basePrompt: options.systemPrompt, providerRegistry,
-        turnText: currentTurn()?.requestText ?? null, signal,
+  const surfacePromptBySignal = new WeakMap<AbortSignal, Promise<{ readonly staticSystemPrompt: string; readonly dynamicSystemSuffix?: string | undefined }>>();
+  const resolveSurfacePrompt = (signal?: AbortSignal) => {
+    const existing = signal ? surfacePromptBySignal.get(signal) : undefined;
+    if (existing) return existing;
+    const promptInput = {
+      sessionId, workspaceRoot: options.workspaceRoot, basePrompt: options.systemPrompt, providerRegistry,
+      turnText: currentTurn()?.requestText ?? null, signal,
+    };
+    const composed = surfaceTurn?.splitSystemPrompt
+      ? Promise.resolve(surfaceTurn.splitSystemPrompt(promptInput))
+      : Promise.resolve(surfaceTurn!.systemPrompt(promptInput)).then((staticSystemPrompt) => ({
+        staticSystemPrompt,
+        dynamicSystemSuffix: undefined as string | undefined,
       }));
-      if (signal) surfacePromptBySignal.set(signal, composed);
-      return composed;
-    }
+    if (signal) surfacePromptBySignal.set(signal, composed);
+    return composed;
+  };
+  const getSystemPrompt = surfaceTurn
+    ? (signal?: AbortSignal): string | Promise<string> => resolveSurfacePrompt(signal).then((p) => p.staticSystemPrompt)
     : (): string => options.systemPrompt;
+  const getDynamicSystemPrompt = surfaceTurn?.splitSystemPrompt
+    ? (signal?: AbortSignal): Promise<string | undefined> => resolveSurfacePrompt(signal).then((p) => p.dynamicSystemSuffix?.trim() || undefined)
+    : undefined;
 
   const orchestrator = new Orchestrator({
     conversation,
@@ -511,6 +521,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     toolRegistry,
     permissionManager: services.permissionManager,
     getSystemPrompt,
+    ...(getDynamicSystemPrompt ? { getDynamicSystemPrompt } : {}),
     // The project's dispatcher (its hooks file, its hook trace), the one every turn of the host in the project fires.
     hookDispatcher: sessionHookDispatcher,
     flagManager: services.featureFlags,
@@ -662,11 +673,11 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         if (disposed) {
           return { restored: false, reason: 'This hosted session is no longer running.' };
         }
-        if (orchestrator.isTurnInFlight) {
-          return { restored: false, reason: 'A turn is still running; stop it or wait for it to finish, then try again.' };
+        if (orchestrator.isTurnInFlight || orchestrator.isCompacting || orchestrator.isBusy) {
+          return { restored: false, reason: 'A turn or compaction is still running, or queued messages are pending; wait for it to finish, then try again.' };
         }
         const ref = snapshotRef.trim() || 'latest';
-        const snapshot = getCompactionSnapshot(ref, sessionId) ?? getCompactionSnapshot(ref);
+        const snapshot = getCompactionSnapshot(ref, sessionId);
         if (!snapshot) {
           return { restored: false, reason: `No pre-compaction snapshot matched "${ref}".` };
         }

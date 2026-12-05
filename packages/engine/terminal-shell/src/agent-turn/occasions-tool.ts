@@ -671,7 +671,13 @@ export function createAgentOccasionsTool(deps: AgentOccasionsToolDeps): Tool {
   return {
     definition: {
       name: 'occasions',
-      description: 'Occasions/trips: raise, answer yes/no/later, gift interview, capture.',
+      description: 'Occasions and dated plans: answer reminders, run gift interviews, and capture dates or trips.'
+        + ' Upcoming prompts: say the daemon-provided wording verbatim (it names the occasion and person, never the date or day count); relay the owner\'s yes/no/later with action:"answer" ("later" is its own answer, never "no").'
+        + ' Gift interview: on "yes", ask returned questions one at a time, record each with action:"interview_answer", and close with action:"interview_record" naming what the owner settled on (do not recommend for them).'
+        + ' Reminder acknowledgements: when the owner signals they have a reminded date in hand ("I know", "on it", "already sorted", "stop telling me"), record immediately via action:"answer" with answer:"acknowledged" without asking permission, and confirm in one clause that the date remains saved for next year.'
+        + ' Annual/one-off dates (birthdays, anniversaries): never use profile action:"append"; call action:"propose", put its confirmation line verbatim to ask date and kind together (never pick kind for them), then call action:"confirm" with their chosen kind, authority:"owner-direct", and verbatim said.'
+        + ' Trips/dated plans: record owner-stated plans immediately via action:"plan_confirm" (from/to YYYY-MM-DD, away:true when away from home, destination, full details — confirmation numbers, flights/times, travellers, reason — with authority:"owner-direct" and verbatim said); use action:"plan_propose" first only when dates are uncertain or when found in external content (use true authority: email, calendar-event, document, web-page; if refused, propose with found details plus sender/subject so one word finishes via plan_confirm/confirm).'
+        + ' Fold implied facts and calendar/plan collisions into the answer and offer useful follow-ups once. action:"list" answers the owner directly and dates never go into outbound messages.',
       parameters: {
         type: 'object',
         properties: {

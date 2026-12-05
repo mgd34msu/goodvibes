@@ -78,6 +78,7 @@ export interface OrchestratorTurnLoopContext {
   readonly conversation: ConversationManager;
   readonly toolRegistry: ToolRegistry;
   readonly getSystemPrompt: (signal?: AbortSignal) => string | Promise<string>;
+  readonly getDynamicSystemPrompt?: ((signal?: AbortSignal) => string | undefined | Promise<string | undefined>) | undefined;
   readonly getAbortSignal: () => AbortSignal | undefined;
   readonly hookDispatcher: HookDispatcherLike | null;
   readonly requestRender: () => void;
@@ -314,6 +315,49 @@ export function resolveModelPoolPromptBlock(context: OrchestratorTurnLoopContext
     block,
   });
   return block;
+}
+
+interface CachedBaselineEffort {
+  readonly sessionId: string;
+  readonly treeIdentity: object | null;
+  readonly modelKey: string;
+  readonly effort: string;
+}
+
+const baselineReasoningEffortCache = new WeakMap<ConversationManager, CachedBaselineEffort>();
+
+/**
+ * Track the baseline reasoning effort established on the first turn of a
+ * conversation for a given model so mid-conversation effort changes can pass
+ * `previousReasoningEffort` and preserve top-level prompt cache stability.
+ */
+export function resolvePreviousReasoningEffort(
+  conversation: ConversationManager,
+  sessionId: string,
+  modelKey: string,
+  currentEffort: string | undefined,
+): string | undefined {
+  const normalized = currentEffort?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  const treeIdentity = typeof conversation.getSessionTree === 'function'
+    ? conversation.getSessionTree()
+    : null;
+  const cached = baselineReasoningEffortCache.get(conversation);
+  if (
+    cached
+    && cached.sessionId === sessionId
+    && cached.treeIdentity === treeIdentity
+    && cached.modelKey === modelKey
+  ) {
+    return cached.effort !== normalized ? cached.effort : undefined;
+  }
+  baselineReasoningEffortCache.set(conversation, {
+    sessionId,
+    treeIdentity,
+    modelKey,
+    effort: normalized,
+  });
+  return undefined;
 }
 
 export function resolveEffectiveToolProfile(configManager: Pick<ConfigManager, 'get'>): 'full' | 'codemode-first' {

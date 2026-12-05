@@ -57,6 +57,20 @@ export {
 
 export type McpStandaloneStreamStatus = 'idle' | 'open' | 'unsupported' | 'closed';
 
+/** Bounded backoff and sliding-window cap policy for standalone GET SSE resumption. */
+export interface McpStandaloneSseReconnectPolicy {
+  readonly initialBackoffMs?: number | undefined;
+  readonly maxBackoffMs?: number | undefined;
+  readonly maxConsecutiveReconnects?: number | undefined;
+  readonly windowMs?: number | undefined;
+  readonly maxReconnectsInWindow?: number | undefined;
+  readonly stableOpenMs?: number | undefined;
+  /** Optional clock for deterministic sliding-window / backoff tests. */
+  readonly now?: (() => number) | undefined;
+  /** Optional scheduler `(delayMs, run) => cancel` for deterministic backoff tests. */
+  readonly schedule?: ((delayMs: number, run: () => void) => () => void) | undefined;
+}
+
 export interface McpHttpConnectionOptions {
   readonly serverName: string;
   readonly url: string;
@@ -73,6 +87,8 @@ export interface McpHttpConnectionOptions {
   readonly transport?: 'http' | 'sse' | undefined;
   /** Open the standalone Streamable HTTP `GET` SSE stream after establishing a stateful session. Defaults to `true`. */
   readonly enableStandaloneSse?: boolean | undefined;
+  /** Backoff and cap policy for standalone GET SSE `Last-Event-ID` resumption. */
+  readonly standaloneSseReconnect?: McpStandaloneSseReconnectPolicy | undefined;
   /** Invoked when a persistent SSE transport ends unexpectedly while not closed. */
   readonly onUnexpectedClose?: ((reason: string) => void) | undefined;
 }
@@ -102,6 +118,13 @@ type PostOptions = {
 const SESSION_CLOSE_TIMEOUT_MS = 5_000;
 /** A JSON-RPC answer larger than this is refused rather than buffered without limit. */
 const MAX_JSON_RESPONSE_BYTES = 64 * 1024 * 1024;
+const STANDALONE_SSE_INITIAL_BACKOFF_MS = 100;
+const STANDALONE_SSE_MAX_BACKOFF_MS = 30_000;
+const STANDALONE_SSE_MAX_RETRY_FLOOR_MS = 60_000;
+const STANDALONE_SSE_MAX_CONSECUTIVE_RECONNECTS = 10;
+const STANDALONE_SSE_WINDOW_MS = 60_000;
+const STANDALONE_SSE_MAX_RECONNECTS_IN_WINDOW = 10;
+const STANDALONE_SSE_STABLE_OPEN_MS = 30_000;
 
 async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
   const reader = response.body?.getReader();
@@ -165,6 +188,10 @@ export class McpHttpConnection {
   private standaloneController: AbortController | null = null;
   private standaloneOpenInFlight: Promise<McpStandaloneStreamStatus> | null = null;
   private standaloneLoopDone: Promise<void> | null = null;
+  private standaloneRetryFloorMs = 0;
+  private standaloneConsecutiveReconnects = 0;
+  private readonly standaloneReconnectTimestamps: number[] = [];
+  private cancelStandaloneReconnect: (() => void) | null = null;
 
   constructor(private readonly options: McpHttpConnectionOptions) {}
 
@@ -301,6 +328,9 @@ export class McpHttpConnection {
     if (this.sessionId !== expired) return this.#renewing ?? Promise.resolve();
     this.#renewing ??= (async () => {
       this.stopStandaloneStream();
+      this.standaloneRetryFloorMs = 0;
+      this.standaloneConsecutiveReconnects = 0;
+      this.standaloneReconnectTimestamps.length = 0;
       this.sessionId = null;
       this.standaloneState = 'idle';
       this.sessionEpoch++;
@@ -347,6 +377,9 @@ export class McpHttpConnection {
       return this.standaloneOpenInFlight;
     }
 
+    this.cancelStandaloneReconnect?.();
+    this.cancelStandaloneReconnect = null;
+
     const epoch = this.sessionEpoch;
     const sessionId = this.sessionId;
     const version = this.negotiatedProtocol.version;
@@ -373,6 +406,7 @@ export class McpHttpConnection {
         response = await executePolicyCheck(() => this.fetchImpl(this.options.url, {
           method: 'GET',
           headers: merged,
+          redirect: 'manual',
           signal,
         }), signal);
       } catch (error) {
@@ -430,9 +464,31 @@ export class McpHttpConnection {
   }
 
   private stopStandaloneStream(): void {
+    this.cancelStandaloneReconnect?.();
+    this.cancelStandaloneReconnect = null;
     const controller = this.standaloneController;
     this.standaloneController = null;
     controller?.abort();
+  }
+
+  private scheduleStandaloneReconnect(delayMs: number, epoch: number): void {
+    this.cancelStandaloneReconnect?.();
+    this.cancelStandaloneReconnect = null;
+    const trigger = () => {
+      this.cancelStandaloneReconnect = null;
+      if (this.closed || this.sessionEpoch !== epoch || !this.sessionId || this.lifetime.signal.aborted) {
+        return;
+      }
+      void this.openStandaloneStream();
+    };
+    const customSchedule = this.options.standaloneSseReconnect?.schedule;
+    if (customSchedule) {
+      this.cancelStandaloneReconnect = customSchedule(delayMs, trigger);
+      return;
+    }
+    const timer = setTimeout(trigger, delayMs);
+    timer.unref?.();
+    this.cancelStandaloneReconnect = () => clearTimeout(timer);
   }
 
   private async runStandaloneSseLoop(
@@ -440,6 +496,15 @@ export class McpHttpConnection {
     controller: AbortController,
     epoch: number,
   ): Promise<void> {
+    const policy = this.options.standaloneSseReconnect;
+    const now = policy?.now ?? Date.now;
+    const initialBackoffMs = Math.max(0, policy?.initialBackoffMs ?? STANDALONE_SSE_INITIAL_BACKOFF_MS);
+    const maxBackoffMs = Math.max(initialBackoffMs, policy?.maxBackoffMs ?? STANDALONE_SSE_MAX_BACKOFF_MS);
+    const maxConsecutive = Math.max(0, policy?.maxConsecutiveReconnects ?? STANDALONE_SSE_MAX_CONSECUTIVE_RECONNECTS);
+    const windowMs = Math.max(1, policy?.windowMs ?? STANDALONE_SSE_WINDOW_MS);
+    const maxInWindow = Math.max(0, policy?.maxReconnectsInWindow ?? STANDALONE_SSE_MAX_RECONNECTS_IN_WINDOW);
+    const stableOpenMs = Math.max(0, policy?.stableOpenMs ?? STANDALONE_SSE_STABLE_OPEN_MS);
+
     const reader = bodyStream.getReader();
     const decoder = new TextDecoder();
     const parser = new SseEventParser();
@@ -447,7 +512,9 @@ export class McpHttpConnection {
     const release = () => void reader.cancel().catch(() => undefined);
     signal.addEventListener('abort', release, { once: true });
     const idAtOpen = this.lastEventId;
+    const openedAt = now();
     let eventsReceived = 0;
+    let readError: unknown = null;
 
     try {
       for (;;) {
@@ -456,6 +523,9 @@ export class McpHttpConnection {
         for (const sseEvent of parser.push(decoder.decode(value, { stream: true }))) {
           if (sseEvent.id !== undefined && sseEvent.id !== '') {
             this.lastEventId = sseEvent.id;
+          }
+          if (sseEvent.retry !== undefined && Number.isFinite(sseEvent.retry)) {
+            this.standaloneRetryFloorMs = Math.min(STANDALONE_SSE_MAX_RETRY_FLOOR_MS, Math.max(0, sseEvent.retry));
           }
           if (!sseEvent.data) continue;
           eventsReceived += 1;
@@ -471,6 +541,7 @@ export class McpHttpConnection {
         }
       }
     } catch (error) {
+      readError = error;
       if (!this.closed && !signal.aborted) {
         logger.debug('McpHttpConnection: standalone GET SSE stream ended with error', {
           server: this.options.serverName,
@@ -485,11 +556,46 @@ export class McpHttpConnection {
       if (this.standaloneState === 'open') this.standaloneState = 'closed';
     }
 
-    // Reconnect immediately with Last-Event-ID only when the stream made forward progress
-    // before ending cleanly, preventing tight spin-loops against servers that close with 0 events.
-    if ((eventsReceived > 0 || this.lastEventId !== idAtOpen) && !this.closed && this.sessionEpoch === epoch && this.sessionId && !signal.aborted) {
-      void this.openStandaloneStream();
+    // Do not retry on stream read errors, closed connections, or 0-event streams.
+    if (
+      readError !== null
+      || (eventsReceived === 0 && this.lastEventId === idAtOpen)
+      || this.closed
+      || this.sessionEpoch !== epoch
+      || !this.sessionId
+      || signal.aborted
+    ) {
+      return;
     }
+
+    const currentTime = now();
+    if (currentTime - openedAt >= stableOpenMs) {
+      this.standaloneConsecutiveReconnects = 0;
+    }
+    while (
+      this.standaloneReconnectTimestamps.length > 0
+      && currentTime - this.standaloneReconnectTimestamps[0]! >= windowMs
+    ) {
+      this.standaloneReconnectTimestamps.shift();
+    }
+
+    if (
+      this.standaloneConsecutiveReconnects >= maxConsecutive
+      || this.standaloneReconnectTimestamps.length >= maxInWindow
+    ) {
+      logger.warn('McpHttpConnection: standalone GET SSE reconnect cap reached; stopping automatic resumption', {
+        server: this.options.serverName,
+        consecutive: this.standaloneConsecutiveReconnects,
+        recentWindowCount: this.standaloneReconnectTimestamps.length,
+      });
+      return;
+    }
+
+    const expDelay = Math.min(maxBackoffMs, initialBackoffMs * Math.pow(2, this.standaloneConsecutiveReconnects));
+    const delayMs = Math.max(expDelay, this.standaloneRetryFloorMs);
+    this.standaloneConsecutiveReconnects += 1;
+    this.standaloneReconnectTimestamps.push(currentTime);
+    this.scheduleStandaloneReconnect(delayMs, epoch);
   }
 
   /** Send a request and return its JSON-RPC result. */

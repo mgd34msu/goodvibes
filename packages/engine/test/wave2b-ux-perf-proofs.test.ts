@@ -178,7 +178,15 @@ describe('Wave 2B production UX & perf proofs', () => {
     expect(turn.live).toBe(true);
 
     const renderAgentView = createAgentViewRenderer({
-      drawConversationTurn: () => ({ lines: [], blocks: [], tail: null }),
+      drawConversationTurn: () => ({
+        lines: [],
+        trailingSeparator: false,
+        blocks: [],
+        errorLines: [],
+        messageLines: new Map(),
+        focusIds: new Set(),
+        tail: { gutter: [], gutterWidth: 0 },
+      }),
       appendConversationMessages: () => {},
     });
     const renderedLines = renderAgentView({
@@ -189,7 +197,7 @@ describe('Wave 2B production UX & perf proofs', () => {
       parentName: 'main',
       sources: { now: () => 105_000 },
       collapse: new Map(),
-      glyphSet: 'unicode',
+      glyphSet: 'rounded',
       frame: 0,
       now: 105_000,
       queuedSteers: [],
@@ -246,6 +254,12 @@ describe('Wave 2B production UX & perf proofs', () => {
     expect(target.getCell(0, 1)?.char).toBe('B');
     expect(target.dirtyRows[1]).toBe(true);
     expect(target.cells[0]).toBe(source.cells[0]); // untouched row still shared
+
+    // W2-05: Symmetric CoW — mutating source on a shared row clones source's row without corrupting target
+    source.setCell(0, 0, { char: 'Z', fg: '#0f0' });
+    expect(source.cells[0]).not.toBe(target.cells[0]);
+    expect(source.getCell(0, 0)?.char).toBe('Z');
+    expect(target.getCell(0, 0)?.char).toBe(' ');
 
     // 2b. WorkTreeController throttled tickLive (500ms normal, 1000ms delegated-only)
     let liveDirtyCount = 0;
@@ -329,6 +343,41 @@ describe('Wave 2B production UX & perf proofs', () => {
     expect(cache.crossSurfaceView.online).toBe(true);
     expect(cache.nextProbeDelayMs()).toBe(5_000);
     cache.dispose();
+
+    // W2-03: dispose() while a probe is in flight must never resurrect polling or fire onTransition
+    const disposeTimers: Array<{ readonly id: number; readonly ms: number; readonly fn: () => void; cleared: boolean }> = [];
+    let disposeTimerSeq = 1;
+    let resolveInFlight: ((rows: readonly []) => void) | undefined;
+    let transitionsAfterDispose = 0;
+    const disposeCache = new SessionUnionCache({
+      local: { listSessions: () => [], getSession: () => null },
+      refreshIntervalMs: 5_000,
+      probeTimeoutMs: 4_000,
+      scheduler: {
+        setTimeout: (fn, ms) => {
+          const entry = { id: disposeTimerSeq++, ms, fn, cleared: false };
+          disposeTimers.push(entry);
+          return entry.id as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: (handle) => {
+          const found = disposeTimers.find((e) => e.id === (handle as unknown as number));
+          if (found) found.cleared = true;
+        },
+      },
+    });
+    disposeCache.setOnTransition(() => { transitionsAfterDispose += 1; });
+    disposeCache.activate({
+      list: () => new Promise((resolve) => { resolveInFlight = resolve; }),
+    });
+    disposeCache.dispose();
+    const timerCountAtDispose = disposeTimers.length;
+    resolveInFlight?.([]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(disposeCache.getMode()).toBe('local');
+    expect(disposeTimers.length).toBe(timerCountAtDispose);
+    expect(disposeTimers.every((t) => t.cleared)).toBe(true);
+    expect(transitionsAfterDispose).toBe(0);
   });
 
   test('Risk 3: dead/failed awaiting-owner work settles to failed and retires inbox questions and contract approvals', async () => {
@@ -336,15 +385,28 @@ describe('Wave 2B production UX & perf proofs', () => {
     const broker = new ApprovalBroker({ storePath: join(dir, 'approvals.jsonl') });
     const inbox = createOwnerInbox({ questionsPath: join(dir, 'inbox.sqlite'), approvals: broker });
 
-    // Raise one approval tied to the contract's dedicated work session, and one unrelated user-session approval
+    // Raise one approval tied to the contract's dedicated work session, one retry-agent approval
+    // on the SAME work session (must NOT be cancelled by contract-1 retiring), and one unrelated user-session approval
     const raisedContractApproval = await broker.raiseApproval({
       sessionId: 'sess-1:work:work-1',
       request: {
         callId: 'c-work',
         tool: 'exec',
         args: { command: 'rm -rf dist' },
-        analysis: { riskLevel: 'high', reasons: ['destructive'], summary: 'rm -rf dist' },
-        attribution: { kind: 'agent', agentId: 'unit-agent-1', label: 'engineer' },
+        category: 'execute',
+        analysis: { classification: 'destructive-shell', riskLevel: 'high', reasons: ['destructive'], summary: 'rm -rf dist' },
+        attribution: { kind: 'background-agent', agentId: 'unit-agent-1', template: 'engineer' },
+      },
+    });
+    const raisedRetryAgentApproval = await broker.raiseApproval({
+      sessionId: 'sess-1:work:work-1',
+      request: {
+        callId: 'c-work-retry',
+        tool: 'exec',
+        args: { command: 'bun test' },
+        category: 'execute',
+        analysis: { classification: 'shell', riskLevel: 'medium', reasons: ['shell'], summary: 'bun test' },
+        attribution: { kind: 'background-agent', agentId: 'retry-agent-2', template: 'engineer' },
       },
     });
     const raisedUnrelatedApproval = await broker.raiseApproval({
@@ -353,7 +415,8 @@ describe('Wave 2B production UX & perf proofs', () => {
         callId: 'c-user',
         tool: 'exec',
         args: { command: 'echo hi' },
-        analysis: { riskLevel: 'medium', reasons: ['shell'], summary: 'echo hi' },
+        category: 'execute',
+        analysis: { classification: 'shell', riskLevel: 'medium', reasons: ['shell'], summary: 'echo hi' },
       },
     });
 
@@ -380,7 +443,7 @@ describe('Wave 2B production UX & perf proofs', () => {
       {
         get: (id) => (id === contractView.id ? contractView : null),
         list: () => (contractView.status === 'failed' ? [] : [contractView]),
-        reply: async () => ({ action: 'stopped' }),
+        reply: async () => ({ escalationId: 'esc-1', reading: 'reject', outcome: 'act', action: 'stopped' }),
       },
       (cb) => {
         listener = cb as typeof listener;
@@ -391,11 +454,13 @@ describe('Wave 2B production UX & perf proofs', () => {
 
     // Bridge posted the open question for awaiting-owner contract
     expect(inbox.listNow({ status: 'open', kinds: ['question'] }).length).toBe(1);
-    expect(inbox.listNow({ status: 'open', kinds: ['approval'] }).length).toBe(2);
+    expect(inbox.listNow({ status: 'open', kinds: ['approval'] }).length).toBe(3);
 
-    // Contract fails -> bridge withdraws open question AND retires only the contract's approval
+    // Contract fails -> bridge withdraws open question AND retires only contract-1's agent approval
+    // (preserving retry-agent-2 on the same session and the unrelated interactive-session approval)
     contractView = makeMinimalContractView({
       status: 'failed',
+      units: contractView.units,
       escalations: [{ ...contractView.escalations[0]!, resolvedAt: 5_000 }],
     });
     listener?.({ type: 'CONTRACT_FAILED', contractId: 'contract-1' });
@@ -403,12 +468,14 @@ describe('Wave 2B production UX & perf proofs', () => {
     expect(contractDecision.approved).toBe(false);
     expect(inbox.listNow({ status: 'open', kinds: ['question'] })).toHaveLength(0);
     const remainingOpenApprovals = inbox.listNow({ status: 'open', kinds: ['approval'] });
-    expect(remainingOpenApprovals).toHaveLength(1);
-    expect(remainingOpenApprovals[0]?.sessionId).toBe('sess-interactive');
+    expect(remainingOpenApprovals).toHaveLength(2);
+    expect(remainingOpenApprovals.map((item) => item.sessionId).sort()).toEqual(['sess-1:work:work-1', 'sess-interactive']);
 
-    // Clean up unrelated approval & bridge
-    const unrelatedId = remainingOpenApprovals[0]!.id;
-    await broker.cancelApproval(unrelatedId, { actor: 'test', expectedRevision: undefined, note: 'cleanup' });
+    // Clean up remaining approvals & bridge
+    for (const open of remainingOpenApprovals) {
+      await broker.cancelApproval(open.id, { actor: 'test', expectedRevision: undefined, note: 'cleanup' });
+    }
+    await raisedRetryAgentApproval.decision;
     await raisedUnrelatedApproval.decision;
     stopBridge();
     inbox.dispose();
@@ -419,6 +486,7 @@ describe('Wave 2B production UX & perf proofs', () => {
     registerWorkGatewayMethods(catalog, {
       projectId: 'proj-1',
       reader: {
+        projectId: 'proj-1',
         readSnapshot: async () => ({
           projectId: 'proj-1',
           works: [
@@ -455,6 +523,8 @@ describe('Wave 2B production UX & perf proofs', () => {
           history: [],
         }) as unknown as Awaited<ReturnType<import('../platform/src/platform/workflow/work-ledger/index.js').WorkLedgerReadClient['readSnapshot']>>,
         history: async () => [],
+        subscribe: () => () => {},
+        dispose: () => {},
       },
       acquire: async () => ({
         statusByAttempt: () => ({
@@ -477,7 +547,6 @@ describe('Wave 2B production UX & perf proofs', () => {
       scopes: ['read:work-ledger', 'write:fleet'],
     };
     const listResult = await catalog.invoke('work.list', {
-      params: {},
       query: {},
       body: {},
       isAuthorized: () => true,
@@ -487,12 +556,11 @@ describe('Wave 2B production UX & perf proofs', () => {
       },
       context: {
         principalId: 'local-owner',
-        principalKind: 'local',
-        tokenId: 'tok-local',
+        principalKind: 'user',
         admin: true,
         scopes: ['read:work-ledger', 'write:fleet'],
-        transport: 'local',
-        surfaceKind: 'tui',
+        transport: 'loopback',
+        clientKind: 'tui',
       },
     }) as { readonly works: readonly { readonly id: string; readonly state: string; readonly run: { readonly status: string; readonly questions: readonly unknown[] } | null }[] };
     expect(listResult.works[0]?.state).toBe('failed');

@@ -19,6 +19,7 @@ import {
   DEFAULT_MCP_HEARTBEAT_INTERVAL_MS,
   DEFAULT_MCP_MAX_SESSIONS,
   DEFAULT_MCP_SESSION_TTL_MS,
+  DEFAULT_MCP_SSE_QUEUE_HIGH_WATER_MARK,
   encodeSseChunk,
   formatSseFrame,
   generateMcpSessionId,
@@ -28,6 +29,7 @@ import {
   MAX_HTTP_MCP_BODY_BYTES,
   readAndParseJsonRpcBody,
   resolveMcpServer,
+  resolveRequiredOwnerKey,
   safeHandleMcpRequest,
   type AllowedOriginsOption,
   type OperatorMcpServerResolver,
@@ -38,6 +40,8 @@ import type { JsonRpcResponse, OperatorMcpNotificationEmitter } from './stdio-se
 export interface LegacyHttpSseSessionManagerOptions {
   /** Maximum concurrent legacy SSE sessions. Defaults to 256. */
   readonly maxSessions?: number | undefined;
+  /** Maximum queued SSE chunks per stream before closing a stalled consumer. Defaults to 64. */
+  readonly sseHighWaterMark?: number | undefined;
   /** Idle session expiration TTL in milliseconds. Defaults to 30 minutes. */
   readonly sessionTtlMs?: number | undefined;
   /** SSE keepalive comment interval in milliseconds (`0` disables heartbeats). Defaults to 30 seconds. */
@@ -63,15 +67,22 @@ export interface LegacyHttpSseSession {
 export class LegacyHttpSseSessionManager {
   private readonly sessions = new Map<string, LegacyHttpSseSession>();
   private readonly maxSessions: number;
+  readonly sseHighWaterMark: number;
   private readonly sessionTtlMs: number;
   readonly heartbeatIntervalMs: number;
   private readonly now: () => number;
 
   constructor(options: LegacyHttpSseSessionManagerOptions = {}) {
     this.maxSessions = Math.max(1, options.maxSessions ?? DEFAULT_MCP_MAX_SESSIONS);
+    this.sseHighWaterMark = Math.max(1, options.sseHighWaterMark ?? DEFAULT_MCP_SSE_QUEUE_HIGH_WATER_MARK);
     this.sessionTtlMs = Math.max(1, options.sessionTtlMs ?? DEFAULT_MCP_SESSION_TTL_MS);
     this.heartbeatIntervalMs = Math.max(0, options.heartbeatIntervalMs ?? DEFAULT_MCP_HEARTBEAT_INTERVAL_MS);
     this.now = options.now ?? Date.now;
+  }
+
+  /** Whether the given session has exceeded the configured idle TTL. */
+  isExpired(session: LegacyHttpSseSession): boolean {
+    return this.now() - session.lastActivityAt > this.sessionTtlMs;
   }
 
   /** Prune expired or already-closed sessions, returning the number removed. */
@@ -110,7 +121,7 @@ export class LegacyHttpSseSessionManager {
       if (session) this.sessions.delete(sessionId);
       return null;
     }
-    if (session.ownerKey !== undefined && session.ownerKey !== ownerKey) {
+    if (session.ownerKey !== ownerKey) {
       return null;
     }
     session.lastActivityAt = this.now();
@@ -218,6 +229,7 @@ export function createLegacyHttpSseMcpHandler(
   const resolveOwnerKey = options.resolveOwnerKey;
   const sessions = options.sessionManager ?? new LegacyHttpSseSessionManager({
     ...(options.maxSessions !== undefined ? { maxSessions: options.maxSessions } : {}),
+    ...(options.sseHighWaterMark !== undefined ? { sseHighWaterMark: options.sseHighWaterMark } : {}),
     ...(options.sessionTtlMs !== undefined ? { sessionTtlMs: options.sessionTtlMs } : {}),
     ...(options.heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: options.heartbeatIntervalMs } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
@@ -235,6 +247,10 @@ export function createLegacyHttpSseMcpHandler(
       );
     }
 
+    const ownerResult = resolveRequiredOwnerKey(req, resolveOwnerKey);
+    if (!ownerResult.ok) return ownerResult.response;
+    const ownerKey = ownerResult.ownerKey;
+
     if (!sessions.canAcceptSession()) {
       return jsonRpcErrorResponse(503, -32000, 'Too many active MCP SSE sessions.');
     }
@@ -242,7 +258,6 @@ export function createLegacyHttpSseMcpHandler(
     const url = new URL(req.url);
     const sessionId = generateMcpSessionId();
     const messagesPath = deriveMessagesPath(url.pathname, options.messagesPath);
-    const ownerKey = resolveOwnerKey?.(req);
     const createdAt = now();
 
     let cleanupRef: (() => void) | null = null;
@@ -271,6 +286,10 @@ export function createLegacyHttpSseMcpHandler(
 
         const enqueue = (frame: string): boolean => {
           if (closed) return false;
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            cleanup();
+            return false;
+          }
           try {
             controller.enqueue(encodeSseChunk(frame));
             return true;
@@ -296,10 +315,17 @@ export function createLegacyHttpSseMcpHandler(
         }
 
         const endpointUri = `${messagesPath}?sessionId=${encodeURIComponent(sessionId)}`;
-        enqueue(formatSseFrame({ event: 'endpoint', data: endpointUri }));
+        if (!enqueue(formatSseFrame({ event: 'endpoint', data: endpointUri }))) {
+          return;
+        }
 
         if (sessions.heartbeatIntervalMs > 0) {
           heartbeatTimer = setInterval(() => {
+            if (sessions.isExpired(sessionRecord)) {
+              sessions.pruneExpired();
+              cleanup();
+              return;
+            }
             enqueue(': keepalive\n\n');
           }, sessions.heartbeatIntervalMs);
           if (typeof heartbeatTimer === 'object' && heartbeatTimer !== null && 'unref' in heartbeatTimer) {
@@ -316,7 +342,7 @@ export function createLegacyHttpSseMcpHandler(
       cancel() {
         cleanupRef?.();
       },
-    });
+    }, new CountQueuingStrategy({ highWaterMark: sessions.sseHighWaterMark }));
 
     return new Response(stream, {
       status: 200,
@@ -346,7 +372,9 @@ export function createLegacyHttpSseMcpHandler(
       return jsonRpcErrorResponse(400, -32600, 'Missing sessionId query parameter.');
     }
 
-    const ownerKey = resolveOwnerKey?.(req);
+    const ownerResult = resolveRequiredOwnerKey(req, resolveOwnerKey);
+    if (!ownerResult.ok) return ownerResult.response;
+    const ownerKey = ownerResult.ownerKey;
     const session = sessions.get(sessionId, ownerKey);
     if (!session) {
       return jsonRpcErrorResponse(404, -32600, 'Unknown or closed MCP SSE session.');

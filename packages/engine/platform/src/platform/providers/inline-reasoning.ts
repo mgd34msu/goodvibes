@@ -238,3 +238,46 @@ export class StreamTextAccumulator {
     emit?.({ [kind]: text });
   }
 }
+
+/**
+ * Inline mid-conversation thinking-effort marker produced when reasoning effort
+ * changes after a conversation prefix has already been established.
+ */
+export interface InlineReasoningEffortMarker {
+  readonly baselineEffort: string;
+  readonly requestedEffort: string;
+  readonly markerText: string;
+}
+
+/**
+ * Detect a mid-conversation reasoning-effort transition and format a concise
+ * inline marker. Emitting the update in the uncached trailing dynamic context
+ * keeps the cached top-level prompt prefix stable across effort toggles.
+ */
+export function buildInlineReasoningEffortMarker(
+  requestedEffort: string | undefined,
+  baselineEffort: string | undefined,
+  hasPriorConversation: boolean,
+): InlineReasoningEffortMarker | null {
+  const requested = requestedEffort?.trim().toLowerCase();
+  const baseline = baselineEffort?.trim().toLowerCase();
+  if (!hasPriorConversation || !requested || !baseline || requested === baseline) return null;
+  return {
+    baselineEffort: baseline,
+    requestedEffort: requested,
+    markerText: `[Thinking effort updated mid-conversation: ${baseline} -> ${requested}. Apply ${requested} reasoning depth to this turn.]`,
+  };
+}
+
+/**
+ * Merge an optional inline mid-conversation effort marker into the trailing
+ * dynamic system prompt block without touching the static cached prefix.
+ */
+export function withInlineReasoningEffortMarker(
+  dynamicSystemPrompt: string | undefined,
+  marker: InlineReasoningEffortMarker | null,
+): string | undefined {
+  const trimmed = dynamicSystemPrompt?.trim() || '';
+  if (!marker) return trimmed || undefined;
+  return trimmed ? `${trimmed}\n\n${marker.markerText}` : marker.markerText;
+}

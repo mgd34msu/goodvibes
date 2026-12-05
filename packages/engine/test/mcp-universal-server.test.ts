@@ -338,17 +338,17 @@ describe('Universal MCP Server (Every Flavor)', () => {
     // Bounded maxSessions cap (2) refuses 3rd concurrent session with 503, then TTL expiry frees capacity
     const s1 = await handler(new Request('http://127.0.0.1/mcp', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-test-principal': 'principal-a' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 's1', method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
     }));
     const s2 = await handler(new Request('http://127.0.0.1/mcp', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-test-principal': 'principal-a' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 's2', method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
     }));
     const s3 = await handler(new Request('http://127.0.0.1/mcp', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-test-principal': 'principal-a' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 's3', method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
     }));
     expect(s1.status).toBe(200);
@@ -360,14 +360,14 @@ describe('Universal MCP Server (Every Flavor)', () => {
     const expiredId = s1.headers.get('Mcp-Session-Id')!;
     const expiredUse = await handler(new Request('http://127.0.0.1/mcp', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': expiredId },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': expiredId, 'x-test-principal': 'principal-a' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 'exp', method: 'ping' }),
     }));
     expect(expiredUse.status).toBe(404);
 
     const s4 = await handler(new Request('http://127.0.0.1/mcp', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-test-principal': 'principal-a' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 's4', method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
     }));
     expect(s4.status).toBe(200);
@@ -610,5 +610,276 @@ describe('Universal MCP Server (Every Flavor)', () => {
     for (const [method, path] of requiredManifestRoutes) {
       expect(declaredRoute(method, path)).not.toBeNull();
     }
+  });
+
+  test('isolates SSE replay per owner-verified session, fails closed on missing owner or mismatched Host, enforces stream caps/backpressure/TTL heartbeat expiry, and cancels POST SSE streams', async () => {
+    let clockMs = 1_700_000_000_000;
+    const server = createTestMcpServer();
+    const universal = createUniversalHttpMcpHandler(server, {
+      allowedOrigins: new Set(['http://127.0.0.1:4193']),
+      maxSessions: 8,
+      maxStreams: 3,
+      maxStreamsPerSession: 2,
+      sseHighWaterMark: 2,
+      sessionTtlMs: 1_000,
+      heartbeatIntervalMs: 0,
+      now: () => clockMs,
+      resolveOwnerKey: (req) => req.headers.get('x-test-principal') ?? undefined,
+    });
+    cleanups.push(() => universal.close());
+
+    // 1. W3-3C-3: Host header validation when Origin is absent (DNS-rebinding defense)
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: 'attacker.rebind.invalid:4193',
+        'x-test-principal': 'principal-a',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'host-bad', method: 'ping' }),
+    }))).status).toBe(403);
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp/sse', {
+      method: 'GET',
+      headers: {
+        Host: '127.0.0.1:9999',
+        'x-test-principal': 'principal-a',
+      },
+    }))).status).toBe(403);
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: '127.0.0.1:4193',
+        'x-test-principal': 'principal-a',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'host-ok', method: 'ping' }),
+    }))).status).toBe(200);
+
+    // 2. W3-3C-3: Fail closed (401) when resolveOwnerKey is configured and returns undefined
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Host: '127.0.0.1:4193' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'no-auth', method: 'ping' }),
+    }))).status).toBe(401);
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', Host: '127.0.0.1:4193' },
+    }))).status).toBe(401);
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp/sse', {
+      method: 'GET',
+      headers: { Host: '127.0.0.1:4193' },
+    }))).status).toBe(401);
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp/messages?sessionId=abc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Host: '127.0.0.1:4193' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    }))).status).toBe(401);
+
+    // Unconditional ownerKey equality: ownerless session is never usable by a named principal
+    const ownerless = universal.streamableSessions.createSession('2025-11-25');
+    expect(ownerless).not.toBeNull();
+    expect(universal.streamableSessions.getSession(ownerless!.id, 'principal-b')).toBeNull();
+    expect(universal.streamableSessions.terminateSession(ownerless!.id, 'principal-b')).toBe(false);
+    expect(universal.streamableSessions.terminateSession(ownerless!.id, undefined)).toBe(true);
+
+    // 3. W3-3C-1 [CRITICAL]: Stateless POST SSE responses NEVER leak into globalChannel replay
+    const statelessSse = await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        Host: '127.0.0.1:4193',
+        'x-test-principal': 'principal-a',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'secret-a',
+        method: 'tools/call',
+        params: { name: 'demo_echo', arguments: { msg: 'TOP-SECRET-PRINCIPAL-A', streamProgress: true } },
+      }),
+    }));
+    expect(statelessSse.status).toBe(200);
+    const statelessEvents = await new SseReader(statelessSse).readAll();
+    expect(statelessEvents).toHaveLength(3);
+    expect(statelessEvents[0]!.id?.startsWith('ephemeral:')).toBe(true);
+
+    // Missing/terminated session also emits ephemeral ID and never stores in globalChannel
+    const missingFrame = universal.streamableSessions.recordResponseFrame('does-not-exist', '{"secret":true}');
+    expect(missingFrame.id.startsWith('ephemeral:')).toBe(true);
+
+    // Principal B opening standalone GET /mcp with Last-Event-ID: global:0 or ephemeral:0 receives ZERO replayed events
+    const probeAbort = new AbortController();
+    const probeRes = await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: {
+        Accept: 'text/event-stream',
+        Host: '127.0.0.1:4193',
+        'Last-Event-ID': 'global:0',
+        'x-test-principal': 'principal-b',
+      },
+      signal: probeAbort.signal,
+    }));
+    expect(probeRes.status).toBe(200);
+    // Close stream immediately after opening; readAll() must yield zero events (no replayed frames from principal-a)
+    probeAbort.abort();
+    const probeEvents = await new SseReader(probeRes).readAll();
+    expect(probeEvents).toEqual([]);
+
+    // 4. W3-3C-2: Concurrent GET /mcp stream caps (maxStreamsPerSession=2, maxStreams=3)
+    const initA = await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Host: '127.0.0.1:4193', 'x-test-principal': 'principal-a' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'a1', method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
+    }));
+    const sidA = initA.headers.get('Mcp-Session-Id')!;
+    const initB = await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Host: '127.0.0.1:4193', 'x-test-principal': 'principal-b' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'b1', method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
+    }));
+    const sidB = initB.headers.get('Mcp-Session-Id')!;
+
+    // Cross-principal GET /mcp with sidA returns 404 (never falls back to globalChannel)
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', Host: '127.0.0.1:4193', 'Mcp-Session-Id': sidA, 'x-test-principal': 'principal-b' },
+    }))).status).toBe(404);
+
+    const a1Abort = new AbortController();
+    const a2Abort = new AbortController();
+    const b1Abort = new AbortController();
+    const streamA1 = await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', Host: '127.0.0.1:4193', 'Mcp-Session-Id': sidA, 'x-test-principal': 'principal-a' },
+      signal: a1Abort.signal,
+    }));
+    const streamA2 = await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', Host: '127.0.0.1:4193', 'Mcp-Session-Id': sidA, 'x-test-principal': 'principal-a' },
+      signal: a2Abort.signal,
+    }));
+    expect(streamA1.status).toBe(200);
+    expect(streamA2.status).toBe(200);
+    // 3rd stream for session A exceeds maxStreamsPerSession=2 -> 503
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', Host: '127.0.0.1:4193', 'Mcp-Session-Id': sidA, 'x-test-principal': 'principal-a' },
+    }))).status).toBe(503);
+
+    // Session B can still open stream #3 globally -> 200; 4th global stream -> 503
+    const streamB1 = await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', Host: '127.0.0.1:4193', 'Mcp-Session-Id': sidB, 'x-test-principal': 'principal-b' },
+      signal: b1Abort.signal,
+    }));
+    expect(streamB1.status).toBe(200);
+    expect((await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', Host: '127.0.0.1:4193', 'Mcp-Session-Id': sidB, 'x-test-principal': 'principal-b' },
+    }))).status).toBe(503);
+
+    // 5. W3-3C-2: Bounded backpressure queue closes stalled consumer when desiredSize <= 0 (highWaterMark=2)
+    //    streamA1 & streamA2 have not been read (each already has ': connected\n\n' queued).
+    //    Emitting 2 notifications fills queue (desiredSize=0) then trips backpressure -> closes both stalled streams!
+    universal.streamableSessions.emitNotification('notifications/progress', { n: 1 }, { sessionId: sidA });
+    universal.streamableSessions.emitNotification('notifications/progress', { n: 2 }, { sessionId: sidA });
+    // Now stalled streams were closed & slots freed, so a fresh stream on sidA succeeds (200)
+    const afterBackpressureAbort = new AbortController();
+    const afterBackpressure = await universal.handle(new Request('http://127.0.0.1:4193/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', Host: '127.0.0.1:4193', 'Mcp-Session-Id': sidA, 'x-test-principal': 'principal-a' },
+      signal: afterBackpressureAbort.signal,
+    }));
+    expect(afterBackpressure.status).toBe(200);
+    afterBackpressureAbort.abort();
+    b1Abort.abort();
+    a1Abort.abort();
+    a2Abort.abort();
+
+    // Legacy SSE backpressure closes stalled consumer and removes its session
+    const legacyStalled = await universal.handle(new Request('http://127.0.0.1:4193/mcp/sse', {
+      method: 'GET',
+      headers: { Host: '127.0.0.1:4193', 'x-test-principal': 'principal-a' },
+    }));
+    expect(legacyStalled.status).toBe(200);
+    expect(universal.legacySessions.sessionCount).toBe(1);
+    universal.legacySessions.emitNotification('notifications/progress', { n: 1 });
+    universal.legacySessions.emitNotification('notifications/progress', { n: 2 });
+    expect(universal.legacySessions.sessionCount).toBe(0);
+
+    // 6. W3-3C-2: Heartbeat interval checks session TTL expiry and closes expired SSE stream
+    let hbClockMs = 1_700_000_000_000;
+    const hbHandler = createStreamableHttpMcpHandler(server, {
+      sessionTtlMs: 10,
+      heartbeatIntervalMs: 5,
+      now: () => hbClockMs,
+    });
+    cleanups.push(() => hbHandler.close());
+    const hbInit = await hbHandler(new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'hb', method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
+    }));
+    const hbSid = hbInit.headers.get('Mcp-Session-Id')!;
+    const hbStreamRes = await hbHandler(new Request('http://127.0.0.1/mcp', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', 'Mcp-Session-Id': hbSid },
+    }));
+    expect(hbStreamRes.status).toBe(200);
+    const hbReader = new SseReader(hbStreamRes);
+    cleanups.push(() => hbReader.cancel());
+    // Advance clock past TTL; the heartbeat timer fires, detects TTL expiry, and closes the stream
+    hbClockMs += 50;
+    expect(await hbReader.nextEvent()).toBeNull();
+    expect(hbHandler.sessions.sessionCount).toBe(0);
+
+    // 7. W3-3C-2: POST /mcp SSE cancel() stops remaining batch execution when consumer cancels
+    let invokeCount = 0;
+    let releaseFirstCall!: () => void;
+    const firstCallEntered = new Promise<void>((resolve) => {
+      releaseFirstCall = resolve;
+    });
+    let resumeFirstCall!: () => void;
+    const waitFirstCall = new Promise<void>((resolve) => {
+      resumeFirstCall = resolve;
+    });
+    const slowServer = new OperatorMcpServer({
+      toolSet: {
+        tools: [{
+          name: 'slow_step',
+          operatorMethodId: 'demo.slow',
+          description: 'Slow step',
+          inputSchema: { type: 'object', properties: {} },
+        }],
+        methodIdByToolName: new Map([['slow_step', 'demo.slow']]),
+      },
+      invoke: async () => {
+        invokeCount += 1;
+        if (invokeCount === 1) {
+          releaseFirstCall();
+          await waitFirstCall;
+        }
+        return { step: invokeCount };
+      },
+      resources: { listResources: () => [], readResource: () => null },
+    });
+    const cancelHandler = createStreamableHttpMcpHandler(slowServer, { heartbeatIntervalMs: 0 });
+    cleanups.push(() => cancelHandler.close());
+    const postSseRes = await cancelHandler(new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow_step', arguments: {} } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'slow_step', arguments: {} } },
+      ]),
+    }));
+    expect(postSseRes.status).toBe(200);
+    await firstCallEntered;
+    await postSseRes.body!.cancel();
+    resumeFirstCall();
+    // Flush microtasks so the batch loop exits after noticing closed=true from cancel()
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(invokeCount).toBe(1);
   });
 });

@@ -16,7 +16,9 @@ import {
   DestinationRefusedError,
   checkDestination,
   classifyResolvedAddress,
+  pinnedFetch,
   type HostResolver,
+  type ResolvedAddress,
 } from '../runtime/network/destination.js';
 import { ownerDeliveryTargetProblem } from '../utils/url-safety.js';
 import { isRecord } from '../utils/record-coerce.js';
@@ -242,15 +244,55 @@ export function parseWwwAuthenticateBearer(header: string | null): McpOAuthChall
   };
 }
 
+/** Result of validating an OAuth URL against SSRF rules, carrying pinned DNS answers for TOCTOU-free fetching. */
+export interface CheckedOAuthUrl {
+  readonly url: string;
+  readonly addresses: readonly ResolvedAddress[];
+}
+
+function normalizeOAuthIdentifierUrl(rawUrl: string, allowQuery: boolean): string | null {
+  if (!rawUrl || rawUrl !== rawUrl.trim() || /[\x00-\x20\x7f]/.test(rawUrl)) return null;
+  if (rawUrl.includes('#') || rawUrl.includes('\\')) return null;
+  if (!allowQuery && rawUrl.includes('?')) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password || parsed.hash) return null;
+  if (!allowQuery && parsed.search) return null;
+
+  const schemeEnd = rawUrl.indexOf('://');
+  const afterAuthority = schemeEnd >= 0 ? rawUrl.indexOf('/', schemeEnd + 3) : -1;
+  const rawPath = afterAuthority >= 0 ? rawUrl.slice(afterAuthority).split('?')[0] ?? '' : '';
+  if (rawPath) {
+    for (const seg of rawPath.split('/')) {
+      if (!seg) continue;
+      if (/^(?:\.|%2e){1,2}$/i.test(seg)) return null;
+      try {
+        const decoded = decodeURIComponent(seg);
+        if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) return null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${pathname}${allowQuery ? parsed.search : ''}`;
+}
+
 /**
  * Validate a discovered OAuth URL (metadata, authorization server, token, or
- * registration endpoint) against platform SSRF / private-host safety rules.
+ * registration endpoint) against platform SSRF / private-host safety rules and
+ * return its resolved DNS answers for pinned fetching.
  */
 export async function assertSafeOAuthUrl(
   rawUrl: string,
   label: string,
   options: McpOAuthUrlSafetyOptions & { readonly skipDnsLookup?: boolean | undefined } = {},
-): Promise<string> {
+): Promise<CheckedOAuthUrl> {
   if (!rawUrl || /[\x00-\x20\x7f]/.test(rawUrl)) {
     throw new McpOAuthSsrfError(rawUrl, label, 'URL contains control characters or whitespace');
   }
@@ -273,6 +315,7 @@ export async function assertSafeOAuthUrl(
     throw new McpOAuthSsrfError(rawUrl, label, problem);
   }
 
+  let addresses: readonly ResolvedAddress[] = [];
   if (!options.skipDnsLookup || options.resolveHost !== undefined) {
     try {
       const checked = await checkDestination(parsed.toString(), 'owner-webhook', {
@@ -285,6 +328,7 @@ export async function assertSafeOAuthUrl(
           throw new McpOAuthSsrfError(rawUrl, label, `resolved to cloud metadata address ${answer.address}`);
         }
       }
+      addresses = checked.addresses;
     } catch (error) {
       if (error instanceof McpOAuthSsrfError) throw error;
       if (error instanceof DestinationRefusedError) {
@@ -294,7 +338,7 @@ export async function assertSafeOAuthUrl(
     }
   }
 
-  return parsed.toString();
+  return { url: parsed.toString(), addresses };
 }
 
 async function readBoundedJsonResponse(response: Response, label: string): Promise<unknown> {
@@ -326,32 +370,34 @@ async function fetchSafeOAuthJson(
   init: RequestInit,
   options: McpOAuthDiscoveryOptions,
 ): Promise<{ readonly ok: true; readonly url: string; readonly body: unknown } | { readonly ok: false; readonly url: string; readonly status: number }> {
-  const safeUrl = await assertSafeOAuthUrl(rawUrl, label, {
+  const checked = await assertSafeOAuthUrl(rawUrl, label, {
     ...options,
     skipDnsLookup: Boolean(options.fetchImpl && !options.resolveHost),
   });
-  const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(new Error(`MCP OAuth ${label} timed out after ${timeoutMs}ms`)), timeoutMs) : undefined;
   timer?.unref?.();
   const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
   try {
-    const response = await fetchImpl(safeUrl, {
+    const requestInit: RequestInit = {
       ...init,
       redirect: 'manual',
       signal,
-    });
+    };
+    const response = options.fetchImpl
+      ? await options.fetchImpl(checked.url, requestInit)
+      : await pinnedFetch(checked.url, requestInit, checked.addresses, 'opaque-url');
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => undefined);
-      throw new McpOAuthSsrfError(safeUrl, label, `redirects (${response.status}) are refused on OAuth discovery endpoints`);
+      throw new McpOAuthSsrfError(checked.url, label, `redirects (${response.status}) are refused on OAuth discovery endpoints`);
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      return { ok: false, url: safeUrl, status: response.status };
+      return { ok: false, url: checked.url, status: response.status };
     }
     const body = await readBoundedJsonResponse(response, label);
-    return { ok: true, url: safeUrl, body };
+    return { ok: true, url: checked.url, body };
   } finally {
     clearTimeout(timer);
   }
@@ -385,7 +431,7 @@ export function buildAuthorizationServerMetadataCandidates(issuerUrl: string): r
   ];
 }
 
-function parseProtectedResourceMetadata(body: unknown, fallbackResource: string): McpProtectedResourceMetadata {
+function parseProtectedResourceMetadata(body: unknown, expectedResourceUrl: string): McpProtectedResourceMetadata {
   if (!isRecord(body)) {
     throw new Error('MCP OAuth protected resource metadata must be a JSON object');
   }
@@ -393,7 +439,21 @@ function parseProtectedResourceMetadata(body: unknown, fallbackResource: string)
   if (!authServers || authServers.length === 0) {
     throw new Error('MCP OAuth protected resource metadata is missing authorization_servers');
   }
-  const resource = optionalNonEmptyString(body.resource) ?? fallbackResource;
+  const resource = optionalNonEmptyString(body.resource);
+  if (!resource) {
+    throw new Error("MCP OAuth protected resource metadata is missing required 'resource' field (RFC 9728 §3.3)");
+  }
+  const actualNormalized = normalizeOAuthIdentifierUrl(resource, true);
+  const expectedWithQuery = normalizeOAuthIdentifierUrl(expectedResourceUrl, true);
+  const expectedWithoutQuery = expectedWithQuery ? expectedWithQuery.split('?', 1)[0]! : null;
+  if (
+    !actualNormalized
+    || (actualNormalized !== expectedWithQuery && actualNormalized !== expectedWithoutQuery)
+  ) {
+    throw new Error(
+      `MCP OAuth protected resource metadata 'resource' mismatch (RFC 9728 §3.3): expected '${expectedResourceUrl}', got '${resource}'`,
+    );
+  }
   const scopesSupported = optionalStringList(body.scopes_supported);
   const bearerMethods = optionalStringList(body.bearer_methods_supported);
   const resourceDocumentation = optionalNonEmptyString(body.resource_documentation);
@@ -408,6 +468,7 @@ function parseProtectedResourceMetadata(body: unknown, fallbackResource: string)
 
 async function parseAuthorizationServerMetadata(
   body: unknown,
+  expectedAuthServerUrl: string,
   options: McpOAuthDiscoveryOptions,
 ): Promise<McpAuthorizationServerMetadata> {
   if (!isRecord(body)) {
@@ -420,23 +481,31 @@ async function parseAuthorizationServerMetadata(
     throw new Error('MCP OAuth authorization server metadata is missing issuer, authorization_endpoint, or token_endpoint');
   }
 
+  const expectedIssuer = normalizeOAuthIdentifierUrl(expectedAuthServerUrl, false);
+  const actualIssuer = normalizeOAuthIdentifierUrl(issuer, true);
+  if (!expectedIssuer || !actualIssuer || actualIssuer !== expectedIssuer) {
+    throw new Error(
+      `MCP OAuth authorization server 'issuer' mismatch (RFC 8414 §3.3): expected '${expectedAuthServerUrl}', got '${issuer}'`,
+    );
+  }
+
   const safetyOpts = {
     ...options,
     skipDnsLookup: Boolean(options.fetchImpl && !options.resolveHost),
   };
-  const safeAuthEndpoint = await assertSafeOAuthUrl(authorizationEndpoint, 'authorization_endpoint', safetyOpts);
-  const safeTokenEndpoint = await assertSafeOAuthUrl(tokenEndpoint, 'token_endpoint', safetyOpts);
+  const safeAuthEndpoint = (await assertSafeOAuthUrl(authorizationEndpoint, 'authorization_endpoint', safetyOpts)).url;
+  const safeTokenEndpoint = (await assertSafeOAuthUrl(tokenEndpoint, 'token_endpoint', safetyOpts)).url;
   const rawRegistration = optionalNonEmptyString(body.registration_endpoint);
   const safeRegistration = rawRegistration
-    ? await assertSafeOAuthUrl(rawRegistration, 'registration_endpoint', safetyOpts)
+    ? (await assertSafeOAuthUrl(rawRegistration, 'registration_endpoint', safetyOpts)).url
     : undefined;
   const rawRevocation = optionalNonEmptyString(body.revocation_endpoint);
   const safeRevocation = rawRevocation
-    ? await assertSafeOAuthUrl(rawRevocation, 'revocation_endpoint', safetyOpts)
+    ? (await assertSafeOAuthUrl(rawRevocation, 'revocation_endpoint', safetyOpts)).url
     : undefined;
   const rawJwks = optionalNonEmptyString(body.jwks_uri);
   const safeJwks = rawJwks
-    ? await assertSafeOAuthUrl(rawJwks, 'jwks_uri', safetyOpts)
+    ? (await assertSafeOAuthUrl(rawJwks, 'jwks_uri', safetyOpts)).url
     : undefined;
 
   const scopesSupported = optionalStringList(body.scopes_supported);
@@ -507,11 +576,11 @@ export async function discoverMcpOAuth(
   }
 
   const resourceMetadata = parseProtectedResourceMetadata(resourceMetadataBody, resourceUrl);
-  const authServerUrl = await assertSafeOAuthUrl(
+  const authServerUrl = (await assertSafeOAuthUrl(
     resourceMetadata.authorization_servers[0]!,
     'authorization server',
     { ...options, skipDnsLookup: Boolean(options.fetchImpl && !options.resolveHost) },
-  );
+  )).url;
 
   const asCandidates = buildAuthorizationServerMetadataCandidates(authServerUrl);
   let asMetadataUrl: string | null = null;
@@ -540,7 +609,7 @@ export async function discoverMcpOAuth(
     );
   }
 
-  const authorizationServer = await parseAuthorizationServerMetadata(asMetadataBody, options);
+  const authorizationServer = await parseAuthorizationServerMetadata(asMetadataBody, authServerUrl, options);
   const pkceSupported = authorizationServer.code_challenge_methods_supported === undefined
     || authorizationServer.code_challenge_methods_supported.includes('S256');
   const challengeScopes = parseOAuthScopes(challenge?.scope);

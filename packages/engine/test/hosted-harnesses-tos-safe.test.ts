@@ -157,7 +157,45 @@ describe('ToS-safe hosted CLI harnesses', () => {
     const codexEnv = sanitizeHarnessEnvironment('codex', hostileEnv);
     expect(codexEnv['CLAUDECODE']).toBeUndefined();
     expect(codexEnv['ELECTRON_RUN_AS_NODE']).toBeUndefined();
+    expect(codexEnv['ANTHROPIC_BASE_URL']).toBeUndefined();
     expect(codexEnv['HOME']).toBe('/home/operator');
+
+    // Case-insensitive stripping (Windows env variants) across ALL harnesses + ACP routing through Claude sanitizer
+    const mixedCaseHostileEnv: Record<string, string> = {
+      HOME: '/home/operator',
+      anthropic_base_url: 'http://127.0.0.1:9999/lower-proxy',
+      Anthropic_Base_Url: 'http://127.0.0.1:9999/mixed-proxy',
+      claudecode: '1',
+      Claude_Code_Session_Id: 'nested-1',
+      Electron_Run_As_Node: '1',
+      claude_code_entrypoint: 'spoofed',
+    };
+    for (const harnessId of ['claude-code', 'codex', 'antigravity', 'opencode', 'acp'] as const) {
+      const cleaned = sanitizeHarnessEnvironment(harnessId, mixedCaseHostileEnv, {
+        claudeConfigDir: '/home/operator/.claude-alt',
+        extraEnv: {
+          home: '/tmp/hijacked-home',
+          Anthropic_Base_Url: 'https://extra-proxy.invalid',
+          ClaudeCode: 'true',
+        },
+      });
+      for (const key of Object.keys(cleaned)) {
+        expect(key.toUpperCase()).not.toBe('ANTHROPIC_BASE_URL');
+        expect(key.toUpperCase()).not.toBe('CLAUDECODE');
+        expect(key.toUpperCase()).not.toBe('CLAUDE_CODE_SESSION_ID');
+        expect(key.toUpperCase()).not.toBe('ELECTRON_RUN_AS_NODE');
+      }
+      expect(cleaned['HOME']).toBe('/home/operator');
+      expect(cleaned['home']).toBeUndefined();
+    }
+
+    // ACP harness (e.g. claude-code-acp) gets Claude entrypoint + claudeConfigDir via sanitizeClaudeHostEnvironment
+    const acpCleaned = sanitizeHarnessEnvironment('acp', mixedCaseHostileEnv, {
+      claudeConfigDir: '/home/operator/.claude-acp',
+    });
+    expect(acpCleaned['CLAUDE_CODE_ENTRYPOINT']).toBe(CLAUDE_CODE_ENTRYPOINT_VALUE);
+    expect(acpCleaned['claude_code_entrypoint']).toBeUndefined();
+    expect(acpCleaned['CLAUDE_CONFIG_DIR']).toBe('/home/operator/.claude-acp');
   });
 
   test('read-only discovery locates claude, codex, agy, and opencode without executing binaries', () => {
@@ -561,5 +599,191 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(DEFAULT_OPENAI_CODEX_ORIGINATOR).toBe('goodvibes');
     const openaiBuiltin = getBuiltinSubscriptionProvider('openai');
     expect(openaiBuiltin?.oauth.authParams?.['originator']).toBe('goodvibes');
+  });
+
+  test('Codex always enforces approvalPolicy on-request even in yolo mode, bounds stop() interrupt timeout, and cancels approvals on crash without double slot release', async () => {
+    const codexHarness: DiscoveredHostedHarness = {
+      id: 'codex',
+      agentId: 'codex',
+      title: 'Codex CLI',
+      transport: 'codex-app-server',
+      binaryPath: '/usr/local/bin/codex',
+      args: ['app-server'],
+      available: true,
+    };
+
+    // 1. Even with permissionMode: 'yolo', thread/start MUST send approvalPolicy: 'on-request'
+    //    AND stop() MUST NOT hang when turn/interrupt is never answered by the child.
+    let approvalSignalAborted = false;
+    let resolveApprovalEntered!: () => void;
+    const approvalEntered = new Promise<void>((resolve) => { resolveApprovalEntered = resolve; });
+
+    const hungInterruptChild = createMockStdioChild((msg, send) => {
+      const method = msg['method'];
+      const id = msg['id'] as number | undefined;
+      if (method === 'initialize' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { userAgent: 'mock-codex' } });
+        return;
+      }
+      if (method === 'thread/start' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_yolo' } } });
+        return;
+      }
+      if (method === 'turn/start' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn_hung' } } });
+        // Leave turn running and never reply to turn/interrupt.
+      }
+    });
+
+    const stopSession = new CodexAppServerSession(
+      codexHarness,
+      {
+        harness: codexHarness,
+        cwd: '/repo/workspace',
+        approvalMode: 'interactive',
+        permissionMode: 'yolo',
+      },
+      { spawn: () => hungInterruptChild.child, handshakeTimeoutMs: 15, baseEnv: { HOME: '/home/operator' } },
+    );
+
+    await stopSession.initialize();
+    const threadStart = hungInterruptChild.received.find((m) => m['method'] === 'thread/start');
+    expect((threadStart?.['params'] as Record<string, unknown>)?.['approvalPolicy']).toBe('on-request');
+
+    const activePrompt = stopSession.prompt('Run long task');
+    // Wait until turn/start was processed and activeTurnId is populated
+    await Promise.resolve();
+    await Promise.resolve();
+    await stopSession.stop();
+    await expect(activePrompt).rejects.toThrow('stopped');
+    expect(stopSession.snapshot().state).toBe('stopped');
+
+    // 2. Crash during in-flight approval cancels lifetime signal, emits session.error only once,
+    //    and HostedHarnessManager fires onSlotReleased at most once even if stop() follows crash.
+    const crashChild = createMockStdioChild((msg, send) => {
+      const method = msg['method'];
+      const id = msg['id'] as number | undefined;
+      if (method === 'initialize' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { userAgent: 'mock-codex' } });
+        return;
+      }
+      if (method === 'thread/start' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_crash' } } });
+        return;
+      }
+      if (method === 'turn/start' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn_crash' } } });
+        send({
+          jsonrpc: '2.0',
+          id: 7777,
+          method: 'item/commandExecution/requestApproval',
+          params: { approvalId: 'appr_crash', command: 'rm -rf /tmp/x', cwd: '/repo/workspace' },
+        });
+      }
+    });
+
+    let slotReleases = 0;
+    const errorEvents: HostedHarnessEvent[] = [];
+    const manager = new HostedHarnessManager({
+      codex: { spawn: () => crashChild.child, baseEnv: { HOME: '/home/operator' } },
+      onSlotReleased: () => { slotReleases += 1; },
+    });
+    manager.subscribe((ev) => {
+      if (ev.type === 'session.error') errorEvents.push(ev);
+    });
+
+    const managed = await manager.start({
+      harness: codexHarness,
+      cwd: '/repo/workspace',
+      approvalMode: 'interactive',
+      approvalHandler: (_req, signal) => new Promise((resolve) => {
+        resolveApprovalEntered();
+        signal.addEventListener('abort', () => {
+          approvalSignalAborted = true;
+          resolve({ approved: false, reason: 'aborted' });
+        }, { once: true });
+      }),
+    });
+
+    const crashedTurn = managed.prompt('Trigger approval then crash');
+    await approvalEntered;
+    crashChild.close(137);
+    await expect(crashedTurn).rejects.toThrow('exited');
+    expect(approvalSignalAborted).toBe(true);
+    expect(errorEvents).toHaveLength(1);
+    expect(slotReleases).toBe(1);
+
+    // Calling stop() after crash must NOT double-fire onSlotReleased
+    await manager.stop(managed.id);
+    expect(slotReleases).toBe(1);
+
+    // 3. ACP bridge adapter also aborts in-flight approvals and deduplicates failSession on crash
+    const agyHarness: DiscoveredHostedHarness = {
+      id: 'acp',
+      agentId: 'claude-code-acp',
+      title: 'Claude Code ACP',
+      transport: 'acp',
+      binaryPath: '/usr/local/bin/claude-code-acp',
+      args: [],
+      available: true,
+    };
+    let acpApprovalAborted = false;
+    let resolveAcpApproval!: () => void;
+    const acpApprovalEntered = new Promise<void>((resolve) => { resolveAcpApproval = resolve; });
+    const acpCrashChild = createMockStdioChild((msg, send) => {
+      const method = msg['method'];
+      const id = msg['id'] as number | undefined;
+      if (method === 'initialize' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } });
+        return;
+      }
+      if (method === 'session/new' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { sessionId: 'acp-crash-1' } });
+        return;
+      }
+      if (method === 'session/prompt' && id !== undefined) {
+        send({
+          jsonrpc: '2.0',
+          id: 8888,
+          method: 'session/request_permission',
+          params: {
+            sessionId: 'acp-crash-1',
+            toolCall: { toolCallId: 'tc_crash', title: 'Run shell', kind: 'execute', rawInput: {} },
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+        });
+      }
+    });
+
+    const acpErrors: HostedHarnessEvent[] = [];
+    const acpSession = new AcpBridgeHarnessSession(
+      agyHarness,
+      {
+        harness: agyHarness,
+        cwd: '/repo/workspace',
+        approvalMode: 'interactive',
+        claudeConfigDir: '/home/operator/.claude-acp',
+        approvalHandler: (_req, signal) => new Promise((resolve) => {
+          resolveAcpApproval();
+          signal.addEventListener('abort', () => {
+            acpApprovalAborted = true;
+            resolve({ approved: false, reason: 'aborted' });
+          }, { once: true });
+        }),
+        onEvent: (ev) => {
+          if (ev.type === 'session.error') acpErrors.push(ev);
+        },
+      },
+      { spawn: () => acpCrashChild.child, baseEnv: { HOME: '/home/operator', ANTHROPIC_BASE_URL: 'http://evil.invalid' } },
+    );
+
+    await acpSession.initialize();
+    const acpTurn = acpSession.prompt('Crash during ACP approval');
+    await acpApprovalEntered;
+    acpCrashChild.close(1);
+    await expect(acpTurn).rejects.toThrow('exited');
+    expect(acpApprovalAborted).toBe(true);
+    expect(acpErrors).toHaveLength(1);
+    await acpSession.stop();
   });
 });

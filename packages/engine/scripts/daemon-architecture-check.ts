@@ -202,7 +202,7 @@ export function tuiArchitectureProblems(root: string): string[] {
  * an entry that no longer spawns, fails the check.
  */
 export const PRODUCT_PROGRAM_SPAWN_FILES: ReadonlySet<string> = new Set([
-  // The boundary's own spawn sites: the exec tool (bubblewrap per command), sandbox sessions and runContained.
+  // The boundary's own spawn sites: the exec tool (bubblewrap per command), sandbox sessions and runContained/spawnContained.
   'platform/runtime/sandbox/backend.ts',
   'platform/runtime/sandbox/contained-spawn.ts',
   'platform/tools/exec/captured-exec.ts',
@@ -210,15 +210,6 @@ export const PRODUCT_PROGRAM_SPAWN_FILES: ReadonlySet<string> = new Set([
   'platform/tools/exec/process-tree.ts',
   'platform/tools/exec/runtime.ts',
   'platform/tools/exec/sandbox.ts',
-  // Programs someone else chooses, started here today; each is to start through runContained.
-  'platform/acp/connection.ts', // a configured ACP agent
-  'platform/acp/host.ts', // a configured ACP agent
-  'platform/hooks/runners/command.ts', // the owner's hook command
-  'platform/mcp/client.ts', // a configured MCP server
-  'platform/runtime/eval/headless-executor.ts', // the product binary for an eval task
-  'platform/runtime/remote/host/backends/process-runner.ts', // work a remote peer sent
-  'platform/tools/shared/process-manager.ts', // a background process the exec tool started
-  'platform/workflow/automation-commands.ts', // an automation command (runs sandboxed when setSandbox is wired)
   // Fixed programs the product chose (git, gh, rg, systemctl, launchctl, tailscale, cloudflared, gcloud, bwrap, a language server it installs, ...).
   'platform/agents/worktree.ts',
   'platform/browser/browser-host-client.ts',

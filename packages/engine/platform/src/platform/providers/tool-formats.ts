@@ -74,11 +74,17 @@ export function fromOpenAIToolCalls(calls: OpenAIToolCall[]): ToolCall[] {
 export function toOpenAIMessages(
   messages: ProviderMessage[],
   systemPrompt?: string,
+  dynamicSystemPrompt?: string,
+  options?: { readonly trailingDynamicSystem?: boolean | undefined },
 ): OpenAIMessage[] {
   const result: OpenAIMessage[] = [];
+  const trimmedDynamic = dynamicSystemPrompt?.trim() || undefined;
 
   if (systemPrompt) {
     result.push({ role: 'system', content: systemPrompt });
+  }
+  if (trimmedDynamic && options?.trailingDynamicSystem !== true) {
+    result.push({ role: 'system', content: trimmedDynamic });
   }
 
   for (const msg of messages) {
@@ -109,6 +115,18 @@ export function toOpenAIMessages(
         content: msg.content,
         tool_call_id: msg.callId,
       });
+    }
+  }
+
+  if (trimmedDynamic && options?.trailingDynamicSystem === true) {
+    // Insert right before the final user message when present so prior
+    // conversation history stays in the cached prefix and the turn still ends
+    // on the user message; otherwise append at the tail.
+    const lastIdx = result.length - 1;
+    if (lastIdx >= 0 && result[lastIdx]?.role === 'user') {
+      result.splice(lastIdx, 0, { role: 'system', content: trimmedDynamic });
+    } else {
+      result.push({ role: 'system', content: trimmedDynamic });
     }
   }
 

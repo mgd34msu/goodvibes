@@ -10,6 +10,7 @@ import { logger } from '../../utils/logger.js';
 import { callingAgentId } from '../../agents/calling-agent.js';
 import { resolveCredentialEnvScrub, scrubCredentialEnv, type ResolvedCredentialEnvScrub } from '../exec/credential-env.js';
 import { withModelCommandMark } from '../exec/model-command-mark.js';
+import { spawnContained } from '../../runtime/sandbox/contained-spawn.js';
 
 /**
  * ProcessManager, tracks background processes for a single GoodVibes runtime.
@@ -257,7 +258,7 @@ interface ManagedProcessShutdown {
 
 interface ManagedProcessInput {
   readonly entry: BackgroundProcess;
-  readonly child: ReturnType<typeof Bun.spawn>;
+  readonly child: Bun.Subprocess;
   readonly pipe: Bun.FileSink;
   readonly write: Bun.FileSink['write'];
   readonly flush: Bun.FileSink['flush'];
@@ -494,20 +495,13 @@ export class ProcessManager {
     this.pruneCompletedProcesses();
     this._processes.set(id, entry);
 
-    let proc: ReturnType<typeof Bun.spawn>;
+    let proc: Bun.Subprocess;
     let inputPipe: Bun.FileSink | undefined;
     try {
       const spawnArgv = [...argv];
-      const spawnOptions = {
-        ...(cwd !== undefined ? { cwd } : {}),
-        env: mergedEnv,
-        detached: ownsGroup || ownSession,
-        // Closed by default. An unattended command that stops to ask for a
-        // password gets EOF and fails instead of blocking forever.
-        stdin: opts?.stdin ?? 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-      } as Parameters<typeof Bun.spawn>[1];
+      const effectiveCwd = cwd ?? process.cwd();
+      const stdinMode = opts?.stdin ?? 'ignore';
+      const detached = ownsGroup || ownSession;
       // Caller-owned env/options can have accessors. Recheck after reading
       // them, at the final boundary before an actual process is created.
       assertSynchronousAdmission(assertAdmissionCurrent);
@@ -519,9 +513,27 @@ export class ProcessManager {
       assertSynchronousAdmission(assertAdmissionCurrent);
       if (this._closed) throw new Error('ProcessManager is closed');
       admissionSignal?.throwIfAborted();
-      proc = Bun.spawn(spawnArgv, spawnOptions);
+      proc = spawnContained({
+        argv: spawnArgv,
+        cwd: effectiveCwd,
+        env: mergedEnv,
+        detached,
+        // Closed by default. An unattended command that stops to ask for a
+        // password gets EOF and fails instead of blocking forever.
+        stdin: stdinMode,
+        stdout: 'pipe',
+        stderr: 'pipe',
+        origin: 'model',
+        sandboxPolicy: 'host',
+        containment: {
+          boundary: 'host-allowed',
+          network: 'on',
+          writable: [effectiveCwd],
+          reason: 'background process admitted by exec or trigger policy',
+        },
+      }).child;
       const stdin = proc.stdin;
-      if (spawnOptions?.stdin === 'pipe' && stdin !== null && typeof stdin === 'object') inputPipe = stdin;
+      if (stdinMode === 'pipe' && stdin !== null && typeof stdin === 'object') inputPipe = stdin;
       onSpawned?.();
     } catch (spawnErr: unknown) {
       // Surface ENOENT / EACCES immediately, callers should not retry these
@@ -548,7 +560,7 @@ export class ProcessManager {
    * still owns the child.
    */
   adoptRunning(input: {
-    readonly proc: ReturnType<typeof Bun.spawn>;
+    readonly proc: Bun.Subprocess;
     readonly cmd: string;
     readonly stdout: ReadableStream<Uint8Array>;
     readonly stderr: ReadableStream<Uint8Array>;
@@ -575,7 +587,7 @@ export class ProcessManager {
   private trackChild(child: {
     readonly id: string;
     readonly entry: BackgroundProcess;
-    readonly proc: ReturnType<typeof Bun.spawn>;
+    readonly proc: Bun.Subprocess;
     readonly cmd: string;
     readonly stdout: ReadableStream<Uint8Array>;
     readonly stderr: ReadableStream<Uint8Array>;
@@ -716,7 +728,7 @@ export class ProcessManager {
     if (observerFailed) void owner.stop().catch(() => logger.warn('Managed output observer child cleanup could not be confirmed', { processId: id }));
 
     // Reject the spawn promise if the process errors immediately (ENOENT/EACCES
-    // on the child process level), the outer try/catch handles Bun.spawn throws;
+    // on the child process level), the outer try/catch handles spawnContained throws;
     // this handles async failures surfaced via proc.exited rejecting.
     void collectionPromise.catch((error) => {
       logger.warn('Background process output collection failed', { processId: id, error: summarizeError(error) });
@@ -1226,12 +1238,12 @@ export function describeProcessStatus(entry: BackgroundProcess): string {
  * Reads the terminating signal off a finished Bun subprocess handle without
  * asserting a shape the runtime does not guarantee.
  */
-function readSignalCode(proc: ReturnType<typeof Bun.spawn>): string | null {
+function readSignalCode(proc: Bun.Subprocess): string | null {
   const candidate = (proc as unknown as { signalCode?: unknown }).signalCode;
   return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
 }
 
-function killTrackedProcess(proc: ReturnType<typeof Bun.spawn>, signal: Parameters<ReturnType<typeof Bun.spawn>['kill']>[0], id: string): void {
+function killTrackedProcess(proc: Bun.Subprocess, signal: Parameters<Bun.Subprocess['kill']>[0], id: string): void {
   try {
     proc.kill(signal);
   } catch (error) {

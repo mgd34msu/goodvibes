@@ -99,7 +99,8 @@ export interface CachePolicyReader {
  *
  * `config` is optional so a provider constructed without one (a direct
  * construction in a test, an embedder wiring only an API key) keeps the shipped
- * defaults: caching on, at the provider's longest stable TTL.
+ * defaults: caching on, at the provider's default stable TTL ('5m', 1.25x write
+ * cost; '1h' remains explicitly selectable via `cache.stableTtl`).
  */
 export function resolveCacheStrategy(
   context: CacheContext,

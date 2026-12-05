@@ -227,7 +227,19 @@ export function bridgeContractQuestionsToInbox(
     withdrawWhere((item) => item.metadata?.['contractId'] === contractId, reason);
     if (!contract || !inbox.retireContractApprovals) return;
     const agentIds = collectContractAgentIds(contract);
-    const sessionId = contract.durableAdmission !== undefined ? contract.sessionId : undefined;
+    const dedicatedWorkSession = contract.durableAdmission !== undefined
+      && contract.sessionId.endsWith(`:${contract.durableAdmission.key.workId}`);
+    let sharedWithActiveContract = false;
+    if (dedicatedWorkSession) {
+      try {
+        sharedWithActiveContract = contracts.list({ includeTerminal: false }).some(
+          (other) => other.id !== contract.id && other.sessionId === contract.sessionId,
+        );
+      } catch {
+        sharedWithActiveContract = true;
+      }
+    }
+    const sessionId = dedicatedWorkSession && !sharedWithActiveContract ? contract.sessionId : undefined;
     try {
       const pending = inbox.retireContractApprovals({
         ...(sessionId !== undefined ? { sessionId } : {}),

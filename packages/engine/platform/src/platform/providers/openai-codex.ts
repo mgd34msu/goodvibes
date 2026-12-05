@@ -100,6 +100,7 @@ function normalizeOpenAIModel(model: string): string {
 }
 
 type ResponsesInputItem =
+  | { role: 'developer'; content: Array<{ type: 'input_text'; text: string }> }
   | { role: 'user'; content: Array<{ type: 'input_text'; text: string } | { type: 'input_image'; image_url: string; detail: 'auto' }> }
   | { type: 'reasoning'; id?: string | undefined; summary?: readonly Record<string, unknown>[] | undefined; encrypted_content?: string | undefined }
   | { type: 'message'; role: 'assistant'; content: Array<{ type: 'output_text'; text: string; annotations: [] }>; status: 'completed'; id: string }
@@ -245,12 +246,23 @@ export async function chatWithOpenAICodex(
       const accountId = extractAccountId(accessToken);
       const instructions = params.systemPrompt?.trim() || 'You are a helpful assistant.';
       const model = normalizeOpenAIModel(params.model);
+      const inputItems = buildResponsesInput(params.messages);
+      const trimmedDynamic = params.dynamicSystemPrompt?.trim() || undefined;
+      if (trimmedDynamic) {
+        const lastIdx = inputItems.length - 1;
+        const devItem: ResponsesInputItem = { role: 'developer', content: [{ type: 'input_text', text: trimmedDynamic }] };
+        if (lastIdx >= 0 && 'role' in inputItems[lastIdx]! && inputItems[lastIdx]!.role === 'user') {
+          inputItems.splice(lastIdx, 0, devItem);
+        } else {
+          inputItems.push(devItem);
+        }
+      }
       const body = {
         model,
         store: false,
         stream: true,
         instructions,
-        input: buildResponsesInput(params.messages),
+        input: inputItems,
         text: { verbosity: 'medium' },
         include: ['reasoning.encrypted_content'],
         prompt_cache_key: sessionId,

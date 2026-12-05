@@ -68,13 +68,40 @@ function copyDefinedEnv(source: Readonly<Record<string, string | undefined>>): R
   return out;
 }
 
+const STRIPPED_ENV_VAR_NAMES_UPPER: ReadonlySet<string> = new Set(
+  [...CLAUDE_HOST_SESSION_ENV_VARS, ...FORBIDDEN_CLAUDE_PROXY_ENV_VARS].map((name) => name.toUpperCase()),
+);
+
+/**
+ * Strip all nested host-session variables and forbidden proxy override
+ * variables case-insensitively so Windows case-variant env keys (e.g.
+ * `anthropic_base_url`, `ClaudeCode`) can never slip through.
+ */
+function stripForbiddenEnvVars(env: Record<string, string>): void {
+  for (const key of Object.keys(env)) {
+    if (STRIPPED_ENV_VAR_NAMES_UPPER.has(key.toUpperCase())) {
+      delete env[key];
+    }
+  }
+}
+
+function deleteEnvKeyCaseInsensitive(env: Record<string, string>, targetUpper: string): void {
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === targetUpper) {
+      delete env[key];
+    }
+  }
+}
+
 /**
  * Build a ToS-safe environment for hosting Claude Code via the official
- * `@anthropic-ai/claude-agent-sdk`.
+ * `@anthropic-ai/claude-agent-sdk` or Claude-backed ACP adapters (e.g.
+ * `claude-code-acp`).
  *
- * - Strips all 13 nested host-session variables (`CLAUDECODE`, etc. + `ELECTRON_RUN_AS_NODE`).
- * - Strips `ANTHROPIC_BASE_URL` (from both inherited env and `extraEnv`) to forbid
- *   API proxying/MITM.
+ * - Strips all 13 nested host-session variables (`CLAUDECODE`, etc. + `ELECTRON_RUN_AS_NODE`)
+ *   case-insensitively.
+ * - Strips `ANTHROPIC_BASE_URL` (from both inherited env and `extraEnv`,
+ *   case-insensitively) to forbid API proxying/MITM.
  * - Preserves `HOME` verbatim so macOS Keychain and vendor CLI login work.
  * - Preserves inherited `CLAUDE_CONFIG_DIR` or applies `options.claudeConfigDir`.
  * - Sets `CLAUDE_CODE_ENTRYPOINT` to `'goodvibes'`.
@@ -89,7 +116,7 @@ export function sanitizeClaudeHostEnvironment(
   if (options.extraEnv) {
     for (const [key, value] of Object.entries(options.extraEnv)) {
       // Never allow caller extraEnv to overwrite HOME (breaks macOS Keychain login).
-      if (key === 'HOME') continue;
+      if (key.toUpperCase() === 'HOME') continue;
       if (value === undefined) {
         delete env[key];
       } else {
@@ -98,12 +125,7 @@ export function sanitizeClaudeHostEnvironment(
     }
   }
 
-  for (const name of CLAUDE_HOST_SESSION_ENV_VARS) {
-    delete env[name];
-  }
-  for (const name of FORBIDDEN_CLAUDE_PROXY_ENV_VARS) {
-    delete env[name];
-  }
+  stripForbiddenEnvVars(env);
 
   if (originalHome !== undefined) {
     env['HOME'] = originalHome;
@@ -111,10 +133,12 @@ export function sanitizeClaudeHostEnvironment(
 
   const explicitConfigDir = options.claudeConfigDir?.trim();
   if (explicitConfigDir) {
+    deleteEnvKeyCaseInsensitive(env, 'CLAUDE_CONFIG_DIR');
     env['CLAUDE_CONFIG_DIR'] = explicitConfigDir;
   }
 
   // Always identify honestly as GoodVibes.
+  deleteEnvKeyCaseInsensitive(env, 'CLAUDE_CODE_ENTRYPOINT');
   env['CLAUDE_CODE_ENTRYPOINT'] = CLAUDE_CODE_ENTRYPOINT_VALUE;
   return env;
 }
@@ -122,13 +146,18 @@ export function sanitizeClaudeHostEnvironment(
 /**
  * Build a sanitized environment for any hosted CLI harness (`claude-code`,
  * `codex`, `antigravity`, `opencode`, `acp`).
+ *
+ * Unconditionally strips `FORBIDDEN_CLAUDE_PROXY_ENV_VARS` (`ANTHROPIC_BASE_URL`)
+ * and nested host-session variables case-insensitively for all harnesses.
+ * Both `'claude-code'` and `'acp'` (which may host `claude-code-acp`) route
+ * through {@link sanitizeClaudeHostEnvironment}.
  */
 export function sanitizeHarnessEnvironment(
   harnessId: HostedHarnessId,
   baseEnv: Readonly<Record<string, string | undefined>> = process.env,
   options: SanitizeHarnessEnvOptions = {},
 ): Record<string, string> {
-  if (harnessId === 'claude-code') {
+  if (harnessId === 'claude-code' || harnessId === 'acp') {
     return sanitizeClaudeHostEnvironment(baseEnv, options);
   }
 
@@ -137,7 +166,7 @@ export function sanitizeHarnessEnvironment(
 
   if (options.extraEnv) {
     for (const [key, value] of Object.entries(options.extraEnv)) {
-      if (key === 'HOME') continue;
+      if (key.toUpperCase() === 'HOME') continue;
       if (value === undefined) {
         delete env[key];
       } else {
@@ -146,9 +175,7 @@ export function sanitizeHarnessEnvironment(
     }
   }
 
-  for (const name of CLAUDE_HOST_SESSION_ENV_VARS) {
-    delete env[name];
-  }
+  stripForbiddenEnvVars(env);
 
   if (originalHome !== undefined) {
     env['HOME'] = originalHome;

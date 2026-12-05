@@ -54,6 +54,7 @@ import {
 import { mapOpenAIStopReason } from './stop-reason-maps.js';
 import { resolveEffortForRequest, resolveReasoningEffortSpec } from './reasoning-effort-families.js';
 import { computeStablePromptCacheKey } from './prompt-cache-warming.js';
+import { buildInlineReasoningEffortMarker, withInlineReasoningEffortMarker } from './inline-reasoning.js';
 import { reasoningEffortLevels } from './reasoning-effort.js';
 import { reasoningRejectionHint } from './reasoning-rejection-hint.js';
 
@@ -176,6 +177,8 @@ export interface OpenAICompatOptions {
   cacheCapability?: ProviderCacheCapability | undefined;
   /** Emit a deterministic `prompt_cache_key` (independent of reasoning effort) when systemPrompt is present. */
   enablePromptCacheKey?: boolean | undefined;
+  /** Place `dynamicSystemPrompt` as a trailing uncached system message (OpenAI / Copilot OpenAI models). */
+  trailingDynamicSystem?: boolean | undefined;
 }
 
 /**
@@ -189,6 +192,7 @@ export interface CompatChatRequestShape {
   readonly reasoningFormat: NonNullable<OpenAICompatOptions['reasoningFormat']>;
   readonly cacheCapability: ProviderCacheCapability;
   readonly enablePromptCacheKey?: boolean | undefined;
+  readonly trailingDynamicSystem?: boolean | undefined;
 }
 
 /**
@@ -199,7 +203,7 @@ export interface CompatChatRequestShape {
  */
 export function buildCompatChatRequest(
   shape: CompatChatRequestShape,
-  params: Pick<ChatRequest, 'messages' | 'tools' | 'toolChoice' | 'maxTokens' | 'systemPrompt' | 'reasoningEffort' | 'reasoningEffortSpec' | 'reasoningSummary'>,
+  params: Pick<ChatRequest, 'messages' | 'tools' | 'toolChoice' | 'maxTokens' | 'systemPrompt' | 'dynamicSystemPrompt' | 'reasoningEffort' | 'previousReasoningEffort' | 'reasoningEffortSpec' | 'reasoningSummary'>,
   model: string,
 ): { readonly body: Record<string, unknown>; readonly headers: Record<string, string>; readonly effortValue: string | undefined } {
   const tools = params.tools && params.tools.length > 0 ? toOpenAITools(params.tools) : undefined;
@@ -215,9 +219,20 @@ export function buildCompatChatRequest(
   // `reasoning_effort` avoids 400 rejections on non-reasoning models behind
   // Copilot and other OpenAI-compatible gateways (matching openai.ts).
   const sendReasoningEffort = resolved.spec.source !== 'fallback' ? effortValue : undefined;
+  const effortMarker = buildInlineReasoningEffortMarker(
+    params.reasoningEffort,
+    params.previousReasoningEffort,
+    params.messages.length >= 2,
+  );
+  const effectiveDynamicSystem = withInlineReasoningEffortMarker(params.dynamicSystemPrompt, effortMarker);
   const body: Record<string, unknown> = {
     model,
-    messages: toOpenAIMessages(params.messages, params.systemPrompt),
+    messages: toOpenAIMessages(
+      params.messages,
+      params.systemPrompt,
+      effectiveDynamicSystem,
+      shape.trailingDynamicSystem ? { trailingDynamicSystem: true } : undefined,
+    ),
     ...(tools ? { tools } : {}),
     ...(tools && params.toolChoice === 'none' ? { tool_choice: 'none' } : {}),
     ...(params.maxTokens ? { max_tokens: params.maxTokens } : {}),
@@ -310,6 +325,7 @@ export class OpenAICompatProvider implements LLMProvider {
   private readonly declaredModels: readonly string[];
   private readonly modelsCachePath: string | undefined;
   private readonly enablePromptCacheKey: boolean;
+  private readonly trailingDynamicSystem: boolean;
 
   constructor(opts: OpenAICompatOptions) {
     this.name = opts.name;
@@ -334,6 +350,7 @@ export class OpenAICompatProvider implements LLMProvider {
     this.reasoningFormat = opts.reasoningFormat ?? 'none';
     this.cacheCapability = opts.cacheCapability ?? getCacheCapability(opts.name);
     this.enablePromptCacheKey = opts.enablePromptCacheKey ?? false;
+    this.trailingDynamicSystem = opts.trailingDynamicSystem ?? false;
     this.authEnvVars = opts.authEnvVars ?? [];
     this.serviceNames = opts.serviceNames ?? [];
     this.subscriptionProviderId = opts.subscriptionProviderId;
@@ -489,7 +506,7 @@ export class OpenAICompatProvider implements LLMProvider {
       const requestFingerprint = buildChatRequestFingerprint(params, selectedModel);
 
       const { body: requestBody, headers: requestHeaders, effortValue } = buildCompatChatRequest(
-        { name: this.name, reasoningFormat: this.reasoningFormat, cacheCapability: this.cacheCapability, enablePromptCacheKey: this.enablePromptCacheKey },
+        { name: this.name, reasoningFormat: this.reasoningFormat, cacheCapability: this.cacheCapability, enablePromptCacheKey: this.enablePromptCacheKey, trailingDynamicSystem: this.trailingDynamicSystem },
         params,
         selectedModel,
       );

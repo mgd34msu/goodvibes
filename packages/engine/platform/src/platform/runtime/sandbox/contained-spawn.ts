@@ -57,6 +57,50 @@ export interface ContainedSpawn {
   readonly containment: Containment;
 }
 
+export type ContainedBackend = 'bubblewrap' | 'seatbelt' | 'host' | 'pre-wrapped';
+
+export type SpawnSandboxPolicy = 'contain' | 'pre-wrapped' | 'host';
+
+export type ContainedStdioInput = 'pipe' | 'ignore' | 'inherit' | Uint8Array;
+export type ContainedStdioOutput = 'pipe' | 'ignore' | 'inherit';
+
+export interface ContainedProcessSpawn {
+  readonly argv: readonly string[];
+  /** Optional trusted workspace root distinct from `cwd` (prevents untrusted read-only `cwd` from being treated as workspace). */
+  readonly workspaceDir?: string | undefined;
+  readonly cwd: string;
+  /** `scrubbed`: PATH, locale, TZ and TERM only, with HOME pointing at the boundary's private home. */
+  readonly env: 'scrubbed' | Readonly<Record<string, string | undefined>>;
+  readonly stdin?: ContainedStdioInput | undefined;
+  readonly stdout?: ContainedStdioOutput | undefined;
+  readonly stderr?: ContainedStdioOutput | undefined;
+  readonly detached?: boolean | undefined;
+  readonly origin: ProgramOrigin;
+  readonly containment: Containment;
+  /**
+   * How this spawn applies OS containment:
+   * - `'contain'` (default): automatically wraps `argv` in bubblewrap/Seatbelt using `containment`.
+   * - `'pre-wrapped'`: `argv` is already wrapped in a sandbox boundary computed upstream; strips dynamic-linker env vars without double-wrapping.
+   * - `'host'`: explicitly runs on the host (e.g., interactive/networked vendor CLIs or upstream-governed commands); refuses if `boundary: 'required'` or `network: 'off'`.
+   */
+  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+}
+
+export interface ContainedProcess {
+  readonly child: Bun.Subprocess;
+  readonly pid: number;
+  readonly stdin: Bun.Subprocess['stdin'];
+  readonly stdout: Bun.Subprocess['stdout'];
+  readonly stderr: Bun.Subprocess['stderr'];
+  readonly exited: Promise<number>;
+  readonly exitCode: number | null;
+  readonly signalCode: Bun.Subprocess['signalCode'];
+  kill(signal?: Parameters<Bun.Subprocess['kill']>[0]): void;
+  unref(): void;
+  /** What actually applied; a handle is trusted only as far as this says. */
+  readonly applied: { readonly backend: ContainedBackend; readonly network: 'off' | 'on' };
+}
+
 export interface ContainedResult {
   readonly exitCode: number | null;
   readonly stdout: string;
@@ -86,11 +130,27 @@ function scrubbedEnv(): Record<string, string> {
   return env;
 }
 
+function compactEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined) clean[key] = value;
+  }
+  return clean;
+}
+
 const INSTALL_BUBBLEWRAP = 'Install bubblewrap (the bwrap program) so the program can run inside a boundary.';
+
+interface ContainmentPlanInput {
+  readonly argv: readonly string[];
+  readonly workspaceDir?: string | undefined;
+  readonly cwd: string;
+  readonly origin: ProgramOrigin;
+  readonly containment: Containment;
+}
 
 /** Where the program runs: the argv to start, and what will apply. Throws when the containment cannot be met. */
 function plan(
-  spawn: ContainedSpawn,
+  spawn: ContainmentPlanInput,
   privateTmpDir?: string | undefined,
 ): { readonly argv: readonly string[]; readonly applied: ContainedResult['applied'] } {
   const [command, ...args] = spawn.argv;
@@ -303,4 +363,158 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
     }
     span?.end();
   }
+}
+
+/**
+ * Start a long-lived or streaming program through the single containment boundary.
+ *
+ * Callers declare `origin`, `containment` (`writable`, `network`, `boundary`,
+ * `reason`), and optionally `sandboxPolicy`:
+ * - `'contain'` (default): applies bubblewrap/Seatbelt containment automatically.
+ * - `'pre-wrapped'`: the caller already wrapped `argv` in a sandbox boundary;
+ *   strips dynamic-linker variables without double-wrapping.
+ * - `'host'`: explicitly runs on the host (e.g., interactive/networked vendor CLIs
+ *   or upstream-governed commands); still refuses `boundary: 'required'` or
+ *   `network: 'off'`.
+ */
+export function spawnContained(spawn: ContainedProcessSpawn): ContainedProcess {
+  if (spawn.argv[0] === undefined) throw new Error('spawnContained needs a program to run');
+  const policy: SpawnSandboxPolicy = spawn.sandboxPolicy ?? 'contain';
+
+  let seatbeltTmpDir: string | undefined;
+  let argv: readonly string[];
+  let applied: ContainedProcess['applied'];
+
+  if (policy === 'host') {
+    if (spawn.containment.boundary === 'required') {
+      sandboxExecutionsTotal.add(1, { sandbox_backend: 'none', outcome: 'refused' });
+      throw new ContainmentUnavailableError(
+        `The ${spawn.origin}'s program was not run: ${spawn.containment.reason}, and a host spawn cannot satisfy a required boundary.`,
+        INSTALL_BUBBLEWRAP,
+      );
+    }
+    if (spawn.containment.network === 'off') {
+      sandboxExecutionsTotal.add(1, { sandbox_backend: 'none', outcome: 'refused' });
+      throw new ContainmentUnavailableError(
+        `The ${spawn.origin}'s program was not run: ${spawn.containment.reason}, with no network, and a host process cannot be kept off the network.`,
+        INSTALL_BUBBLEWRAP,
+      );
+    }
+    argv = [...spawn.argv];
+    applied = { backend: 'host', network: 'on' };
+  } else if (policy === 'pre-wrapped') {
+    argv = [...spawn.argv];
+    applied = { backend: 'pre-wrapped', network: spawn.containment.network };
+  } else {
+    const availability = hostSandboxAvailability();
+    seatbeltTmpDir = availability.available && availability.backend === 'seatbelt' && availability.seatbeltPath
+      ? mkdtempSync(join(tmpdir(), 'goodvibes-contained-tmp-'))
+      : undefined;
+    try {
+      const planned = plan(spawn, seatbeltTmpDir);
+      argv = planned.argv;
+      applied = planned.applied;
+    } catch (error: unknown) {
+      if (seatbeltTmpDir) {
+        try { rmSync(seatbeltTmpDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+      }
+      if (error instanceof ContainmentUnavailableError) {
+        sandboxExecutionsTotal.add(1, { sandbox_backend: 'none', outcome: 'refused' });
+      }
+      throw error;
+    }
+  }
+
+  const cleanupSeatbeltTmp = (): void => {
+    if (!seatbeltTmpDir) return;
+    const dir = seatbeltTmpDir;
+    seatbeltTmpDir = undefined;
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+  };
+
+  const tracer = platformTracer();
+  const span = tracer.enabled
+    ? tracer.startSpan('sandbox.spawn_contained', {
+        attributes: {
+          'sandbox.backend': applied.backend,
+          'sandbox.network': applied.network,
+          'sandbox.origin': spawn.origin,
+          'sandbox.policy': policy,
+        },
+      })
+    : null;
+
+  const rawEnv = spawn.env === 'scrubbed' ? scrubbedEnv() : compactEnv(spawn.env);
+  const envWithTmp = seatbeltTmpDir
+    ? { ...rawEnv, TMPDIR: seatbeltTmpDir, TEMP: seatbeltTmpDir, TMP: seatbeltTmpDir }
+    : rawEnv;
+  const spawnEnv = applied.backend === 'bubblewrap' || applied.backend === 'seatbelt' || applied.backend === 'pre-wrapped'
+    ? stripDynamicLinkerEnv(envWithTmp)
+    : envWithTmp;
+
+  let child: Bun.Subprocess;
+  try {
+    child = Bun.spawn([...argv], {
+      cwd: spawn.cwd,
+      env: spawnEnv,
+      stdin: spawn.stdin ?? 'ignore',
+      stdout: spawn.stdout ?? 'pipe',
+      stderr: spawn.stderr ?? 'pipe',
+      ...(spawn.detached !== undefined ? { detached: spawn.detached } : {}),
+    });
+  } catch (error: unknown) {
+    cleanupSeatbeltTmp();
+    sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome: 'error' });
+    if (span) {
+      if (error instanceof Error) span.recordException(error);
+      else span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
+      span.end();
+    }
+    throw error;
+  }
+
+  void child.exited.then(
+    (code) => {
+      cleanupSeatbeltTmp();
+      const outcome = code === 0 ? 'ok' : child.signalCode !== null ? 'aborted' : 'nonzero';
+      sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome });
+      if (span) {
+        if (child.signalCode === null) span.setAttribute('process.exit_code', code);
+        span.setStatus({ code: code === 0 ? SpanStatusCode.OK : SpanStatusCode.ERROR });
+        span.end();
+      }
+    },
+    (error: unknown) => {
+      cleanupSeatbeltTmp();
+      sandboxExecutionsTotal.add(1, { sandbox_backend: applied.backend, outcome: 'error' });
+      if (span) {
+        if (error instanceof Error) span.recordException(error);
+        else span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
+        span.end();
+      }
+    },
+  );
+
+  const frozenApplied = Object.freeze(applied);
+  return {
+    child,
+    pid: child.pid,
+    stdin: child.stdin,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    exited: child.exited,
+    get exitCode(): number | null {
+      return child.exitCode;
+    },
+    get signalCode(): Bun.Subprocess['signalCode'] {
+      return child.signalCode;
+    },
+    kill(signal?: Parameters<Bun.Subprocess['kill']>[0]): void {
+      child.kill(signal);
+    },
+    unref(): void {
+      child.unref();
+    },
+    applied: frozenApplied,
+  };
 }

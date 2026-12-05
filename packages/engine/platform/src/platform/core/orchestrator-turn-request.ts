@@ -47,6 +47,7 @@ import {
   cloneProviderMessages,
   resolveEffectiveToolProfile,
   resolveModelPoolPromptBlock,
+  resolvePreviousReasoningEffort,
   type OrchestratorTurnLoopContext,
 } from './orchestrator-turn-loop-types.js';
 
@@ -468,6 +469,9 @@ export async function attemptTurnModelRequest(
 
   const tokenLimits = context.providerRegistry.getTokenLimitsForModel(state.model);
   const resolvedSystemPrompt = await resolveSystemPrompt(context.getSystemPrompt, signal);
+  const resolvedDynamicSystemPrompt = context.getDynamicSystemPrompt
+    ? (await resolveSystemPrompt(async (s) => (await context.getDynamicSystemPrompt!(s)) ?? '', signal)).trim() || undefined
+    : undefined;
   assertActiveTurn();
   const baseSystemPromptForCall = appendGoodVibesRuntimeAwarenessPrompt(resolvedSystemPrompt);
   const composedBaseSystemPrompt = baseSystemPromptForCall
@@ -551,6 +555,13 @@ export async function attemptTurnModelRequest(
       context.toolRegistry.setToolProfile(effectiveToolProfile);
     }
     state.toolDefinitions = context.toolRegistry.getModelToolDefinitions(effectiveToolProfile);
+    const resolvedReasoning = turnReasoning();
+    const previousReasoningEffort = resolvePreviousReasoningEffort(
+      context.conversation,
+      context.sessionId,
+      state.model.registryKey,
+      resolvedReasoning.reasoningEffort,
+    );
     response = await chat({
       model: state.model.id,
       messages: appendPreLlmHookContext(
@@ -563,8 +574,10 @@ export async function attemptTurnModelRequest(
       tools: state.toolDefinitions.length > 0 ? state.toolDefinitions : undefined,
       ...(request.tools ? {} : { toolChoice: 'none' as const }),
       systemPrompt: effectiveSystemPrompt,
+      ...(resolvedDynamicSystemPrompt ? { dynamicSystemPrompt: resolvedDynamicSystemPrompt } : {}),
       ...((tokenLimits.maxOutputTokens ?? 0) > 0 ? { maxTokens: tokenLimits.maxOutputTokens } : {}),
-      ...turnReasoning(),
+      ...resolvedReasoning,
+      ...(previousReasoningEffort ? { previousReasoningEffort } : {}),
       signal,
       onDelta,
       // The turn loop owns retrying this request (with its retry event); the provider does not retry it again.

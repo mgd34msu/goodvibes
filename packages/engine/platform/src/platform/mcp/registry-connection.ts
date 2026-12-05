@@ -476,7 +476,7 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
           if (auth) {
             if (auth.status === 401 && serverConfig.url) {
               try {
-                const discovery = await discoverMcpOAuth(serverConfig.url, auth.challenge, { timeoutMs: 5_000 });
+                const discovery = await discoverMcpOAuth(auth.resourceUrl ?? serverConfig.url, auth.challenge, { timeoutMs: 5_000 });
                 if (state.serverConfigs.get(name) === serverConfig) {
                   state.oauthDiscoveryByServer.set(name, discovery);
                   logger.info('McpRegistry: discovered OAuth metadata for 401 MCP server', {

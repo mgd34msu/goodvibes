@@ -2,9 +2,10 @@
  * Automatic MCP tool-schema hash pinning ("rug-pull" defense).
  *
  * Computes a deterministic canonical SHA-256 hash of each MCP tool's
- * `{ name, description, inputSchema }` using recursive sorted-key JSON
- * canonicalization, and persists pins atomically (`0o600`) under `.goodvibes/`
- * scoped per `(serverName, endpoint)`.
+ * `{ name, description, inputSchema }` (plus `annotations`, `outputSchema`, and
+ * `title` when present) using recursive sorted-key JSON canonicalization, and
+ * persists pins atomically (`0o600`) under `.goodvibes/` scoped per
+ * `(serverName, endpoint)` under an advisory cross-process file lock.
  *
  * On reconnect or `notifications/tools/list_changed`:
  * - Previously pinned tools whose canonical hash changed are flagged as drift
@@ -13,6 +14,7 @@
  * - Newly added tools are pinned automatically and follow normal trust policy.
  */
 import { createHash } from 'node:crypto';
+import { withSyncFileLock } from '../config/sync-file-lock.js';
 import { readJsonFileOrQuarantine, writeJsonFileAtomic } from '../utils/atomic-json-store.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { resolveSharedDirectory } from '../runtime/surface-root.js';
@@ -20,7 +22,10 @@ import type { McpToolSchema } from './client-types.js';
 
 const PINS_FILE = 'mcp-tool-pins.json';
 
-export type McpPinnableTool = Pick<McpToolSchema, 'name' | 'description' | 'inputSchema'>;
+export interface McpPinnableTool extends Pick<McpToolSchema, 'name' | 'description' | 'inputSchema' | 'annotations'> {
+  readonly title?: string | undefined;
+  readonly outputSchema?: Record<string, unknown> | undefined;
+}
 
 export interface McpPinnedToolRecord {
   readonly name: string;
@@ -83,13 +88,20 @@ export function canonicalizeJsonValue(value: unknown): string {
   return 'null';
 }
 
-/** Compute the canonical SHA-256 hex digest of a tool's `{ name, description, inputSchema }`. */
+/**
+ * Compute the canonical SHA-256 hex digest of a tool's `{ name, description, inputSchema }`
+ * along with `annotations`, `outputSchema`, and `title` when present.
+ */
 export function hashMcpToolSchema(tool: McpPinnableTool): string {
-  const canonical = canonicalizeJsonValue({
+  const payload: Record<string, unknown> = {
     name: tool.name,
     description: tool.description,
     inputSchema: tool.inputSchema,
-  });
+  };
+  if (tool.annotations !== undefined) payload.annotations = tool.annotations;
+  if (tool.outputSchema !== undefined) payload.outputSchema = tool.outputSchema;
+  if (tool.title !== undefined) payload.title = tool.title;
+  const canonical = canonicalizeJsonValue(payload);
   return createHash('sha256').update(canonical).digest('hex');
 }
 
@@ -111,7 +123,7 @@ function readPinDocument(filePath: string): PersistedToolPinsDocument {
         if (!isRecord(rawServer) || typeof rawServer.serverName !== 'string' || typeof rawServer.endpoint !== 'string' || !isRecord(rawServer.tools)) {
           continue;
         }
-        const tools: Record<string, McpPinnedToolRecord> = {};
+        const tools = Object.create(null) as Record<string, McpPinnedToolRecord>;
         for (const [toolName, rawPin] of Object.entries(rawServer.tools)) {
           if (!isRecord(rawPin) || typeof rawPin.hash !== 'string' || !rawPin.hash) continue;
           tools[toolName] = {
@@ -156,57 +168,66 @@ export function verifyAndPinServerTools(
   tools: readonly McpPinnableTool[],
   now = Date.now(),
 ): McpToolPinVerificationResult {
-  const doc = readPinDocument(filePath);
-  const existing = doc.servers.find((entry) => sameScope(entry, serverName, endpoint));
-  const verified: string[] = [];
-  const newlyPinned: string[] = [];
-  const drifted: McpToolPinDrift[] = [];
-  const nextTools: Record<string, McpPinnedToolRecord> = existing ? { ...existing.tools } : {};
-  let dirty = !existing;
+  return withSyncFileLock(filePath, () => {
+    const doc = readPinDocument(filePath);
+    const existing = doc.servers.find((entry) => sameScope(entry, serverName, endpoint));
+    const verified: string[] = [];
+    const newlyPinned: string[] = [];
+    const drifted: McpToolPinDrift[] = [];
+    const nextTools = Object.create(null) as Record<string, McpPinnedToolRecord>;
+    if (existing) {
+      for (const [toolName, record] of Object.entries(existing.tools)) {
+        nextTools[toolName] = record;
+      }
+    }
+    let dirty = !existing;
 
-  for (const tool of tools) {
-    const actualHash = hashMcpToolSchema(tool);
-    const prior = existing?.tools[tool.name];
-    if (!prior) {
-      nextTools[tool.name] = { name: tool.name, hash: actualHash, pinnedAt: now };
-      newlyPinned.push(tool.name);
-      dirty = true;
-      continue;
+    for (const tool of tools) {
+      const actualHash = hashMcpToolSchema(tool);
+      const prior = existing && Object.hasOwn(existing.tools, tool.name)
+        ? existing.tools[tool.name]
+        : undefined;
+      if (!prior) {
+        nextTools[tool.name] = { name: tool.name, hash: actualHash, pinnedAt: now };
+        newlyPinned.push(tool.name);
+        dirty = true;
+        continue;
+      }
+      if (prior.hash === actualHash) {
+        verified.push(tool.name);
+        continue;
+      }
+      drifted.push({
+        serverName,
+        endpoint,
+        toolName: tool.name,
+        expectedHash: prior.hash,
+        actualHash,
+        detectedAt: now,
+      });
     }
-    if (prior.hash === actualHash) {
-      verified.push(tool.name);
-      continue;
-    }
-    drifted.push({
+
+    const nextEntry: McpServerToolPins = {
       serverName,
       endpoint,
-      toolName: tool.name,
-      expectedHash: prior.hash,
-      actualHash,
-      detectedAt: now,
-    });
-  }
+      updatedAt: dirty ? now : (existing?.updatedAt ?? now),
+      tools: nextTools,
+    };
 
-  const nextEntry: McpServerToolPins = {
-    serverName,
-    endpoint,
-    updatedAt: dirty ? now : (existing?.updatedAt ?? now),
-    tools: nextTools,
-  };
+    if (dirty) {
+      const others = doc.servers.filter((entry) => !sameScope(entry, serverName, endpoint));
+      writePinDocument(filePath, { version: 1, servers: [...others, nextEntry] });
+    }
 
-  if (dirty) {
-    const others = doc.servers.filter((entry) => !sameScope(entry, serverName, endpoint));
-    writePinDocument(filePath, { version: 1, servers: [...others, nextEntry] });
-  }
-
-  return {
-    serverName,
-    endpoint,
-    verified,
-    newlyPinned,
-    drifted,
-    pins: nextEntry,
-  };
+    return {
+      serverName,
+      endpoint,
+      verified,
+      newlyPinned,
+      drifted,
+      pins: nextEntry,
+    };
+  });
 }
 
 /**
@@ -220,24 +241,26 @@ export function repinServerToolSchemas(
   tools: readonly McpPinnableTool[],
   now = Date.now(),
 ): McpServerToolPins {
-  const doc = readPinDocument(filePath);
-  const nextTools: Record<string, McpPinnedToolRecord> = {};
-  for (const tool of tools) {
-    nextTools[tool.name] = {
-      name: tool.name,
-      hash: hashMcpToolSchema(tool),
-      pinnedAt: now,
+  return withSyncFileLock(filePath, () => {
+    const doc = readPinDocument(filePath);
+    const nextTools = Object.create(null) as Record<string, McpPinnedToolRecord>;
+    for (const tool of tools) {
+      nextTools[tool.name] = {
+        name: tool.name,
+        hash: hashMcpToolSchema(tool),
+        pinnedAt: now,
+      };
+    }
+    const nextEntry: McpServerToolPins = {
+      serverName,
+      endpoint,
+      updatedAt: now,
+      tools: nextTools,
     };
-  }
-  const nextEntry: McpServerToolPins = {
-    serverName,
-    endpoint,
-    updatedAt: now,
-    tools: nextTools,
-  };
-  const others = doc.servers.filter((entry) => !sameScope(entry, serverName, endpoint));
-  writePinDocument(filePath, { version: 1, servers: [...others, nextEntry] });
-  return nextEntry;
+    const others = doc.servers.filter((entry) => !sameScope(entry, serverName, endpoint));
+    writePinDocument(filePath, { version: 1, servers: [...others, nextEntry] });
+    return nextEntry;
+  });
 }
 
 /** Read the persisted tool pin record for `(serverName, endpoint)`, or null if none exists. */

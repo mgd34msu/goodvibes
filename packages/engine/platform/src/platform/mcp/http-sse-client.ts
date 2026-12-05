@@ -34,6 +34,26 @@ export const MCP_HTTP_SSE_REVISION = '2024-11-05';
 /** Cloud metadata IP in CGNAT space refused alongside 169.254.169.254. */
 const CGNAT_CLOUD_METADATA_IP = '100.100.100.200';
 const MAX_JSON_RESPONSE_BYTES = 64 * 1024 * 1024;
+/** Maximum buffered bytes for a single SSE frame or unterminated line before refusing the stream. */
+export const DEFAULT_MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024;
+const AUTH_SCHEME_RE = /^[A-Za-z0-9._-]{1,32}$/;
+
+function sanitizeAuthScheme(challenge: string | null): string {
+  const raw = challenge?.trim().split(/[\s,]/, 1)[0] ?? '';
+  if (!raw) return '';
+  const truncated = raw.slice(0, 32);
+  return AUTH_SCHEME_RE.test(truncated) ? truncated : '';
+}
+
+function sanitizeResourceUrl(rawUrl: string | undefined): string | undefined {
+  if (rawUrl === undefined) return undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * The server refused the request for its credentials (HTTP 401 or 403). `authType`
@@ -57,12 +77,12 @@ export class McpHttpAuthError extends Error {
       readonly oauthDiscovery?: McpOAuthDiscoveryResult | undefined;
     },
   ) {
-    const scheme = challenge?.trim().split(/[\s,]/, 1)[0] ?? '';
+    const scheme = sanitizeAuthScheme(challenge);
     super(`MCP server '${serverName}': HTTP ${status} for '${method}': the server ${status === 401 ? 'wants credentials' : 'refused these credentials'}${scheme ? ` (${scheme})` : ''}. Set the server's credentials, then reconnect it.`);
     this.name = 'McpHttpAuthError';
     this.authType = scheme || 'unknown';
     this.challenge = challenge;
-    this.resourceUrl = details?.resourceUrl;
+    this.resourceUrl = sanitizeResourceUrl(details?.resourceUrl);
     this.oauthChallenge = parseWwwAuthenticateBearer(challenge) ?? undefined;
     this.oauthDiscovery = details?.oauthDiscovery;
   }
@@ -104,22 +124,67 @@ export interface SseEvent {
  */
 export class SseEventParser {
   private buffer = '';
+  private pendingCr = false;
+  private eventBytes = 0;
   private eventType = '';
   private dataLines: string[] = [];
   private lastId: string | undefined;
   private hasId = false;
   private retryMs: number | undefined;
 
+  constructor(private readonly maxEventBytes: number = DEFAULT_MAX_SSE_EVENT_BYTES) {}
+
+  private resetAfterOverflow(): never {
+    this.buffer = '';
+    this.pendingCr = false;
+    this.eventBytes = 0;
+    this.eventType = '';
+    this.dataLines = [];
+    this.hasId = false;
+    this.retryMs = undefined;
+    throw new Error(`MCP SSE event exceeds maximum size of ${this.maxEventBytes} bytes`);
+  }
+
   push(chunk: string): SseEvent[] {
-    this.buffer += chunk;
+    if (chunk.length === 0) return [];
+    let input = chunk;
+    if (this.pendingCr) {
+      this.pendingCr = false;
+      if (input.startsWith('\n')) {
+        input = input.slice(1);
+        if (input.length === 0) return [];
+      }
+    }
+    const combined = this.buffer + input;
+    this.buffer = '';
     const events: SseEvent[] = [];
-    for (;;) {
-      const match = /\r\n|\r|\n/.exec(this.buffer);
-      if (!match) break;
-      const line = this.buffer.slice(0, match.index);
-      this.buffer = this.buffer.slice(match.index + match[0].length);
+    let start = 0;
+
+    for (let i = 0; i < combined.length; i += 1) {
+      const code = combined.charCodeAt(i);
+      if (code !== 10 && code !== 13) continue;
+
+      const line = combined.slice(start, i);
+      if (code === 13) {
+        if (i + 1 < combined.length) {
+          if (combined.charCodeAt(i + 1) === 10) {
+            i += 1;
+          }
+        } else {
+          this.pendingCr = true;
+        }
+      }
+      start = i + 1;
+
       const emitted = this.processLine(line);
       if (emitted) events.push(emitted);
+    }
+
+    if (start < combined.length) {
+      this.buffer = combined.slice(start);
+      if (this.eventBytes + Buffer.byteLength(this.buffer, 'utf8') > this.maxEventBytes) {
+        this.resetAfterOverflow();
+      }
     }
     return events;
   }
@@ -128,7 +193,16 @@ export class SseEventParser {
     if (line === '') {
       return this.dispatchEvent();
     }
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    if (lineBytes > this.maxEventBytes) {
+      this.resetAfterOverflow();
+    }
     if (line.startsWith(':')) return null;
+
+    this.eventBytes += lineBytes + 1;
+    if (this.eventBytes > this.maxEventBytes) {
+      this.resetAfterOverflow();
+    }
 
     const colon = line.indexOf(':');
     const field = colon === -1 ? line : line.slice(0, colon);
@@ -165,6 +239,7 @@ export class SseEventParser {
     const id = this.hasId ? this.lastId : undefined;
     const retry = this.retryMs;
 
+    this.eventBytes = 0;
     this.eventType = '';
     this.dataLines = [];
     this.hasId = false;
@@ -331,16 +406,28 @@ export class McpHttpSseClient {
       response = await executePolicyCheck(() => this.fetchImpl(this.options.url, {
         method: 'GET',
         headers,
+        redirect: 'manual',
         signal: this.lifetime.signal,
       }), openSignal);
     } catch (error) {
       clearTimeout(timer);
+      this.closed = true;
+      this.lifetime.abort(error);
       throw error;
     }
 
+    if (response.status >= 300 && response.status < 400) {
+      clearTimeout(timer);
+      await response.body?.cancel().catch(() => undefined);
+      this.closed = true;
+      this.lifetime.abort();
+      throw new Error(`MCP server '${this.options.serverName}': legacy SSE GET received HTTP ${response.status} redirect, which is refused`);
+    }
     if (response.status === 401 || response.status === 403) {
       clearTimeout(timer);
       await response.body?.cancel().catch(() => undefined);
+      this.closed = true;
+      this.lifetime.abort();
       throw new McpHttpAuthError(this.options.serverName, 'GET', response.status, response.headers.get('www-authenticate'), {
         resourceUrl: this.options.url,
       });
@@ -348,12 +435,16 @@ export class McpHttpSseClient {
     if (!response.ok) {
       clearTimeout(timer);
       await response.body?.cancel().catch(() => undefined);
+      this.closed = true;
+      this.lifetime.abort();
       throw new Error(`MCP server '${this.options.serverName}': legacy SSE GET failed with HTTP ${response.status}`);
     }
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.includes('text/event-stream') || !response.body) {
       clearTimeout(timer);
       await response.body?.cancel().catch(() => undefined);
+      this.closed = true;
+      this.lifetime.abort();
       throw new Error(`MCP server '${this.options.serverName}': legacy SSE GET did not return text/event-stream`);
     }
 
@@ -553,12 +644,18 @@ export class McpHttpSseClient {
     };
     const merged = this.withConfiguredHeaders(headers);
     injectTraceContextHeaders(merged);
-    return executePolicyCheck(() => this.fetchImpl(target, {
+    const response = await executePolicyCheck(() => this.fetchImpl(target, {
       method: 'POST',
       headers: merged,
       body: JSON.stringify(body),
+      redirect: 'manual',
       signal,
     }), signal);
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`MCP server '${this.options.serverName}': legacy SSE POST received HTTP ${response.status} redirect, which is refused`);
+    }
+    return response;
   }
 
   private async runReadLoop(

@@ -209,13 +209,14 @@ export class LMStudioProvider implements LLMProvider {
     model: string,
     context: NativeChatContext,
   ): Promise<ChatResponse> {
+    const combinedSystemPrompt = [params.systemPrompt, params.dynamicSystemPrompt?.trim()].filter(Boolean).join('\n\n') || undefined;
     const body: Record<string, unknown> = {
       model,
       input: context.input,
       stream: true,
       // Nothing continues from this response, so LM Studio keeps no copy of the chat.
       store: false,
-      ...(params.systemPrompt ? { system_prompt: params.systemPrompt } : {}),
+      ...(combinedSystemPrompt ? { system_prompt: combinedSystemPrompt } : {}),
       ...(params.maxTokens ? { max_output_tokens: params.maxTokens } : {}),
       ...(mapNativeReasoningEffort(params.reasoningEffort) ? { reasoning: mapNativeReasoningEffort(params.reasoningEffort) } : {}),
     };
@@ -339,12 +340,13 @@ export class LMStudioProvider implements LLMProvider {
   ): Promise<ChatResponse> {
     const tools = buildResponsesTools(params.tools);
     const reasoning = buildResponsesReasoning(params.reasoningEffort);
+    const combinedInstructions = [params.systemPrompt?.trim(), params.dynamicSystemPrompt?.trim()].filter(Boolean).join('\n\n') || undefined;
     const body: Record<string, unknown> = {
       model,
       input: buildResponsesInput(params.messages),
       stream: true,
       store: false,
-      ...(params.systemPrompt?.trim() ? { instructions: params.systemPrompt.trim() } : {}),
+      ...(combinedInstructions ? { instructions: combinedInstructions } : {}),
       ...(params.maxTokens ? { max_output_tokens: params.maxTokens } : {}),
       ...(tools ? { tools, tool_choice: params.toolChoice === 'none' ? 'none' : 'auto', parallel_tool_calls: true } : {}),
       ...(reasoning ? { reasoning } : {}),

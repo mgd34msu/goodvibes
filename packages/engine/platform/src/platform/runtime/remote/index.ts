@@ -106,6 +106,7 @@ export type {
 export type { RemoteHostCredentialStore, RemoteHostLogger } from './host/context.js';
 export {
   buildSshToolShimRemoteCommand,
+  collectDaemonRemoteDiscoverySources,
   createMultiplexedShimTransport,
   createSshRemoteToolClient,
   createSshStdioTransport,
@@ -127,6 +128,8 @@ export type {
   ClusterDiscoveryNodeInput,
   ClusterGroupRuntimeDiscoverySource,
   ClusterPeerEndpointHint,
+  CollectedDaemonDiscoverySources,
+  DaemonPeerDiscoveryCaller,
   DiscoveredRemoteNode,
   DiscoverRemoteNodesOptions,
   DistributedPeerDiscoverySource,

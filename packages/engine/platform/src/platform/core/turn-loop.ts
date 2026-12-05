@@ -33,7 +33,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { classifyFailure, type FailureClassification } from '@goodvibes/engine/errors';
 import type { ToolCall, ToolResult } from '../types/tools.js';
-import { isBillingOrCreditError } from '../types/errors.js';
+import type { Outcome } from '@goodvibes/judgment';
+import { AppError, isBillingOrCreditError, peekRecordedErrorFailure } from '../types/errors.js';
+import { recordDecisionTruth } from '../runtime/judge.js';
 import { ConsecutiveErrorBreaker, CONSECUTIVE_ERROR_BREAK } from './circuit-breaker.js';
 import type { HostInstructions } from './host-instructions.js';
 import { TOOL_CALL_CANCELLED_MESSAGE } from './orchestrator-tool-runtime.js';
@@ -258,6 +260,7 @@ export interface RetryPlan {
 }
 
 async function requestWithRetry(ctx: TurnContext, request: Omit<TurnRequest, 'attempt'>): Promise<TurnModelResponse> {
+  const pendingBillingObs: Array<{ readonly decisionId: string; readonly signal: number; readonly outcome: Outcome }> = [];
   for (let attempt = 0; ; attempt++) {
     // With a fallback model to go to, a failing model gets one short retry,
     // not minutes of waiting: the person's order says where to go instead.
@@ -265,19 +268,73 @@ async function requestWithRetry(ctx: TurnContext, request: Omit<TurnRequest, 'at
     const delays = thenFailover ? TURN_RETRY_DELAYS_WITH_FAILOVER_MS : ctx.retryDelaysMs ?? [];
     let shown = false;
     try {
-      return await ctx.request({ ...request, attempt, onDelta: (text) => { shown = true; request.onDelta(text); } });
+      const response = await ctx.request({ ...request, attempt, onDelta: (text) => { shown = true; request.onDelta(text); } });
+      if (pendingBillingObs.length > 0) {
+        // Measurement-only: retrying the same provider succeeded, proving the prior rate-limit was not spent credit.
+        for (const obs of pendingBillingObs) {
+          recordDecisionTruth(obs.decisionId, {
+            source: 'outcome',
+            checks: [{
+              fixture: 'live:provider-rate-limit-retry',
+              aspect: 'billing',
+              expected: 'no',
+              got: 'no',
+              correct: true,
+              signal: obs.signal,
+              outcome: obs.outcome,
+              answers: ['yes', 'no'],
+            }],
+          }, { site: 'core.turn-loop.rate-limit-retry' });
+        }
+        pendingBillingObs.length = 0;
+      }
+      return response;
     } catch (error) {
       if (ctx.signal.aborted) throw new TurnCancelled();
       if (error instanceof TurnEnded) throw error;
       const failure = classifyFailure(error);
+      if (pendingBillingObs.length > 0 && error instanceof AppError && (error.category === 'billing' || error.statusCode === 402)) {
+        for (const obs of pendingBillingObs) {
+          recordDecisionTruth(obs.decisionId, {
+            source: 'outcome',
+            checks: [{
+              fixture: 'live:provider-rate-limit-retry',
+              aspect: 'billing',
+              expected: 'yes',
+              got: 'no',
+              correct: false,
+              signal: obs.signal,
+              outcome: obs.outcome,
+              answers: ['yes', 'no'],
+            }],
+          }, { site: 'core.turn-loop.rate-limit-retry' });
+        }
+        pendingBillingObs.length = 0;
+      }
       const wait = delays[attempt];
-      const retryable = failure?.retryable === true && wait !== undefined
+      const baseRetryable = failure?.retryable === true && wait !== undefined
         // Text already shown cannot be taken back; a second attempt would show the answer again after it.
         && !shown
-        && (failure.retryAfterMs ?? 0) <= (thenFailover ? wait : MAX_RETRY_AFTER_MS)
-        // A spent account is reported under a rate limit by some providers; waiting never clears it.
-        && !(failure.category === 'rate_limit' && await isBillingOrCreditError(error, 'core.turn-loop.rate-limit-retry'));
+        && (failure.retryAfterMs ?? 0) <= (thenFailover ? wait : MAX_RETRY_AFTER_MS);
+      let isBilling = false;
+      if (baseRetryable && failure.category === 'rate_limit') {
+        isBilling = await isBillingOrCreditError(error, 'core.turn-loop.rate-limit-retry');
+        if (!isBilling) {
+          // Read passive provenance synchronously; never triggers a secondary Jev request.
+          const reading = peekRecordedErrorFailure(error, 'billing');
+          if (reading?.decisionId && reading.readings?.billing) {
+            const p = reading.readings.billing.probability;
+            pendingBillingObs.push({
+              decisionId: reading.decisionId,
+              signal: Number.isFinite(p) ? Math.max(0, Math.min(1, 1 - p)) : 0.5,
+              outcome: reading.readings.billing.outcome,
+            });
+          }
+        }
+      }
+      const retryable = baseRetryable && !isBilling;
       if (!retryable || failure === undefined || wait === undefined) {
+        pendingBillingObs.length = 0;
         if (ctx.signal.aborted) throw new TurnCancelled();
         // The failure is final for this model: the caller's failover moves the turn on, or the error stands.
         if (ctx.failOver && await ctx.failOver(error, { shown })) {

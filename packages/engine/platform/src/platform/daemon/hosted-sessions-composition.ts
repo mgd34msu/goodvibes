@@ -44,6 +44,8 @@ import {
   refuseHostedSessionGatewayMethods,
   registerHostedSessionGatewayMethods,
 } from '../control-plane/routes/hosted-sessions.js';
+import { registerHarnessGatewayMethods, type HarnessCompanionChatService } from '../control-plane/routes/harnesses.js';
+import { discoverHostedHarnesses, type HostedHarnessManager } from '../harnesses/index.js';
 import type { GatewayMethodCatalog } from '../control-plane/method-catalog.js';
 import {
   createHostedContractWorkAdapter,
@@ -133,6 +135,10 @@ export interface HostedSessionCompositionInput {
   readonly isKnownPrincipal?: ((principalId: string) => boolean) | undefined;
   /** The daemon's artifact store (artifacts.create), where a native request's attachments are read for its turn. */
   readonly artifacts?: HostedSessionManagerOptions['artifacts'];
+  /** Unified manager for ToS-safe hosted CLI harnesses (`claude-code`, `codex`, `antigravity`, `opencode`, `acp`). */
+  readonly hostedHarnesses?: HostedHarnessManager | undefined;
+  /** Companion chat manager so `harnesses.list` / `harnesses.select` also serve WebUI chat sessions. */
+  readonly companionChat?: HarnessCompanionChatService | null | undefined;
 }
 
 /** The default prompt: what this session is, stated plainly. */
@@ -187,6 +193,7 @@ export function composeHostedSessions(input: HostedSessionCompositionInput): Hos
       detachPolicy: () => config.get('hostedSessions.detachPolicy'),
       maxSessions: () => config.get('hostedSessions.maxSessions'),
       attachmentTtlMs: () => config.get('hostedSessions.attachmentTtlMs'),
+      defaultHarness: () => config.get('provider.harness'),
     },
     runtimeBus: input.runtimeBus,
     systemPrompt: input.options.systemPrompt ?? defaultHostedSystemPrompt,
@@ -198,6 +205,7 @@ export function composeHostedSessions(input: HostedSessionCompositionInput): Hos
     ...(input.ownerQuestions === undefined ? {} : { ownerQuestions: input.ownerQuestions }),
     ...(input.triggers === undefined ? {} : { triggers: input.triggers }),
     ...(input.artifacts === undefined ? {} : { artifacts: input.artifacts }),
+    ...(input.hostedHarnesses === undefined ? {} : { hostedHarnesses: input.hostedHarnesses }),
     ...(input.options.workPlan === undefined ? {} : { workPlan: input.options.workPlan }),
     isWorkspaceUsable: input.options.isWorkspaceUsable ?? isExistingDirectory,
     allowedWorkspaceRoots: () => allowedWorkspaceRoots(input.shellPaths.workingDirectory, sharedWorkspaceRegisterPath(input.shellPaths)),
@@ -244,6 +252,14 @@ export function composeHostedSessions(input: HostedSessionCompositionInput): Hos
   input.liveTurns.setSessionOwners((sessionId) => (manager.get(sessionId) === null ? null : manager.ownersOf(sessionId)));
   registerHostedSessionGatewayMethods(input.gatewayMethods, manager,
     input.isKnownPrincipal === undefined ? {} : { isKnownPrincipal: input.isKnownPrincipal });
+  registerHarnessGatewayMethods(input.gatewayMethods, {
+    discover: input.hostedHarnesses
+      ? () => input.hostedHarnesses!.discover()
+      : () => discoverHostedHarnesses(),
+    hostedSessions: manager,
+    ...(input.companionChat !== undefined ? { companionChat: input.companionChat } : {}),
+    defaultHarness: () => config.get('provider.harness'),
+  });
   return manager;
 }
 
@@ -255,17 +271,27 @@ export function composeHostedSessions(input: HostedSessionCompositionInput): Hos
  */
 export function composeHostedSessionsForFacade(
   options: DaemonHostedSessionsOptions | undefined,
-  runtimeServices: RuntimeServices,
+  runtimeServices: RuntimeServices & { readonly hostedHarnesses?: HostedHarnessManager | undefined },
   configManager: ConfigManager,
   runtimeBus: RuntimeEventBus,
   eventPublisher: HostedSessionEventPublisher,
   cloudflareAuthToken?: () => string | null,
+  companionChat?: HarnessCompanionChatService | null,
 ): HostedSessionManager | null {
   // No options is the honest off state, not a missing wire: this daemon hosts
   // no conversation loops, and the verbs say so with the catalog's own coded
   // refusal rather than a bodiless 501 or a plain-Error 500.
   if (!options) {
     refuseHostedSessionGatewayMethods(runtimeServices.gatewayMethods);
+    if (companionChat !== undefined) {
+      registerHarnessGatewayMethods(runtimeServices.gatewayMethods, {
+        discover: runtimeServices.hostedHarnesses
+          ? () => runtimeServices.hostedHarnesses!.discover()
+          : () => discoverHostedHarnesses(),
+        companionChat,
+        defaultHarness: () => configManager.get('provider.harness'),
+      });
+    }
     return null;
   }
   const manager = composeHostedSessions({
@@ -282,6 +308,8 @@ export function composeHostedSessionsForFacade(
     ...(runtimeServices.ownerInbox === undefined ? {} : { ownerQuestions: runtimeServices.ownerInbox }),
     ...(runtimeServices.triggerManager === undefined ? {} : { triggers: runtimeServices.triggerManager }),
     artifacts: runtimeServices.artifactStore,
+    ...(runtimeServices.hostedHarnesses === undefined ? {} : { hostedHarnesses: runtimeServices.hostedHarnesses }),
+    ...(companionChat === undefined ? {} : { companionChat }),
     // A session is shared only with a principal a credential of this daemon authenticates as.
     isKnownPrincipal: (principalId) => {
       if (principalId === LOCAL_OWNER_PRINCIPAL) return true;

@@ -13,6 +13,7 @@ import {
   discoverHostedHarnesses,
   HostedHarnessManager,
   loadClaudeAgentSdk,
+  resolveHostedHarness,
   sanitizeClaudeHostEnvironment,
   sanitizeHarnessEnvironment,
   type ClaudeAgentSdkModule,
@@ -30,8 +31,9 @@ import {
   adaptHostedHarness,
   hostedHarnessNodeId,
 } from '../platform/src/platform/runtime/fleet/index.js';
+import { CONFIG_SCHEMA, isDaemonOwnedConfigKey } from '../platform/src/platform/config/index.js';
+import { topicOf } from '../platform/src/platform/config/setting-topics.js';
 import { VERSION } from '../platform/src/platform/version.js';
-import { createHarnessCommand } from '../terminal-shell/src/harness-command.js';
 
 /**
  * In-memory mock Bun.spawn child with bidirectional NDJSON stdio pipes.
@@ -232,9 +234,9 @@ describe('ToS-safe hosted CLI harnesses', () => {
       args: ['acp'],
     });
     expect(byId.get('opencode')).toMatchObject({
-      transport: 'acp',
+      transport: 'opencode-http',
       binaryPath: '/home/dev/.opencode/bin/opencode',
-      args: ['acp'],
+      args: ['serve'],
     });
 
     // ACP host table also includes Antigravity (`agy acp`)
@@ -474,7 +476,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(denied.approved).toBe(false);
   });
 
-  test('ACP bridge adapter hosts Antigravity (agy acp) with honest clientInfo, approval routing, Fleet node adaptation, and /harness command', async () => {
+  test('ACP bridge adapter hosts Antigravity (agy acp) with honest clientInfo, approval routing, Fleet node adaptation, and Settings → Models & Routing integration', async () => {
     const agyHarness: DiscoveredHostedHarness = {
       id: 'antigravity',
       agentId: 'antigravity',
@@ -578,16 +580,16 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(fleetNode.capabilities.interruptible).toBe(true);
     expect(fleetNode.capabilities.killable).toBe(true);
 
-    // `/harness list` reports discovered harnesses and active session cleanly
-    const printed: string[] = [];
-    const cmd = createHarnessCommand(manager);
-    await cmd.handler(['list'], {
-      print: (line) => printed.push(line),
-      workingDirectory: '/repo/workspace',
-    });
-    const combined = printed.join('\n');
-    expect(combined).toContain('antigravity');
-    expect(combined).toContain(session.id);
+    // Session harness setting is registered in Settings -> Models & Routing and owned by the daemon
+    const harnessSetting = CONFIG_SCHEMA.find((entry) => entry.key === 'provider.harness');
+    expect(harnessSetting).toBeDefined();
+    expect(harnessSetting?.label).toBe('Session harness');
+    expect(harnessSetting?.default).toBe('native');
+    expect(harnessSetting?.enumValues).toEqual(['native', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp']);
+    expect(topicOf('provider.harness')).toMatchObject({ topic: 'models', section: 'Models & Routing' });
+    expect(isDaemonOwnedConfigKey('provider.harness')).toBe(true);
+    expect(manager.discover().some((entry) => entry.id === 'antigravity')).toBe(true);
+    expect(manager.list().some((snap) => snap.id === session.id)).toBe(true);
 
     await manager.stopAll();
   });
@@ -785,5 +787,251 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(acpApprovalAborted).toBe(true);
     expect(acpErrors).toHaveLength(1);
     await acpSession.stop();
+  });
+
+  test('approval router enforces checkPolicyDeny across every mode and holds just-vibes for owner review; discovery matches binary overrides and redacts OPENCODE_SERVER_URL', async () => {
+    const sampleRequest: HostedHarnessApprovalRequest = {
+      requestId: 'req-policy-1',
+      sessionId: 'sess-policy-1',
+      harnessId: 'opencode',
+      kind: 'command',
+      toolName: 'bash',
+      summary: 'Run destructive command',
+      input: { command: 'rm -rf /' },
+      cwd: '/repo/workspace',
+    };
+
+    // WH-01: checkPolicyDeny blocks across EVERY permission mode including yolo & just-vibes, and autonomous mode.
+    for (const permissionMode of ['yolo', 'just-vibes', 'ask-me', 'jev-decides', 'plan'] as const) {
+      const handler = createHostedHarnessApprovalHandler({
+        mode: 'interactive',
+        getPermissionMode: () => permissionMode,
+        checkPolicyDeny: () => 'Blocked by never-run policy',
+        askUser: async () => ({ approved: true, scope: 'once' }),
+        evaluateAutonomous: async () => ({ action: 'allow', scope: 'once' }),
+      });
+      const decision = await handler(sampleRequest, new AbortController().signal);
+      expect(decision.approved).toBe(false);
+      expect(decision.reason).toBe('Blocked by never-run policy');
+    }
+
+    // WH-01: just-vibes NEVER unconditionally auto-approves; holds for owner review when no evaluator or evaluator asks.
+    const justVibesNoEval = createHostedHarnessApprovalHandler({
+      mode: 'interactive',
+      getPermissionMode: () => 'just-vibes',
+    });
+    const heldNoEval = await justVibesNoEval(sampleRequest, new AbortController().signal);
+    expect(heldNoEval.approved).toBe(false);
+    expect(heldNoEval.reason).toBe('Held for owner review in just-vibes mode.');
+
+    let askUserCalledInJustVibes = false;
+    const justVibesAsk = createHostedHarnessApprovalHandler({
+      mode: 'interactive',
+      getPermissionMode: () => 'just-vibes',
+      evaluateAutonomous: async () => ({ action: 'ask', reason: 'needs owner signoff' }),
+      askUser: async () => {
+        askUserCalledInJustVibes = true;
+        return { approved: true, scope: 'once' };
+      },
+    });
+    const heldOnAsk = await justVibesAsk(sampleRequest, new AbortController().signal);
+    expect(heldOnAsk.approved).toBe(false);
+    expect(heldOnAsk.reason).toContain('Held for owner review in just-vibes mode');
+    expect(askUserCalledInJustVibes).toBe(false);
+
+    const justVibesAllow = createHostedHarnessApprovalHandler({
+      mode: 'interactive',
+      getPermissionMode: () => 'just-vibes',
+      evaluateAutonomous: async () => ({ action: 'allow', scope: 'once', reason: 'Jev allowed' }),
+    });
+    const allowedInJustVibes = await justVibesAllow(sampleRequest, new AbortController().signal);
+    expect(allowedInJustVibes.approved).toBe(true);
+
+    // WH-14: resolveHostedHarness matches binaryPathOverride basename (stripping .exe/.cmd) against spec candidates.
+    const ioWithClaudeAcp = {
+      fileExists: (p: string) => p === '/usr/local/bin/claude-code-acp',
+      envPath: () => '/usr/local/bin',
+      home: () => '/home/dev',
+      env: {},
+    };
+    const emptyIo = {
+      fileExists: () => false,
+      envPath: () => '/usr/bin',
+      home: () => '/home/dev',
+      env: {},
+    };
+    expect(resolveHostedHarness('acp', '/opt/bin/cursor-agent', ioWithClaudeAcp)?.args).toEqual(['acp']);
+    expect(resolveHostedHarness('acp', '/opt/bin/cursor-agent', emptyIo)?.args).toEqual(['acp']);
+    expect(resolveHostedHarness('acp', 'C:\\Tools\\kiro-cli.exe', emptyIo)?.args).toEqual(['acp']);
+    expect(resolveHostedHarness('acp', 'C:\\Tools\\cursor-agent.cmd', ioWithClaudeAcp)?.args).toEqual(['acp']);
+
+    // WH-14: discoverHostedHarnesses redacts Basic-auth credentials & query strings from OPENCODE_SERVER_URL setupNote.
+    const opencodeDiscovered = discoverHostedHarnesses({
+      fileExists: (p) => p === '/home/dev/.opencode/bin/opencode',
+      envPath: () => '/usr/bin',
+      home: () => '/home/dev',
+      env: {
+        OPENCODE_SERVER_URL: 'http://opencode:very-secret-pw@127.0.0.1:4096/session?token=leaked-query',
+      },
+    });
+    const openCodeEntry = opencodeDiscovered.find((d) => d.id === 'opencode');
+    expect(openCodeEntry?.setupNote).toContain('http://127.0.0.1:4096');
+    expect(openCodeEntry?.setupNote).not.toContain('very-secret-pw');
+    expect(openCodeEntry?.setupNote).not.toContain('leaked-query');
+  });
+
+  test('HostedHarnessManager cleans up failed/stopped sessions without leaking map entries, and interrupt() aborts pending approvals in ACP and Codex', async () => {
+    // WH-08: failed initialize() removes session from manager map and releases slot.
+    let slotReleases = 0;
+    const manager = new HostedHarnessManager({
+      discoveryIo: {
+        fileExists: (p) => p === '/usr/local/bin/agy' || p === '/usr/local/bin/codex',
+        envPath: () => '/usr/local/bin',
+        home: () => '/home/dev',
+        env: {},
+      },
+      acp: {
+        spawn: () => {
+          throw new Error('simulated spawn failure');
+        },
+        baseEnv: { HOME: '/home/dev' },
+      },
+      onSlotReleased: () => { slotReleases += 1; },
+    });
+
+    await expect(manager.start({ harness: 'antigravity', cwd: '/repo/workspace' })).rejects.toThrow('simulated spawn failure');
+    expect(manager.list()).toHaveLength(0);
+    expect(slotReleases).toBe(1);
+
+    // WH-08 + WH-09: ACP interrupt() aborts pending approval immediately; stop() evicts session from manager.
+    let acpApprovalAborted = false;
+    let resolveAcpApprovalEntered!: () => void;
+    const acpApprovalEntered = new Promise<void>((resolve) => { resolveAcpApprovalEntered = resolve; });
+    let acpPromptId: number | undefined;
+    const acpChild = createMockStdioChild((msg, send) => {
+      const method = msg['method'];
+      const id = msg['id'] as number | undefined;
+      if (method === 'initialize' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } });
+      } else if (method === 'session/new' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { sessionId: 'acp-int-1' } });
+      } else if (method === 'session/prompt' && id !== undefined) {
+        acpPromptId = id;
+        send({
+          jsonrpc: '2.0',
+          id: 9101,
+          method: 'session/request_permission',
+          params: {
+            sessionId: 'acp-int-1',
+            toolCall: { toolCallId: 'tc_int', title: 'Run shell', kind: 'execute', rawInput: { command: 'ls' } },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        });
+      } else if (method === 'session/cancel' && acpPromptId !== undefined) {
+        send({ jsonrpc: '2.0', id: acpPromptId, result: { stopReason: 'cancelled' } });
+      }
+    });
+
+    const acpManager = new HostedHarnessManager({
+      discoveryIo: {
+        fileExists: (p) => p === '/usr/local/bin/agy',
+        envPath: () => '/usr/local/bin',
+        home: () => '/home/dev',
+        env: {},
+      },
+      acp: { spawn: () => acpChild.child, baseEnv: { HOME: '/home/dev' } },
+    });
+
+    const acpManaged = await acpManager.start({
+      harness: 'antigravity',
+      cwd: '/repo/workspace',
+      approvalMode: 'interactive',
+      approvalHandler: (_req, signal) => new Promise((resolve) => {
+        resolveAcpApprovalEntered();
+        signal.addEventListener('abort', () => {
+          acpApprovalAborted = true;
+          resolve({ approved: false, reason: 'turn interrupted' });
+        }, { once: true });
+      }),
+    });
+    expect(acpManager.list()).toHaveLength(1);
+
+    const acpTurn = acpManager.prompt(acpManaged.id, 'Run command');
+    await acpApprovalEntered;
+    const acpInterrupted = await acpManager.interrupt(acpManaged.id);
+    expect(acpInterrupted).toBe(true);
+    expect(acpApprovalAborted).toBe(true);
+    const acpRes = await acpTurn;
+    expect(acpRes.stopReason).toBe('cancelled');
+    expect(acpManaged.snapshot().state).toBe('idle');
+
+    // Stopping removes the session from HostedHarnessManager's map automatically.
+    await acpManager.stop(acpManaged.id);
+    expect(acpManager.list()).toHaveLength(0);
+    expect(acpManager.get(acpManaged.id)).toBeNull();
+
+    // WH-09: Codex interrupt() also aborts pending approval immediately while keeping session live.
+    let codexApprovalAborted = false;
+    let resolveCodexApprovalEntered!: () => void;
+    const codexApprovalEntered = new Promise<void>((resolve) => { resolveCodexApprovalEntered = resolve; });
+    const codexChild = createMockStdioChild((msg, send) => {
+      const method = msg['method'];
+      const id = msg['id'] as number | undefined;
+      if (method === 'initialize' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { userAgent: 'mock-codex' } });
+      } else if (method === 'thread/start' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_int' } } });
+      } else if (method === 'turn/start' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn_int' } } });
+        send({
+          jsonrpc: '2.0',
+          id: 9202,
+          method: 'item/commandExecution/requestApproval',
+          params: { approvalId: 'appr_int', command: 'echo hi', cwd: '/repo/workspace' },
+        });
+      } else if (method === 'turn/interrupt' && id !== undefined) {
+        send({ jsonrpc: '2.0', id, result: {} });
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_int', turn: { id: 'turn_int', status: 'interrupted' } } });
+      }
+    });
+
+    const codexHarness: DiscoveredHostedHarness = {
+      id: 'codex',
+      agentId: 'codex',
+      title: 'Codex CLI',
+      transport: 'codex-app-server',
+      binaryPath: '/usr/local/bin/codex',
+      args: ['app-server'],
+      available: true,
+    };
+    const codexSession = new CodexAppServerSession(
+      codexHarness,
+      {
+        harness: codexHarness,
+        cwd: '/repo/workspace',
+        approvalMode: 'interactive',
+        approvalHandler: (_req, signal) => new Promise((resolve) => {
+          resolveCodexApprovalEntered();
+          signal.addEventListener('abort', () => {
+            codexApprovalAborted = true;
+            resolve({ approved: false, reason: 'turn interrupted' });
+          }, { once: true });
+        }),
+      },
+      { spawn: () => codexChild.child, baseEnv: { HOME: '/home/dev' } },
+    );
+    await codexSession.initialize();
+    const codexTurn = codexSession.prompt('Run command');
+    await codexApprovalEntered;
+    const codexInterrupted = await codexSession.interrupt();
+    expect(codexInterrupted).toBe(true);
+    expect(codexApprovalAborted).toBe(true);
+    const codexRes = await codexTurn;
+    expect(codexRes.stopReason).toBe('interrupted');
+    expect(codexSession.snapshot().state).toBe('idle');
+    await codexSession.stop();
   });
 });

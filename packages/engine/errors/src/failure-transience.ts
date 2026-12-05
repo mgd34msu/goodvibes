@@ -1,3 +1,4 @@
+import type { Outcome } from '@goodvibes/judgment';
 import { JudgmentAuthorityRetiredError } from './judgment-authority.js';
 import { DaemonErrorCategory } from './daemon-error-contract.js';
 import {
@@ -36,6 +37,16 @@ export interface FailureTransience {
   readonly basis: TransienceBasis;
   /** The fact or reading behind the decision, for logs and the decision trail. */
   readonly detail: string;
+  /** Logged Jev decision id when a specific Jev aspect decided `failureClass` (measurement-only). */
+  readonly decisionId?: string | undefined;
+  /** Exact deciding Jev aspect when a specific reading aspect settled `failureClass` (omitted on unsettled fallback). */
+  readonly aspect?: 'billing' | 'transient_network' | 'rate_limited' | 'category' | undefined;
+  /** Answer given by the deciding Jev aspect (`'yes'` for boolean aspects, category name for `'category'`). */
+  readonly got?: string | undefined;
+  /** Reading confidence [0, 1] when a specific Jev aspect decided `failureClass` (measurement-only). */
+  readonly signal?: number | undefined;
+  /** Reading band outcome when a specific Jev aspect decided `failureClass` (measurement-only). */
+  readonly outcome?: Outcome | undefined;
 }
 
 export interface TransienceOptions {
@@ -240,11 +251,37 @@ function failureWording(error: unknown, describe: (error: unknown) => string): F
 export function transienceFromReading(failure: FailureConclusions): FailureTransience {
   const basis = failure.source === 'classic' ? 'classic' : 'reading';
   const categoryDetail = failure.source === 'classic' ? `structured category ${failure.category}` : `read as ${failure.category}`;
-  if (failure.billing) return { failureClass: 'terminal', basis, detail: 'the account cannot pay for the request' };
-  if (failure.transientNetwork) return { failureClass: 'retryable', basis, detail: 'a transient network fault' };
-  if (PERMANENT_CATEGORIES.has(failure.category)) return { failureClass: 'terminal', basis, detail: categoryDetail };
-  if (TRANSIENT_CATEGORIES.has(failure.category)) return { failureClass: 'retryable', basis, detail: categoryDetail };
-  if (failure.rateLimited) return { failureClass: 'retryable', basis, detail: 'a rate limit' };
+  const provenance = (
+    aspect: NonNullable<FailureTransience['aspect']>,
+    got: string,
+    signalValue: number | undefined,
+    outcomeValue: Outcome | undefined,
+  ): Pick<FailureTransience, 'decisionId' | 'aspect' | 'got' | 'signal' | 'outcome'> => {
+    if (basis !== 'reading' || !failure.decisionId) return {};
+    return {
+      decisionId: failure.decisionId,
+      aspect,
+      got,
+      ...(typeof signalValue === 'number' && Number.isFinite(signalValue) ? { signal: Math.max(0, Math.min(1, signalValue)) } : {}),
+      ...(outcomeValue !== undefined ? { outcome: outcomeValue } : {}),
+    };
+  };
+  if (failure.billing) {
+    return { failureClass: 'terminal', basis, detail: 'the account cannot pay for the request', ...provenance('billing', 'yes', failure.readings?.billing.probability, failure.readings?.billing.outcome) };
+  }
+  if (failure.transientNetwork) {
+    return { failureClass: 'retryable', basis, detail: 'a transient network fault', ...provenance('transient_network', 'yes', failure.readings?.transient_network.probability, failure.readings?.transient_network.outcome) };
+  }
+  if (PERMANENT_CATEGORIES.has(failure.category)) {
+    return { failureClass: 'terminal', basis, detail: categoryDetail, ...provenance('category', failure.category, failure.readings?.category.confidence, failure.readings?.category.outcome) };
+  }
+  if (TRANSIENT_CATEGORIES.has(failure.category)) {
+    return { failureClass: 'retryable', basis, detail: categoryDetail, ...provenance('category', failure.category, failure.readings?.category.confidence, failure.readings?.category.outcome) };
+  }
+  if (failure.rateLimited) {
+    return { failureClass: 'retryable', basis, detail: 'a rate limit', ...provenance('rate_limited', 'yes', failure.readings?.rate_limited.probability, failure.readings?.rate_limited.outcome) };
+  }
+  // Unsettled fallback: no specific Jev aspect decided this; omit provenance so callers never misattribute fallback retries.
   return { failureClass: 'retryable', basis, detail: failure.source === 'classic' ? 'no structured failure category; use the existing bounded retry policy' : 'the wording does not settle it' };
 }
 
@@ -292,9 +329,28 @@ export async function readFailureTransience(error: unknown, site: string, option
     const evidence = { ...failureWording(error, describe), status };
     if (evidence.message.trim().length === 0) return structured;
     const failure = await read(evidence);
-    return failure?.billing === true
-      ? { failureClass: 'terminal', basis: 'reading', detail: 'HTTP 429 read as billing: the account cannot pay for the request' }
-      : structured;
+    if (failure?.billing === true) {
+      const hasReadingProvenance = failure.source !== 'classic' && Boolean(failure.decisionId);
+      const rawSignal = failure.readings?.billing.probability;
+      const clampedSignal = typeof rawSignal === 'number' && Number.isFinite(rawSignal)
+        ? Math.max(0, Math.min(1, rawSignal))
+        : undefined;
+      return {
+        failureClass: 'terminal',
+        basis: failure.source === 'classic' ? 'classic' : 'reading',
+        detail: 'HTTP 429 read as billing: the account cannot pay for the request',
+        ...(hasReadingProvenance
+          ? {
+              decisionId: failure.decisionId,
+              aspect: 'billing' as const,
+              got: 'yes',
+              ...(clampedSignal !== undefined ? { signal: clampedSignal } : {}),
+              ...(failure.readings?.billing.outcome !== undefined ? { outcome: failure.readings.billing.outcome } : {}),
+            }
+          : {}),
+      };
+    }
+    return structured;
   }
   const evidence = failureWording(error, describe);
   if (evidence.message.trim().length === 0) {

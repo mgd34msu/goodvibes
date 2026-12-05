@@ -18,6 +18,8 @@ import { scrubCredentialEnv, type ResolvedCredentialEnvScrub } from './credentia
 import {
   attachSandboxMeta,
   brokerSandboxEscalation,
+  copySandboxNeedsTruth,
+  recordSandboxNeedsExecutionTruth,
   resolveRuntimeSandboxPlan,
   type ExecSandboxPlan,
   type SandboxEscalationPermit,
@@ -117,6 +119,7 @@ async function runAdmittedCommand(
     : [];
   const { mergedEnv, withheldEnv } = await buildMergedExecEnv(cmdInput, scrub, sandboxPlan, sandboxArgv.length);
   const attachWithheld = (result: ExecCommandResult): ExecCommandResult => {
+    recordSandboxNeedsExecutionTruth(sandboxPlan, result);
     const tty = !result.pty && !result.success && !result.tty_note ? terminalRequiredNote(result.stderr) : undefined;
     const withMeta = attachSandboxMeta(tty ? { ...result, tty_note: tty } : result, sandboxPlan);
     return withheldEnv.length > 0 ? { ...withMeta, withheld_env: withheldEnv } : withMeta;
@@ -248,6 +251,7 @@ async function runCommand(
   };
   try {
     plan = resolved && !policy.capturedInput ? withSandboxRuntimes(resolved, workingDirectory) : resolved;
+    if (resolved && plan && plan !== resolved) copySandboxNeedsTruth(resolved, plan);
     assertCurrent();
     if (!policy.capturedInput) {
       const uncontained = containmentRefusal(policy, cmdStr, plan);

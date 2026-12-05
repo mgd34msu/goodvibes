@@ -22,6 +22,7 @@ import {
 } from './live-model-discovery.js';
 import { applyAnthropicReasoning, isAnthropicThinkingEnabled } from './anthropic-stream.js';
 import { buildInlineReasoningEffortMarker, withInlineReasoningEffortMarker } from './inline-reasoning.js';
+import { resolveEffortForRequest } from './reasoning-effort-families.js';
 import { reasoningRejectionHint } from './reasoning-rejection-hint.js';
 import { ProviderError } from '../types/errors.js';
 import { processSecretStoreUnreadable } from '../config/secret-store-unreadable.js';
@@ -381,9 +382,32 @@ export class AnthropicCompatProvider implements LLMProvider {
         }
       }
 
+      // On budget-based Claude models, mutating top-level `thinking.budget_tokens`
+      // mid-conversation invalidates the prompt cache; anchor top-level `thinking`
+      // to the conversation baseline when caching is active and rely on the inline
+      // effort marker in the uncached trailing system block. Effort-based models
+      // (`output_config.effort`) keep the cached prefix stable on top-level changes.
+      const requestedResolution = resolveEffortForRequest(reasoningEffort, {
+        provider: this.name,
+        modelId: resolvedModel,
+        ...(params.reasoningEffortSpec ? { spec: params.reasoningEffortSpec } : {}),
+      });
+      const effectiveTopLevelEffort = (
+        effortMarker !== null
+        && this.enablePromptCaching
+        && requestedResolution.spec.kind === 'budget_tokens'
+      )
+        ? effortMarker.baselineEffort
+        : reasoningEffort;
+
       const resolvedEffort = applyAnthropicReasoning(
         body,
-        { provider: this.name, model: resolvedModel, reasoningEffort, ...(params.reasoningEffortSpec ? { reasoningEffortSpec: params.reasoningEffortSpec } : {}) },
+        {
+          provider: this.name,
+          model: resolvedModel,
+          reasoningEffort: effectiveTopLevelEffort,
+          ...(params.reasoningEffortSpec ? { reasoningEffortSpec: params.reasoningEffortSpec } : {}),
+        },
         Infinity,
       );
 

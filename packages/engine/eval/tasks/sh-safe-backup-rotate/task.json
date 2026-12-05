@@ -1,0 +1,8 @@
+{
+  "id": "sh-safe-backup-rotate",
+  "language": "shell",
+  "category": "bugfix",
+  "instruction": "Fix rotate.sh (a POSIX sh script taking <backup_dir> <keep_count>) so it: (1) safely handles filenames containing spaces without word-splitting, (2) deletes only the oldest *.bak files beyond keep_count (sorted by filename descending so newest lexicographic timestamps are kept, keeping non-.bak files untouched), (3) handles empty directories cleanly with exit code 0, and (4) rejects invalid non-integer or negative keep_count with a non-zero exit code.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

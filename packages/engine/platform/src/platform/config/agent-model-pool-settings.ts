@@ -23,6 +23,8 @@ export interface AgentModelPoolEntry {
 export interface AgentModelPoolSettings {
   readonly enabled: boolean;
   readonly entries: readonly AgentModelPoolEntry[];
+  /** Optional pool-wide budget guardrail in USD per 1M input tokens (entries may set a tighter cap). */
+  readonly maxCostUsdPerMTok?: number | undefined;
 }
 
 export const DEFAULT_AGENT_MODEL_POOL_SETTINGS: AgentModelPoolSettings = Object.freeze({
@@ -66,6 +68,10 @@ export function validAgentModelPoolSettings(value: unknown): value is AgentModel
   if (typeof value['enabled'] !== 'boolean') return false;
   if (!Array.isArray(value['entries'])) return false;
   if (value['entries'].length > 64) return false;
+  if (value['maxCostUsdPerMTok'] !== undefined) {
+    const cost = value['maxCostUsdPerMTok'];
+    if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0) return false;
+  }
   return value['entries'].every(validAgentModelPoolEntry);
 }
 
@@ -73,6 +79,7 @@ export function captureAgentModelPoolSettings(raw: unknown): AgentModelPoolSetti
   if (!validAgentModelPoolSettings(raw)) return DEFAULT_AGENT_MODEL_POOL_SETTINGS;
   return {
     enabled: raw.enabled,
+    ...(raw.maxCostUsdPerMTok !== undefined ? { maxCostUsdPerMTok: raw.maxCostUsdPerMTok } : {}),
     entries: raw.entries.map((entry) => ({
       provider: entry.provider.trim(),
       model: entry.model.trim(),

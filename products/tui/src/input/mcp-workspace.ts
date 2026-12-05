@@ -81,6 +81,7 @@ export class McpWorkspace extends McpWorkspaceState<CommandContext, McpWorkspace
   get rows(): readonly McpWorkspaceRow[] {
     return [
       ...this.snapshot.servers.map((server): McpWorkspaceRow => ({ type: 'server', server })),
+      ...this.buildContextualActionRows(),
       {
         type: 'action',
         id: 'add',

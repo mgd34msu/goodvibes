@@ -45,6 +45,7 @@
 import type { HostedContractRunners } from '../contract/operator-service.js';
 import type { SessionLiveTurnControls } from '../control-plane/routes/session-runtime.js';
 import type { GatePresetName } from '../gate/presets.js';
+import type { HostedHarnessSelectionId } from '../harnesses/index.js';
 import type { NativeConversationContinuation } from '../workflow/work-ledger/native-continuation-context.js';
 import type { NativeSelectedDiffContext } from '../workflow/work-ledger/native-diff-context.js';
 import type { NativeConversationTurnPermit } from '../workflow/work-ledger/native-intake-client.js';
@@ -63,6 +64,7 @@ import type {
 } from './types.js';
 import { HostedWorkspaceFloors, type HostedWorkspaceFloor } from './workspace-floor.js';
 import {
+  defaultHarness as readDefaultHarness,
   listSessions,
   refreshEffective,
   type HostedSessionAttachment,
@@ -76,6 +78,7 @@ import {
   logRestoreReport,
   readSessionHistory,
   restorePersistedSessions,
+  saveHarnessSelection,
 } from './manager-persistence.js';
 import {
   createHostedSession,
@@ -109,6 +112,7 @@ import {
 export type { HostedSessionSpine } from './spine-intake.js';
 export {
   HostedSessionArgumentError,
+  HostedSessionBusyError,
   HostedSessionClientOwnerError,
   HostedSessionLastOwnerError,
   HostedSessionLimitError,
@@ -178,6 +182,7 @@ export class HostedSessionManager {
       nativeCheckpointWrites: new Map(),
       nativeDurable: new Map(),
       nativeContinuationOwners: createNativeContinuationOwnerMap(),
+      harnessSelectionWrites: new Map(),
     };
   }
 
@@ -261,6 +266,23 @@ export class HostedSessionManager {
   /** The live-turn controls for a hosted session, when its loop is composed. */
   liveTurnControls(sessionId: string): SessionLiveTurnControls | null {
     return this.state.sessions.get(sessionId)?.runtime?.liveTurnControls ?? null;
+  }
+
+  /** Configured default session harness (`provider.harness`), falling back to `'native'`. */
+  defaultHarness(): HostedHarnessSelectionId {
+    return readDefaultHarness(this.state);
+  }
+
+  /** Active execution harness for a hosted session (`'native'` when unset). */
+  getHarness(sessionId: string): HostedHarnessSelectionId | null {
+    const live = this.state.sessions.get(sessionId);
+    if (!live) return null;
+    return live.runtime?.getHarness() ?? live.record.harness ?? 'native';
+  }
+
+  /** Select or clear the hosted CLI harness for a live hosted session and persist it. */
+  async setHarness(sessionId: string, harness: HostedHarnessSelectionId): Promise<HostedSessionRecord> {
+    return await saveHarnessSelection(this.state, sessionId, harness);
   }
 
   /** Create a hosted session and compose its loop. */

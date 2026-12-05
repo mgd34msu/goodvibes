@@ -1,6 +1,8 @@
 import type { LLMProvider, ChatRequest, ChatResponse, ProviderModelSource } from './interface.js';
 import { trackDeliveredOutput } from './stream-delivery.js';
-import { ProviderError, isBillingOrCreditError, isRateLimitOrQuotaError, readRetryWait } from '../types/errors.js';
+import type { Outcome } from '@goodvibes/judgment';
+import { ProviderError, isBillingOrCreditError, isRateLimitOrQuotaError, peekRecordedErrorFailure, readRetryWait } from '../types/errors.js';
+import { recordDecisionTruth } from '../runtime/judge.js';
 import { logger } from '../utils/logger.js';
 import type { BenchmarkEntry } from './model-benchmarks.js';
 import { compositeScore } from './model-benchmarks.js';
@@ -393,6 +395,7 @@ export class SyntheticProvider implements LLMProvider {
 
     const startIndex = this.activeBackend.get(syntheticId) ?? 0;
     const errors: Array<{ backend: SyntheticBackend; error: Error }> = [];
+    const pendingRotationTruth: Array<{ readonly decisionId: string; readonly aspect: 'billing' | 'rate_limited'; readonly signal: number; readonly outcome: Outcome }> = [];
     let shortestCooldown = Infinity;
 
     // Try each backend in order, starting from active
@@ -433,6 +436,24 @@ export class SyntheticProvider implements LLMProvider {
         this.activeBackend.set(syntheticId, idx);
         failureArr[idx] = undefined;
         logger.info(`[Synthetic] ${syntheticId} served by ${backend.providerName} (${backend.modelId})`);
+        if (pendingRotationTruth.length > 0) {
+          for (const obs of pendingRotationTruth) {
+            recordDecisionTruth(obs.decisionId, {
+              source: 'outcome',
+              checks: [{
+                fixture: 'live:synthetic-provider-rotate',
+                aspect: obs.aspect,
+                expected: 'yes',
+                got: 'yes',
+                correct: true,
+                signal: obs.signal,
+                outcome: obs.outcome,
+                answers: ['yes', 'no'],
+              }],
+            }, { site: 'providers.synthetic.rotate' });
+          }
+          pendingRotationTruth.length = 0;
+        }
         return response;
       } catch (err) {
         // A cancel is not a backend fault: no cooldown, no rotation.
@@ -448,7 +469,19 @@ export class SyntheticProvider implements LLMProvider {
         // 400 (Anthropic's shape) rotates here instead of falling into the
         // "malformed request, stop trying" branch below.
         const outOfCredit = await isBillingOrCreditError(err, 'providers.synthetic.rotate');
-        if (outOfCredit || await isRateLimitOrQuotaError(err, 'providers.synthetic.rotate')) {
+        const rateLimited = !outOfCredit && await isRateLimitOrQuotaError(err, 'providers.synthetic.rotate');
+        if (outOfCredit || rateLimited) {
+          const aspect = outOfCredit ? 'billing' : 'rate_limited';
+          const reading = peekRecordedErrorFailure(err, aspect);
+          const r = outOfCredit ? reading?.readings?.billing : reading?.readings?.rate_limited;
+          if (reading?.decisionId && r) {
+            pendingRotationTruth.push({
+              decisionId: reading.decisionId,
+              aspect,
+              signal: Number.isFinite(r.probability) ? Math.max(0, Math.min(1, r.probability)) : 0.5,
+              outcome: r.outcome,
+            });
+          }
           // Record cooldown: the wait the provider gave (its Retry-After, or
           // the wait its message states, read by Jev), else the default.
           const cooldownMs = boundedCooldownMs(await readRetryWait(err, 'providers.synthetic.rotate'));
@@ -467,6 +500,24 @@ export class SyntheticProvider implements LLMProvider {
           && err.statusCode === 400;
 
         if (isBadRequest) {
+          if (pendingRotationTruth.length > 0) {
+            for (const obs of pendingRotationTruth) {
+              recordDecisionTruth(obs.decisionId, {
+                source: 'outcome',
+                checks: [{
+                  fixture: 'live:synthetic-provider-rotate',
+                  aspect: obs.aspect,
+                  expected: 'no',
+                  got: 'yes',
+                  correct: false,
+                  signal: obs.signal,
+                  outcome: obs.outcome,
+                  answers: ['yes', 'no'],
+                }],
+              }, { site: 'providers.synthetic.rotate' });
+            }
+            pendingRotationTruth.length = 0;
+          }
           throw err;
         }
 

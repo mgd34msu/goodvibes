@@ -24,7 +24,9 @@ import {
   emitTurnError,
 } from '../runtime/emitters/index.js';
 import { appendGoodVibesRuntimeAwarenessPrompt } from '../tools/goodvibes-runtime/index.js';
-import { ProviderError, isContextSizeExceededError, readStatedContextLimit } from '../types/errors.js';
+import type { Outcome } from '@goodvibes/judgment';
+import { ProviderError, isContextSizeExceededError, peekRecordedErrorFailure, readStatedContextLimit } from '../types/errors.js';
+import { recordDecisionTruth } from '../runtime/judge.js';
 import type { ToolDefinition } from '../types/tools.js';
 import { logger } from '../utils/logger.js';
 import { nativeSelectedDiffEvidence } from '../workflow/work-ledger/native-diff-evidence.js';
@@ -59,6 +61,7 @@ export interface TurnAttemptMutableState {
   streamedText: string;
   streamBlockOpen: boolean;
   contextOverflowRetried: boolean;
+  contextOverflowObservation?: { readonly decisionId: string; readonly signal: number; readonly outcome: Outcome } | undefined;
   assertVerificationProvider: () => void | Promise<void>;
   readonly announcedSignInMoves: Set<string>;
 }
@@ -192,7 +195,33 @@ async function handleProviderChatError(
     return 'again';
   }
   if (chatErr instanceof ProviderAttemptDeniedError) throw chatErr;
+  if (state.contextOverflowObservation && chatErr instanceof ProviderError && (chatErr.statusCode === 401 || chatErr.statusCode === 402 || chatErr.statusCode === 403)) {
+    const obs = state.contextOverflowObservation;
+    state.contextOverflowObservation = undefined;
+    recordDecisionTruth(obs.decisionId, {
+      source: 'outcome',
+      checks: [{
+        fixture: 'live:context-exceeded-recovery',
+        aspect: 'context_exceeded',
+        expected: 'no',
+        got: 'yes',
+        correct: false,
+        signal: obs.signal,
+        outcome: obs.outcome,
+        answers: ['yes', 'no'],
+      }],
+    }, { site: 'core.turn-loop.context-exceeded' });
+  }
   if (!state.contextOverflowRetried && await isContextSizeExceededError(chatErr, 'core.turn-loop.context-exceeded')) {
+    const reading = peekRecordedErrorFailure(chatErr, 'context_exceeded');
+    if (reading?.decisionId && reading.readings?.context_exceeded) {
+      const p = reading.readings.context_exceeded.probability;
+      state.contextOverflowObservation = {
+        decisionId: reading.decisionId,
+        signal: Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0.5,
+        outcome: reading.readings.context_exceeded.outcome,
+      };
+    }
     // The provider rejected the request as exceeding the model's context
     // window (e.g. the OpenAI subscription route's 'context_length_exceeded'). This is the
     // authoritative signal that the effective window is smaller than the
@@ -550,6 +579,10 @@ export async function attemptTurnModelRequest(
       .filter(Boolean).join('\n\n');
     if (evidence) hostInstructions.set('evidence', evidence, { once: true });
     else hostInstructions.clear('evidence');
+    const codemodeEnabled = context.configManager.get('tools.codemode.enabled') !== false;
+    if (typeof context.toolRegistry.setCodemodeEnabled === 'function') {
+      context.toolRegistry.setCodemodeEnabled(codemodeEnabled);
+    }
     const effectiveToolProfile = resolveEffectiveToolProfile(context.configManager);
     if (typeof context.toolRegistry.setToolProfile === 'function') {
       context.toolRegistry.setToolProfile(effectiveToolProfile);
@@ -592,6 +625,23 @@ export async function attemptTurnModelRequest(
       } } : {}),
     });
     assertActiveTurn();
+    if (state.contextOverflowObservation) {
+      const obs = state.contextOverflowObservation;
+      state.contextOverflowObservation = undefined;
+      recordDecisionTruth(obs.decisionId, {
+        source: 'outcome',
+        checks: [{
+          fixture: 'live:context-exceeded-recovery',
+          aspect: 'context_exceeded',
+          expected: 'yes',
+          got: 'yes',
+          correct: true,
+          signal: obs.signal,
+          outcome: obs.outcome,
+          answers: ['yes', 'no'],
+        }],
+      }, { site: 'core.turn-loop.context-exceeded' });
+    }
     hostInstructions.delivered();
     // The request went out: what it carried is now consumed.
     knowledge.commitDispatched(placedKnowledgeRecord);

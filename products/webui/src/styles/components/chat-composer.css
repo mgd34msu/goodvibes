@@ -757,3 +757,134 @@
     display: none;
   }
 }
+
+/* ── Harness selector (views/chat/HarnessPicker.tsx) ──────────────────────── */
+.harness-picker-btn {
+  gap: 5px;
+}
+
+.harness-picker-btn__icon {
+  flex: none;
+  color: var(--text-2);
+}
+
+.harness-picker-btn[data-active-harness]:not([data-active-harness="native"]) .harness-picker-btn__icon {
+  color: var(--accent);
+}
+
+.gv-popover.harness-picker {
+  display: flex;
+  flex-direction: column;
+  width: 320px;
+  max-width: calc(100vw - 16px);
+  overflow: hidden;
+  padding: 6px;
+}
+
+.harness-picker__header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.harness-picker__heading {
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.harness-picker__sub {
+  color: var(--text-3);
+  font-size: var(--text-meta);
+}
+
+.harness-picker__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+  overflow-y: auto;
+}
+
+.harness-picker__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.harness-picker__row:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.harness-picker__row:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.harness-picker__check {
+  display: inline-grid;
+  flex: none;
+  width: 16px;
+  height: 18px;
+  place-items: center;
+  color: var(--accent);
+}
+
+.harness-picker__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.harness-picker__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.harness-picker__name {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.harness-picker__badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  color: var(--text-3);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.harness-picker__badge[data-available="true"] {
+  color: var(--ok, var(--accent));
+  border-color: var(--line-strong);
+}
+
+.harness-picker__detail {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--text-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

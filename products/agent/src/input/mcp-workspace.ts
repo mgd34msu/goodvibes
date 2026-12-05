@@ -60,8 +60,8 @@ export class McpWorkspace extends McpWorkspaceState<CommandContext, McpWorkspace
       },
     });
   }
-  protected publishStatus(text: string): void {
-    this.status = text;
+  protected publishStatus(text: string, tone: 'info' | 'warning' | 'error' = 'info'): void {
+    this.setStatus(text, tone);
   }
 
   private statusValue = 'Ready. Add, edit, remove, reload, and inspect MCP servers without restarting the Agent.';
@@ -94,6 +94,7 @@ export class McpWorkspace extends McpWorkspaceState<CommandContext, McpWorkspace
   get rows(): readonly McpWorkspaceRow[] {
     return [
       ...this.snapshot.servers.map((server): McpWorkspaceRow => ({ type: 'server', server })),
+      ...this.buildContextualActionRows(),
       {
         type: 'action',
         id: 'add',

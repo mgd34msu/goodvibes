@@ -530,6 +530,9 @@ export class FirstRunModal implements SurfaceModal {
           host: resolved.oauth.localCallback.host,
           port: resolved.oauth.localCallback.port,
           path: resolved.oauth.localCallback.path,
+          ...(resolved.oauth.issuer ? { expectedIssuer: resolved.oauth.issuer } : {}),
+          ...(resolved.oauth.requireIssuer !== undefined ? { requireIssuer: resolved.oauth.requireIssuer } : {}),
+          deferResponse: true,
         }).catch(() => null);
         if (listener) config = { ...config, redirectUri: listener.redirectUri };
         else if (resolved.oauth.manualRedirectUri) config = { ...resolved.oauth, redirectUri: resolved.oauth.manualRedirectUri };
@@ -558,16 +561,21 @@ export class FirstRunModal implements SurfaceModal {
           this.deps.renderRequest();
         };
         void active.waitForCode().then(async (callback) => {
-          if (this.step !== step) return;
+          if (this.step !== step) {
+            callback.respond({ ok: false, status: 403, message: 'Sign-in flow was superseded.' });
+            return;
+          }
           try {
             await manager.completeOAuthLogin(providerId, config, callback.code, {
               ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
             });
+            callback.respond({ ok: true });
             active.close();
             const failed = await this.finishWithProvider(providerId, 'signed in');
             if (failed) { step.error = failed; this.deps.renderRequest(); }
           } catch (error) {
             const reason = summarizeError(error).replace(/[.\s]+$/, '');
+            callback.respond({ ok: false, status: 403, message: reason });
             logger.warn('[first-run] browser sign-in came back but could not be completed', { provider: providerId, error: reason });
             stopWaiting(`The sign-in came back but ${step.offer.name} did not complete it: ${reason}. Press ⏎ to start again.`);
           }

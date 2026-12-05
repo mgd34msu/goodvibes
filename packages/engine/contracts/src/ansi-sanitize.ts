@@ -1,64 +1,99 @@
 /**
- * ANSI sanitizer for untrusted content entering a terminal renderer: the one
- * sanitiser, used by both terminal apps and the web UI. Browser-safe (no node
- * imports).
+ * Unified fixed-point VT500 ANSI sanitizer for untrusted content entering any
+ * terminal renderer or web UI surface. Browser-safe (zero Node imports).
  *
- * A cell-grid renderer that emits content character by character tends to drop
- * escape bytes anyway, because a zero-width character claims no cell. That is
- * incidental, a property of how one renderer happens to measure, not a
- * guarantee any caller can rely on. This module is the explicit contract:
- * content that has been through `stripDangerousAnsi` cannot move the cursor,
- * switch to the alternate screen, retitle the window, or ring the bell,
- * whatever the renderer downstream does with it.
- *
- * Strategy:
- * - STRIP all non-SGR escape sequences (cursor moves, OSC, BEL, alt-screen,
- *   DECSET/private mode, and any other CSI/ESC sequences).
- * - PRESERVE SGR color/style codes (\x1b[<params>m), colorized output is a
- *   legitimate, non-navigating use of the escape channel.
- * - STRIP bare BEL (\x07) characters and the 8-bit C1 controls (U+0080-U+009F).
- * - DROP SGR conceal (parameter 8), which hides text from the reader.
- *
- * Safe SGR pattern: \x1b[ followed by digits/semicolons, ending in 'm'.
- * Everything else that starts with \x1b is dangerous and stripped.
+ * This module is the single source of truth across contracts, terminal-shell,
+ * inline/accessible rendering, and web surfaces:
+ * - Strips DCS, APC, PM, SOS control strings (7-bit and 8-bit C1), OSC sequences,
+ *   non-SGR CSI sequences, 2-byte/nF/dangling ESC sequences, 8-bit C1 controls
+ *   (U+0080-U+009F), C0 controls (except `\t` and `\n`), and DEL (`\x7f`).
+ * - Tolerates VT500 Escape/CSI/nF ignored C0/DEL bytes inside sequences so
+ *   split/obfuscated control sequences cannot slip past regex boundaries.
+ * - Iterates to a fixed point so nested or spliced sequences (e.g. an APC/DCS
+ *   embedded inside an OSC or CSI) cannot re-assemble into a live escape sequence.
+ * - Drops SGR conceal (parameter `8`, including leading zeros `08` and colon
+ *   subparameters `8:...`), while preserving legitimate 256-color/RGB SGR arguments
+ *   (`38;5;8`, `38;2;8;...`, `38:2:8:...`).
  */
 
-// Matches safe SGR sequences: ESC [ <digits/semicolons> m
-const SGR_PATTERN = /\x1b\[([0-9;]*)m/g;
+// VT500 Escape-state ignored/executed bytes that remain in Escape state
+// (0x00-0x17 including BEL \x07, 0x19, 0x1c-0x1f, and DEL \x7f).
+const VT500_ESC_IGN = '[\\x00-\\x17\\x19\\x1c-\\x1f\\x7f]*';
+// Single-class unions (zero overlapping quantifiers -> strictly O(n), no ReDoS):
+// - CSI parameter (0x30-0x3f) + intermediate (0x20-0x2f) + VT500 ignored bytes
+const VT500_CSI_BODY = '[\\x00-\\x17\\x19\\x1c-\\x3f\\x7f]*';
+// - nF ESC intermediate (0x20-0x2f) + VT500 ignored bytes
+const VT500_NF_BODY = '[\\x00-\\x17\\x19\\x1c-\\x2f\\x7f]*';
 
-// Matches ALL CSI sequences: ESC [ ... <final byte 0x40-0x7E>
-const CSI_SEQUENCE = /\x1b\[[\x20-\x3f]*[\x40-\x7e]/g;
+// Blocked 7-bit (\x1b[_^XP]) and 8-bit C1 (DCS/SOS/PM/APC: \x90\x98\x9e\x9f) control strings.
+// Run first on every pass so nested APC/DCS inside an OSC/CSI prefix is stripped before outer evaluation.
+const BLOCKED_CTRL_STRING_RE = new RegExp(
+  `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`,
+  'g',
+);
 
-// Matches OSC sequences: ESC ] ... (ESC \ or BEL)
-const OSC_SEQUENCE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+// Unified VT500 escape & control matcher:
+// 1. Control strings (DCS/SOS/PM/APC, 7-bit or C1)
+// 2. OSC (7-bit or C1, terminated or unterminated)
+// 3. CSI (7-bit or C1, terminated or unterminated, with VT500 C0/DEL tolerance)
+// 4. nF / 2-byte / dangling ESC (optional final byte [0-~]? catches every remaining \x1b in O(n))
+// 5. Bare C1 controls (0x80-0x9f)
+// 6. Bare C0 controls (except \t and \n) and DEL (0x7f); placed after OSC so \x07 terminating an allowed OSC 8 stays intact
+const UNIFIED_TERMINAL_ESCAPE_RE = new RegExp(
+  `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
+  + `|(?:\\x1b${VT500_ESC_IGN}\\]|\\x9d)(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
+  + `|(?:\\x1b${VT500_ESC_IGN}\\[|\\x9b)${VT500_CSI_BODY}(?:[@-~]|$)`
+  + `|\\x1b${VT500_NF_BODY}[0-~]?`
+  + `|[\\x80-\\x9f]`
+  + `|[\\x00-\\x08\\x0b-\\x1a\\x1c-\\x1f\\x7f]`,
+  'g',
+);
 
-// Matches other ESC sequences (ESC + single character that is not '[' or ']')
-const ESC_OTHER = /\x1b[^\[\]]/g;
+// Strict allowlist patterns for styled terminal output:
+// - SGR color/attribute sequences (excluding SGR conceal parameter 8)
+// - Well-formed terminated OSC 8 hyperlinks (excluding ALL C0, DEL, and C1 0x80-0x9f bytes)
+const SAFE_SGR_RE = /^\x1b\[([0-9;:]*)m$/;
+const SAFE_OSC8_RE = /^\x1b\]8;([^\x00-\x1f;\x7f-\x9f]*);([^\x00-\x1f\x7f-\x9f]*)(?:\x07|\x1b\\)$/;
 
-// 8-bit C1 forms of CSI and OSC. Terminals that honour C1 controls treat these as the escape sequences above.
-const C1_CSI_SEQUENCE = /\x9b[\x20-\x3f]*[\x40-\x7e]/g;
-const C1_OSC_SEQUENCE = /\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\)/g;
-const C1_CONTROL = /[\x80-\x9f]/g;
+const PLAIN_SGR_INT_RE = /^\d*$/;
 
-/** SGR parameter 8 hides text from the reader; colour arguments (38/48/58 ; 5 ; n or ; 2 ; r ; g ; b) may legitimately contain an 8. */
+/** SGR parameter 8 hides text from the reader; colour arguments (38/48/58 ; 5 ; n or ; 2 ; r ; g ; b, or colon subparameters) may legitimately contain an 8. */
 function sgrConceals(params: string): boolean {
   const parts = params.split(';');
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
-    const code = part === undefined || part === '' ? 0 : Number(part);
+    if (part === undefined || part === '') continue;
+    const colonIdx = part.indexOf(':');
+    const head = colonIdx >= 0 ? part.slice(0, colonIdx) : part;
+    const code = head === '' ? 0 : Number(head);
     if (code === 38 || code === 48 || code === 58) {
-      const mode = parts[i + 1] === undefined || parts[i + 1] === '' ? 0 : Number(parts[i + 1]);
-      i += mode === 5 ? 2 : mode === 2 ? 4 : 0;
+      if (colonIdx === -1) {
+        const modeRaw = parts[i + 1];
+        if (modeRaw !== undefined && modeRaw !== '' && !modeRaw.includes(':') && PLAIN_SGR_INT_RE.test(modeRaw)) {
+          const mode = Number(modeRaw);
+          const argCount = mode === 5 ? 1 : mode === 2 ? 3 : 0;
+          if (argCount > 0 && i + 1 + argCount < parts.length) {
+            let plainArgs = true;
+            for (let k = 1; k <= argCount; k++) {
+              const arg = parts[i + 1 + k];
+              if (arg === undefined || arg.includes(':') || !PLAIN_SGR_INT_RE.test(arg)) {
+                plainArgs = false;
+                break;
+              }
+            }
+            if (plainArgs) {
+              i += 1 + argCount;
+            }
+          }
+        }
+      }
       continue;
     }
-    // Leading zeros are the same parameter: ESC[08m conceals just like ESC[8m.
+    // Leading zeros or colon subparameters are the same attribute: ESC[08m and ESC[8:1m conceal just like ESC[8m.
     if (code === 8) return true;
   }
   return false;
 }
-
-// Matches standalone BEL
-const BEL = /\x07/g;
 
 /** A terminal hyperlink is metadata: reject controls instead of stripping them into a different target. */
 export function safeTerminalLink(value: string | undefined): string | undefined {
@@ -71,46 +106,128 @@ export function safeTerminalLink(value: string | undefined): string | undefined 
   } catch { return undefined; }
 }
 
+function isSafeSgrSequence(matched: string): boolean {
+  const match = SAFE_SGR_RE.exec(matched);
+  if (!match) return false;
+  return !sgrConceals(match[1] ?? '');
+}
+
+function isSafeOsc8Sequence(matched: string): boolean {
+  const match = SAFE_OSC8_RE.exec(matched);
+  if (!match) return false;
+  const uri = match[2] ?? '';
+  return uri === '' || safeTerminalLink(uri) !== undefined;
+}
+
+function stripRegexWithOffsets(
+  text: string,
+  pattern: RegExp,
+  offsets: number[],
+  allowMatch?: (matched: string) => boolean,
+): { readonly text: string; readonly offsets: number[] } {
+  pattern.lastIndex = 0;
+  let out = '';
+  let lastIndex = 0;
+  let nextOffsets = offsets;
+  let match: RegExpExecArray | null;
+  const removedSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  const preservedSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  while ((match = pattern.exec(text)) !== null) {
+    const matched = match[0];
+    const start = match.index;
+    const end = start + matched.length;
+    if (end === start) {
+      pattern.lastIndex += 1;
+      continue;
+    }
+    if (allowMatch && allowMatch(matched)) {
+      preservedSpans.push({ start, end });
+      continue;
+    }
+    removedSpans.push({ start, end });
+    out += text.slice(lastIndex, start);
+    lastIndex = end;
+  }
+  const nextText = removedSpans.length === 0 ? text : out + text.slice(lastIndex);
+  if (nextOffsets.length > 0 && (removedSpans.length > 0 || preservedSpans.length > 0)) {
+    // Two-pointer monotonic sweep in O(|offsets| + |spans|).
+    const updated: number[] = [];
+    let pIdx = 0;
+    let rIdx = 0;
+    let removedShift = 0;
+    for (const pos of nextOffsets) {
+      while (pIdx < preservedSpans.length && preservedSpans[pIdx]!.end <= pos) {
+        pIdx += 1;
+      }
+      if (pIdx < preservedSpans.length && pos > preservedSpans[pIdx]!.start && pos < preservedSpans[pIdx]!.end) {
+        continue;
+      }
+      while (rIdx < removedSpans.length && removedSpans[rIdx]!.end <= pos) {
+        removedShift += removedSpans[rIdx]!.end - removedSpans[rIdx]!.start;
+        rIdx += 1;
+      }
+      if (rIdx < removedSpans.length && pos > removedSpans[rIdx]!.start && pos < removedSpans[rIdx]!.end) {
+        continue;
+      }
+      updated.push(pos - removedShift);
+    }
+    nextOffsets = updated;
+  }
+  return { text: nextText, offsets: nextOffsets };
+}
+
+export interface SanitizeTerminalSegmentOptions {
+  /** Preserve non-concealing SGR sequences (`\x1b[<params>m`). Default: true. */
+  readonly allowSgr?: boolean | undefined;
+  /** Preserve well-formed terminated OSC 8 hyperlinks (`\x1b]8;params;uri\x07`). Default: false. */
+  readonly allowOsc8?: boolean | undefined;
+  /** Optional sorted character offsets (e.g. stripped cursor markers) tracked across removals. */
+  readonly offsets?: readonly number[] | undefined;
+}
+
 /**
- * Strip dangerous ANSI escape sequences from untrusted content.
+ * Fixed-point VT500 terminal escape sanitizer with optional monotonic offset tracking.
+ */
+export function sanitizeTerminalSegment(
+  segment: string,
+  options: SanitizeTerminalSegmentOptions = {},
+): { readonly text: string; readonly offsets: number[] } {
+  const allowSgr = options.allowSgr ?? true;
+  const allowOsc8 = options.allowOsc8 ?? false;
+  const allowFn = allowSgr || allowOsc8
+    ? (matched: string): boolean => (allowSgr && isSafeSgrSequence(matched)) || (allowOsc8 && isSafeOsc8Sequence(matched))
+    : undefined;
+
+  let text = segment;
+  let offsets = options.offsets ? [...options.offsets] : [];
+  let previous: string;
+  do {
+    previous = text;
+    ({ text, offsets } = stripRegexWithOffsets(text, BLOCKED_CTRL_STRING_RE, offsets));
+    ({ text, offsets } = stripRegexWithOffsets(text, UNIFIED_TERMINAL_ESCAPE_RE, offsets, allowFn));
+  } while (text !== previous);
+  return { text, offsets };
+}
+
+/**
+ * Strip dangerous ANSI escape sequences from untrusted content to a fixed point.
  *
- * Preserves SGR color codes (\x1b[<n>m). Removes:
- * - Cursor movement CSI sequences (\x1b[<n>A/B/C/D, \x1b[H, etc.)
- * - OSC sequences (\x1b]...\x07 or \x1b]...\x1b\\)
- * - Alt-screen and DECSET private mode (\x1b[?...h/l)
- * - Any other CSI or ESC sequences
- * - Bare BEL (\x07)
- *
- * @param input - Raw string that may contain ANSI escape sequences
- * @returns Sanitized string safe for grid rendering
+ * Preserves non-concealing SGR color/style codes (`\x1b[<n>m`). Removes:
+ * - DCS / APC / PM / SOS control strings (7-bit and 8-bit C1)
+ * - All OSC sequences (7-bit and 8-bit C1, terminated or unterminated)
+ * - Cursor movement, alt-screen, DECSET, and all non-SGR CSI sequences
+ * - SGR conceal sequences (`\x1b[8m`, `\x1b[08m`, `\x1b[1;8m`, `\x1b[8:1m`)
+ * - 2-byte/nF/dangling ESC sequences
+ * - Bare C0 controls (except `\t` and `\n`), DEL (`\x7f`), and C1 controls (U+0080-U+009F)
  */
 export function stripDangerousAnsi(input: string): string {
-  // Extract and preserve SGR sequences by replacing them with placeholders,
-  // then strip all other escape sequences, then restore SGR sequences.
-  // This approach avoids complex negative lookahead regexes.
+  return sanitizeTerminalSegment(input, { allowSgr: true, allowOsc8: false }).text;
+}
 
-  // Collect SGR sequences and replace with unique markers
-  const sgrTokens: string[] = [];
-  const withPlaceholders = input.replace(C1_CSI_SEQUENCE, '').replace(C1_OSC_SEQUENCE, '').replace(C1_CONTROL, '').replace(SGR_PATTERN, (match, params: string) => {
-    if (sgrConceals(params)) return '';
-    const idx = sgrTokens.length;
-    sgrTokens.push(match);
-    return `\x00SGR${idx}\x00`;
-  });
-
-  // Strip all remaining dangerous sequences
-  let sanitized = withPlaceholders
-    .replace(CSI_SEQUENCE, '')   // removes cursor moves, alt-screen, DECSET, etc.
-    .replace(OSC_SEQUENCE, '')   // removes OSC
-    .replace(ESC_OTHER, '')      // removes remaining ESC+char sequences
-    .replace(/\x1b/g, '')        // removes any leftover bare ESC
-    .replace(BEL, '');           // removes BEL
-
-  // Restore SGR sequences from placeholders
-  sanitized = sanitized.replace(/\x00SGR(\d+)\x00/g, (_match, idxStr) => {
-    const idx = parseInt(idxStr, 10);
-    return sgrTokens[idx] ?? '';
-  });
-
-  return sanitized;
+/**
+ * Strip ALL terminal escape sequences (including SGR and OSC 8), C0 controls
+ * (except `\t` and `\n`), DEL, and C1 controls to a fixed point for plain-text surfaces.
+ */
+export function stripAllAnsi(input: string): string {
+  return sanitizeTerminalSegment(input, { allowSgr: false, allowOsc8: false }).text;
 }

@@ -52,6 +52,8 @@ export interface OAuthProviderProfile {
   readonly displayName: string;
   /** Expected RFC 9207 OAuth authorization server issuer (`iss`), when fixed for the provider. */
   readonly issuer?: string;
+  /** When true, reject OAuth callbacks that omit RFC 9207 `iss`. */
+  readonly requireIssuer?: boolean;
   readonly authorizationEndpoint: string;
   readonly tokenEndpoint: string;
   /**
@@ -125,6 +127,7 @@ export interface OAuthClientOverrides {
 export interface ResolvedClientConfig {
   readonly provider: CalendarProviderId;
   readonly issuer?: string;
+  readonly requireIssuer?: boolean;
   readonly clientId: string;
   readonly clientSecret?: string;
   readonly scopes: readonly string[];
@@ -192,7 +195,12 @@ export interface LoopbackWaiter {
   /** The redirect_uri the listener is bound to (http://127.0.0.1:<port>/<path>). */
   readonly redirectUri: string;
   /** Resolves with the authorization code (and RFC 9207 `iss` when present) once the browser hits the redirect. */
-  waitForCode(): Promise<{ readonly code: string; readonly state: string; readonly iss?: string | undefined }>;
+  waitForCode(): Promise<{
+    readonly code: string;
+    readonly state: string;
+    readonly iss?: string | undefined;
+    readonly respond?: ((outcome: { readonly ok: true; readonly message?: string | undefined } | { readonly ok: false; readonly status?: 400 | 403 | 500 | undefined; readonly message: string }) => void) | undefined;
+  }>;
   close(): void;
 }
 
@@ -202,6 +210,8 @@ export type LoopbackListenerFactory = (input: {
   readonly host?: string;
   readonly port?: number;
   readonly timeoutMs?: number;
+  readonly expectedIssuer?: string;
+  readonly requireIssuer?: boolean;
 }) => Promise<LoopbackWaiter>;
 
 /**

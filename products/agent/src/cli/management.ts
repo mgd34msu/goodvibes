@@ -43,7 +43,7 @@ import { handleWorkspacesCommand } from './workspaces-command.ts';
 import { handleBrowserCommand } from './browser-command.ts';
 import { handlePluginBundlesCommand } from '@goodvibes/engine/terminal-shell/plugin-bundles-command';
 import { installPluginFromGitSpec } from '@goodvibes/engine/terminal-shell/plugin-git-install';
-import { discoverRemoteNodes, readLocalTailscaleStatusJson } from '@goodvibes/engine/platform/platform/runtime/remote';
+import { collectDaemonRemoteDiscoverySources, discoverRemoteNodes, readLocalTailscaleStatusJson } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { handleRelayCommand } from './relay-command.ts';
 import { handleFleetCommand } from './fleet-command.ts';
 import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/daemon/lifecycle-marker';
@@ -296,20 +296,28 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
         const sub = runtime.cli.commandArgs[0]?.toLowerCase();
         if (sub === 'discover') {
           const tailscaleStatusJson = readLocalTailscaleStatusJson();
+          const daemonVerbs = createAgentDaemonVerbCaller({
+            configManager: runtime.configManager,
+            homeDirectory: runtime.homeDirectory,
+            invokeTimeoutMs: 2_000,
+          });
+          const daemonSources = await collectDaemonRemoteDiscoverySources(daemonVerbs);
           const nodes = discoverRemoteNodes({
             ...(tailscaleStatusJson ? { tailscaleStatusJson } : {}),
+            ...daemonSources,
           });
           const output = formatJsonOrText(runtime.cli)(
             { nodes },
             nodes.length === 0
-              ? 'No remote SSH or Tailscale nodes discovered (checked ~/.ssh/config and tailscale status).'
+              ? 'No remote SSH, Tailscale, or cluster/daemon nodes discovered (checked ~/.ssh/config, tailscale status, and daemon peer/cluster registries).'
               : [
                   `Discovered remote nodes (${nodes.length})`,
                   ...nodes.map((node) => {
                     const userPart = node.user ? `${node.user}@` : '';
                     const portPart = node.port ? `:${node.port}` : '';
                     const state = node.online ? 'online' : 'offline';
-                    return `  ${node.label}  [${node.source}, ${state}]  ${userPart}${node.address}${portPart}`;
+                    const sourcesLabel = node.sources.length > 0 ? node.sources.join('+') : node.source;
+                    return `  ${node.label}  [${sourcesLabel}, ${state}]  ${userPart}${node.address}${portPart}`;
                   }),
                 ].join('\n'),
           );
@@ -321,7 +329,7 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
           'usage',
           `Usage: ${runtime.cli.binary} remote discover [--json]`,
           [
-            `Run "${runtime.cli.binary} remote discover" to list SSH (~/.ssh/config) and Tailscale nodes, or connect directly with "${runtime.cli.binary} --ssh <user@host>".`,
+            `Run "${runtime.cli.binary} remote discover" to list SSH (~/.ssh/config), Tailscale, and cluster/daemon peer nodes, or connect directly with "${runtime.cli.binary} --ssh <user@host>".`,
           ],
         );
         console.log(refusal.output);

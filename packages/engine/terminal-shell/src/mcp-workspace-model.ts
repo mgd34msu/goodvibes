@@ -12,10 +12,16 @@ export interface McpWorkspaceServerRow {
   readonly source: 'project' | 'global' | 'external' | 'runtime';
   readonly command?: string | undefined;
   readonly args?: readonly string[] | undefined;
+  readonly url?: string | undefined;
+  readonly isRemoteHttp?: boolean | undefined;
   readonly allowedPaths: readonly string[];
   readonly allowedHosts: readonly string[];
   readonly quarantineReason?: string | undefined;
   readonly quarantineDetail?: string | undefined;
+  readonly driftedToolCount?: number | undefined;
+  readonly driftedTools?: readonly string[] | undefined;
+  readonly oauthRequired?: boolean | undefined;
+  readonly oauthIssuer?: string | undefined;
   /** Per-tool allows and denials and where each came from (this session or the config); absent when none. */
   readonly toolRules?: McpServerSecurityRecord['toolRules'];
   /** Short connection state for a server that is not connected: `starting`, `reconnecting 2/5`, `offline`. */
@@ -25,9 +31,10 @@ export interface McpWorkspaceServerRow {
 }
 export interface McpWorkspaceActionRow {
   readonly type: 'action';
-  readonly id: 'add' | 'reload' | 'refresh-tools' | 'config';
+  readonly id: 'add' | 'reload' | 'refresh-tools' | 'config' | 'oauth-sign-in' | 'repin-tools';
   readonly label: string;
   readonly detail: string;
+  readonly serverName?: string | undefined;
 }
 export type McpWorkspaceRow =
   | {
@@ -190,6 +197,7 @@ export function nextEnumValue<T extends readonly string[]>(values: T, current: T
 export function mergeServers(
   effectiveConfig: McpEffectiveConfig,
   runtimeServers: readonly McpServerSecurityRecord[],
+  oauthDiscovery?: ((serverName: string) => { readonly authorizationServer: { readonly issuer: string } } | null) | undefined,
 ): McpWorkspaceServerRow[] {
   const configByName = new Map<string, McpServerConfigEntry>();
   for (const entry of effectiveConfig.servers) configByName.set(entry.server.name, entry);
@@ -204,6 +212,14 @@ export function mergeServers(
       const entry = configByName.get(name);
       const config = entry?.server;
       const runtime = runtimeByName.get(name);
+      const isRemoteHttp = Boolean(config?.url)
+        || config?.transport === 'http'
+        || config?.transport === 'sse'
+        || runtime?.transport === 'http';
+      const driftedTools = runtime?.driftedTools && runtime.driftedTools.length > 0 ? runtime.driftedTools : undefined;
+      const driftedToolCount = runtime?.driftedToolCount ?? driftedTools?.length;
+      const discovery = oauthDiscovery?.(name) ?? null;
+      const oauthRequired = discovery !== null && !(runtime?.connected ?? false);
       return {
         name,
         connected: runtime?.connected ?? false,
@@ -214,11 +230,17 @@ export function mergeServers(
           entry?.source.scope === 'project' ? 'project' : entry?.source.scope === 'global' ? 'global' : config ? 'external' : 'runtime',
         command: config?.command,
         args: config?.args,
+        ...(config?.url ? { url: config.url } : {}),
+        ...(isRemoteHttp ? { isRemoteHttp: true } : {}),
         allowedPaths: runtime?.allowedPaths ?? config?.allowedPaths ?? [],
         allowedHosts: runtime?.allowedHosts ?? config?.allowedHosts ?? [],
         toolRules: runtime?.toolRules ?? keptToolRules(config),
         quarantineReason: runtime?.quarantineReason,
         quarantineDetail: runtime?.quarantineDetail,
+        ...(driftedToolCount !== undefined && driftedToolCount > 0 ? { driftedToolCount } : {}),
+        ...(driftedTools ? { driftedTools } : {}),
+        ...(oauthRequired ? { oauthRequired: true } : {}),
+        ...(discovery?.authorizationServer.issuer ? { oauthIssuer: discovery.authorizationServer.issuer } : {}),
         ...describeConnection(runtime),
       };
     });

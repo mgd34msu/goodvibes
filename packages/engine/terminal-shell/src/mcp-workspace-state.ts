@@ -9,6 +9,7 @@ import {
   MCP_FORM_TRUST_MODES,
   nextEnumValue,
   mergeServers,
+  type McpWorkspaceActionRow,
   type McpWorkspaceRow,
   type McpWorkspaceServerRow,
   type McpWorkspaceSnapshot,
@@ -17,7 +18,15 @@ import {
 export type McpWorkspaceMode<Extra extends string = never> = 'browse' | 'form' | 'delete-confirm' | Extra;
 
 export interface McpWorkspaceStatePorts<Context, Form extends McpWorkspaceFormBase> {
-  readonly api: (context: Context) => Pick<McpApi, 'getEffectiveConfig' | 'listServerSecurity' | 'listAllTools'>;
+  readonly api: (context: Context) => Pick<
+    McpApi,
+    | 'getEffectiveConfig'
+    | 'listServerSecurity'
+    | 'listAllTools'
+    | 'getServerOAuthDiscovery'
+    | 'authenticateServerOAuth'
+    | 'repinServerTools'
+  >;
   readonly paths: (context: Context) => ShellPathService;
   readonly createForm: (server?: McpServerConfig | undefined) => Form;
   readonly showToolStatusOnOpen: boolean;
@@ -56,6 +65,7 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
   private refreshGeneration = 0;
   public lastError: string | null = null;
   public query = '';
+  protected lastSelectedServerName: string | null = null;
   protected context: Context | null = null;
   protected snapshot: McpWorkspaceSnapshot = {
     projectPath: '',
@@ -101,7 +111,9 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
     this.formIndex = 0;
     this.lastError = null;
     this.query = '';
+    this.lastSelectedServerName = null;
     this.refreshSnapshot();
+    this.rememberSelectedServer();
     void this.refreshTools(this.ports.showToolStatusOnOpen);
     this.watchConnections(context);
   }
@@ -153,6 +165,7 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
   setQuery(query: string): void {
     this.query = query;
     this.selectedIndex = 0;
+    this.rememberSelectedServer();
   }
   get selectedRow(): McpWorkspaceRow | null {
     return this.visibleRows[this.selectedIndex] ?? null;
@@ -160,6 +173,57 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
   get selectedServer(): McpWorkspaceServerRow | null {
     const row = this.selectedRow;
     return row?.type === 'server' ? row.server : null;
+  }
+  private rememberSelectedServer(): void {
+    const row = this.visibleRows[this.selectedIndex];
+    if (row?.type === 'server') {
+      this.lastSelectedServerName = row.server.name;
+    }
+  }
+  protected resolveOAuthTargetServer(): McpWorkspaceServerRow | null {
+    if (this.lastSelectedServerName) {
+      const remembered = this.snapshot.servers.find((s) => s.name === this.lastSelectedServerName && s.isRemoteHttp);
+      if (remembered) return remembered;
+    }
+    return this.snapshot.servers.find((s) => s.oauthRequired)
+      ?? this.snapshot.servers.find((s) => s.isRemoteHttp)
+      ?? null;
+  }
+  protected resolveDriftedTargetServer(): McpWorkspaceServerRow | null {
+    if (this.lastSelectedServerName) {
+      const remembered = this.snapshot.servers.find(
+        (s) => s.name === this.lastSelectedServerName && (s.driftedToolCount ?? 0) > 0,
+      );
+      if (remembered) return remembered;
+    }
+    return this.snapshot.servers.find((s) => (s.driftedToolCount ?? 0) > 0) ?? null;
+  }
+  protected buildContextualActionRows(): readonly McpWorkspaceActionRow[] {
+    const actions: McpWorkspaceActionRow[] = [];
+    const oauthTarget = this.resolveOAuthTargetServer();
+    if (oauthTarget) {
+      actions.push({
+        type: 'action',
+        id: 'oauth-sign-in',
+        serverName: oauthTarget.name,
+        label: 'Sign in (OAuth)',
+        detail: oauthTarget.oauthRequired
+          ? `Sign in via OAuth 2.1 for "${oauthTarget.name}"${oauthTarget.oauthIssuer ? ` (${oauthTarget.oauthIssuer})` : ''} and reconnect.`
+          : `Run OAuth 2.1 browser sign-in for remote server "${oauthTarget.name}" (or press Ctrl+O while a remote server is selected).`,
+      });
+    }
+    const driftedTarget = this.resolveDriftedTargetServer();
+    if (driftedTarget) {
+      const names = driftedTarget.driftedTools?.join(', ') ?? `${driftedTarget.driftedToolCount ?? 0} tool(s)`;
+      actions.push({
+        type: 'action',
+        id: 'repin-tools',
+        serverName: driftedTarget.name,
+        label: 'Approve updated tools',
+        detail: `Approve changed tool schemas for "${driftedTarget.name}" (${names}) and resume calls (or press Ctrl+P while selected).`,
+      });
+    }
+    return actions;
   }
   refreshSnapshot(): void {
     if (!this.context) return;
@@ -173,13 +237,17 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
     const globalPath =
       effectiveConfig.locations.find((location) => location.scope === 'global' && location.writable)?.path ??
       `${roots.homeDirectory}/.config/mcp/mcp.json`;
+    const oauthDiscovery = api.getServerOAuthDiscovery
+      ? (serverName: string) => api.getServerOAuthDiscovery!(serverName)
+      : undefined;
     this.snapshot = {
       projectPath,
       globalPath,
       effectiveConfig,
-      servers: mergeServers(effectiveConfig, runtimeServers),
+      servers: mergeServers(effectiveConfig, runtimeServers, oauthDiscovery),
     };
     this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, this.visibleRows.length - 1));
+    this.rememberSelectedServer();
   }
   moveSelection(delta: number): void {
     const total = this.mode === 'form' ? this.formFields.length : this.visibleRows.length;
@@ -189,6 +257,7 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
       return;
     }
     this.selectedIndex = Math.max(0, Math.min(total - 1, this.selectedIndex + delta));
+    this.rememberSelectedServer();
   }
   adjustFormEnum(direction: 1 | -1): void {
     const field = this.formFields[this.formIndex];
@@ -256,6 +325,95 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
       }
     }
   }
+  async signInServerOAuth(serverName?: string): Promise<void> {
+    if (!this.context) return;
+    const target = serverName
+      ? this.snapshot.servers.find((server) => server.name === serverName) ?? null
+      : this.resolveOAuthTargetServer();
+    if (!target) {
+      this.publishStatus('Select an HTTP/SSE MCP server to sign in with OAuth.', 'warning');
+      this.ports.requestRender(this.context);
+      return;
+    }
+    if (!target.isRemoteHttp) {
+      this.publishStatus(`MCP server "${target.name}" uses stdio and does not support OAuth sign-in.`, 'warning');
+      this.ports.requestRender(this.context);
+      return;
+    }
+    const api = this.ports.api(this.context);
+    if (!api.authenticateServerOAuth) {
+      this.publishStatus(`OAuth sign-in is not available for "${target.name}" in this runtime.`, 'warning');
+      this.ports.requestRender(this.context);
+      return;
+    }
+    this.lastError = null;
+    this.publishStatus(`Starting OAuth sign-in for "${target.name}"...`);
+    this.ports.requestRender(this.context);
+    try {
+      const result = await api.authenticateServerOAuth(target.name, {
+        onAuthorizationUrl: (authorizationUrl) => {
+          if (!this.context) return;
+          this.publishStatus(`Open in browser to sign in to "${target.name}": ${authorizationUrl}`);
+          this.ports.requestRender(this.context);
+        },
+      });
+      if (!this.context) return;
+      this.refreshSnapshot();
+      this.publishStatus(
+        result.connected
+          ? `Signed in to "${result.serverName}" (${result.issuer}) and reconnected.`
+          : `Signed in to "${result.serverName}" (${result.issuer}); tokens saved. Reload to connect.`,
+        result.connected ? 'info' : 'warning',
+      );
+      if (this.active) void this.refreshTools(false);
+    } catch (error) {
+      this.lastError = summarizeError(error);
+      this.publishStatus(`OAuth sign-in failed for "${target.name}": ${this.lastError}`, 'error');
+    } finally {
+      if (this.context) this.ports.requestRender(this.context);
+    }
+  }
+  async approveDriftedTools(serverName?: string): Promise<void> {
+    if (!this.context) return;
+    const target = serverName
+      ? this.snapshot.servers.find((server) => server.name === serverName) ?? null
+      : this.resolveDriftedTargetServer();
+    if (!target) {
+      this.publishStatus('No MCP server currently has drifted tools waiting for approval.', 'warning');
+      this.ports.requestRender(this.context);
+      return;
+    }
+    if (!target.driftedToolCount || target.driftedToolCount <= 0) {
+      this.publishStatus(`MCP server "${target.name}" has no drifted tools to approve.`, 'info');
+      this.ports.requestRender(this.context);
+      return;
+    }
+    const api = this.ports.api(this.context);
+    if (!api.repinServerTools) {
+      this.publishStatus(`Tool schema re-pinning is not available for "${target.name}" in this runtime.`, 'warning');
+      this.ports.requestRender(this.context);
+      return;
+    }
+    this.lastError = null;
+    this.publishStatus(`Approving updated tool definitions for "${target.name}"...`);
+    this.ports.requestRender(this.context);
+    try {
+      const pins = await api.repinServerTools(target.name);
+      if (!this.context) return;
+      const pinnedCount = Object.keys(pins.tools).length;
+      this.refreshSnapshot();
+      this.publishStatus(
+        `Approved updated tool schemas for "${target.name}" (${pinnedCount} tool(s) pinned).`,
+        'info',
+      );
+      if (this.active) void this.refreshTools(false);
+    } catch (error) {
+      this.lastError = summarizeError(error);
+      this.publishStatus(`Could not approve tools for "${target.name}": ${this.lastError}`, 'error');
+    } finally {
+      if (this.context) this.ports.requestRender(this.context);
+    }
+  }
   abstract saveForm(): Promise<void>;
   abstract confirmDelete(): Promise<void>;
   cancelForm(): void {
@@ -288,6 +446,8 @@ export abstract class McpWorkspaceState<Context, Form extends McpWorkspaceFormBa
     if (row.id === 'add') this.openAddForm();
     else if (row.id === 'reload') await this.requestReload();
     else if (row.id === 'refresh-tools') await this.refreshTools();
+    else if (row.id === 'oauth-sign-in') await this.signInServerOAuth(row.serverName);
+    else if (row.id === 'repin-tools') await this.approveDriftedTools(row.serverName);
     else if (row.id === 'config') {
       this.publishStatus(
         [

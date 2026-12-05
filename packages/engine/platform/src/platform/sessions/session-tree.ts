@@ -106,6 +106,17 @@ function makeEntryId(): string {
   return `ent_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 }
 
+const DANGEROUS_CODEMODE_STORE_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeCodemodeStoreEntries(raw: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const clean = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!Object.hasOwn(raw, key) || DANGEROUS_CODEMODE_STORE_KEYS.has(key)) continue;
+    clean[key] = structuredClone(raw[key]);
+  }
+  return clean;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -256,7 +267,7 @@ export function readSessionTreeEntry(raw: unknown): SessionTreeEntry | null {
       return { ...base, type: 'route_state', routerId: raw.routerId, state: structuredClone(raw.state) };
     case 'codemode_store':
       if (!isPlainRecord(raw.entries)) return null;
-      return { ...base, type: 'codemode_store', entries: structuredClone(raw.entries) };
+      return { ...base, type: 'codemode_store', entries: sanitizeCodemodeStoreEntries(raw.entries) };
     case 'label':
       if (typeof raw.targetId !== 'string' || typeof raw.label !== 'string') return null;
       return { ...base, type: 'label', targetId: raw.targetId, label: raw.label };
@@ -391,8 +402,11 @@ export class SessionTree {
     parentId: string | null,
     input: SessionTreeAppendInput,
   ): SessionTreeEntry {
+    const normalizedInput = input.type === 'codemode_store'
+      ? { ...input, entries: sanitizeCodemodeStoreEntries(input.entries) }
+      : input;
     const entry = {
-      ...input,
+      ...normalizedInput,
       id: makeEntryId(),
       parentId,
       timestamp: input.timestamp ?? Date.now(),
@@ -520,10 +534,12 @@ export class SessionTree {
 
   /** Replay all `codemode_store` entries on the active branch (isolated per branch). */
   getActiveCodemodeStore(leafId: string | null = this.activeLeafId): Record<string, unknown> {
-    const store: Record<string, unknown> = {};
+    const store = Object.create(null) as Record<string, unknown>;
     for (const entry of this.getBranch(leafId)) {
       if (entry.type !== 'codemode_store') continue;
-      for (const [key, value] of Object.entries(entry.entries)) {
+      for (const key of Object.keys(entry.entries)) {
+        if (!Object.hasOwn(entry.entries, key) || DANGEROUS_CODEMODE_STORE_KEYS.has(key)) continue;
+        const value = entry.entries[key];
         if (value === undefined || value === null) delete store[key];
         else store[key] = structuredClone(value);
       }

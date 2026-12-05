@@ -19,6 +19,7 @@ import { admitOnSession, mayReadSession } from './session-admission.js';
 import { readInvocationParams, requireString } from './invocation-params.js';
 import {
   HostedSessionArgumentError,
+  HostedSessionBusyError,
   HostedSessionClientOwnerError,
   HostedSessionLastOwnerError,
   HostedSessionLimitError,
@@ -118,6 +119,10 @@ export function toGatewayVerbError(error: unknown): never {
   }
   if (error instanceof HostedSessionTerminatedError) {
     // Permanent: a caller that maps a conversation to this session starts a new one.
+    throw new GatewayVerbError(error.message, error.code, 409);
+  }
+  if (error instanceof HostedSessionBusyError) {
+    // 409: a turn is actively running on this session; retry once it settles.
     throw new GatewayVerbError(error.message, error.code, 409);
   }
   if (error instanceof HostedSessionUnavailableError) {

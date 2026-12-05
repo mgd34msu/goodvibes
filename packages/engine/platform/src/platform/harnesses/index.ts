@@ -21,6 +21,7 @@ export type {
   HostedHarnessId,
   HostedHarnessMcpServerSpec,
   HostedHarnessPermissionMode,
+  HostedHarnessSelectionId,
   HostedHarnessSession,
   HostedHarnessSessionSnapshot,
   HostedHarnessSessionState,
@@ -31,6 +32,7 @@ export type {
 export {
   DEFAULT_AUTONOMOUS_MAX_TURNS,
   DEFAULT_INTERACTIVE_MAX_TURNS,
+  HOSTED_HARNESS_SELECTION_IDS,
   MAX_HARNESS_APPEND_PROMPT_CHARS,
 } from './types.js';
 
@@ -89,6 +91,16 @@ export {
   type AcpBridgeAdapterDeps,
   type AcpBridgeSpawnFn,
 } from './acp-bridge-adapter.js';
+
+export {
+  OPENCODE_SERVER_USERNAME,
+  OpenCodeHarnessSession,
+  createOpenCodeHarnessAdapter,
+  type OpenCodeAdapterDeps,
+  type OpenCodeChildProcess,
+  type OpenCodeFetchFn,
+  type OpenCodeSpawnFn,
+} from './opencode-adapter.js';
 
 export {
   HostedHarnessCapacityError,

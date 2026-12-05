@@ -10,7 +10,23 @@
 
 export type HostedHarnessId = 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp';
 
-export type HostedHarnessTransport = 'claude-agent-sdk' | 'codex-app-server' | 'acp';
+/**
+ * Per-session harness selection vocabulary exposed to interactive surfaces
+ * (WebUI, TUI, daemon RPC). `'native'` runs GoodVibes's own built-in
+ * orchestrator; any other value routes turns through that hosted CLI harness.
+ */
+export const HOSTED_HARNESS_SELECTION_IDS = [
+  'native',
+  'claude-code',
+  'codex',
+  'antigravity',
+  'opencode',
+  'acp',
+] as const;
+
+export type HostedHarnessSelectionId = (typeof HOSTED_HARNESS_SELECTION_IDS)[number];
+
+export type HostedHarnessTransport = 'claude-agent-sdk' | 'codex-app-server' | 'opencode-http' | 'acp';
 
 export type HostedHarnessSessionState =
   | 'starting'
@@ -199,6 +215,8 @@ export interface HostedHarnessStartOptions {
   readonly mcpServers?: Readonly<Record<string, HostedHarnessMcpServerSpec>> | undefined;
   /** Optional explicit CLAUDE_CONFIG_DIR (never mutates HOME). */
   readonly claudeConfigDir?: string | undefined;
+  /** Optional explicit transport override (e.g. `'acp'` to use `opencode acp` instead of `opencode serve`). */
+  readonly transport?: HostedHarnessTransport | undefined;
   /** Optional explicit binary path override. */
   readonly binaryPath?: string | undefined;
   /** Optional extra environment variables (anti-ban guardrails still apply). */

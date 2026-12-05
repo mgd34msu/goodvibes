@@ -2,7 +2,7 @@ import { declaredFieldKind, FieldKindReader, withheldFieldKind, type FieldKind }
 import { isClassicOperation } from '../runtime/decision-policy.js';
 import { assertRedactionCurrent, ProfileDistinctiveReader, type ProfileRedactionRole } from './redaction-reading.js';
 import { captureJudgmentPort, type JudgmentReadingOptions } from '@goodvibes/engine/errors';
-import { assertJudgmentInput, captureOwnedJson, retainOwnedJson, judgmentInputProblem, snapshotJudgmentEvidence } from '../gate/judgment-input.js';
+import { assertJudgmentInput, captureOwnedJson, isProtectedJudgmentKey, retainOwnedJson, judgmentInputProblem, snapshotJudgmentEvidence } from '../gate/judgment-input.js';
 import { captureStructuredCredentialReferenceConfigValue } from '../config/structured-credential-config.js';
 import { exportCredentialSpans } from './batteries/export-credential-spans.js';
 
@@ -864,13 +864,82 @@ function readOwnOrInheritedStringData(obj: object, prop: string): string | null 
   return cur !== null ? null : undefined;
 }
 
+const STRUCTURED_CARD_PARENT_NAMES = new Set([
+  'card', 'cards', 'paymentcard', 'paymentcards', 'creditcard', 'creditcards', 'debitcard', 'debitcards',
+]);
+const STRUCTURED_CARD_MATERIAL_LEAF_NAMES = new Set([
+  'number', 'expiry', 'expirymonth', 'expiryyear', 'cvv', 'cvc', 'csc', 'cardholdername', 'ccname',
+]);
+const STRUCTURED_SIBLING_KEY_FIELDS = new Set(['key', 'configkey', 'secretkey', 'name']);
+const STRUCTURED_SIBLING_VALUE_FIELDS = new Set(['value', 'newvalue', 'oldvalue', 'previousvalue', 'rawvalue']);
+const MAX_STRUCTURED_PATH_CONTEXTS = 16;
+const MAX_STRUCTURED_REDACTION_NODES = 10_000;
+
+function splitStructuredPathSegments(key: string): string[] {
+  return key.split('.').map((segment) => segment.trim()).filter(Boolean);
+}
+
+function structuredFieldName(key: string): string {
+  const segments = splitStructuredPathSegments(key);
+  if (segments.length === 0) return '';
+  return segments[segments.length - 1]!.replace(/[_-]/g, '').toLowerCase();
+}
+
+function appendStructuredPathContexts(
+  bases: readonly (readonly string[])[],
+  extraSegments: readonly string[],
+): readonly (readonly string[])[] {
+  if (extraSegments.length === 0) return bases;
+  const out: (readonly string[])[] = [];
+  const seenCtx = new Set<string>();
+  for (const base of bases) {
+    const next = [...base, ...extraSegments].slice(-8);
+    const sig = JSON.stringify(next);
+    if (seenCtx.has(sig)) continue;
+    seenCtx.add(sig);
+    out.push(next);
+    if (out.length >= MAX_STRUCTURED_PATH_CONTEXTS) break;
+  }
+  return out.length > 0 ? out : bases;
+}
+
+function isProtectedStructuredKey(key: string, pathSegments: readonly string[] = []): boolean {
+  const segs = [...pathSegments, ...splitStructuredPathSegments(key)].slice(-8);
+  if (segs.length === 0) return isProtectedJudgmentKey(key.trim());
+  for (let i = 0; i < segs.length; i++) {
+    if (isProtectedJudgmentKey(segs.slice(i).join('.'))) return true;
+  }
+  const normLeaf = segs[segs.length - 1]!.replace(/[_-]/g, '').toLowerCase();
+  if (normLeaf === 'cardholdername' || normLeaf === 'ccname') return true;
+  if (segs.length >= 2) {
+    const normParent = segs[segs.length - 2]!.replace(/[_-]/g, '').toLowerCase();
+    if (STRUCTURED_CARD_PARENT_NAMES.has(normParent) && (normLeaf === 'number' || normLeaf === 'expiry')) return true;
+    if (normParent === 'cardmaterial' && STRUCTURED_CARD_MATERIAL_LEAF_NAMES.has(normLeaf)) return true;
+  }
+  return false;
+}
+
+function isProtectedStructuredKeyInContexts(
+  key: string,
+  pathContexts: readonly (readonly string[])[],
+): boolean {
+  return pathContexts.some((ctx) => isProtectedStructuredKey(key, ctx));
+}
+
 function maskStructuredValue(value: unknown, secrets: readonly string[], anonymize: boolean, strictNames = false, unknownText = false): unknown {
   const seen = new WeakSet<object>();
+  const budget = { remaining: MAX_STRUCTURED_REDACTION_NODES };
   const text = (entry: string): string => {
     if (entry.length === 0) return entry;
     try { return redactClassicText(entry, secrets, anonymize); } catch { return '[REDACTED]'; }
   };
-  const field = (key: string, descriptor: PropertyDescriptor): unknown => {
+  const field = (
+    key: string,
+    descriptor: PropertyDescriptor,
+    pathContexts: readonly (readonly string[])[],
+    siblingValueSensitivity: 'secret' | 'owner_profile' | undefined,
+    siblingKeyContexts: readonly (readonly string[])[] | undefined,
+  ): unknown => {
     if (!('value' in descriptor)) return '[REDACTED]';
     const rawChild: unknown = descriptor.value;
     let child: unknown = rawChild;
@@ -884,13 +953,26 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
         return '[REDACTED]';
       }
     }
-    const kind = declaredFieldKind(key);
-    if (kind === 'owner_profile') return '[REDACTED_PROFILE]';
-    if (kind === 'secret') return child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : protectedFieldValue(child);
+    const normalizedKey = structuredFieldName(key);
+    const kind = declaredFieldKind(key) ?? (key.includes('.') ? declaredFieldKind(normalizedKey) : undefined);
+    const nextContexts = appendStructuredPathContexts(pathContexts, splitStructuredPathSegments(key));
+    const isSiblingValueField = STRUCTURED_SIBLING_VALUE_FIELDS.has(normalizedKey);
+    const childContexts = isSiblingValueField && siblingKeyContexts !== undefined
+      ? siblingKeyContexts
+      : nextContexts;
+    if (kind === 'owner_profile' || (isSiblingValueField && siblingValueSensitivity === 'owner_profile')) {
+      return '[REDACTED_PROFILE]';
+    }
+    if (
+      kind === 'secret'
+      || isProtectedStructuredKeyInContexts(key, pathContexts)
+      || (isSiblingValueField && siblingValueSensitivity === 'secret')
+    ) {
+      return child === null || child === undefined || typeof child === 'boolean' || child === '' ? child : protectedFieldValue(child);
+    }
     let strictWithholdText = false;
     if (strictNames) {
       if (kind === 'content') {
-        const normalizedKey = key.replace(/[_-]/g, '').toLowerCase();
         if (!STRICT_CONTENT_CONTAINER_KEYS.has(normalizedKey)) {
           if (child !== null && child !== undefined && typeof child !== 'number' && typeof child !== 'boolean' && child !== '') {
             return '[REDACTED_TEXT]';
@@ -904,21 +986,23 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
     }
     // The input screen's own credential and card field rules, for a name this table does not declare.
     if (typeof child === 'string' && child.length > 0 && judgmentInputProblem({ [key]: child }) !== undefined) return '[REDACTED]';
-    return visit(child, strictWithholdText || (unknownText && kind === undefined));
+    return visit(child, strictWithholdText || (unknownText && kind === undefined), childContexts);
   };
-  const visit = (entry: unknown, withholdText = false): unknown => {
+  const visit = (entry: unknown, withholdText = false, pathContexts: readonly (readonly string[])[] = [[]]): unknown => {
     if (typeof entry === 'string') return withholdText && entry.length > 0 ? '[REDACTED]' : text(entry);
     if (typeof entry === 'bigint') return entry.toString();
     if (typeof entry === 'function' || typeof entry === 'symbol') return undefined;
     if (entry === null || typeof entry !== 'object') return entry;
     if (isOrInheritsFromProxy(entry)) return '[REDACTED]';
     if (seen.has(entry)) return '[Circular]';
+    if (budget.remaining <= 0) return '[REDACTED]';
+    budget.remaining -= 1;
     seen.add(entry);
     try {
       if (isAnyBinaryBuffer(entry)) return '[REDACTED]';
       const unboxedStr = tryUnboxString(entry);
       if (unboxedStr.kind === 'fake') return '[REDACTED]';
-      if (unboxedStr.kind === 'string') return visit(unboxedStr.value, withholdText);
+      if (unboxedStr.kind === 'string') return visit(unboxedStr.value, withholdText, pathContexts);
       const unboxedPrim = tryUnboxPrimitiveObject(entry);
       if (unboxedPrim.kind === 'fake') return '[REDACTED]';
       if (unboxedPrim.kind === 'primitive') return unboxedPrim.value;
@@ -932,19 +1016,45 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
         if (name === null || message === null) return '[REDACTED]';
         return text(`${name ?? 'Error'}: ${message ?? ''}`);
       }
-      const descriptors = Object.getOwnPropertyDescriptors(entry);
+      let arrayLength: number | undefined;
       if (Array.isArray(entry)) {
-        const lenDesc = Object.hasOwn(descriptors, 'length') ? descriptors['length'] : undefined;
-        const length = lenDesc && 'value' in lenDesc && typeof lenDesc.value === 'number' && Number.isInteger(lenDesc.value) && lenDesc.value >= 0 && lenDesc.value <= 0xffffffff
-          ? lenDesc.value
-          : 0;
-        const items: unknown[] = new Array<unknown>(length);
-        for (const [key, descriptor] of Object.entries(descriptors)) {
+        const lenDesc = Object.getOwnPropertyDescriptor(entry, 'length');
+        if (
+          !lenDesc
+          || !('value' in lenDesc)
+          || typeof lenDesc.value !== 'number'
+          || !Number.isInteger(lenDesc.value)
+          || lenDesc.value < 0
+          || lenDesc.value > MAX_STRUCTURED_REDACTION_NODES
+          || lenDesc.value > budget.remaining
+        ) {
+          budget.remaining = 0;
+          return '[REDACTED]';
+        }
+        arrayLength = lenDesc.value;
+      }
+      const ownKeys = Reflect.ownKeys(entry);
+      const nodeCost = arrayLength !== undefined ? Math.max(ownKeys.length, arrayLength) : ownKeys.length;
+      if (nodeCost > budget.remaining) {
+        budget.remaining = 0;
+        return '[REDACTED]';
+      }
+      budget.remaining -= nodeCost;
+      const entries: [string, PropertyDescriptor][] = [];
+      for (const ownKey of ownKeys) {
+        if (typeof ownKey !== 'string') continue;
+        const descriptor = Object.getOwnPropertyDescriptor(entry, ownKey);
+        if (descriptor === undefined) continue;
+        entries.push([ownKey, descriptor]);
+      }
+      if (arrayLength !== undefined) {
+        const items: unknown[] = new Array<unknown>(arrayLength);
+        for (const [key, descriptor] of entries) {
           if (key === 'length') continue;
           const index = Number(key);
-          if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
+          if (!Number.isInteger(index) || index < 0 || index >= arrayLength || String(index) !== key) continue;
           Object.defineProperty(items, index, {
-            value: !('value' in descriptor) ? '[REDACTED]' : visit(descriptor.value, withholdText),
+            value: !('value' in descriptor) ? '[REDACTED]' : visit(descriptor.value, withholdText, pathContexts),
             enumerable: true,
             writable: true,
             configurable: true,
@@ -952,16 +1062,125 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
         }
         return items;
       }
+      // Inspect sibling `secret: true` and `key`/`configKey`/`secretKey`/`name` descriptors (zero getter
+      // invocation, failing closed on accessors/Proxies) so key/value records pin secret/profile values.
+      let siblingValueSensitivity: 'secret' | 'owner_profile' | undefined;
+      const primaryBareSiblingParsed: string[][] = [];
+      const nameBareSiblingParsed: string[][] = [];
+      const dottedSiblingParsed: string[][] = [];
+      for (const [sibKey, sibDesc] of entries) {
+        if (!sibDesc.enumerable) continue;
+        const normSib = structuredFieldName(sibKey);
+        if (normSib === 'secret') {
+          if (!('value' in sibDesc) || sibDesc.value === true) {
+            siblingValueSensitivity = 'secret';
+          } else if (sibDesc.value !== null && typeof sibDesc.value === 'object') {
+            if (isOrInheritsFromProxy(sibDesc.value)) {
+              siblingValueSensitivity = 'secret';
+            } else {
+              const unboxedSecret = tryUnboxPrimitiveObject(sibDesc.value);
+              if (unboxedSecret.kind === 'fake' || (unboxedSecret.kind === 'primitive' && unboxedSecret.value === true)) {
+                siblingValueSensitivity = 'secret';
+              }
+            }
+          }
+          continue;
+        }
+        if (!STRUCTURED_SIBLING_KEY_FIELDS.has(normSib)) continue;
+        if (!('value' in sibDesc)) {
+          siblingValueSensitivity = 'secret';
+          continue;
+        }
+        let rawSibName: string | undefined;
+        if (typeof sibDesc.value === 'string') {
+          rawSibName = sibDesc.value;
+        } else if (sibDesc.value !== null && typeof sibDesc.value === 'object') {
+          if (isOrInheritsFromProxy(sibDesc.value)) {
+            siblingValueSensitivity = 'secret';
+            continue;
+          }
+          const unboxedSib = tryUnboxString(sibDesc.value);
+          if (unboxedSib.kind === 'fake') {
+            siblingValueSensitivity = 'secret';
+            continue;
+          }
+          if (unboxedSib.kind === 'string') rawSibName = unboxedSib.value;
+        }
+        if (rawSibName === undefined) continue;
+        const sibName = rawSibName.trim();
+        if (sibName.length === 0) continue;
+        const parsedSegs = splitStructuredPathSegments(sibName);
+        if (parsedSegs.length > 0) {
+          if (sibKey.includes('.')) dottedSiblingParsed.push(parsedSegs);
+          else if (normSib === 'name') nameBareSiblingParsed.push(parsedSegs);
+          else primaryBareSiblingParsed.push(parsedSegs);
+        }
+        if (siblingValueSensitivity !== 'secret') {
+          const sibKind = withheldFieldKind(structuredFieldName(sibName));
+          if (sibKind === 'secret' || isProtectedStructuredKeyInContexts(sibName, pathContexts)) {
+            siblingValueSensitivity = 'secret';
+          } else if (sibKind === 'owner_profile') {
+            siblingValueSensitivity = 'owner_profile';
+          }
+        }
+      }
+      let siblingKeyContexts: readonly (readonly string[])[] | undefined;
+      if (primaryBareSiblingParsed.length > 0 || nameBareSiblingParsed.length > 0 || dottedSiblingParsed.length > 0) {
+        const combined: (readonly string[])[] = [];
+        const seenCtx = new Set<string>();
+        const pushCtx = (ctx: readonly string[], limit = MAX_STRUCTURED_PATH_CONTEXTS): void => {
+          if (combined.length >= limit) return;
+          const sig = JSON.stringify(ctx);
+          if (seenCtx.has(sig)) return;
+          seenCtx.add(sig);
+          combined.push(ctx);
+        };
+        const parentPinLimit = Math.floor(MAX_STRUCTURED_PATH_CONTEXTS / 2);
+        for (const base of pathContexts) {
+          if (base.length > 0) pushCtx(base, parentPinLimit);
+        }
+        for (const parsed of primaryBareSiblingParsed) pushCtx(parsed.slice(-8));
+        for (const parsed of nameBareSiblingParsed) pushCtx(parsed.slice(-8));
+        const bareSiblingParsed = [...primaryBareSiblingParsed, ...nameBareSiblingParsed];
+        for (const base of pathContexts) {
+          if (base.length === 0) continue;
+          for (const parsed of bareSiblingParsed) pushCtx([...base, ...parsed].slice(-8));
+          if (combined.length >= MAX_STRUCTURED_PATH_CONTEXTS) break;
+        }
+        for (const parsed of dottedSiblingParsed) pushCtx(parsed.slice(-8));
+        for (const base of pathContexts) {
+          if (base.length === 0) continue;
+          for (const parsed of dottedSiblingParsed) pushCtx([...base, ...parsed].slice(-8));
+          if (combined.length >= MAX_STRUCTURED_PATH_CONTEXTS) break;
+        }
+        for (const base of pathContexts) {
+          if (base.length > 0) pushCtx(base);
+        }
+        if (combined.length > 0) siblingKeyContexts = combined;
+      }
       const result: Record<string, unknown> = {};
-      for (const [key, descriptor] of Object.entries(descriptors)) {
+      const nextSuffixBySafeKey = new Map<string, number>();
+      for (const [key, descriptor] of entries) {
         if (!descriptor.enumerable) continue;
         // A name that itself carries credential material is written masked, and
         // its value withheld; masked names that collide keep separate slots.
         const safeKey = text(key);
-        let outputKey = safeKey, suffix = 1;
-        while (Object.hasOwn(result, outputKey)) outputKey = `${safeKey} [${suffix++}]`;
-        Object.defineProperty(result, outputKey, { value: safeKey === key ? field(key, descriptor) : '[REDACTED]',
-          enumerable: true, writable: true, configurable: true });
+        let outputKey = safeKey;
+        if (Object.hasOwn(result, outputKey)) {
+          let suffix = nextSuffixBySafeKey.get(safeKey) ?? 1;
+          do {
+            outputKey = `${safeKey} [${suffix++}]`;
+          } while (Object.hasOwn(result, outputKey));
+          nextSuffixBySafeKey.set(safeKey, suffix);
+        }
+        Object.defineProperty(result, outputKey, {
+          value: safeKey === key
+            ? field(key, descriptor, pathContexts, siblingValueSensitivity, siblingKeyContexts)
+            : '[REDACTED]',
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return result;
     } catch { return '[REDACTED]'; }
@@ -1030,25 +1249,58 @@ export async function redactStructuredDataAsync(value: unknown, options: Structu
   const signal = options.signal, ownerCurrent = options.assertCurrent;
   let source: ReturnType<typeof captureRedactionSource>, snapshot: unknown, retainedValue: ReturnType<typeof retainOwnedJson>;
   const purpose = options.purpose, originalSecrets = options.secretValues;
-  const secretSource = retainOwnedJson(originalSecrets ?? []), capturedSecrets = secretSource.snapshot;
   const originalFields = options.declaredFields;
-  const declaredSource = retainOwnedJson(originalFields ?? []);
+  let secretSource: ReturnType<typeof retainOwnedJson>;
+  let declaredSource: ReturnType<typeof retainOwnedJson>;
+  try {
+    secretSource = retainOwnedJson(originalSecrets ?? []);
+    declaredSource = retainOwnedJson(originalFields ?? []);
+  } catch {
+    return '[REDACTED]';
+  }
+  const capturedSecrets: unknown = secretSource.snapshot;
+  const declaredSnapshot: unknown = declaredSource.snapshot;
   const declarations = new Map<string, FieldKind>();
-  const declaredSnapshot = declaredSource.snapshot;
   if (!Array.isArray(declaredSnapshot)) return '[REDACTED]';
-  for (const declaration of declaredSnapshot) {
+  const declaredLen = Object.getOwnPropertyDescriptor(declaredSnapshot, 'length')?.value;
+  if (typeof declaredLen !== 'number' || !Number.isInteger(declaredLen) || declaredLen < 0 || declaredLen > MAX_STRUCTURED_REDACTION_NODES) {
+    return '[REDACTED]';
+  }
+  let declarationBudget = MAX_STRUCTURED_REDACTION_NODES - declaredLen;
+  for (let dIdx = 0; dIdx < declaredLen; dIdx++) {
+    if (!Object.hasOwn(declaredSnapshot, dIdx)) return '[REDACTED]';
+    const declaration: unknown = declaredSnapshot[dIdx];
     if (declaration === null || typeof declaration !== 'object' || Array.isArray(declaration)
       || !('path' in declaration) || !('kind' in declaration)) return '[REDACTED]';
-    const { path, kind } = declaration;
-    if (!Array.isArray(path) || path.length === 0 || !path.every(segment => typeof segment === 'string' && segment.length > 0)
-      || (kind !== 'secret' && kind !== 'owner_profile' && kind !== 'content' && kind !== 'other')) return '[REDACTED]';
-    const key = JSON.stringify(path.map(segment => segment === '*' ? null : segment));
+    const { path, kind } = declaration as { readonly path: unknown; readonly kind: unknown };
+    if (!Array.isArray(path) || (kind !== 'secret' && kind !== 'owner_profile' && kind !== 'content' && kind !== 'other')) return '[REDACTED]';
+    const pathLen = Object.getOwnPropertyDescriptor(path, 'length')?.value;
+    if (typeof pathLen !== 'number' || !Number.isInteger(pathLen) || pathLen <= 0 || pathLen > MAX_STRUCTURED_REDACTION_NODES) {
+      return '[REDACTED]';
+    }
+    const pathCost = Math.max(Reflect.ownKeys(path).length, pathLen);
+    if (pathCost > declarationBudget) return '[REDACTED]';
+    declarationBudget -= pathCost;
+    const normalizedSegments: Array<string | null> = [];
+    for (let sIdx = 0; sIdx < pathLen; sIdx++) {
+      if (!Object.hasOwn(path, sIdx)) return '[REDACTED]';
+      const segment: unknown = path[sIdx];
+      if (typeof segment !== 'string' || segment.length === 0) return '[REDACTED]';
+      normalizedSegments.push(segment === '*' ? null : segment);
+    }
+    const key = JSON.stringify(normalizedSegments);
     if (declarations.has(key)) return '[REDACTED]';
     declarations.set(key, kind);
   }
   const secretLiterals: string[] = [];
   if (!Array.isArray(capturedSecrets)) return '[REDACTED]';
-  for (const secret of capturedSecrets) {
+  const secretsLen = Object.getOwnPropertyDescriptor(capturedSecrets, 'length')?.value;
+  if (typeof secretsLen !== 'number' || !Number.isInteger(secretsLen) || secretsLen < 0 || secretsLen > MAX_STRUCTURED_REDACTION_NODES) {
+    return '[REDACTED]';
+  }
+  for (let sIdx = 0; sIdx < secretsLen; sIdx++) {
+    if (!Object.hasOwn(capturedSecrets, sIdx)) return '[REDACTED]';
+    const secret: unknown = capturedSecrets[sIdx];
     if (typeof secret !== 'string') return '[REDACTED]';
     if (secret.length > 0) secretLiterals.push(secret);
   }
@@ -1130,13 +1382,23 @@ export async function redactStructuredDataAsync(value: unknown, options: Structu
       return result;
     }
     if (Array.isArray(entry)) {
+      const arrayLen = Object.getOwnPropertyDescriptor(entry, 'length')?.value;
+      if (typeof arrayLen !== 'number' || !Number.isInteger(arrayLen) || arrayLen < 0 || arrayLen > MAX_STRUCTURED_REDACTION_NODES) {
+        throw new Error('Structured redaction array length limit exceeded');
+      }
+      const ownCount = Reflect.ownKeys(entry).length;
+      const cost = Math.max(ownCount, arrayLen);
+      if (cost > visitBudget.remaining) throw new Error('Structured redaction node budget exceeded');
+      visitBudget.remaining -= cost;
       const output: unknown[] = [];
       for (const [index, child] of entry.entries()) output.push(await visit(child, [...path, String(index)], [...schemaPath, null]));
       return output;
     }
     if (entry !== null && typeof entry === 'object') {
-      const output: Record<string, unknown> = {};
       const entries = Object.entries(Object.getOwnPropertyDescriptors(entry));
+      if (entries.length > visitBudget.remaining) throw new Error('Structured redaction node budget exceeded');
+      visitBudget.remaining -= entries.length;
+      const output: Record<string, unknown> = {};
       for (let offset = 0; offset < entries.length; offset += 4) {
         const batch = entries.slice(offset, offset + 4);
         // Drain the bounded group even when one source is retired while awaiting.
@@ -1177,17 +1439,33 @@ export async function redactStructuredDataAsync(value: unknown, options: Structu
     }
     return entry;
   }
+  const visitBudget = { remaining: MAX_STRUCTURED_REDACTION_NODES };
   try {
     const names: string[] = [];
+    const collectBudget = { remaining: MAX_STRUCTURED_REDACTION_NODES };
     function collect(entry: unknown, path: readonly string[] = []): void {
-      if (Array.isArray(entry)) { for (const [index, child] of entry.entries()) collect(child, [...path, String(index)]); }
-      else if (entry !== null && typeof entry === 'object') for (const [key, child] of Object.entries(entry)) {
-        const childPath = [...path, key];
-        if (nativeReferences.has(JSON.stringify(childPath))) continue;
-        // Candidate values embedded in a name stay local until visit protects
-        // them. Keep those names out of the initial input validation.
-        if (protectKey(key) === key && outgoingSpans(key).length === 0) names.push(key);
-        collect(child, childPath);
+      if (Array.isArray(entry)) {
+        const arrayLen = Object.getOwnPropertyDescriptor(entry, 'length')?.value;
+        if (typeof arrayLen !== 'number' || !Number.isInteger(arrayLen) || arrayLen < 0 || arrayLen > MAX_STRUCTURED_REDACTION_NODES) {
+          throw new Error('Structured redaction array length limit exceeded');
+        }
+        const cost = Math.max(Reflect.ownKeys(entry).length, arrayLen);
+        if (cost > collectBudget.remaining) throw new Error('Structured redaction node budget exceeded');
+        collectBudget.remaining -= cost;
+        for (const [index, child] of entry.entries()) collect(child, [...path, String(index)]);
+      }
+      else if (entry !== null && typeof entry === 'object') {
+        const ownEntries = Object.entries(entry);
+        if (ownEntries.length > collectBudget.remaining) throw new Error('Structured redaction node budget exceeded');
+        collectBudget.remaining -= ownEntries.length;
+        for (const [key, child] of ownEntries) {
+          const childPath = [...path, key];
+          if (nativeReferences.has(JSON.stringify(childPath))) continue;
+          // Candidate values embedded in a name stay local until visit protects
+          // them. Keep those names out of the initial input validation.
+          if (protectKey(key) === key && outgoingSpans(key).length === 0) names.push(key);
+          collect(child, childPath);
+        }
       }
     }
     collect(snapshot); assertJudgmentInput({ fields: names }); assertCurrent();

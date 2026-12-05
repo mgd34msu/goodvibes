@@ -1,0 +1,8 @@
+{
+  "id": "py-dag-toposort-cycles",
+  "language": "python",
+  "category": "algorithm",
+  "instruction": "Fix resolve_order(deps) in graph.py where deps maps each node to its prerequisite node names: (1) include prerequisite nodes that are referenced even if they do not appear as top-level keys, (2) return a deterministic lexicographically smallest valid topological order (prerequisites before dependents), and (3) when a cycle exists, raise CycleError whose .cycle attribute lists the nodes forming a cycle (starting and ending with the same node).",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

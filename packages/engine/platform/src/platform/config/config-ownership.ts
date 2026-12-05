@@ -217,6 +217,7 @@ export const DAEMON_OWNED_CONFIG_KEYS: readonly string[] = [
   // never touches these; the default is set in Settings, in Models and
   // providers, or by `models.current.set`.
   'provider.model',
+  'provider.harness',
   'provider.reasoningEffort',
   'provider.fallbackModels',
   'provider.optimizerMode',

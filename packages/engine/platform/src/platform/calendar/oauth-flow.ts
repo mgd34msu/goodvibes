@@ -173,6 +173,8 @@ export async function beginAuthCodeFlow(
     expectedState: state,
     ...(config.redirectHost ? { host: config.redirectHost } : {}),
     ...(typeof config.redirectPort === 'number' ? { port: config.redirectPort } : {}),
+    ...(config.issuer ? { expectedIssuer: config.issuer } : {}),
+    ...(config.requireIssuer !== undefined ? { requireIssuer: config.requireIssuer } : {}),
   });
   const url = new URL(config.authorizationEndpoint);
   url.searchParams.set('response_type', 'code');
@@ -222,37 +224,61 @@ export async function beginPastedCodeFlow(config: ResolvedClientConfig): Promise
   return { authorizationUrl: url.toString(), state, verifier, redirectUri };
 }
 
+export interface ParsedPastedAuthorization {
+  readonly code: string;
+  readonly state: string;
+  readonly iss?: string | undefined;
+}
+
 /**
- * The authorization code in what the person pasted: the address the browser
- * landed on, or the bare code. An address must carry this flow's `state`; one
- * carrying an `error` is the provider's refusal and says so.
+ * Parse and validate a pasted OAuth redirect URL (requiring valid CSRF `state`
+ * and RFC 9207 `iss` when expected). Bare authorization codes without a redirect
+ * URL are rejected because they cannot carry verified `state` or `iss`.
  */
-export function readPastedAuthorization(pasted: string, expectedState: string, expectedIssuer?: string): string {
+export function parsePastedAuthorization(
+  pasted: string,
+  expectedState: string,
+  expectedIssuer?: string,
+): ParsedPastedAuthorization {
   const text = pasted.trim();
-  if (text.length === 0) throw new OAuthFlowError('token-request-rejected', 'Nothing was pasted. Paste the address the browser landed on after approving.');
+  if (text.length === 0) {
+    throw new OAuthFlowError('token-request-rejected', 'Nothing was pasted. Paste the full redirect URL the browser landed on after approving.');
+  }
+  if (!expectedState || expectedState.trim().length === 0) {
+    throw new OAuthFlowError('token-request-rejected', 'No pending CSRF state is available for this sign-in attempt. Start the connection again.');
+  }
   let url: URL | undefined;
   try {
     url = new URL(text);
   } catch {
     url = undefined;
   }
-  if (url === undefined) {
-    if (/\s/.test(text)) throw new OAuthFlowError('token-request-rejected', 'That is not an authorization code or an address. Paste the address the browser landed on after approving.');
-    return text;
+  if (url === undefined || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
+    throw new OAuthFlowError(
+      'token-request-rejected',
+      'Paste the full http(s) redirect URL the browser landed on (including the state parameter for CSRF verification); bare authorization codes cannot be verified.',
+    );
   }
   const error = url.searchParams.get('error');
   if (error) throw new OAuthFlowError('token-request-rejected', `The provider refused the authorization (${error}).`);
-  const state = url.searchParams.get('state');
-  if (state !== expectedState) {
+  const stateValues = url.searchParams.getAll('state');
+  if (stateValues.length === 0) {
+    throw new OAuthFlowError(
+      'token-request-rejected',
+      'That redirect URL is missing the required state parameter (CSRF check failed). Paste the full redirect URL from the browser or start the connection again.',
+    );
+  }
+  if (stateValues.length > 1 || stateValues[0] !== expectedState) {
     throw new OAuthFlowError('token-request-rejected', 'That address belongs to a different sign-in attempt. Start the connection again and paste the address from that attempt.');
   }
   const issValues = url.searchParams.getAll('iss');
   if (issValues.length > 1) {
     throw new OAuthFlowError('token-request-rejected', 'OAuth callback included multiple "iss" parameters (RFC 9207).');
   }
-  if (expectedIssuer || issValues.length === 1) {
+  const iss = issValues.length === 1 ? issValues[0]! : undefined;
+  if (expectedIssuer || iss !== undefined) {
     const verdict = verifyOAuthCallbackIssuer({
-      callbackIss: issValues[0] ?? null,
+      callbackIss: iss ?? null,
       expectedIssuer,
       requireIssuer: Boolean(expectedIssuer),
     });
@@ -260,9 +286,23 @@ export function readPastedAuthorization(pasted: string, expectedState: string, e
       throw new OAuthFlowError('token-request-rejected', verdict.reason);
     }
   }
-  const code = url.searchParams.get('code');
-  if (!code) throw new OAuthFlowError('token-request-rejected', 'That address carries no authorization code. Paste the address the browser landed on after approving.');
-  return code;
+  const codeValues = url.searchParams.getAll('code');
+  if (codeValues.length > 1) {
+    throw new OAuthFlowError('token-request-rejected', 'OAuth callback included multiple "code" parameters.');
+  }
+  const code = codeValues.length === 1 ? codeValues[0]! : '';
+  if (code.trim().length === 0) {
+    throw new OAuthFlowError('token-request-rejected', 'That address carries no authorization code. Paste the full redirect URL the browser landed on after approving.');
+  }
+  return { code, state: stateValues[0]!, ...(iss !== undefined ? { iss } : {}) };
+}
+
+/**
+ * The authorization code in what the person pasted: the full redirect URL the browser
+ * landed on. Must carry this flow's CSRF `state` and (when configured) matching RFC 9207 `iss`.
+ */
+export function readPastedAuthorization(pasted: string, expectedState: string, expectedIssuer?: string): string {
+  return parsePastedAuthorization(pasted, expectedState, expectedIssuer).code;
 }
 
 /** Exchange an authorization code for tokens (PKCE). */
@@ -272,7 +312,9 @@ export async function completeAuthCodeFlow(
   input: { readonly code: string; readonly verifier: string; readonly redirectUri: string; readonly iss?: string | undefined; readonly requireIssuer?: boolean | undefined },
   now: number,
 ): Promise<StoredTokenSet> {
-  const requireIssuer = input.requireIssuer === true || (config.issuer !== undefined && input.requireIssuer !== false);
+  const requireIssuer = config.requireIssuer === true
+    || input.requireIssuer === true
+    || (config.issuer !== undefined && input.requireIssuer !== false);
   if (input.iss !== undefined || requireIssuer) {
     const verdict = verifyOAuthCallbackIssuer({
       callbackIss: input.iss ?? null,

@@ -30,7 +30,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { structuredLocalEngineFailure, type LocalEngineFailure } from './local-failure-reading.js';
 import type {
   VoiceProvider,
@@ -61,6 +61,84 @@ export type LocalEngineRunner = (input: {
 
 /** The most stdout or stderr one engine run may write; past it the run fails, as execFile's maxBuffer did. */
 const LOCAL_ENGINE_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+
+export interface LocalEngineEnvOptions {
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly baseEnv?: NodeJS.ProcessEnv | undefined;
+  readonly extraLibDirs?: readonly string[] | undefined;
+  readonly dirExists?: ((path: string) => boolean) | undefined;
+}
+
+const SYSTEM_PARENT_DIRS = new Set(['/', '/usr', '/usr/local']);
+
+function prependPathEntries(dirs: readonly string[], existing: string | undefined): string {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const dir of dirs) {
+    const trimmed = dir.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    ordered.push(trimmed);
+  }
+  if (existing) {
+    for (const part of existing.split(':')) {
+      const trimmed = part.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      ordered.push(trimmed);
+    }
+  }
+  return ordered.join(':');
+}
+
+/**
+ * Build the child-process environment for a local speech engine binary so its
+ * bundled shared libraries resolve cleanly on Linux (`LD_LIBRARY_PATH`) and
+ * macOS (`DYLD_LIBRARY_PATH` / `DYLD_FALLBACK_LIBRARY_PATH`) without mutating
+ * signed Mach-O binaries. Also wires `ESPEAK_DATA_PATH` when a bundled
+ * `espeak-ng-data` directory sits beside the binary.
+ */
+export function buildLocalEngineEnv(binaryPath: string, options?: LocalEngineEnvOptions): NodeJS.ProcessEnv {
+  const platform = options?.platform ?? process.platform;
+  const env: NodeJS.ProcessEnv = { ...(options?.baseEnv ?? process.env) };
+  const dirExists = options?.dirExists ?? existsSync;
+  const binaryDir = dirname(binaryPath);
+  const libDirs: string[] = [];
+
+  if (binaryDir && binaryDir !== '.') {
+    libDirs.push(binaryDir);
+    const siblingLibDir = join(binaryDir, 'lib');
+    if (dirExists(siblingLibDir)) libDirs.push(siblingLibDir);
+    if (basename(binaryDir) === 'bin') {
+      const parentDir = dirname(binaryDir);
+      if (!SYSTEM_PARENT_DIRS.has(parentDir)) {
+        const parentLibDir = join(parentDir, 'lib');
+        if (dirExists(parentLibDir)) libDirs.push(parentLibDir);
+      }
+    }
+  }
+  for (const extra of options?.extraLibDirs ?? []) {
+    if (extra.trim().length > 0) libDirs.push(extra);
+  }
+
+  if (libDirs.length > 0) {
+    if (platform === 'darwin') {
+      env['DYLD_LIBRARY_PATH'] = prependPathEntries(libDirs, env['DYLD_LIBRARY_PATH']);
+      env['DYLD_FALLBACK_LIBRARY_PATH'] = prependPathEntries(libDirs, env['DYLD_FALLBACK_LIBRARY_PATH']);
+    } else if (platform === 'linux') {
+      env['LD_LIBRARY_PATH'] = prependPathEntries(libDirs, env['LD_LIBRARY_PATH']);
+    }
+  }
+
+  if (!env['ESPEAK_DATA_PATH'] && binaryDir && binaryDir !== '.') {
+    const bundledEspeakData = join(binaryDir, 'espeak-ng-data');
+    if (dirExists(bundledEspeakData)) {
+      env['ESPEAK_DATA_PATH'] = bundledEspeakData;
+    }
+  }
+
+  return env;
+}
 
 /**
  * Run one engine binary to completion. The one runner for local speech: the
@@ -94,7 +172,11 @@ export const runLocalEngine: LocalEngineRunner = (input) =>
     const stderr: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
-    const child = spawn(input.binary, [...input.args], { detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(input.binary, [...input.args], {
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: buildLocalEngineEnv(input.binary),
+    });
     const signalGroup = (signal: NodeJS.Signals) => {
       const pid = child.pid;
       if (pid === undefined) return;

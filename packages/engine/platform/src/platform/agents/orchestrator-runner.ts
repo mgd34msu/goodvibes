@@ -594,6 +594,9 @@ async function runAgentTaskWithPolicy(context: AgentOrchestratorRunContext, reco
     session.appendMessage({ type: 'session_config', template: record.template, task: record.task, ...(acceptanceDetails ?? {}), tools: record.tools, model: modelId, provider: record.provider ?? 'unknown', timestamp: new Date().toISOString() });
 
     const toolRegistry = context.buildScopedRegistry(record.tools, context.getFullRegistry(), record.captureAuthority);
+    if (context.configManager) {
+      toolRegistry.setCodemodeEnabled(context.configManager.get('tools.codemode.enabled') !== false);
+    }
     // Core tools in full, the rest as one-line entries loadable through tool_schema;
     // read again before each request so a tool loaded in one round is sent in full in the next.
     let toolDefinitions = toolRegistry.getModelToolDefinitions();
@@ -1067,6 +1070,9 @@ async function runAgentTaskWithPolicy(context: AgentOrchestratorRunContext, reco
           const route = activeDecisionRoute;
           const chat = route ? (request: ChatRequest) => chatWithDecisionRoute(route, request) : (request: ChatRequest) => activeRoute.provider.chat(request);
           // Core tools in full, the rest one line each; a closing request keeps them (providers reject a tool history without them) and its calls are not run.
+          if (context.configManager) {
+            toolRegistry.setCodemodeEnabled(context.configManager.get('tools.codemode.enabled') !== false);
+          }
           toolDefinitions = toolRegistry.getModelToolDefinitions();
           const answersCarried = inlet.beforeRequest();
           response = await subagentConversationStorage.run(activeConversation, () => chat({

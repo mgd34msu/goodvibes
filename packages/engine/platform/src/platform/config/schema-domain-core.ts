@@ -22,6 +22,7 @@ export const coreConfigDefaults = {
     decisionRouter: DEFAULT_DECISION_ROUTER_SETTINGS,
     reasoningEffort: 'medium',
     model: 'openrouter:openrouter/free',
+    harness: 'native',
     embeddingProvider: 'hashed-local',
     systemPromptFile: '',
     optimizerMode: 'off',
@@ -302,6 +303,23 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
       if (typeof v !== 'string') return false;
       const separator = v.trim().indexOf(':');
       return separator > 0 && separator < v.trim().length - 1;
+    },
+  },
+  {
+    key: 'provider.harness',
+    label: 'Session harness',
+    appliesWhen: 'next-session',
+    type: 'enum',
+    description:
+      "Which harness runs interactive sessions by default. 'native' uses GoodVibes's built-in orchestrator, while 'claude-code', 'codex', 'antigravity', 'opencode', and 'acp' delegate interactive sessions to your locally installed CLI harness using your own sign-in.",
+    enumValues: ['native', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp'],
+    enumLabels: {
+      native: 'GoodVibes Native',
+      'claude-code': 'Claude Code',
+      codex: 'Codex CLI',
+      antigravity: 'Antigravity (agy)',
+      opencode: 'OpenCode',
+      acp: 'ACP bridge',
     },
   },
   {

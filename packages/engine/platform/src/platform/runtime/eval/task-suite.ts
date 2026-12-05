@@ -32,9 +32,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { ContainmentUnavailableError, runContained } from '../sandbox/contained-spawn.js';
 import { hostSandboxAvailability } from '../../tools/exec/sandbox.js';
 import type { EvalRawResult, EvalResult, EvalSuiteResult } from './types.js';
@@ -96,6 +96,11 @@ export interface TaskVerifyContext {
   readonly timeoutMs?: number | undefined;
   /** Fires when the owner stops the suite; the verifier stops its script. */
   readonly signal?: AbortSignal | undefined;
+  /**
+   * Explicit opt-in permitting verification scripts to run uncontained on the
+   * host when bubblewrap/Seatbelt is unavailable. Defaults to false (fail closed).
+   */
+  readonly allowUnsafeHostVerifier?: boolean | undefined;
 }
 
 /** The verifier's verdict. */
@@ -144,6 +149,12 @@ export interface RunTaskSuiteOptions {
    * further task starts. The result then holds only the tasks that ran.
    */
   readonly signal?: AbortSignal | undefined;
+  /**
+   * Explicit opt-in permitting {@link defaultShellVerifier} to run uncontained
+   * on the host when OS containment (bubblewrap/Seatbelt) is unavailable.
+   * Defaults to false (fail closed).
+   */
+  readonly allowUnsafeHostVerifier?: boolean | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -235,57 +246,101 @@ export function discoverTasks(suiteDir: string): DiscoveredTask[] {
 
 const VERIFY_ENV_NAMES = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'TERM'] as const;
 
+export interface ShellVerifierOptions {
+  /**
+   * Explicit opt-in permitting verification scripts to run uncontained on the
+   * host when bubblewrap/Seatbelt is unavailable. Defaults to false (fail closed).
+   */
+  readonly allowUnsafeHostVerifier?: boolean | undefined;
+  /** Injectable containment runner for deterministic testing without module mocking. */
+  readonly runContainedImpl?: typeof runContained | undefined;
+}
+
+/**
+ * Create a shell verifier that runs the snapshotted verification script through
+ * `bash`, contained (origin `project`, network off, task directory read-only).
+ * Fails closed with an explicit containment-unavailable error when no OS
+ * sandbox boundary exists unless `allowUnsafeHostVerifier: true` is opted in.
+ */
+export function createShellVerifier(options: ShellVerifierOptions = {}): TaskVerifier {
+  const execContained = options.runContainedImpl ?? runContained;
+  return async (ctx) => {
+    if (!existsSync(ctx.verifyScript)) {
+      return { passed: false, output: `verification script not found: ${ctx.verifyScript}` };
+    }
+    const allowUnsafeHost = ctx.allowUnsafeHostVerifier === true || options.allowUnsafeHostVerifier === true;
+    const timeoutMs = ctx.timeoutMs ?? 60_000;
+    const env: Record<string, string> = { HOME: tmpdir(), GOODVIBES_EVAL_VERIFY_DIR: ctx.verifyDir };
+    for (const name of VERIFY_ENV_NAMES) {
+      const value = process.env[name];
+      if (value !== undefined) env[name] = value;
+    }
+    // Expose the current runtime executable's directory read-only so verifiers
+    // invoking `bun` succeed inside bubblewrap even when $HOME is masked/isolated.
+    const readOnlyPaths: string[] = [ctx.verifyDir];
+    try {
+      const runtimeBinDir = dirname(realpathSync(process.execPath));
+      if (runtimeBinDir && !readOnlyPaths.includes(runtimeBinDir)) {
+        readOnlyPaths.push(runtimeBinDir);
+        const existingPath = env['PATH'] ?? '';
+        const pathParts = existingPath.split(delimiter).filter(Boolean);
+        if (!pathParts.includes(runtimeBinDir)) {
+          env['PATH'] = existingPath ? `${runtimeBinDir}${delimiter}${existingPath}` : runtimeBinDir;
+        }
+      }
+    } catch { /* best-effort runtime dir detection */ }
+    const limit = AbortSignal.timeout(timeoutMs);
+    const signal = ctx.signal ? AbortSignal.any([limit, ctx.signal]) : limit;
+    try {
+      const result = await execContained({
+        argv: ['bash', ctx.verifyScript],
+        cwd: ctx.taskDir,
+        env,
+        signal,
+        origin: 'project',
+        containment: {
+          boundary: allowUnsafeHost ? 'host-allowed' : 'required',
+          network: allowUnsafeHost ? 'on' : 'off',
+          writable: [],
+          readOnly: readOnlyPaths,
+          reason: `the verification script of task ${ctx.taskId} reads the task directory without changing it`,
+        },
+      });
+      const output = `${result.stdout}${result.stderr}`.trim();
+      if (result.applied.backend === 'host' && !allowUnsafeHost) {
+        return {
+          passed: false,
+          output: `verification script refused (containment unavailable): OS sandbox boundary is required to verify task ${ctx.taskId} (${hostSandboxAvailability().reason}). Pass allowUnsafeHostVerifier: true to explicitly opt in to uncontained host verification.`,
+        };
+      }
+      const host = result.applied.backend === 'host'
+        ? `verification was NOT isolated (allowUnsafeHostVerifier=true): it ran on the host with the task directory writable (${hostSandboxAvailability().reason})`
+        : '';
+      if (result.exitCode === 0) return { passed: true, output: [output, host].filter(Boolean).join('\n') };
+      const stopped = ctx.signal?.aborted ? 'verification script was stopped by the owner' : `verification script was stopped after ${timeoutMs} ms`;
+      const fault = result.exitCode === null ? stopped : '';
+      return { passed: false, output: [output, fault, host].filter(Boolean).join('\n') };
+    } catch (error) {
+      if (ctx.signal?.aborted) return { passed: false, output: 'verification script was stopped by the owner' };
+      if (limit.aborted) return { passed: false, output: `verification script was stopped after ${timeoutMs} ms` };
+      if (error instanceof ContainmentUnavailableError) {
+        return {
+          passed: false,
+          output: `verification script could not run (containment unavailable): ${error.reason} ${error.next} Pass allowUnsafeHostVerifier: true only if you explicitly accept uncontained host verification.`,
+        };
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      return { passed: false, output: `verification script could not run: ${reason}` };
+    }
+  };
+}
+
 /**
  * Default verifier: run the snapshotted verification script through `bash`,
- * contained (origin `project`) with the task directory read-only, and treat
- * exit 0 as pass. Where no boundary exists the script runs on the host and the
- * output says so.
+ * contained (origin `project`, network off, task directory read-only), and
+ * fail closed when containment is unavailable unless `allowUnsafeHostVerifier: true`.
  */
-export const defaultShellVerifier: TaskVerifier = async (ctx) => {
-  if (!existsSync(ctx.verifyScript)) {
-    return { passed: false, output: `verification script not found: ${ctx.verifyScript}` };
-  }
-  const timeoutMs = ctx.timeoutMs ?? 60_000;
-  const env: Record<string, string> = { HOME: tmpdir(), GOODVIBES_EVAL_VERIFY_DIR: ctx.verifyDir };
-  for (const name of VERIFY_ENV_NAMES) {
-    const value = process.env[name];
-    if (value !== undefined) env[name] = value;
-  }
-  const limit = AbortSignal.timeout(timeoutMs);
-  const signal = ctx.signal ? AbortSignal.any([limit, ctx.signal]) : limit;
-  try {
-    const result = await runContained({
-      argv: ['bash', ctx.verifyScript],
-      cwd: ctx.taskDir,
-      env,
-      signal,
-      origin: 'project',
-      containment: {
-        boundary: 'host-allowed',
-        network: 'on',
-        writable: [],
-        readOnly: [ctx.verifyDir],
-        reason: `the verification script of task ${ctx.taskId} reads the task directory without changing it`,
-      },
-    });
-    const output = `${result.stdout}${result.stderr}`.trim();
-    // On Linux with bubblewrap + user namespaces and on macOS via Seatbelt (sandbox-exec),
-    // the verifier runs inside an OS sandbox (tools/exec/sandbox.ts); native Windows and
-    // Linux hosts without bubblewrap/user namespaces fall back to running on the host.
-    const host = result.applied.backend === 'host'
-      ? `verification was NOT isolated: it ran on the host with the task directory writable, because no sandbox boundary exists here (${hostSandboxAvailability().reason})`
-      : '';
-    if (result.exitCode === 0) return { passed: true, output: [output, host].filter(Boolean).join('\n') };
-    const stopped = ctx.signal?.aborted ? 'verification script was stopped by the owner' : `verification script was stopped after ${timeoutMs} ms`;
-    const fault = result.exitCode === null ? stopped : '';
-    return { passed: false, output: [output, fault, host].filter(Boolean).join('\n') };
-  } catch (error) {
-    if (ctx.signal?.aborted) return { passed: false, output: 'verification script was stopped by the owner' };
-    if (limit.aborted) return { passed: false, output: `verification script was stopped after ${timeoutMs} ms` };
-    const reason = error instanceof ContainmentUnavailableError ? `${error.reason} ${error.next}` : error instanceof Error ? error.message : String(error);
-    return { passed: false, output: `verification script could not run: ${reason}` };
-  }
-};
+export const defaultShellVerifier: TaskVerifier = createShellVerifier();
 
 /**
  * Run every task in `suiteDir` through the injected session executor, then its
@@ -344,6 +399,7 @@ export async function runTaskSuite(suiteDir: string, options: RunTaskSuiteOption
           verifyDir,
           timeoutMs: task.timeoutMs,
           signal: options.signal,
+          ...(options.allowUnsafeHostVerifier !== undefined ? { allowUnsafeHostVerifier: options.allowUnsafeHostVerifier } : {}),
         });
         verifierPassed = verdict.passed;
         verifierOutput = verdict.output;
@@ -526,10 +582,30 @@ export function taskSuiteAsEvalSuite(suite: string, result: TaskSuiteResult, sta
     const taskStartedAt = clock;
     clock += task.durationMs;
     const score = task.passed ? 100 : 0;
+    const tel = task.telemetry;
+    const hasTokens = tel !== undefined && (
+      tel.inputTokens !== undefined
+      || tel.outputTokens !== undefined
+      || tel.cachedInputTokens !== undefined
+    );
+    const observations: Record<string, number | string | boolean> = {
+      verifierPassed: task.verifierPassed,
+      ...(tel?.cachedInputTokens !== undefined ? { cachedInputTokens: tel.cachedInputTokens } : {}),
+      ...(tel?.turns !== undefined ? { turns: tel.turns } : {}),
+      ...(tel?.toolCalls !== undefined ? { toolCalls: tel.toolCalls } : {}),
+    };
     const raw: EvalRawResult = {
       completed: task.sessionCompleted,
       durationMs: task.durationMs,
-      observations: { verifierPassed: task.verifierPassed },
+      ...(hasTokens ? {
+        tokens: {
+          input: tel.inputTokens ?? 0,
+          output: tel.outputTokens ?? 0,
+          ...(tel.cachedInputTokens !== undefined ? { cached: tel.cachedInputTokens } : {}),
+        },
+      } : {}),
+      ...(tel?.costUsd !== undefined ? { costUsd: tel.costUsd } : {}),
+      observations,
       ...(task.passed ? {} : { errorMessage: task.reason }),
     };
     return {

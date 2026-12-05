@@ -37,7 +37,7 @@ import { tierSearchOrder, type RouteTier } from './tiers.js';
 import { withinSelectedFamily } from './route-scope.js';
 import { sameProviderCatalog } from '../providers/provider-aliases.js';
 import type { AgentModelPoolSettings } from '../config/agent-model-pool-settings.js';
-import { filterModelsByPool } from '../providers/model-pool.js';
+import { filterModelsByPoolWithDiagnostics, findMatchingPoolEntry } from '../providers/model-pool.js';
 
 /** What the planner reads from the provider registry. */
 export interface RoutePlannerCatalog {
@@ -233,9 +233,16 @@ function describe(reading: RequestReading, pool: TierPool, pick: Selection, chos
  */
 async function routeWithoutDecisionModel(deps: RoutePlannerDeps, request: RoutePlanRequest): Promise<PlannedRoute> {
   const reading = unassessedRequestReading(request);
-  const available = eligibleModels(deps, request.requires, request.selectedModel?.provider);
+  const hasPool = Boolean(request.modelPool?.enabled && request.modelPool.entries.length > 0);
+  const rawAvailable = eligibleModels(deps, request.requires, hasPool ? undefined : request.selectedModel?.provider);
+  const poolFilter = hasPool
+    ? filterModelsByPoolWithDiagnostics(rawAvailable, request.modelPool!, {
+        resolveModelPricing: (modelRef, providerId) => deps.catalog.resolveModelPricing(modelRef, providerId),
+      })
+    : null;
+  const available = poolFilter ? poolFilter.models : rawAvailable;
   const selected = request.selectedModel;
-  if (selected) {
+  if (selected && !hasPool) {
     const model = available.find((candidate) => candidate.registryKey === selected.registryKey)
       ?? available.find((candidate) => sameProviderCatalog(candidate.provider, selected.provider) && candidate.id === selected.id);
     if (!model) {
@@ -248,6 +255,9 @@ async function routeWithoutDecisionModel(deps: RoutePlannerDeps, request: RouteP
     };
   }
   if (available.length === 0) {
+    if (poolFilter?.diagnostic) {
+      throw new NoRouteError(poolFilter.diagnostic);
+    }
     throw new NoRouteError('No configured, healthy provider serves a model that meets this work\'s requirements (tool calling, context window, image input).');
   }
   await deps.prepareBenchmarks?.(available, request.signal);
@@ -255,9 +265,13 @@ async function routeWithoutDecisionModel(deps: RoutePlannerDeps, request: RouteP
   const ordered = available.map((model) => ({ model, facts: factsFor(deps, model) }))
     .sort((a, b) => shortlistOrder(reading.tier)(a.facts, b.facts));
   const [first, ...rest] = ordered;
+  const poolEntry = hasPool
+    ? findMatchingPoolEntry(request.modelPool, first!.model.provider, first!.model.id)
+    : undefined;
   return {
     model: first!.model.registryKey, provider: first!.model.provider, modelId: first!.model.id,
     fallbackModels: rest.slice(0, FALLBACK_ROUTES).map(({ model }) => model.registryKey),
+    ...(poolEntry?.defaultEffort ? { reasoningEffort: poolEntry.defaultEffort } : {}),
     tier: reading.tier, chosenTier: reading.tier, request: reading,
     reason: `No decision model is in use: the work was not read; ${first!.model.registryKey} is the first of ${available.length} eligible models in the ${reading.tier} order of published facts (benchmark and price), unranked by fit.`,
   };
@@ -272,12 +286,20 @@ export function createRoutePlanner(deps: RoutePlannerDeps): RoutePlanner {
       const reading = await readRequest(request, { site: 'routing.route-planner.request', ...signalOption });
       const hasPool = Boolean(request.modelPool?.enabled && request.modelPool.entries.length > 0);
       const available = eligibleModels(deps, request.requires, hasPool ? undefined : request.selectedModel?.provider);
-      const eligible = hasPool
-        ? filterModelsByPool(available, request.modelPool!)
+      const poolFilter = hasPool
+        ? filterModelsByPoolWithDiagnostics(available, request.modelPool!, {
+            resolveModelPricing: (modelRef, providerId) => deps.catalog.resolveModelPricing(modelRef, providerId),
+          })
+        : null;
+      const eligible = poolFilter
+        ? poolFilter.models
         : request.selectedModel
           ? await withinSelectedFamily(available, request.selectedModel, signalOption)
           : available;
       if (eligible.length === 0) {
+        if (poolFilter?.diagnostic) {
+          throw new NoRouteError(poolFilter.diagnostic);
+        }
         throw new NoRouteError('No configured, healthy provider serves a model that meets this work\'s requirements (tool calling, context window, image input).');
       }
       await deps.prepareBenchmarks?.(eligible, request.signal);
@@ -324,11 +346,7 @@ export function createRoutePlanner(deps: RoutePlannerDeps): RoutePlanner {
         pick.recordAction(`route:${pick.chosen}`);
         reading.recordAction(`tier:${reading.tier}`);
         const poolEntry = hasPool
-          ? request.modelPool!.entries.find(
-              (entry) =>
-                entry.provider.toLowerCase() === model.provider.toLowerCase()
-                && (entry.model === model.id || `${entry.provider}:${entry.model}` === model.registryKey),
-            )
+          ? findMatchingPoolEntry(request.modelPool, model.provider, model.id)
           : undefined;
         return {
           model: model.registryKey,

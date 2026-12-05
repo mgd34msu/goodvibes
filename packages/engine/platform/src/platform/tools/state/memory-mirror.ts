@@ -169,14 +169,15 @@ function classifyLater(store: StateMemoryStore, id: string, key: string, value: 
   // A value longer than one reading carries stays pending for review.
   if (value.length > MAX_JUDGED_MEMORY_CHARS) return;
   const work = (async () => {
-    const { value: cls } = await judge<typeof memoryClass.items, MemoryClass | undefined>({
+    const judged = await judge<typeof memoryClass.items, MemoryClass | undefined>({
       site: MEMORY_CLASS_SITE,
       battery: memoryClass,
       state: memoryClassView(key, value),
-      settle: ({ memory_class: reading }) => reading.outcome === 'act' ? reading.choice : undefined,
+      settle: ({ memory_class: reading }) => (reading.outcome === 'act' ? reading.choice : undefined),
       fallback: () => undefined,
       describe: (settled) => `filed as ${settled}`,
     });
+    const cls = judged.value;
     if (cls === undefined) return;
     const record = await store.get(id);
     // A write of the key while the class was read wins: that write reads its own class.

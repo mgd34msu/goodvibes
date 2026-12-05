@@ -280,10 +280,12 @@ export function resolveModelPoolPromptBlock(context: OrchestratorTurnLoopContext
   const configuredIds = context.providerRegistry.getConfiguredProviderIds
     ? new Set(context.providerRegistry.getConfiguredProviderIds())
     : null;
+  const models = context.providerRegistry.listModels();
   const lookupBenchmarks = (modelId: string): ModelBenchmarks | undefined =>
     context.providerRegistry.benchmarks?.getKnownBenchmarks(modelId)?.benchmarks;
   const block = formatModelPoolPromptBlock(
     summarizeModelPool(modelPoolSettings, {
+      models,
       getBenchmarks: lookupBenchmarks,
       getCompositeScore: (modelId) => {
         const entry = lookupBenchmarks(modelId);
@@ -294,7 +296,7 @@ export function resolveModelPoolPromptBlock(context: OrchestratorTurnLoopContext
       resolveModelPricing: (modelRef, providerId) =>
         context.providerRegistry.resolveModelPricing(modelRef, providerId),
       getContextWindow: (providerId, modelId) => {
-        const found = context.providerRegistry.listModels().find(
+        const found = models.find(
           (m) => m.provider === providerId && (m.id === modelId || m.registryKey === modelId),
         );
         return found ? context.providerRegistry.getContextWindowForModel(found) : undefined;

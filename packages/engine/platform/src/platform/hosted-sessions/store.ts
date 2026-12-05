@@ -1,4 +1,5 @@
 import { isGatePresetName } from '../gate/presets.js';
+import { HOSTED_HARNESS_SELECTION_IDS } from '../harnesses/index.js';
 import { StoreWriteQueue } from '../state/store-write-queue.js';
 import { writeJsonFileAtomic } from '../utils/atomic-json-store.js';
 /**
@@ -118,6 +119,12 @@ export function describeInvalidPersistedHostedSession(value: unknown): string | 
   if (owners !== undefined && (!Array.isArray(owners) || !owners.every((owner) => typeof owner === 'string'))) return 'the owner list is not a list of principal ids';
   if (value['permissionModeChosen'] !== undefined && value['permissionModeChosen'] !== true) return 'invalid execution mode choice marker';
   if (record['permissionMode'] !== undefined && (typeof record['permissionMode'] !== 'string' || !isGatePresetName(record['permissionMode']))) return 'invalid session execution mode';
+  if (
+    record['harness'] !== undefined
+    && (typeof record['harness'] !== 'string' || !(HOSTED_HARNESS_SELECTION_IDS as readonly string[]).includes(record['harness']))
+  ) {
+    return 'invalid session harness selection';
+  }
   if (record['nativeConversation'] !== undefined && record['nativeConversation'] !== true) return 'invalid native conversation classification';
   const id = record['id'];
   if (typeof id !== 'string' || !SAFE_ID.test(id)) return 'the session id is missing or not a safe file name';

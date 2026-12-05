@@ -73,11 +73,14 @@ export interface SpawnModelRoutingResolution {
 export function resolveSpawnModelRouting(
   input: AgentInput,
   configManager: Pick<ConfigManager, 'get'> | null,
-  providerRegistry: Pick<ProviderRegistry, 'listModels'> | null,
+  providerRegistry: (Pick<ProviderRegistry, 'listModels'> & {
+    readonly resolveModelPricing?: ProviderRegistry['resolveModelPricing'] | undefined;
+    readonly getCurrentModel?: ProviderRegistry['getCurrentModel'] | undefined;
+  }) | null,
 ): SpawnModelRoutingResolution {
   const modelCandidates = providerRegistry?.listModels();
-  const provider = input.provider?.trim() || undefined;
-  const model = requireProviderQualifiedModel(input.model, 'Agent model overrides', modelCandidates, provider);
+  let provider = input.provider?.trim() || undefined;
+  let model = requireProviderQualifiedModel(input.model, 'Agent model overrides', modelCandidates, provider);
   if (!model && provider) {
     throw new AgentSpawnInputError('Agent provider routing requires a provider-qualified model when provider is supplied.');
   }
@@ -85,18 +88,66 @@ export function resolveSpawnModelRouting(
     throw new AgentSpawnInputError(`Agent model override '${model}' conflicts with provider '${provider}'.`);
   }
   const modelPool = captureAgentModelPoolSettings(configManager?.get('agents.modelPool'));
+  const hasPool = modelPool.enabled && modelPool.entries.length > 0;
+  const poolCostDeps = {
+    ...(providerRegistry?.resolveModelPricing
+      ? { resolveModelPricing: (modelRef: string, providerId?: string) => providerRegistry.resolveModelPricing!(modelRef, providerId) }
+      : {}),
+    ...(modelCandidates ? { models: modelCandidates } : {}),
+  };
   let resolvedPoolEffort = input.reasoningEffort;
-  if (modelPool.enabled && modelPool.entries.length > 0 && (model || input.reasoningEffort)) {
-    const poolProvider = provider ?? (model ? splitModelRegistryKey(model).providerId : undefined);
-    const poolValidation = validateModelPoolSelection(modelPool, {
-      provider: poolProvider,
-      model: model ?? undefined,
-      reasoningEffort: input.reasoningEffort,
-    });
-    if (!poolValidation.allowed) {
-      throw new AgentSpawnInputError(poolValidation.reason ?? 'Requested subagent model or effort is not in agents.modelPool.');
+  if (hasPool) {
+    if (model) {
+      const poolProvider = provider ?? splitModelRegistryKey(model).providerId;
+      const poolValidation = validateModelPoolSelection(
+        modelPool,
+        {
+          provider: poolProvider,
+          model,
+          reasoningEffort: input.reasoningEffort,
+        },
+        poolCostDeps,
+      );
+      if (!poolValidation.allowed) {
+        throw new AgentSpawnInputError(poolValidation.reason ?? 'Requested subagent model or effort is not in agents.modelPool.');
+      }
+      resolvedPoolEffort = poolValidation.reasoningEffort ?? resolvedPoolEffort;
+    } else {
+      let currentModel: ReturnType<ProviderRegistry['getCurrentModel']> | undefined;
+      try {
+        currentModel = providerRegistry?.getCurrentModel?.();
+      } catch {
+        currentModel = undefined;
+      }
+      const currentValidation = currentModel
+        ? validateModelPoolSelection(
+            modelPool,
+            {
+              provider: currentModel.provider,
+              model: currentModel.registryKey,
+              reasoningEffort: input.reasoningEffort,
+            },
+            poolCostDeps,
+          )
+        : null;
+      if (currentValidation?.allowed) {
+        resolvedPoolEffort = currentValidation.reasoningEffort ?? resolvedPoolEffort;
+      } else {
+        const poolValidation = validateModelPoolSelection(
+          modelPool,
+          { reasoningEffort: input.reasoningEffort },
+          poolCostDeps,
+        );
+        if (!poolValidation.allowed) {
+          throw new AgentSpawnInputError(poolValidation.reason ?? 'Requested subagent model or effort is not in agents.modelPool.');
+        }
+        if (poolValidation.provider && poolValidation.model) {
+          provider = poolValidation.provider;
+          model = `${poolValidation.provider}:${poolValidation.model}`;
+        }
+        resolvedPoolEffort = poolValidation.reasoningEffort ?? resolvedPoolEffort;
+      }
     }
-    resolvedPoolEffort = poolValidation.reasoningEffort ?? resolvedPoolEffort;
   }
   const fallbackModels = normalizeProviderQualifiedModelList(input.fallbackModels, 'Agent fallback models', modelCandidates);
   const routingFallbackModels = normalizeProviderQualifiedModelList(input.routing?.fallbackModels, 'Agent routing fallback models', modelCandidates);
@@ -111,6 +162,16 @@ export function resolveSpawnModelRouting(
   }
   if (input.routing?.providerFailurePolicy === 'fail' && (routingFallbackModels?.length || fallbackModels?.length)) {
     throw new AgentSpawnInputError('Agent fail routing cannot include fallback models; use ordered-fallbacks to enable model failover.');
+  }
+  if (hasPool && effectiveFallbackModels?.length) {
+    for (const fb of effectiveFallbackModels) {
+      const fbValidation = validateModelPoolSelection(modelPool, { model: fb }, poolCostDeps);
+      if (!fbValidation.allowed) {
+        throw new AgentSpawnInputError(
+          fbValidation.reason ?? `Fallback model "${fb}" is not permitted by agents.modelPool.`,
+        );
+      }
+    }
   }
   return {
     provider,

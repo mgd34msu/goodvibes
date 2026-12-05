@@ -151,6 +151,8 @@ export class ToolRegistry {
   private readonly elsewhere = new Map<string, { readonly reason: string; readonly next: string }>();
   /** Tool projection profile: 'full' (default) or 'codemode-first' (minimal core set + codemode + tool_schema). */
   private toolProfile: 'full' | 'codemode-first' = 'full';
+  /** Whether the `codemode` tool is enabled in runtime settings (`tools.codemode.enabled`). */
+  private codemodeEnabled = true;
 
   /** Strict compositions bind their exact authority owner once; raw platform registries remain unbound. */
   constructor(expectedPermissionManager?: PermissionManager) {
@@ -171,9 +173,14 @@ export class ToolRegistry {
     // Every registry answers `tool_schema` for the tools it lists in one line. It
     // is not part of list(), so a registry built from this one registers its own.
     this.register(createToolSchemaTool({
-      definitionOf: (name) => this.definitionOf(name),
-      fullDefinition: (name) => this.fullDefinitionOf?.(name),
-      loaded: (names) => { for (const name of names) this.loadedTools.add(name); },
+      definitionOf: (name) => (name === 'codemode' && !this.codemodeEnabled ? undefined : this.definitionOf(name)),
+      fullDefinition: (name) => (name === 'codemode' && !this.codemodeEnabled ? undefined : this.fullDefinitionOf?.(name)),
+      loaded: (names) => {
+        for (const name of names) {
+          if (name === 'codemode' && !this.codemodeEnabled) continue;
+          this.loadedTools.add(name);
+        }
+      },
     }));
   }
 
@@ -195,16 +202,26 @@ export class ToolRegistry {
     return this.toolProfile;
   }
 
-  /** Whether `codemode-first` projection is active for this profile and `codemode` is registered. */
+  /** Enable or disable advertising `codemode` in model tool definitions (reflects `tools.codemode.enabled`). */
+  setCodemodeEnabled(enabled: boolean): void {
+    this.codemodeEnabled = enabled !== false;
+  }
+
+  /** Whether `codemode` is currently enabled for model tool projection. */
+  isCodemodeEnabled(): boolean {
+    return this.codemodeEnabled;
+  }
+
+  /** Whether `codemode-first` projection is active for this profile and `codemode` is registered and enabled. */
   private isCodemodeFirstActive(profileOverride?: 'full' | 'codemode-first' | undefined): boolean {
     const activeProfile = profileOverride ?? this.toolProfile;
-    return activeProfile === 'codemode-first' && this.projectionState.tools.has('codemode');
+    return activeProfile === 'codemode-first' && this.codemodeEnabled && this.projectionState.tools.has('codemode');
   }
 
   /** Whether a model request carries this tool's full definition: it is core in the active profile, or it was loaded. */
   private sentInFull(definition: ToolDefinition, profileOverride?: 'full' | 'codemode-first' | undefined): boolean {
+    if (definition.name === 'codemode') return this.codemodeEnabled;
     if (this.loadedTools.has(definition.name)) return true;
-    if (definition.name === 'codemode') return true;
     if (this.isCodemodeFirstActive(profileOverride)) {
       return CODEMODE_FIRST_CORE_TOOLS.has(definition.name);
     }
@@ -215,7 +232,7 @@ export class ToolRegistry {
    * The tool definitions a model request carries:
    * - In `full` profile (default): core tools (`core: true`) and tools loaded this
    *   session in full, every other tool as a one-line entry, plus `tool_schema`.
-   * - In `codemode-first` profile (when `codemode` is registered): only the lean
+   * - In `codemode-first` profile (when `codemode` is registered and enabled): only the lean
    *   core set (`codemode`, `read`, `write`, `edit`, `exec`, `agent`, `query`) plus
    *   any tool explicitly loaded this session and `tool_schema`, collapsing secondary
    *   tools behind `codemode` (`tools.*` / `searchTools()`) for ~3x lower prompt overhead.
@@ -223,7 +240,10 @@ export class ToolRegistry {
    */
   getModelToolDefinitions(profileOverride?: 'full' | 'codemode-first' | undefined): ToolDefinition[] {
     // A tool other tools call nested (nestedOnly) is never offered to the model.
-    const definitions = this.getToolDefinitions().filter((definition) => definition.nestedOnly !== true);
+    // When `tools.codemode.enabled === false`, omit `codemode` from offered definitions so it is neither promoted nor advertised.
+    const definitions = this.getToolDefinitions().filter(
+      (definition) => definition.nestedOnly !== true && (this.codemodeEnabled || definition.name !== 'codemode'),
+    );
     const schemaTool = this.projectionState.tools.get(TOOL_SCHEMA_TOOL_NAME);
 
     if (this.isCodemodeFirstActive(profileOverride)) {
@@ -266,7 +286,7 @@ export class ToolRegistry {
       };
     }
     const definition = this.projectionState.tools.get(name)?.definition;
-    if (!definition || name === TOOL_SCHEMA_TOOL_NAME || this.sentInFull(definition)) return undefined;
+    if (!definition || name === TOOL_SCHEMA_TOOL_NAME || (name === 'codemode' && !this.codemodeEnabled) || this.sentInFull(definition)) return undefined;
     this.loadedTools.add(name);
     const full = this.fullDefinitionOf?.(name) ?? definition;
     const misfit = args === undefined ? 'no arguments were sent' : misfitOnceFormatRepaired(name, args, full);

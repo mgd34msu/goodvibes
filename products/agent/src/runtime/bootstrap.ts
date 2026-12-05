@@ -69,6 +69,9 @@ import { AgentPromptContextReceiptStore, composeRuntimePromptWithReceipt } from 
 import { recordCompletedTurnAnchor } from '@goodvibes/engine/terminal-shell/turn-anchor-recording';
 import { extractInjectedMemoryIds } from './memory-usage-wiring.ts';
 import { installOccasionsNudging } from './occasions-boot.ts';
+import { createOccasionsGatewayInvoke } from '@goodvibes/engine/terminal-shell/agent-turn/occasions-gateway';
+import { connectedHostFamilyRemote } from '@goodvibes/engine/terminal-shell/agent-turn/family-remote';
+import { OCCASIONS_METHOD_IDS, narrowOccasionsPending, type OccasionsPendingResponse } from '@goodvibes/engine/terminal-shell/agent-turn/occasions-types';
 import { watchOccasionAnnouncements } from './client/occasion-announcements.ts';
 import { createRuntimeShutdown } from './bootstrap-shutdown.ts';
 import { recordComposedPromptUsage } from './prompt-usage-record.ts';
@@ -319,6 +322,45 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
   // Mutable function refs so main.ts can patch these after constructing the scroll/viewport state.
   // The orchestrator closes over these refs, so patching them in main.ts takes immediate effect.
 
+  const invokeOccasionsForPrompt = createOccasionsGatewayInvoke({
+    gatewayMethods: services.gatewayMethods,
+    remote: connectedHostFamilyRemote({
+      configManager,
+      homeDirectory: services.shellPaths.homeDirectory,
+      actor: 'owner',
+    }),
+  });
+  const formatActiveOccasionPrompt = (pending: OccasionsPendingResponse): string | null => {
+    const parts: string[] = [];
+    const nudgeMessage = pending.nudge?.message?.trim();
+    if (nudgeMessage) parts.push(nudgeMessage);
+    for (const conflict of pending.conflicts) {
+      const msg = conflict.message.trim();
+      if (msg) parts.push(msg);
+    }
+    for (const interview of pending.interviews) {
+      if (interview.complete || !interview.nextStep) continue;
+      const stepPrompt = interview.nextStep.prompt.trim();
+      if (stepPrompt) parts.push(stepPrompt);
+    }
+    return parts.length > 0 ? parts.join('\n') : null;
+  };
+  const readActiveOccasionPrompt = async (signal?: AbortSignal): Promise<string | null> => {
+    if (!configManager.get('occasions.enabled')) return null;
+    if (!services.gatewayMethods.hasHandler(OCCASIONS_METHOD_IDS.pending) && 'reason' in services.resolveConnectedHost()) {
+      return null;
+    }
+    try {
+      const result = await invokeOccasionsForPrompt(OCCASIONS_METHOD_IDS.pending, {}, signal ? { signal } : {});
+      if (!result.ok) return null;
+      const pending = narrowOccasionsPending(result.data);
+      return pending ? formatActiveOccasionPrompt(pending) : null;
+    } catch (error: unknown) {
+      signal?.throwIfAborted();
+      logger.debug('Per-turn active occasion prompt read failed', { error: summarizeError(error) });
+      return null;
+    }
+  };
   const systemPromptBySignal = new WeakMap<
     AbortSignal,
     Promise<{ readonly staticSystemPrompt: string; readonly dynamicSystemSuffix: string }>
@@ -352,7 +394,7 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
       // the last turn is in this one. The refresh runs beside the tier
       // reading, bounded by its own deadline and the turn's signal; when it
       // fails the last snapshot is used, with its own staleness note.
-      const [tierPrompt, memoryRecallSnapshot] = await Promise.all([
+      const [tierPrompt, memoryRecallSnapshot, activeOccasionPrompt] = await Promise.all([
         readTierPromptSupplement(
           factsFor({ catalog: providerRegistry }, currentModel),
           providerRegistry.modelTiers,
@@ -363,9 +405,15 @@ export async function bootstrapRuntime(stdout: NodeJS.WriteStream, options: Boot
           logger.debug('Per-turn memory recall snapshot refresh failed', { error: summarizeError(error) });
           return services.memorySpineClient.recallSnapshot();
         }),
+        readActiveOccasionPrompt(signal),
       ]);
       signal?.throwIfAborted();
-      const composed = await composeRuntimePromptWithReceipt({ ...captured, memoryRecallSnapshot, tierPrompt });
+      const composed = await composeRuntimePromptWithReceipt({
+        ...captured,
+        memoryRecallSnapshot,
+        tierPrompt,
+        activeOccasionPrompt,
+      });
       signal?.throwIfAborted();
       promptContextReceipts.record(composed.receipt);
       recordComposedPromptUsage(() => services.memoryUsageTracker.onComposed(turnId, extractInjectedMemoryIds(composed.receipt)));

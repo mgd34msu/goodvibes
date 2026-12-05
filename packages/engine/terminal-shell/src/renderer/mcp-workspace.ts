@@ -59,7 +59,7 @@ export function createMcpWorkspaceRenderer(policy: {
         ['n', 'cancel'],
         ['esc', 'back'],
       ];
-    return [
+    const hints: KitHint[] = [
       ['↑↓', 'move'],
       ['⏎', policy.browseEnter],
       ['type', 'search'],
@@ -68,6 +68,13 @@ export function createMcpWorkspaceRenderer(policy: {
       ['ctrl+r', 'reload'],
       ['ctrl+t', 'tools'],
     ];
+    if (workspace.selectedServer?.isRemoteHttp) {
+      hints.push(['ctrl+o', 'sign in']);
+    }
+    if ((workspace.selectedServer?.driftedToolCount ?? 0) > 0) {
+      hints.push(['ctrl+p', 'approve tools']);
+    }
+    return hints;
   }
 
   function renderMcpWorkspacePackageText(): string {
@@ -82,6 +89,8 @@ export function createMcpWorkspaceRenderer(policy: {
       'No configured servers',
       'No servers match',
       'quarantined',
+      '<n> drifted',
+      'auth required',
       'offline',
       'project config',
       'global config',
@@ -91,6 +100,10 @@ export function createMcpWorkspaceRenderer(policy: {
       'Edit server',
       'Remove server',
       'Reload MCP runtime',
+      'Sign in (OAuth)',
+      'Approve updated tools',
+      'sign in',
+      'approve tools',
       'Adding an MCP server',
       'Editing server: <server>',
       policy.formWriteHelp,
@@ -133,13 +146,28 @@ export function createMcpWorkspaceRenderer(policy: {
     visible.forEach((row: McpWorkspaceRow, index) => {
       const selected = workspace.mode === 'browse' && index === workspace.selectedIndex;
       if (row.type === 'server') {
+        const driftedCount = row.server.driftedToolCount ?? 0;
+        const right = row.server.quarantineReason
+          ? 'quarantined'
+          : driftedCount > 0
+            ? `${driftedCount} drifted`
+            : row.server.oauthRequired
+              ? 'auth required'
+              : row.server.connected
+                ? ''
+                : row.server.connectionState ?? 'offline';
+        const rightFg = row.server.quarantineReason
+          ? t.error
+          : driftedCount > 0 || row.server.oauthRequired
+            ? t.warning
+            : t.textFaint;
         rows.push({
           label: row.server.name,
           desc: serverOriginLabel(row.server.source),
           mark: row.server.connected ? '●' : '○',
           markFg: row.server.connected ? t.success : t.warning,
-          right: row.server.quarantineReason ? 'quarantined' : row.server.connected ? '' : row.server.connectionState ?? 'offline',
-          rightFg: row.server.quarantineReason ? t.error : t.textFaint,
+          right,
+          rightFg,
           selected,
         });
         return;
@@ -175,7 +203,9 @@ export function createMcpWorkspaceRenderer(policy: {
         { text: '' },
         body(`Role ${server.role} · it ${mcpTrustWords(server.trustMode)}`),
         body(
-          `Command ${server.command ? `${server.command}${server.args?.length ? ` ${maskLaunchArgs(server.args).join(' ')}` : ''}` : '(runtime only; no launch config found)'}`,
+          server.url
+            ? `Endpoint ${server.url}`
+            : `Command ${server.command ? `${server.command}${server.args?.length ? ` ${maskLaunchArgs(server.args).join(' ')}` : ''}` : '(runtime only; no launch config found)'}`,
         ),
         body(`Allowed paths ${server.allowedPaths.length > 0 ? server.allowedPaths.join(', ') : 'any (none set, so paths are not checked)'}`),
         body(`Allowed hosts ${server.allowedHosts.length > 0 ? server.allowedHosts.join(', ') : 'any (none set, so addresses are not checked)'}`),
@@ -183,6 +213,19 @@ export function createMcpWorkspaceRenderer(policy: {
           ? server.toolRules.map((rule) => `${rule.rule} ${rule.toolName} (${rule.source === 'session' ? 'this session' : 'config'}${rule.inEffect ? '' : ', overridden by a deny'})`).join(', ')
           : '(none)'}`),
       );
+      if ((server.driftedToolCount ?? 0) > 0) {
+        const driftedList = server.driftedTools?.length ? server.driftedTools.join(', ') : `${server.driftedToolCount} tool(s)`;
+        lines.push({
+          text: `Schema drift: ${driftedList} changed since pinning and are held until approved (Ctrl+P or "Approve updated tools").`,
+          style: { fg: t.warning },
+        });
+      }
+      if (server.oauthRequired) {
+        lines.push({
+          text: `Auth required: sign in with OAuth${server.oauthIssuer ? ` (${server.oauthIssuer})` : ''} (Ctrl+O or "Sign in (OAuth)").`,
+          style: { fg: t.warning },
+        });
+      }
       if (server.quarantineReason) {
         lines.push({
           text: `Quarantine: ${server.quarantineReason}${server.quarantineDetail ? ` - ${server.quarantineDetail}` : ''}`,

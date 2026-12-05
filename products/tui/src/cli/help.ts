@@ -295,8 +295,8 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
   },
   remote: {
     usage: ['remote', 'remote discover [--json]', 'bridge'],
-    summary: 'Inspect remote runner/node posture, discover SSH/Tailscale nodes, and check bridge readiness.',
-    line: 'Inspect or discover remote SSH/Tailscale nodes',
+    summary: 'Inspect remote runner/node posture, discover SSH (~/.ssh/config), Tailscale, and cluster/daemon peer nodes, and check bridge readiness.',
+    line: 'Inspect or discover remote SSH/Tailscale/cluster nodes',
     examples: ['remote', 'remote discover', 'remote discover --json', 'bridge'],
   },
   hooks: {

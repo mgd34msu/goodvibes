@@ -16,42 +16,55 @@ import type { OAuthProviderConfig, ProviderSubscription, SubscriptionManager } f
 import type { ServiceConfig } from './service-registry.js';
 
 export type AuthorizationInput =
-  | { readonly ok: true; readonly code: string; readonly iss?: string | undefined }
+  | { readonly ok: true; readonly code: string; readonly state: string; readonly iss?: string | undefined }
   | { readonly ok: false; readonly reason: string };
 
 /**
- * Read what a user pasted to finish a sign-in: a redirect URL or a bare code.
- * A redirect URL must carry a code, must not report a provider error, and, when
- * the login's pending state is known, must echo that state.
+ * Read what a user pasted to finish a sign-in: the full redirect URL from the browser.
+ * Requires a valid http(s) redirect URL with a matching CSRF `state` parameter (no bare-code
+ * or omitted-state bypasses), no provider error, a non-empty `code`, and at most one `iss`.
  */
 export function readAuthorizationInput(input: string, pendingState?: string | undefined): AuthorizationInput {
   const trimmed = input.trim();
-  if (!trimmed) return { ok: false, reason: 'No authorization code was given.' };
+  if (!trimmed) return { ok: false, reason: 'No authorization redirect address was given.' };
+  if (!pendingState || pendingState.trim().length === 0) {
+    return { ok: false, reason: 'No pending login state is available to verify this sign-in (missing CSRF state). Start the login again.' };
+  }
   let url: URL;
   try {
     url = new URL(trimmed);
   } catch {
-    return { ok: true, code: trimmed };
+    return { ok: false, reason: 'Paste the full redirect URL from your browser (including the state parameter for CSRF verification); bare authorization codes cannot be verified.' };
   }
-  // Only a web redirect is a URL here; a code such as `abc:def` is still a code.
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return { ok: true, code: trimmed };
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return { ok: false, reason: 'Paste the full http(s) redirect URL from your browser (including the state parameter for CSRF verification).' };
+  }
   const error = url.searchParams.get('error');
   if (error) {
     const description = url.searchParams.get('error_description');
     return { ok: false, reason: `The provider returned an error: ${error}${description ? ` (${description})` : ''}. Start the login again.` };
   }
-  const state = url.searchParams.get('state');
-  if (pendingState !== undefined && state !== null && state !== pendingState) {
+  const stateValues = url.searchParams.getAll('state');
+  if (stateValues.length === 0) {
+    return { ok: false, reason: 'The pasted redirect address is missing the required state parameter (CSRF check failed). Paste the full redirect URL from the browser, or start the login again.' };
+  }
+  if (stateValues.length > 1 || stateValues[0] !== pendingState) {
     return { ok: false, reason: 'The pasted address belongs to a different login attempt (state mismatch). Paste the redirect from the latest start, or start again.' };
   }
-  const code = url.searchParams.get('code');
-  if (!code) return { ok: false, reason: 'The pasted address has no code parameter. Paste the full redirect address or the code itself.' };
+  const codeValues = url.searchParams.getAll('code');
+  if (codeValues.length > 1) {
+    return { ok: false, reason: 'The pasted address includes multiple "code" parameters. Start the login again.' };
+  }
+  const code = codeValues.length === 1 ? codeValues[0]! : '';
+  if (code.trim().length === 0) {
+    return { ok: false, reason: 'The pasted address has no code parameter. Paste the full redirect address from the browser.' };
+  }
   const issValues = url.searchParams.getAll('iss');
   if (issValues.length > 1) {
     return { ok: false, reason: 'The pasted address includes multiple "iss" parameters (RFC 9207). Start the login again.' };
   }
   const iss = issValues.length === 1 ? issValues[0]! : null;
-  return { ok: true, code, ...(iss !== null ? { iss } : {}) };
+  return { ok: true, code, state: stateValues[0]!, ...(iss !== null ? { iss } : {}) };
 }
 
 /** What a sign-in needs from its host. */
@@ -111,6 +124,9 @@ export async function beginSubscriptionSignIn(deps: SubscriptionSignInDeps, prov
       host: resolved.oauth.localCallback.host,
       port: resolved.oauth.localCallback.port,
       path: resolved.oauth.localCallback.path,
+      ...(resolved.oauth.issuer ? { expectedIssuer: resolved.oauth.issuer } : {}),
+      ...(resolved.oauth.requireIssuer !== undefined ? { requireIssuer: resolved.oauth.requireIssuer } : {}),
+      deferResponse: true,
     }).catch((error: unknown) => {
       listenerNote = `It cannot finish on its own (${error instanceof Error ? error.message : String(error)}).`;
       return null;
@@ -128,9 +144,22 @@ export async function beginSubscriptionSignIn(deps: SubscriptionSignInDeps, prov
   const autoComplete = Boolean(listener) && (resolved.oauth.localCallback?.autoComplete ?? true);
   const finalConfig = config;
   const completion = autoComplete && listener
-    ? listener.waitForCode().then((callback) => deps.manager.completeOAuthLogin(provider, finalConfig, callback.code, {
-      ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
-    })).finally(() => listener?.close())
+    ? listener.waitForCode().then(async (callback) => {
+      try {
+        const subscription = await deps.manager.completeOAuthLogin(provider, finalConfig, callback.code, {
+          ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
+        });
+        callback.respond({ ok: true });
+        return subscription;
+      } catch (error) {
+        callback.respond({
+          ok: false,
+          status: 403,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
+    }).finally(() => listener?.close())
     : null;
   if (!autoComplete) listener?.close();
   // A caller that does not wait (the paste path won, the listener was closed) leaves no unhandled rejection.

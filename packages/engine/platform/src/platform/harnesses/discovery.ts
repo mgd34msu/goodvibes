@@ -7,7 +7,7 @@
  */
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import type {
   DiscoveredHostedHarness,
   HostedDiscoveryIo,
@@ -49,15 +49,20 @@ export const KNOWN_HOSTED_HARNESSES: readonly KnownHostedHarnessSpec[] = [
     id: 'opencode',
     agentId: 'opencode',
     title: 'OpenCode',
-    transport: 'acp',
-    candidates: [{ binary: 'opencode', args: ['acp'] }],
+    transport: 'opencode-http',
+    candidates: [{ binary: 'opencode', args: ['serve'] }],
   },
   {
     id: 'acp',
-    agentId: 'claude-code-acp',
-    title: 'Claude Code (ACP)',
+    agentId: 'acp',
+    title: 'ACP CLI (Cursor, Kiro, Pi, Claude ACP)',
     transport: 'acp',
-    candidates: [{ binary: 'claude-code-acp', args: [] }],
+    candidates: [
+      { binary: 'claude-code-acp', args: [] },
+      { binary: 'cursor-agent', args: ['acp'] },
+      { binary: 'kiro-cli', args: ['acp'] },
+      { binary: 'pi-acp', args: [] },
+    ],
   },
 ];
 
@@ -105,6 +110,30 @@ function resolveBinary(binary: string, dirs: readonly string[], io: HostedDiscov
   return null;
 }
 
+function formatSanitizedServerOrigin(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.origin && parsed.origin !== 'null' ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeBinaryName(binaryPath: string): string {
+  const base = basename(binaryPath.replace(/\\/g, '/')).toLowerCase();
+  return base.replace(/\.(exe|cmd)$/i, '');
+}
+
+function matchCandidateArgs(
+  spec: KnownHostedHarnessSpec,
+  binaryPathOverride: string,
+  fallbackArgs: readonly string[],
+): readonly string[] {
+  const normalized = normalizeBinaryName(binaryPathOverride);
+  const matched = spec.candidates.find((candidate) => candidate.binary.toLowerCase() === normalized);
+  return matched ? matched.args : fallbackArgs;
+}
+
 /**
  * Discover installed CLI harnesses in `$PATH` and known install directories.
  * Read-only: zero binary execution, zero network calls, zero credential reads.
@@ -123,8 +152,13 @@ export function discoverHostedHarnesses(
       let setupNote: string | undefined;
       if (spec.id === 'opencode') {
         const localServerUrl = env['OPENCODE_SERVER_URL']?.trim();
-        if (localServerUrl) {
-          setupNote = `Local OpenCode server configured at ${localServerUrl}; ACP stdio mode also available.`;
+        const safeOrigin = localServerUrl ? formatSanitizedServerOrigin(localServerUrl) : null;
+        if (safeOrigin) {
+          setupNote = `Managed local opencode serve (127.0.0.1) with ACP fallback; OPENCODE_SERVER_URL=${safeOrigin} detected.`;
+        } else if (localServerUrl) {
+          setupNote = 'Managed local opencode serve (127.0.0.1) with ACP fallback; OPENCODE_SERVER_URL detected (invalid URL).';
+        } else {
+          setupNote = 'Managed local opencode serve (127.0.0.1) with automatic opencode acp fallback.';
         }
       }
       found.push({
@@ -153,31 +187,34 @@ export function resolveHostedHarness(
   io: HostedDiscoveryIo = defaultHostedDiscoveryIo,
 ): DiscoveredHostedHarness | null {
   if (typeof harness !== 'string') {
-    return binaryPathOverride
-      ? { ...harness, binaryPath: binaryPathOverride }
-      : harness;
+    if (!binaryPathOverride) return harness;
+    const spec = KNOWN_HOSTED_HARNESSES.find((entry) => entry.id === harness.id);
+    const args = spec
+      ? matchCandidateArgs(spec, binaryPathOverride, harness.args)
+      : harness.args;
+    return { ...harness, binaryPath: binaryPathOverride, args };
   }
 
+  const spec = KNOWN_HOSTED_HARNESSES.find((entry) => entry.id === harness);
   const discovered = discoverHostedHarnesses(io).find((entry) => entry.id === harness);
   if (discovered) {
-    return binaryPathOverride
-      ? { ...discovered, binaryPath: binaryPathOverride }
-      : discovered;
+    if (!binaryPathOverride) return discovered;
+    const args = spec
+      ? matchCandidateArgs(spec, binaryPathOverride, discovered.args)
+      : discovered.args;
+    return { ...discovered, binaryPath: binaryPathOverride, args };
   }
 
-  if (binaryPathOverride) {
-    const spec = KNOWN_HOSTED_HARNESSES.find((entry) => entry.id === harness);
-    if (spec) {
-      return {
-        id: spec.id,
-        agentId: spec.agentId,
-        title: spec.title,
-        transport: spec.transport,
-        binaryPath: binaryPathOverride,
-        args: spec.candidates[0]?.args ?? [],
-        available: true,
-      };
-    }
+  if (binaryPathOverride && spec) {
+    return {
+      id: spec.id,
+      agentId: spec.agentId,
+      title: spec.title,
+      transport: spec.transport,
+      binaryPath: binaryPathOverride,
+      args: matchCandidateArgs(spec, binaryPathOverride, spec.candidates[0]?.args ?? []),
+      available: true,
+    };
   }
 
   return null;

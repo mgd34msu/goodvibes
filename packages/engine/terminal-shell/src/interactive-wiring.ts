@@ -28,6 +28,7 @@ import {
   attachInteractiveSshTools,
   createInlineImageEmitter,
   type InlineImageConversationSource,
+  type InteractiveSshAttachHandle,
 } from './interactive-session-helpers.js';
 import { createPluginPanelsModal, type TerminalPluginUIHost } from './plugin-ui-host.js';
 import { createModeWordsSource, getSharedModeFlash, type ModeWordsSource } from './session-permission-mode.js';
@@ -345,7 +346,10 @@ export async function wireInteractivePluginAndReloadContext(options: {
   readonly inlineFrameController: Pick<InlineFrameController, 'clearInline'> | null;
   readonly stdout: { write(chunk: string): boolean };
   readonly render: () => void;
-}): Promise<{ readonly emitPendingInlineImages: (inInlineMode: boolean) => void }> {
+}): Promise<{
+  readonly emitPendingInlineImages: (inInlineMode: boolean) => void;
+  readonly sshAttachment?: InteractiveSshAttachHandle | undefined;
+}> {
   const { commandContext, pluginUiHost, render } = options;
 
   commandContext.beginConcealedInput = (req) => options.getInput().beginConcealedInput(req);
@@ -391,8 +395,9 @@ export async function wireInteractivePluginAndReloadContext(options: {
     return true;
   };
 
+  let sshAttachment: InteractiveSshAttachHandle | undefined;
   if (options.sshSpec) {
-    await attachInteractiveSshTools({
+    sshAttachment = await attachInteractiveSshTools({
       spec: options.sshSpec,
       toolRegistry: options.toolRegistry,
       checkPermission: options.checkPermission,
@@ -410,7 +415,10 @@ export async function wireInteractivePluginAndReloadContext(options: {
     stdout: options.stdout,
   });
 
-  return { emitPendingInlineImages };
+  return {
+    emitPendingInlineImages,
+    ...(sshAttachment ? { sshAttachment } : {}),
+  };
 }
 
 /**

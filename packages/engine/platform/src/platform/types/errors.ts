@@ -180,6 +180,50 @@ export function failureEvidence(err: Error): FailureEvidence {
   };
 }
 
+export type ErrorFailureProvenanceAspect = 'billing' | 'rate_limited' | 'context_exceeded' | 'transient_network' | 'provider_unusable';
+
+interface RecordedErrorFailure {
+  latest: FailureConclusions;
+  readonly byAspect: Map<ErrorFailureProvenanceAspect, FailureConclusions>;
+}
+
+const recordedErrorFailures = new WeakMap<Error, RecordedErrorFailure>();
+
+function recordErrorFailureProvenance(
+  err: Error,
+  reading: FailureConclusions,
+  aspect?: ErrorFailureProvenanceAspect,
+): FailureConclusions {
+  if (reading.source === 'classic' || !reading.decisionId) return reading;
+  const existing = recordedErrorFailures.get(err);
+  if (existing) {
+    existing.latest = reading;
+    if (aspect !== undefined) existing.byAspect.set(aspect, reading);
+  } else {
+    const byAspect = new Map<ErrorFailureProvenanceAspect, FailureConclusions>();
+    if (aspect !== undefined) byAspect.set(aspect, reading);
+    recordedErrorFailures.set(err, { latest: reading, byAspect });
+  }
+  return reading;
+}
+
+/**
+ * Passive synchronous provenance lookup for an error that was actually read by Jev.
+ * Returns `undefined` when the error was resolved structurally or via classic fallback,
+ * or when `aspect` was specified and that predicate did not invoke Jev for `err`.
+ * Never invokes the decision model.
+ */
+export function peekRecordedErrorFailure(
+  err: unknown,
+  aspect?: ErrorFailureProvenanceAspect,
+): FailureConclusions | undefined {
+  if (!(err instanceof Error)) return undefined;
+  const entry = recordedErrorFailures.get(err);
+  if (!entry) return undefined;
+  if (aspect !== undefined) return entry.byAspect.get(aspect);
+  return entry.latest;
+}
+
 /**
  * Reads what an error's wording says about the failure (one Jev request per
  * distinct wording). A reading that cannot be made (unavailable, refused
@@ -190,7 +234,7 @@ export async function readErrorFailure(err: Error, site: string): Promise<Failur
   const evidence = failureEvidence(err);
   try {
     assertJudgmentInput(evidence);
-    return await readFailure(evidence, site);
+    return recordErrorFailureProvenance(err, await readFailure(evidence, site));
   } catch {
     return structuralFailureConclusions(evidence);
   }
@@ -236,7 +280,7 @@ export async function isBillingOrCreditError(err: unknown, site = 'types.errors.
     const classified = classifyFailure(err)?.category;
     if (classified !== undefined) return classified === 'billing';
   }
-  return (await readErrorFailure(err, site)).billing;
+  return recordErrorFailureProvenance(err, await readErrorFailure(err, site), 'billing').billing;
 }
 
 /**
@@ -260,7 +304,7 @@ export async function isRateLimitOrQuotaError(err: unknown, site = 'types.errors
     const classified = classifyFailure(err)?.category;
     if (classified !== undefined) return classified === 'rate_limit' || classified === 'billing';
   }
-  return (await readErrorFailure(err, site)).rateLimited;
+  return recordErrorFailureProvenance(err, await readErrorFailure(err, site), 'rate_limited').rateLimited;
 }
 
 /** Statuses a context-window refusal comes back with; any other status answers no without a reading. */
@@ -281,7 +325,7 @@ export async function isContextSizeExceededError(err: unknown, site = 'types.err
   if (evidence.code !== undefined && CONTEXT_REFUSAL_CODES.has(evidence.code)) return true;
   if (evidence.status !== undefined && !CONTEXT_REFUSAL_STATUS.has(evidence.status)) return false;
   if (evidence.status === undefined && classifyFailure(err) !== undefined) return false;
-  return (await readErrorFailure(err, site)).contextExceeded;
+  return recordErrorFailureProvenance(err, await readErrorFailure(err, site), 'context_exceeded').contextExceeded;
 }
 
 /** How a provider states its limit inside a context-length refusal; the first number found by the first matching wording. */
@@ -344,7 +388,7 @@ export async function isNetworkTransportError(err: unknown, site = 'types.errors
   if (evidence.status !== undefined) return false;
   const classified = classifyFailure(err);
   if (classified !== undefined) return classified.category === 'network' || classified.category === 'timeout';
-  return (await readErrorFailure(err, site)).transientNetwork;
+  return recordErrorFailureProvenance(err, await readErrorFailure(err, site), 'transient_network').transientNetwork;
 }
 
 /**
@@ -371,7 +415,7 @@ export async function isNonTransientProviderFailure(err: unknown, site = 'types.
   }
   const category = own ?? classifyFailure(err)?.category;
   if (category !== undefined) return NON_TRANSIENT_CATEGORIES.has(category);
-  return (await readErrorFailure(err, site)).providerUnusable;
+  return recordErrorFailureProvenance(err, await readErrorFailure(err, site), 'provider_unusable').providerUnusable;
 }
 
 const NON_TRANSIENT_CATEGORIES: ReadonlySet<string> = new Set(['authentication', 'authorization', 'billing']);

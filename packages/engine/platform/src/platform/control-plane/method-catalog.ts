@@ -70,6 +70,9 @@ import { builtinGatewayProgramsMethodDescriptors } from './method-catalog-progra
 import {
   builtinGatewayAcpMethodDescriptors,
 } from './method-catalog-acp.js';
+import {
+  builtinGatewayHarnessMethodDescriptors,
+} from './method-catalog-harnesses.js';
 import type {
   GatewayEventDescriptor,
   GatewayEventListOptions,
@@ -213,6 +216,7 @@ export const BUILTIN_GATEWAY_METHODS: readonly GatewayMethodDescriptor[] = [
   // A terminal program's registration and the outside agent's own credential (method-catalog-programs.ts).
   ...builtinGatewayProgramsMethodDescriptors,
   ...builtinGatewayAcpMethodDescriptors,
+  ...builtinGatewayHarnessMethodDescriptors,
   ...builtinGatewaySkillsMethodDescriptors,
   ...builtinGatewayPrincipalsMethodDescriptors,
   ...builtinGatewayOwnerProfileMethodDescriptors,

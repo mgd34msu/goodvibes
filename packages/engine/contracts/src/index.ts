@@ -189,7 +189,13 @@ export { REASONING_EFFORT_SEVERITY } from './reasoning-effort-levels.js';
 export { toolActionClass, toolActivityFallback, toolActivityPhrase, toolCallActivity } from './tool-activity.js';
 export type { ToolActionClass, ToolActivity, ToolActivityWords } from './tool-activity.js';
 
-export { safeTerminalLink, stripDangerousAnsi } from './ansi-sanitize.js';
+export {
+  safeTerminalLink,
+  sanitizeTerminalSegment,
+  stripAllAnsi,
+  stripDangerousAnsi,
+  type SanitizeTerminalSegmentOptions,
+} from './ansi-sanitize.js';
 export {
   beadArgument,
   beadBody,

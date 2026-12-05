@@ -3,7 +3,12 @@ import { createPortal } from 'react-dom';
 import { BookOpen, CalendarDays, Files, LayoutGrid, Mail } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { getClientLifetime, isClientLifetimeCurrent } from '../lib/client-lifetime';
-import { client as platformClient, invokeOwnerMethod, setChatCallProject } from '../lib/goodvibes';
+import {
+  client as platformClient,
+  invokeOwnerMethod,
+  setChatCallProject,
+  type HostedHarnessSelectionId,
+} from '../lib/goodvibes';
 import { copyOutcomeMessage, copyText } from '../lib/copy-text';
 import { REASONING_EFFORT_SEVERITY } from '@goodvibes/engine/platform/browser/reasoning-effort';
 import { asRecord, bestId, bestTitle, firstString } from '../lib/object';
@@ -209,6 +214,43 @@ export function ChatView({
   const providers = useQuery({ queryKey: queryKeys.providers, queryFn: () => platformClient.operator.providers.list() });
   const modelCatalog = useQuery({ queryKey: ['models'], queryFn: () => platformClient.operator.models.list() });
   const currentModel = useQuery({ queryKey: ['models', 'current'], queryFn: () => platformClient.operator.models.current.get() });
+  const [draftHarnessPick, setDraftHarnessPick] = useState<{
+    selection: ReturnType<typeof chatSelection.capture>;
+    harness: HostedHarnessSelectionId;
+  } | null>(null);
+  const harnessesQuery = useQuery({
+    queryKey: queryKeys.harnesses(activeSessionId || undefined),
+    queryFn: ({ signal }) => platformClient.operator.harnesses.list(activeSessionId || undefined, signal),
+    retry: false,
+  });
+  const selectHarnessMutation = useMutation({
+    mutationFn: ({ sessionId, harness }: { sessionId: string; harness: HostedHarnessSelectionId }) =>
+      platformClient.operator.harnesses.select(sessionId, harness),
+    onSuccess: (result) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.harnesses(result.sessionId) });
+    },
+  });
+  const { mutate: selectHarnessMutate, reset: resetSelectHarness } = selectHarnessMutation;
+  const defaultHarness: HostedHarnessSelectionId = harnessesQuery.data?.activeHarness ?? 'native';
+  const explicitDraftHarness: HostedHarnessSelectionId | null = !activeSessionId && draftHarnessPick?.selection === selectedChat
+    ? draftHarnessPick.harness
+    : null;
+  const activeHarness: HostedHarnessSelectionId = activeSessionId
+    ? (harnessesQuery.data?.activeHarness ?? 'native')
+    : (explicitDraftHarness ?? defaultHarness);
+  useEffect(() => {
+    resetSelectHarness();
+    if (activeSessionId) {
+      setDraftHarnessPick(null);
+    }
+  }, [activeSessionId, resetSelectHarness]);
+  const handleSelectHarness = useCallback((harness: HostedHarnessSelectionId) => {
+    if (!activeSessionId) {
+      setDraftHarnessPick({ selection: selectedChat, harness });
+      return;
+    }
+    selectHarnessMutate({ sessionId: activeSessionId, harness });
+  }, [activeSessionId, selectedChat, selectHarnessMutate]);
   const catalogProviderOptions = useMemo(() => providerOptionsFromResponse(modelCatalog.data), [modelCatalog.data]);
 
   const allProviderOptions = useMemo(() => {
@@ -407,6 +449,7 @@ export function ChatView({
       queryClient.invalidateQueries({ queryKey: ['companion-chat', sessionId, 'messages'] }),
       queryClient.invalidateQueries({ queryKey: ['companion-chat', sessionId] }),
       queryClient.invalidateQueries({ queryKey: ['companion-chat', 'sessions'] }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.harnesses(sessionId) }),
     ]);
   }, [queryClient]);
 
@@ -528,6 +571,7 @@ export function ChatView({
       ...(draftRoute.provider && draftRoute.model ? { provider: draftRoute.provider, model: draftRoute.model } : {}),
       ...(draftRoute.reasoningEffort !== undefined ? { reasoningEffort: draftRoute.reasoningEffort } : {}),
     } : null,
+    newChatHarness: explicitDraftHarness,
     chatSelection,
     onActiveSessionChange: handleSendSessionSwitch,
     onDraftSessionRequestedChange,
@@ -928,7 +972,7 @@ export function ChatView({
   // Opens the composer's model menu; choosing a model there tries the failed reply again with it.
   const onUseAnotherModel = useStableCallback((messageId: string) => {
     retryAfterModelRef.current = messageId;
-    window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.chat-dock .composer-model-btn')?.click());
+    window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.chat-dock [data-model-picker-trigger="true"]')?.click());
   });
 
   function handleMessagesScroll() {
@@ -1191,6 +1235,15 @@ export function ChatView({
           turnError={turnError}
           renameSessionError={renameSession.error}
           selectModelError={selectRoute.error ?? makeDefault.error}
+          selectHarnessError={selectHarnessMutation.error}
+          harnessPicker={{
+            options: harnessesQuery.data?.harnesses ?? [],
+            activeHarness,
+            pending: selectHarnessMutation.isPending,
+            disabled: isActiveTurnState(turnState) || isStreaming || send.isPending,
+            errorMessage: harnessesQuery.error ? formatError(harnessesQuery.error) : undefined,
+            onSelect: handleSelectHarness,
+          }}
           modelPicker={{
             providers: pickerProviders,
             pinned: favoriteModels.pinned,

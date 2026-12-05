@@ -245,9 +245,20 @@ export async function runRegisteredTool(
   name: string,
   args: Record<string, unknown>,
   options?: ToolExecuteOptions,
+  signalOverride?: AbortSignal,
 ): Promise<ToolResult | undefined> {
   const proof = options && currentToolExecutions.get(options);
-  if (proof) return proof.registry.has(name) ? proof.registry.executeNested(callId, name, args, options) : undefined;
+  if (proof) {
+    return proof.registry.has(name)
+      ? proof.registry.executeNested(
+          callId,
+          name,
+          args,
+          options,
+          signalOverride ? { signal: signalOverride } : undefined,
+        )
+      : undefined;
+  }
   const registry = options && ordinaryCallRegistries.get(options);
   const definition = registry?.definitionOf(name);
   if (!registry || !definition) return undefined;
@@ -259,7 +270,9 @@ export async function runRegisteredTool(
       error: `${name} was not run: the call asking for it was not admitted through a permission owner, so ${name} cannot be approved on its behalf. Nothing was done; call ${name} directly.`,
     };
   }
-  const signal = options?.signal;
+  const signal = options?.signal && signalOverride && options.signal !== signalOverride
+    ? AbortSignal.any([options.signal, signalOverride])
+    : (signalOverride ?? options?.signal);
   // The owner's Pre:tool hooks see a tool run on another's behalf as they see a model's own call.
   const hooked = await owner.preToolHooks(callId, name, args, signal);
   try {

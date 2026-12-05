@@ -1,0 +1,8 @@
+{
+  "id": "ts-multi-file-di-refactor",
+  "language": "typescript",
+  "category": "multi-file-refactor",
+  "instruction": "Refactor errors.ts, store.ts, and service.ts so AccountService.transfer(fromId, toId, amountCents) validates positive integer amounts, refuses self-transfers, returns typed Result<TransferReceipt, TransferError> without throwing on domain errors, and atomically rolls back if credit fails after debit.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

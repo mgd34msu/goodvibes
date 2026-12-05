@@ -445,7 +445,15 @@ export async function handleOpenAiSubscriptionStartForHandler(handler: InputHand
       handler.onboardingOpenAiListener = null;
       let bindFailure: string | null = null;
       listener = callback
-        ? await createOAuthLocalListener({ expectedState: '', host: callback.host, port: callback.port, path: callback.path }).catch((error: unknown) => {
+        ? await createOAuthLocalListener({
+          expectedState: '',
+          host: callback.host,
+          port: callback.port,
+          path: callback.path,
+          ...(oauth.issuer ? { expectedIssuer: oauth.issuer } : {}),
+          ...(oauth.requireIssuer !== undefined ? { requireIssuer: oauth.requireIssuer } : {}),
+          deferResponse: true,
+        }).catch((error: unknown) => {
           bindFailure = `port ${callback.port} could not be opened: ${summarizeError(error)}`;
           return null;
         })
@@ -507,12 +515,21 @@ export async function completeOpenAiSubscriptionFromListenerForHandler(
       const manager = handler.uiServices.platform.subscriptionManager;
       const pending = manager.getPending('openai');
       // A newer start or a manual finish replaced or released this listener: its code is not this attempt's to use.
-      if (!pending || pending.verifier !== verifier || listener !== handler.onboardingOpenAiListener) return;
-      const record = await manager.completeOAuthLogin('openai', openAiSubscriptionOAuth(), callback.code, {
-        ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
-      });
-      printSignInCompleted(handler, record);
-      await handler.refreshOnboardingHydration({ preserveValues: true, targetStepId: 'provider-access' });
+      if (!pending || pending.verifier !== verifier || listener !== handler.onboardingOpenAiListener) {
+        callback.respond({ ok: false, status: 403, message: 'Sign-in attempt was superseded.' });
+        return;
+      }
+      try {
+        const record = await manager.completeOAuthLogin('openai', openAiSubscriptionOAuth(), callback.code, {
+          ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
+        });
+        callback.respond({ ok: true });
+        printSignInCompleted(handler, record);
+        await handler.refreshOnboardingHydration({ preserveValues: true, targetStepId: 'provider-access' });
+      } catch (exchangeError) {
+        callback.respond({ ok: false, status: 403, message: summarizeError(exchangeError) });
+        throw exchangeError;
+      }
     } catch (error) {
       // Closed because a newer start or a manual finish took over: nothing to report.
       if (listener !== handler.onboardingOpenAiListener) return;

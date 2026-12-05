@@ -10,7 +10,20 @@ import { summarizeError } from '../utils/error-display.js';
 import { McpClient } from './client.js';
 import type { McpProcessSpec } from './client.js';
 import { parseElicitationParams } from './elicitation.js';
-import { discoverMcpOAuth } from './oauth-discovery.js';
+import {
+  buildMcpOAuthPkceAuthorization,
+  discoverMcpOAuth,
+  exchangeMcpOAuthCode,
+  loadMcpOAuthTokens,
+  oauthTokenMatchesServerUrl,
+  registerMcpOAuthClient,
+  storeMcpOAuthTokens,
+  type McpOAuthDiscoveryOptions,
+  type McpOAuthDiscoveryResult,
+  type McpOAuthTokenRecord,
+} from './oauth-discovery.js';
+import { createOAuthLocalListener } from '../config/oauth-local-listener.js';
+import { createOAuthState } from '../runtime/auth/oauth-core.js';
 import type { McpServerConfig } from './config.js';
 import type { HookEvent } from '../hooks/types.js';
 import { emitMcpConfigured, emitMcpDisconnected } from '../runtime/emitters/mcp.js';
@@ -26,8 +39,13 @@ import {
   mcpAuthRefusal,
   sameServerConfig,
 } from './registry-types.js';
-import type { McpRegistryState, PendingMcpConnection } from './registry-types.js';
+import type { McpRegistryState, McpSecretsStore, PendingMcpConnection } from './registry-types.js';
 import { invalidatePolicyLifetime, policyProfile, toolOverridesFor } from './registry-policy.js';
+
+function hasAuthorizationHeader(headers: Readonly<Record<string, string>> | undefined): boolean {
+  if (!headers) return false;
+  return Object.keys(headers).some((key) => key.toLowerCase() === 'authorization');
+}
 
 function isServerSandboxOptedOut(config: McpServerConfig): boolean {
   return config.sandbox === false
@@ -361,8 +379,37 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
         throw new Error('MCP process owner or configuration changed');
       }
     };
+    let effectiveServerConfig = serverConfig;
+    if (serverConfig.url && state.secretsManager && !hasAuthorizationHeader(serverConfig.headers)) {
+      try {
+        const storedTokens = await loadMcpOAuthTokens(state.secretsManager, name);
+        assertHostCurrent();
+        if (storedTokens?.accessToken) {
+          if (storedTokens.resource && oauthTokenMatchesServerUrl(storedTokens.resource, serverConfig.url)) {
+            const scheme = storedTokens.tokenType || 'Bearer';
+            effectiveServerConfig = {
+              ...serverConfig,
+              headers: {
+                ...(serverConfig.headers ?? {}),
+                Authorization: `${scheme} ${storedTokens.accessToken}`,
+              },
+            };
+          } else {
+            logger.warn('McpRegistry: stored OAuth token resource does not match server URL; skipping token injection', {
+              server: name,
+            });
+          }
+        }
+      } catch (tokenErr) {
+        assertHostCurrent();
+        logger.debug('McpRegistry: could not read stored OAuth token before connect', {
+          server: name,
+          err: summarizeError(tokenErr),
+        });
+      }
+    }
     const elicitationHandler = state.elicitationHandler;
-    const client: McpClient = new McpClient(serverConfig, {
+    const client: McpClient = new McpClient(effectiveServerConfig, {
       ...(processSpec ? { processSpec } : {}),
       onUnexpectedExit: (reason) => handleClientDropped(state, name, client, reason),
       ...(host && serverConfig.command ? { beforeProcessStart: assertProcessCurrent } : {}),
@@ -589,5 +636,181 @@ async function resolveSandboxProcessSpec(
       sandboxSessionId: session.id,
       wrapper,
     },
+  };
+}
+
+export interface McpOAuthAuthenticateOptions {
+  /** Override SecretStore used to persist the exchanged OAuth tokens (defaults to registry's configured secretsManager). */
+  readonly secretsManager?: McpSecretsStore | undefined;
+  /** Override target HTTP/SSE MCP server URL when authenticating before config is loaded into the registry. */
+  readonly serverUrl?: string | undefined;
+  /** Optional pre-registered OAuth client_id when the server does not advertise RFC 7591 Dynamic Client Registration. */
+  readonly clientId?: string | undefined;
+  /** Optional pre-registered OAuth client_secret paired with `clientId`. */
+  readonly clientSecret?: string | undefined;
+  /** Client display name sent during RFC 7591 Dynamic Client Registration (defaults to `'GoodVibes'`). */
+  readonly clientName?: string | undefined;
+  /** Optional explicit OAuth scopes overriding discovered scopes. */
+  readonly scopes?: readonly string[] | undefined;
+  /** Local loopback callback host (defaults to `'127.0.0.1'`). */
+  readonly callbackHost?: string | undefined;
+  /** Optional local loopback callback port (defaults to ephemeral port `0`). */
+  readonly callbackPort?: number | undefined;
+  /** Local loopback callback path (defaults to `'/callback'`). */
+  readonly callbackPath?: string | undefined;
+  /** Timeout in milliseconds waiting for the browser OAuth callback (defaults to 180_000). */
+  readonly timeoutMs?: number | undefined;
+  /** Optional discovery/fetch safety options (e.g. custom `fetchImpl` or approved local test hosts). */
+  readonly discoveryOptions?: McpOAuthDiscoveryOptions | undefined;
+  /** Callback invoked once the authorization URL is ready so UI menus/settings can launch a browser or show the link. */
+  readonly onAuthorizationUrl?: ((authorizationUrl: string, discovery: McpOAuthDiscoveryResult) => void | Promise<void>) | undefined;
+  /** Reconnect the MCP server automatically after storing tokens (defaults to `true`). */
+  readonly reconnect?: boolean | undefined;
+}
+
+export interface McpOAuthAuthenticateResult {
+  readonly serverName: string;
+  readonly secretKey: string;
+  readonly issuer: string;
+  readonly resource: string;
+  readonly connected: boolean;
+  readonly tokens: McpOAuthTokenRecord;
+}
+
+/**
+ * Run interactive OAuth 2.1 sign-in for an HTTP/SSE MCP server:
+ * RFC 9728/8414 discovery -> optional RFC 7591 Dynamic Client Registration ->
+ * PKCE S256 authorization URL + local loopback callback listener ->
+ * authorization code exchange -> daemon-scoped SecretStore persistence ->
+ * optional automatic server reconnect.
+ */
+export async function authenticateServerOAuth(
+  state: McpRegistryState,
+  serverName: string,
+  options: McpOAuthAuthenticateOptions = {},
+): Promise<McpOAuthAuthenticateResult> {
+  const secrets = options.secretsManager ?? state.secretsManager;
+  if (!secrets) {
+    throw new Error(
+      `Cannot authenticate MCP server '${serverName}': no SecretStore is attached to McpRegistry.`,
+    );
+  }
+  const configured = state.serverConfigs.get(serverName);
+  const cachedDiscovery = state.oauthDiscoveryByServer.get(serverName);
+  const serverUrl = options.serverUrl ?? configured?.url ?? cachedDiscovery?.resourceUrl;
+  if (!serverUrl) {
+    throw new Error(
+      `Cannot authenticate MCP server '${serverName}': no HTTP/SSE server URL is configured (stdio servers do not use OAuth).`,
+    );
+  }
+
+  let discovery = cachedDiscovery;
+  if (!discovery) {
+    try {
+      discovery = await discoverMcpOAuth(serverUrl, null, options.discoveryOptions ?? { timeoutMs: 10_000 });
+    } catch (error) {
+      throw new Error(
+        `OAuth discovery failed for MCP server '${serverName}' (${serverUrl}): ${summarizeError(error)}. `
+        + 'Ensure the server advertises RFC 9728 /.well-known/oauth-protected-resource metadata or configure an explicit Authorization header.',
+        { cause: error },
+      );
+    }
+    state.oauthDiscoveryByServer.set(serverName, discovery);
+  }
+
+  if (!discovery.pkceSupported) {
+    throw new Error(
+      `MCP server '${serverName}' authorization server '${discovery.authorizationServer.issuer}' does not advertise PKCE S256 support.`,
+    );
+  }
+
+  const stateToken = createOAuthState();
+  const listener = await createOAuthLocalListener({
+    expectedState: stateToken,
+    expectedIssuer: discovery.authorizationServer.issuer,
+    host: options.callbackHost ?? '127.0.0.1',
+    ...(options.callbackPort !== undefined ? { port: options.callbackPort } : {}),
+    path: options.callbackPath ?? '/callback',
+    timeoutMs: options.timeoutMs ?? 180_000,
+    deferResponse: true,
+  });
+
+  let tokens: McpOAuthTokenRecord;
+  let secretKey: string;
+  try {
+    let clientId = options.clientId?.trim() || undefined;
+    let clientSecret = options.clientSecret?.trim() || undefined;
+    if (!clientId) {
+      if (!discovery.supportsDynamicClientRegistration) {
+        throw new Error(
+          `MCP server '${serverName}' (${discovery.authorizationServer.issuer}) does not support RFC 7591 Dynamic Client Registration. `
+          + 'Provide a pre-registered clientId or configure an Authorization header.',
+        );
+      }
+      const registration = await registerMcpOAuthClient(
+        discovery,
+        {
+          client_name: options.clientName ?? 'GoodVibes',
+          redirect_uris: [listener.redirectUri],
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+          ...(discovery.scopes.length > 0 ? { scope: discovery.scopes.join(' ') } : {}),
+        },
+        options.discoveryOptions,
+      );
+      clientId = registration.client_id;
+      clientSecret = registration.client_secret;
+    }
+
+    const pkce = await buildMcpOAuthPkceAuthorization(discovery, {
+      clientId,
+      redirectUri: listener.redirectUri,
+      state: stateToken,
+      ...(options.scopes ? { scopes: options.scopes } : {}),
+    });
+
+    await options.onAuthorizationUrl?.(pkce.authorizationUrl, discovery);
+    const callback = await listener.waitForCode();
+    try {
+      tokens = await exchangeMcpOAuthCode(
+        discovery,
+        {
+          clientId,
+          ...(clientSecret ? { clientSecret } : {}),
+          code: callback.code,
+          verifier: pkce.verifier,
+          redirectUri: listener.redirectUri,
+          ...(callback.iss !== undefined ? { callbackIss: callback.iss } : {}),
+        },
+        options.discoveryOptions,
+      );
+      secretKey = await storeMcpOAuthTokens(secrets, serverName, tokens);
+      callback.respond({ ok: true, message: `Signed in to MCP server ${serverName}.` });
+    } catch (exchangeErr) {
+      callback.respond({ ok: false, status: 500, message: summarizeError(exchangeErr) });
+      throw exchangeErr;
+    }
+  } finally {
+    listener.close();
+  }
+
+  let connected = state.clients.get(serverName)?.isConnected ?? false;
+  if (options.reconnect !== false) {
+    const latestConfig = state.serverConfigs.get(serverName);
+    if (latestConfig) {
+      await disconnectServer(state, serverName, 'oauth-signin').catch(() => {});
+      await connectServerAttempt(state, latestConfig);
+      connected = state.clients.get(serverName)?.isConnected ?? false;
+    }
+  }
+
+  return {
+    serverName,
+    secretKey,
+    issuer: discovery.authorizationServer.issuer,
+    resource: discovery.resourceMetadata.resource,
+    connected,
+    tokens,
   };
 }

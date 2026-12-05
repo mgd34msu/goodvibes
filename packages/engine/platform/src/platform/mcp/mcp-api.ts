@@ -1,8 +1,9 @@
 import type { McpToolSchema } from './client.js';
 import type { McpClientPhase, McpExcludedTool, McpToolCallOptions } from './client-types.js';
-import type { McpServerHealth, RegisteredTool } from './registry.js';
+import type { McpOAuthAuthenticateOptions, McpOAuthAuthenticateResult, McpReloadResult, McpServerHealth, RegisteredTool } from './registry.js';
 import type { McpConfigRoots, McpConfigScope, McpEffectiveConfig, McpServerConfig, McpToolRule } from './config.js';
-import type { McpReloadResult } from './registry.js';
+import type { McpOAuthDiscoveryResult } from './oauth-discovery.js';
+import type { McpServerToolPins, McpToolPinDrift } from './tool-pinning.js';
 import type { McpDecisionRecord, McpReconnectStatus, McpServerRole, McpToolRuleRecord, McpTrustMode, QuarantineReason, SchemaFreshness } from '../runtime/mcp/types.js';
 
 export interface McpServerRecord {
@@ -49,6 +50,10 @@ export interface McpServerSecurityRecord {
   /** The values the server's config gives, which apply again once a session value is cleared. */
   readonly configuredTrustMode?: McpTrustMode | undefined;
   readonly configuredRole?: McpServerRole | undefined;
+  /** Number of tools currently blocked due to rug-pull schema hash drift. */
+  readonly driftedToolCount?: number | undefined;
+  /** Tool names currently blocked due to rug-pull schema hash drift. */
+  readonly driftedTools?: readonly string[] | undefined;
 }
 
 /** Where a kept per-tool rule was written, whether the file changed, and the reload that applied it. */
@@ -117,6 +122,10 @@ export interface McpApi {
   storeServerPolicy?(serverName: string, policy: McpStoredServerPolicy, roots?: McpConfigRoots): Promise<McpStoredToolRuleResult>;
   quarantineSchema(serverName: string, reason: QuarantineReason, detail?: string): void;
   approveSchemaQuarantine(serverName: string, operatorId: string): void;
+  repinServerTools?(serverName: string): Promise<McpServerToolPins>;
+  getDriftedTools?(serverName?: string): readonly McpToolPinDrift[];
+  getServerOAuthDiscovery?(serverName: string): McpOAuthDiscoveryResult | null;
+  authenticateServerOAuth?(serverName: string, options?: McpOAuthAuthenticateOptions): Promise<McpOAuthAuthenticateResult>;
 }
 
 /** A trust mode or a role kept with a server's entry in its MCP config file. */
@@ -168,6 +177,10 @@ export interface McpApiRegistry {
   storeServerPolicy?(serverName: string, policy: McpStoredServerPolicy, roots?: McpConfigRoots): Promise<McpStoredToolRuleResult>;
   quarantineSchema(serverName: string, reason: QuarantineReason, detail?: string): void;
   approveSchemaQuarantine(serverName: string, operatorId: string): void;
+  repinServerTools?(serverName: string): Promise<McpServerToolPins>;
+  getDriftedTools?(serverName?: string): readonly McpToolPinDrift[];
+  getServerOAuthDiscovery?(serverName: string): McpOAuthDiscoveryResult | null;
+  authenticateServerOAuth?(serverName: string, options?: McpOAuthAuthenticateOptions): Promise<McpOAuthAuthenticateResult>;
 }
 
 export function createMcpApi(registry: McpApiRegistry): McpApi {
@@ -235,5 +248,17 @@ export function createMcpApi(registry: McpApiRegistry): McpApi {
     approveSchemaQuarantine(serverName, operatorId) {
       registry.approveSchemaQuarantine(serverName, operatorId);
     },
+    ...(registry.repinServerTools
+      ? { repinServerTools: (serverName: string) => registry.repinServerTools!(serverName) }
+      : {}),
+    ...(registry.getDriftedTools
+      ? { getDriftedTools: (serverName?: string) => registry.getDriftedTools!(serverName) }
+      : {}),
+    ...(registry.getServerOAuthDiscovery
+      ? { getServerOAuthDiscovery: (serverName: string) => registry.getServerOAuthDiscovery!(serverName) }
+      : {}),
+    ...(registry.authenticateServerOAuth
+      ? { authenticateServerOAuth: (serverName: string, options?: McpOAuthAuthenticateOptions) => registry.authenticateServerOAuth!(serverName, options) }
+      : {}),
   };
 }

@@ -249,7 +249,7 @@ export async function exchangeOAuthAuthorizationCode(
     readonly requireIssuer?: boolean | undefined;
   },
 ): Promise<OAuthTokenPayload> {
-  const requireIssuer = input.requireIssuer ?? config.requireIssuer;
+  const requireIssuer = config.requireIssuer === true ? true : (input.requireIssuer ?? false);
   if (input.callbackIss !== undefined || requireIssuer === true) {
     let fallbackOrigin: string | undefined;
     try {

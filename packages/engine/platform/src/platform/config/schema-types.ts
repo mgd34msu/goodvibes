@@ -88,6 +88,7 @@ export interface GoodVibesConfig {
     decisionRouter?: DecisionRouterSettings;
     reasoningEffort: string;    // default: 'medium'. Per-model levels, see providers/reasoning-effort.ts
     model: string;              // default: 'openrouter:openrouter/free'
+    harness: 'native' | 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp'; // default: 'native'. Default interactive session harness
     embeddingProvider: string;  // default: 'hashed-local'
     systemPromptFile: string;   // default: ''
     optimizerMode: 'off' | 'manual' | 'auto' | 'pinned'; // default: 'off'. Provider routing optimizer ('off' = optimizer inactive)

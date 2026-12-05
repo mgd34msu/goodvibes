@@ -12,6 +12,11 @@ import { createHostedHarnessApprovalHandler, type HostedHarnessApprovalRouterOpt
 import { ClaudeHarnessSession, type ClaudeAdapterDeps } from './claude-adapter.js';
 import { CodexAppServerSession, type CodexAdapterDeps } from './codex-adapter.js';
 import { discoverHostedHarnesses, resolveHostedHarness } from './discovery.js';
+import {
+  createOpenCodeHarnessAdapter,
+  type OpenCodeAdapterDeps,
+  type OpenCodeHarnessSession,
+} from './opencode-adapter.js';
 import type {
   DiscoveredHostedHarness,
   HostedDiscoveryIo,
@@ -26,6 +31,7 @@ export interface HostedHarnessManagerDeps {
   readonly discoveryIo?: HostedDiscoveryIo | undefined;
   readonly claude?: ClaudeAdapterDeps | undefined;
   readonly codex?: CodexAdapterDeps | undefined;
+  readonly opencode?: OpenCodeAdapterDeps | undefined;
   readonly acp?: AcpBridgeAdapterDeps | undefined;
   readonly defaultApprovalRouter?: Omit<HostedHarnessApprovalRouterOptions, 'mode'> | undefined;
   readonly admitSession?: (() => string | undefined) | undefined;
@@ -133,20 +139,30 @@ export class HostedHarnessManager {
         });
       }
     };
-    const unsubscribe = session.subscribe((event) => {
+    let cleanedUp = false;
+    let unsubscribe: () => void = () => {};
+    const cleanupSession = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      this.sessions.delete(session.id);
+      unsubscribe();
+      releaseSlotOnce();
+    };
+    unsubscribe = session.subscribe((event) => {
       this.emit(event);
       if (event.type === 'session.stopped' || event.type === 'session.error') {
         const snap = session.snapshot();
         if (snap.state === 'stopped' || snap.state === 'failed') {
-          releaseSlotOnce();
+          cleanupSession();
         }
       }
     });
 
-    this.sessions.set(session.id, { session, unsubscribe });
+    this.sessions.set(session.id, { session, unsubscribe: cleanupSession });
     try {
       await session.initialize();
     } catch (error) {
+      cleanupSession();
       logger.warn('HostedHarnessManager: harness initialization failed', {
         id: session.id,
         harnessId: discovered.id,
@@ -171,8 +187,17 @@ export class HostedHarnessManager {
   private createSession(
     discovered: DiscoveredHostedHarness,
     options: HostedHarnessStartOptions,
-  ): ClaudeHarnessSession | CodexAppServerSession | AcpBridgeHarnessSession {
+  ): ClaudeHarnessSession | CodexAppServerSession | OpenCodeHarnessSession | AcpBridgeHarnessSession {
     const now = this.deps.now;
+    if (discovered.id === 'opencode' || discovered.transport === 'opencode-http') {
+      return createOpenCodeHarnessAdapter(discovered, options, {
+        ...(this.deps.opencode ?? {}),
+        ...(this.deps.acp !== undefined && this.deps.opencode?.acpDeps === undefined
+          ? { acpDeps: this.deps.acp }
+          : {}),
+        ...(now !== undefined && this.deps.opencode?.now === undefined ? { now } : {}),
+      });
+    }
     switch (discovered.transport) {
       case 'claude-agent-sdk':
         return new ClaudeHarnessSession(discovered, options, {
@@ -239,7 +264,12 @@ export class HostedHarnessManager {
     const entry = this.sessions.get(id);
     if (!entry) return false;
     const before = entry.session.snapshot().state;
-    await entry.session.stop();
+    try {
+      await entry.session.stop();
+    } finally {
+      entry.unsubscribe();
+      this.sessions.delete(id);
+    }
     return before !== 'stopped' && before !== 'failed';
   }
 
@@ -249,5 +279,6 @@ export class HostedHarnessManager {
     for (const entry of entries) {
       entry.unsubscribe();
     }
+    this.sessions.clear();
   }
 }

@@ -15,9 +15,9 @@
  * Cost: one bubblewrap start per program (a few milliseconds); the host probe
  * is the exec sandbox's, made once per process.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { hostSandboxAvailability } from '../../tools/exec/sandbox.js';
 import { hiddenHomePathHint, sandboxHomeView } from '../../tools/exec/sandbox-home.js';
 import { containedArgv, stripDynamicLinkerEnv } from './backend.js';
@@ -139,6 +139,31 @@ function compactEnv(env: Readonly<Record<string, string | undefined>>): Record<s
 }
 
 const INSTALL_BUBBLEWRAP = 'Install bubblewrap (the bwrap program) so the program can run inside a boundary.';
+
+/** Every caller-supplied origin is untrusted and always has dynamic-linker injection variables stripped, even on host fallback. */
+const UNTRUSTED_ORIGINS: ReadonlySet<ProgramOrigin> = new Set<ProgramOrigin>(['model', 'plugin', 'project']);
+
+function canonicalPathOrSelf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Verify that `argv[0]` for `sandboxPolicy: 'pre-wrapped'` is an actual host-verified OS sandbox wrapper executable. */
+function isVerifiedSandboxWrapper(program: string): boolean {
+  if (!program || !isAbsolute(program)) return false;
+  const availability = hostSandboxAvailability();
+  if (!availability.available) return false;
+  const candidates = new Set<string>();
+  if (availability.bwrapPath) candidates.add(canonicalPathOrSelf(availability.bwrapPath));
+  if (availability.seatbeltPath) candidates.add(canonicalPathOrSelf(availability.seatbeltPath));
+  if (process.platform === 'darwin' && availability.backend === 'seatbelt') {
+    candidates.add(canonicalPathOrSelf('/usr/bin/sandbox-exec'));
+  }
+  return candidates.size > 0 && candidates.has(canonicalPathOrSelf(program));
+}
 
 interface ContainmentPlanInput {
   readonly argv: readonly string[];
@@ -279,25 +304,28 @@ export async function runContained(spawn: ContainedSpawn): Promise<ContainedResu
     }
     spawn.signal.throwIfAborted();
   }
-  const tracer = platformTracer();
-  const span = tracer.enabled
-    ? tracer.startSpan('sandbox.run_contained', {
-        attributes: {
-          'sandbox.backend': applied.backend,
-          'sandbox.network': applied.network,
-          'sandbox.origin': spawn.origin,
-        },
-      })
-    : null;
   const ownGroup = process.platform !== 'win32';
+  let span: ReturnType<ReturnType<typeof platformTracer>['startSpan']> | null = null;
   let stop: (() => void) | undefined;
   let metricRecorded = false;
   try {
+    const tracer = platformTracer();
+    span = tracer.enabled
+      ? tracer.startSpan('sandbox.run_contained', {
+          attributes: {
+            'sandbox.backend': applied.backend,
+            'sandbox.network': applied.network,
+            'sandbox.origin': spawn.origin,
+          },
+        })
+      : null;
     const rawEnv = spawn.env === 'scrubbed' ? scrubbedEnv() : { ...spawn.env };
     const envWithTmp = seatbeltTmpDir
       ? { ...rawEnv, TMPDIR: seatbeltTmpDir, TEMP: seatbeltTmpDir, TMP: seatbeltTmpDir }
       : rawEnv;
-    const spawnEnv = applied.backend === 'bubblewrap' || applied.backend === 'seatbelt'
+    const spawnEnv = UNTRUSTED_ORIGINS.has(spawn.origin)
+      || applied.backend === 'bubblewrap'
+      || applied.backend === 'seatbelt'
       ? stripDynamicLinkerEnv(envWithTmp)
       : envWithTmp;
     const child = Bun.spawn([...argv], {
@@ -403,6 +431,13 @@ export function spawnContained(spawn: ContainedProcessSpawn): ContainedProcess {
     argv = [...spawn.argv];
     applied = { backend: 'host', network: 'on' };
   } else if (policy === 'pre-wrapped') {
+    if (!isVerifiedSandboxWrapper(spawn.argv[0])) {
+      sandboxExecutionsTotal.add(1, { sandbox_backend: 'none', outcome: 'refused' });
+      throw new ContainmentUnavailableError(
+        `The ${spawn.origin}'s program was not run: sandboxPolicy 'pre-wrapped' requires a verified sandbox wrapper executable (got '${spawn.argv[0]}').`,
+        INSTALL_BUBBLEWRAP,
+      );
+    }
     argv = [...spawn.argv];
     applied = { backend: 'pre-wrapped', network: spawn.containment.network };
   } else {
@@ -432,28 +467,32 @@ export function spawnContained(spawn: ContainedProcessSpawn): ContainedProcess {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
   };
 
-  const tracer = platformTracer();
-  const span = tracer.enabled
-    ? tracer.startSpan('sandbox.spawn_contained', {
-        attributes: {
-          'sandbox.backend': applied.backend,
-          'sandbox.network': applied.network,
-          'sandbox.origin': spawn.origin,
-          'sandbox.policy': policy,
-        },
-      })
-    : null;
-
-  const rawEnv = spawn.env === 'scrubbed' ? scrubbedEnv() : compactEnv(spawn.env);
-  const envWithTmp = seatbeltTmpDir
-    ? { ...rawEnv, TMPDIR: seatbeltTmpDir, TEMP: seatbeltTmpDir, TMP: seatbeltTmpDir }
-    : rawEnv;
-  const spawnEnv = applied.backend === 'bubblewrap' || applied.backend === 'seatbelt' || applied.backend === 'pre-wrapped'
-    ? stripDynamicLinkerEnv(envWithTmp)
-    : envWithTmp;
-
+  let span: ReturnType<ReturnType<typeof platformTracer>['startSpan']> | null = null;
   let child: Bun.Subprocess;
   try {
+    const tracer = platformTracer();
+    span = tracer.enabled
+      ? tracer.startSpan('sandbox.spawn_contained', {
+          attributes: {
+            'sandbox.backend': applied.backend,
+            'sandbox.network': applied.network,
+            'sandbox.origin': spawn.origin,
+            'sandbox.policy': policy,
+          },
+        })
+      : null;
+
+    const rawEnv = spawn.env === 'scrubbed' ? scrubbedEnv() : compactEnv(spawn.env);
+    const envWithTmp = seatbeltTmpDir
+      ? { ...rawEnv, TMPDIR: seatbeltTmpDir, TEMP: seatbeltTmpDir, TMP: seatbeltTmpDir }
+      : rawEnv;
+    const spawnEnv = UNTRUSTED_ORIGINS.has(spawn.origin)
+      || applied.backend === 'bubblewrap'
+      || applied.backend === 'seatbelt'
+      || applied.backend === 'pre-wrapped'
+      ? stripDynamicLinkerEnv(envWithTmp)
+      : envWithTmp;
+
     child = Bun.spawn([...argv], {
       cwd: spawn.cwd,
       env: spawnEnv,

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -46,6 +46,12 @@ export interface CodemodeExecutionOptions {
   readonly maxMemoryMb: number;
   readonly maxOutputTokens: number;
   readonly executeOptions?: ToolExecuteOptions | undefined;
+  /** Optional directory for oversized output spill files (defaults to `os.tmpdir()`). */
+  readonly spillDir?: string | undefined;
+  /** Optional session/turn key tagging spill files for targeted teardown cleanup. */
+  readonly spillSessionKey?: string | undefined;
+  /** Optional TTL (ms) for reaping stale spill files (defaults to `CODEMODE_SPILL_TTL_MS`). */
+  readonly spillTtlMs?: number | undefined;
 }
 
 export interface CodemodeExecutionResult {
@@ -84,10 +90,62 @@ export function transpileCodemodeTypeScript(source: string): string {
   return transpiler.transformSync(wrappedTs);
 }
 
+const DANGEROUS_DUMP_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
+const MAX_DUMP_DEPTH = 64;
+
+/**
+ * Recursively sanitize a value dumped from QuickJS so prototype-polluting keys
+ * (`__proto__`, `constructor`, `prototype`) are stripped, cycles are broken,
+ * and every returned plain object has a clean `Object.prototype`.
+ */
+function sanitizeQuickJSDump(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+  depth = 0,
+): unknown {
+  if (value === null || value === undefined) return value;
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'number' || kind === 'boolean' || kind === 'bigint' || kind === 'symbol') {
+    return value;
+  }
+  if (kind !== 'object') return undefined;
+  if (depth >= MAX_DUMP_DEPTH) return undefined;
+  const obj = value as object;
+  if (seen.has(obj)) return undefined;
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      const out: unknown[] = [];
+      for (let i = 0; i < obj.length; i++) {
+        out.push(sanitizeQuickJSDump(obj[i], seen, depth + 1));
+      }
+      return out;
+    }
+    const clean: Record<string, unknown> = {};
+    for (const key of Object.keys(obj)) {
+      if (DANGEROUS_DUMP_KEYS.has(key)) continue;
+      const sanitized = sanitizeQuickJSDump((obj as Record<string, unknown>)[key], seen, depth + 1);
+      if (sanitized !== undefined) {
+        Object.defineProperty(clean, key, {
+          value: sanitized,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+    return clean;
+  } finally {
+    seen.delete(obj);
+  }
+}
+
 /**
  * Safely dump a QuickJS handle without tripping quickjs-emscripten-core's
  * double-dispose bug on multi-layer rejected Promises (Promise rejected with
- * another Promise). Does NOT dispose the caller's `handle`.
+ * another Promise) and strip prototype-polluting keys (`__proto__`, `constructor`,
+ * `prototype`) before the value reaches any host callback.
+ * Does NOT dispose the caller's `handle`.
  */
 function safeDumpQuickJS(ctx: QuickJSContext, handle: QuickJSHandle, maxDepth = 8): unknown {
   if (!handle.alive) return undefined;
@@ -97,7 +155,7 @@ function safeDumpQuickJS(ctx: QuickJSContext, handle: QuickJSHandle, maxDepth = 
     for (let depth = 0; depth < maxDepth; depth++) {
       const pState = ctx.getPromiseState(current);
       if ('notAPromise' in pState && pState.notAPromise) {
-        return ctx.dump(current);
+        return sanitizeQuickJSDump(ctx.dump(current));
       }
       if (pState.type === 'pending') {
         return '[Promise <pending>]';
@@ -114,11 +172,145 @@ function safeDumpQuickJS(ctx: QuickJSContext, handle: QuickJSHandle, maxDepth = 
         ownsCurrent = true;
         continue;
       }
-      return ctx.dump(current);
+      return sanitizeQuickJSDump(ctx.dump(current));
     }
     return '[Promise <nested>]';
   } finally {
     if (ownsCurrent && current.alive) current.dispose();
+  }
+}
+
+export const CODEMODE_MAX_CONSOLE_LINES = 2_000;
+export const CODEMODE_MAX_TEXT_OUTPUTS = 500;
+export const CODEMODE_MAX_BUFFERED_OUTPUT_CHARS = 4 * 1024 * 1024;
+export const CODEMODE_MAX_IMAGES = 16;
+export const CODEMODE_MAX_IMAGE_DATA_CHARS = 10 * 1024 * 1024;
+export const CODEMODE_MAX_TOTAL_IMAGE_CHARS = 16 * 1024 * 1024;
+export const CODEMODE_SPILL_TTL_MS = 60 * 60 * 1000;
+export const CODEMODE_MAX_TRACKED_SPILL_FILES = 64;
+
+const CODEMODE_SPILL_PREFIX = 'goodvibes-codemode-';
+const CODEMODE_SPILL_SUFFIX = '.txt';
+const SPILL_REAP_THROTTLE_MS = 60_000;
+
+interface TrackedSpillEntry {
+  readonly createdAtMs: number;
+  readonly sessionKey?: string | undefined;
+}
+
+const trackedSpillFiles = new Map<string, TrackedSpillEntry>();
+const lastReapByDir = new Map<string, number>();
+let exitCleanupRegistered = false;
+
+function tryUnlinkSpillFile(filePath: string): boolean {
+  try {
+    unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensureProcessExitSpillCleanup(): void {
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+  process.once('exit', () => {
+    for (const spillPath of [...trackedSpillFiles.keys()]) {
+      trackedSpillFiles.delete(spillPath);
+      tryUnlinkSpillFile(spillPath);
+    }
+  });
+}
+
+/**
+ * Reap stale `goodvibes-codemode-*.txt` spill files older than `maxAgeMs`
+ * (defaults to `CODEMODE_SPILL_TTL_MS`) from `dir` (defaults to `os.tmpdir()`).
+ * Skips symlinks and never throws on missing/inaccessible files.
+ */
+export function reapStaleCodemodeSpillFiles(options: {
+  readonly dir?: string | undefined;
+  readonly maxAgeMs?: number | undefined;
+  readonly nowMs?: number | undefined;
+} = {}): number {
+  const dir = options.dir ?? tmpdir();
+  const maxAgeMs = options.maxAgeMs ?? CODEMODE_SPILL_TTL_MS;
+  const nowMs = options.nowMs ?? Date.now();
+  const cutoffMs = nowMs - Math.max(0, maxAgeMs);
+  let reaped = 0;
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
+    if (!name.startsWith(CODEMODE_SPILL_PREFIX) || !name.endsWith(CODEMODE_SPILL_SUFFIX)) {
+      continue;
+    }
+    const fullPath = join(dir, name);
+    try {
+      const st = lstatSync(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (st.mtimeMs <= cutoffMs) {
+        if (tryUnlinkSpillFile(fullPath)) {
+          trackedSpillFiles.delete(fullPath);
+          reaped++;
+        }
+      }
+    } catch {
+      // ignore races with concurrent deletion
+    }
+  }
+  lastReapByDir.set(dir, nowMs);
+  return reaped;
+}
+
+/**
+ * Delete a single codemode spill file and untrack it.
+ */
+export function cleanupCodemodeSpillFile(spillPath: string): boolean {
+  trackedSpillFiles.delete(spillPath);
+  return tryUnlinkSpillFile(spillPath);
+}
+
+/**
+ * Delete tracked codemode spill files. When `sessionKey` is supplied, deletes
+ * only spill files tagged with that session/turn key; otherwise deletes all
+ * tracked spill files created by this process.
+ */
+export function cleanupCodemodeSpillFiles(sessionKey?: string): number {
+  let removed = 0;
+  for (const [spillPath, entry] of [...trackedSpillFiles.entries()]) {
+    if (sessionKey !== undefined && entry.sessionKey !== sessionKey) continue;
+    trackedSpillFiles.delete(spillPath);
+    if (tryUnlinkSpillFile(spillPath)) {
+      removed++;
+    }
+  }
+  return removed;
+}
+
+/** Number of currently tracked in-process codemode spill files. */
+export function getTrackedCodemodeSpillCount(sessionKey?: string): number {
+  if (sessionKey === undefined) return trackedSpillFiles.size;
+  let count = 0;
+  for (const entry of trackedSpillFiles.values()) {
+    if (entry.sessionKey === sessionKey) count++;
+  }
+  return count;
+}
+
+function recordTrackedSpillFile(spillPath: string, sessionKey?: string): void {
+  ensureProcessExitSpillCleanup();
+  trackedSpillFiles.set(spillPath, {
+    createdAtMs: Date.now(),
+    ...(sessionKey !== undefined ? { sessionKey } : {}),
+  });
+  while (trackedSpillFiles.size > CODEMODE_MAX_TRACKED_SPILL_FILES) {
+    const oldest = trackedSpillFiles.keys().next().value;
+    if (oldest === undefined) break;
+    trackedSpillFiles.delete(oldest);
+    tryUnlinkSpillFile(oldest);
   }
 }
 
@@ -152,8 +344,18 @@ function safeJsonStringify(value: unknown, space?: number): string {
   }
 }
 
-/** Convert an arbitrary JSON-compatible host value into a QuickJS handle. */
-function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle {
+/**
+ * Convert an arbitrary JSON-compatible host value into a QuickJS handle.
+ * Uses the captured intrinsic `%JSON.parse%` over a quoted string literal so:
+ * 1) QuickJS OOM sets `.error` cleanly (unlike `ctx.newString`),
+ * 2) guest mutations to `globalThis.JSON` cannot hijack marshalling, and
+ * 3) `__proto__` keys never mutate prototype chains like object-literal `evalCode`.
+ */
+function hostValueToQuickJS(
+  ctx: QuickJSContext,
+  value: unknown,
+  intrinsicJsonParse?: QuickJSHandle,
+): QuickJSHandle {
   if (value === undefined) return ctx.undefined;
   if (value === null) return ctx.null;
   if (typeof value === 'boolean') return value ? ctx.true : ctx.false;
@@ -169,9 +371,15 @@ function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle 
     return parsedBig.value;
   }
   if (typeof value === 'symbol') return ctx.undefined;
-  // Marshal strings via evalCode(JSON.stringify(...)) too so QuickJS OOM sets
-  // `parsed.error` and throws cleanly instead of silently returning a JS_EXCEPTION
-  // handle from `ctx.newString` (which would resolve a guest promise with an exception).
+  if (typeof value === 'string') {
+    const strRes = ctx.evalCode(`(${JSON.stringify(value)})`);
+    if (strRes.error) {
+      const errVal = safeDumpQuickJS(ctx, strRes.error);
+      if (strRes.error.alive) strRes.error.dispose();
+      throw new Error(`Failed to marshal string into QuickJS: ${String(errVal)}`);
+    }
+    return strRes.value;
+  }
   let serialized: string | undefined;
   try {
     serialized = JSON.stringify(value, (_key, v: unknown) => (typeof v === 'bigint' ? `${v.toString()}n` : v));
@@ -179,7 +387,26 @@ function hostValueToQuickJS(ctx: QuickJSContext, value: unknown): QuickJSHandle 
     serialized = JSON.stringify(safeJsonStringify(value));
   }
   if (serialized === undefined) return ctx.undefined;
-  const parsed = ctx.evalCode(`(${serialized})`);
+  if (intrinsicJsonParse && intrinsicJsonParse.alive) {
+    const jsonStrHandle = ctx.evalCode(`(${JSON.stringify(serialized)})`);
+    if (jsonStrHandle.error) {
+      const errVal = safeDumpQuickJS(ctx, jsonStrHandle.error);
+      if (jsonStrHandle.error.alive) jsonStrHandle.error.dispose();
+      throw new Error(`Failed to marshal value into QuickJS: ${String(errVal)}`);
+    }
+    try {
+      const parsed = ctx.callFunction(intrinsicJsonParse, ctx.undefined, jsonStrHandle.value);
+      if (parsed.error) {
+        const errVal = safeDumpQuickJS(ctx, parsed.error);
+        if (parsed.error.alive) parsed.error.dispose();
+        throw new Error(`Failed to marshal value into QuickJS: ${String(errVal)}`);
+      }
+      return parsed.value;
+    } finally {
+      if (jsonStrHandle.value.alive) jsonStrHandle.value.dispose();
+    }
+  }
+  const parsed = ctx.evalCode(`JSON.parse(${JSON.stringify(serialized)})`);
   if (parsed.error) {
     const errVal = safeDumpQuickJS(ctx, parsed.error);
     if (parsed.error.alive) parsed.error.dispose();
@@ -258,6 +485,11 @@ function formatQuickJSError(dumped: unknown): string {
 function applyOutputBudget(
   fullOutput: string,
   maxOutputTokens: number,
+  spillOptions: {
+    readonly spillDir?: string | undefined;
+    readonly spillSessionKey?: string | undefined;
+    readonly spillTtlMs?: number | undefined;
+  } = {},
 ): { readonly text: string; readonly spilledToFile?: string | undefined } {
   const safeMaxTokens = Number.isFinite(maxOutputTokens) ? maxOutputTokens : 16_000;
   const maxChars = Math.max(2000, safeMaxTokens * 4);
@@ -267,9 +499,20 @@ function applyOutputBudget(
   const headChars = Math.floor(maxChars * 0.75);
   const tailChars = Math.floor(maxChars * 0.15);
   const omitted = fullOutput.length - headChars - tailChars;
-  const spillPath = join(tmpdir(), `goodvibes-codemode-${randomUUID()}.txt`);
+  const dir = spillOptions.spillDir ?? tmpdir();
+  const nowMs = Date.now();
+  const lastReap = lastReapByDir.get(dir) ?? 0;
+  if (spillOptions.spillTtlMs !== undefined || nowMs - lastReap >= SPILL_REAP_THROTTLE_MS) {
+    reapStaleCodemodeSpillFiles({
+      dir,
+      maxAgeMs: spillOptions.spillTtlMs ?? CODEMODE_SPILL_TTL_MS,
+      nowMs,
+    });
+  }
+  const spillPath = join(dir, `${CODEMODE_SPILL_PREFIX}${randomUUID()}${CODEMODE_SPILL_SUFFIX}`);
   try {
     writeFileSync(spillPath, fullOutput, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+    recordTrackedSpillFile(spillPath, spillOptions.spillSessionKey);
     const preview =
       `${fullOutput.slice(0, headChars)}\n\n`
       + `... [codemode output truncated (${omitted} chars omitted; full ${fullOutput.length} chars written to ${spillPath})] ...\n\n`
@@ -406,15 +649,16 @@ async function executeCodemodeScriptInner(
   const textOutputs: string[] = [];
   const consoleLines: string[] = [];
   const images: CodemodeImageOutput[] = [];
-  const MAX_CONSOLE_LINES = 2_000;
-  const MAX_TEXT_OUTPUTS = 500;
-  const MAX_BUFFERED_OUTPUT_CHARS = 4 * 1024 * 1024;
-  const MAX_IMAGES = 16;
-  const MAX_IMAGE_DATA_CHARS = 10 * 1024 * 1024;
   let bufferedOutputChars = 0;
+  let totalImageChars = 0;
   let outputCapped = false;
+  const spillOptions = {
+    ...(options.spillDir !== undefined ? { spillDir: options.spillDir } : {}),
+    ...(options.spillSessionKey !== undefined ? { spillSessionKey: options.spillSessionKey } : {}),
+    ...(options.spillTtlMs !== undefined ? { spillTtlMs: options.spillTtlMs } : {}),
+  };
   const pushCappedLine = (target: string[], maxItems: number, text: string): void => {
-    if (outputCapped || target.length >= maxItems || bufferedOutputChars + text.length > MAX_BUFFERED_OUTPUT_CHARS) {
+    if (outputCapped || target.length >= maxItems || bufferedOutputChars + text.length > CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
       if (!outputCapped) {
         outputCapped = true;
         target.push('[codemode output buffer limit reached; additional output dropped]');
@@ -425,6 +669,20 @@ async function executeCodemodeScriptInner(
     bufferedOutputChars += text.length;
   };
   let toolCallsInvoked = 0;
+  const failureResult = (error: string): CodemodeExecutionResult => {
+    const rawPartial = [...consoleLines, ...textOutputs].join('\n');
+    const budgeted = rawPartial.length > 0
+      ? applyOutputBudget(rawPartial, options.maxOutputTokens, spillOptions)
+      : { text: '' };
+    return {
+      success: false,
+      output: budgeted.text,
+      error: capErrorText(error),
+      images,
+      toolCallsInvoked,
+      ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
+    };
+  };
 
   const drainPendingJobs = (): void => {
     if (disposed || aborted) return;
@@ -477,6 +735,7 @@ async function executeCodemodeScriptInner(
   let unconsumedSettled: { readonly value?: QuickJSHandle; readonly error?: QuickJSHandle } | undefined;
   let intrinsicMakeError: QuickJSHandle | undefined;
   let intrinsicPromiseThen: QuickJSHandle | undefined;
+  let intrinsicJsonParse: QuickJSHandle | undefined;
   let onOkHandle: QuickJSHandle | undefined;
   let onErrHandle: QuickJSHandle | undefined;
   try {
@@ -484,8 +743,8 @@ async function executeCodemodeScriptInner(
     const consoleObj = ctx.newObject();
     for (const level of ['log', 'info', 'warn', 'error'] as const) {
       const fn = ctx.newFunction(level, (...argHandles) => {
-        if (outputCapped || consoleLines.length >= MAX_CONSOLE_LINES) {
-          pushCappedLine(consoleLines, MAX_CONSOLE_LINES, '');
+        if (outputCapped || consoleLines.length >= CODEMODE_MAX_CONSOLE_LINES) {
+          pushCappedLine(consoleLines, CODEMODE_MAX_CONSOLE_LINES, '');
           return ctx.undefined;
         }
         const parts = argHandles.map((h) => {
@@ -493,7 +752,7 @@ async function executeCodemodeScriptInner(
           return typeof val === 'string' ? val : safeJsonStringify(val);
         });
         const prefix = level === 'log' || level === 'info' ? '' : `[${level}] `;
-        pushCappedLine(consoleLines, MAX_CONSOLE_LINES, `${prefix}${parts.join(' ')}`);
+        pushCappedLine(consoleLines, CODEMODE_MAX_CONSOLE_LINES, `${prefix}${parts.join(' ')}`);
         return ctx.undefined;
       });
       ctx.setProp(consoleObj, level, fn);
@@ -504,24 +763,29 @@ async function executeCodemodeScriptInner(
 
     // 2. text(value) and image(data, mimeType?)
     const textFn = ctx.newFunction('text', (valHandle) => {
-      if (outputCapped || textOutputs.length >= MAX_TEXT_OUTPUTS) {
-        pushCappedLine(textOutputs, MAX_TEXT_OUTPUTS, '');
+      if (outputCapped || textOutputs.length >= CODEMODE_MAX_TEXT_OUTPUTS) {
+        pushCappedLine(textOutputs, CODEMODE_MAX_TEXT_OUTPUTS, '');
         return ctx.undefined;
       }
       const val = valHandle ? safeDumpQuickJS(ctx, valHandle) : '';
-      pushCappedLine(textOutputs, MAX_TEXT_OUTPUTS, typeof val === 'string' ? val : safeJsonStringify(val, 2));
+      pushCappedLine(textOutputs, CODEMODE_MAX_TEXT_OUTPUTS, typeof val === 'string' ? val : safeJsonStringify(val, 2));
       return ctx.undefined;
     });
     ctx.setProp(ctx.global, 'text', textFn);
     textFn.dispose();
 
     const imageFn = ctx.newFunction('image', (dataHandle, mimeHandle) => {
-      if (images.length >= MAX_IMAGES) return ctx.undefined;
+      if (images.length >= CODEMODE_MAX_IMAGES || totalImageChars >= CODEMODE_MAX_TOTAL_IMAGE_CHARS) {
+        return ctx.undefined;
+      }
       const raw = dataHandle ? String(safeDumpQuickJS(ctx, dataHandle) ?? '') : '';
-      if (raw.length > MAX_IMAGE_DATA_CHARS) return ctx.undefined;
+      if (raw.length > CODEMODE_MAX_IMAGE_DATA_CHARS) return ctx.undefined;
       const mime = mimeHandle ? String(safeDumpQuickJS(ctx, mimeHandle) ?? '') : undefined;
       const normalized = normalizeImageInput(raw, mime);
-      if (normalized) images.push(normalized);
+      if (normalized && totalImageChars + normalized.data.length <= CODEMODE_MAX_TOTAL_IMAGE_CHARS) {
+        images.push(normalized);
+        totalImageChars += normalized.data.length;
+      }
       return ctx.undefined;
     });
     ctx.setProp(ctx.global, 'image', imageFn);
@@ -537,6 +801,7 @@ async function executeCodemodeScriptInner(
       if (storeBytesInitialized) return;
       storeBytesInitialized = true;
       for (const existingKey of host.listStoreKeys()) {
+        if (DANGEROUS_DUMP_KEYS.has(existingKey)) continue;
         const size = Buffer.byteLength(safeJsonStringify(host.loadValue(existingKey)), 'utf8');
         storeSizes.set(existingKey, size);
         totalStoreBytes += size;
@@ -545,6 +810,9 @@ async function executeCodemodeScriptInner(
     const storeFn = ctx.newFunction('store', (keyHandle, valHandle) => {
       const key = keyHandle ? String(safeDumpQuickJS(ctx, keyHandle) ?? '') : '';
       if (!key) throw new Error('store(key, value) requires a non-empty key');
+      if (DANGEROUS_DUMP_KEYS.has(key)) {
+        throw new Error(`store(key, value) key "${key}" is not allowed`);
+      }
       if (key.length > MAX_STORE_KEY_CHARS) {
         throw new Error(`store(key, value) key exceeds ${MAX_STORE_KEY_CHARS} characters`);
       }
@@ -599,13 +867,25 @@ async function executeCodemodeScriptInner(
 
     const loadFn = ctx.newFunction('load', (keyHandle) => {
       const key = keyHandle ? String(safeDumpQuickJS(ctx, keyHandle) ?? '') : '';
-      return hostValueToQuickJS(ctx, host.loadValue(key));
+      if (!key || DANGEROUS_DUMP_KEYS.has(key)) {
+        return ctx.undefined;
+      }
+      return hostValueToQuickJS(ctx, host.loadValue(key), intrinsicJsonParse);
     });
     ctx.setProp(ctx.global, 'load', loadFn);
     loadFn.dispose();
 
     const listKeysFn = ctx.newFunction('listStoreKeys', () => {
-      return hostValueToQuickJS(ctx, [...host.listStoreKeys()]);
+      const rawKeys = host.listStoreKeys();
+      const safeKeys: string[] = [];
+      for (let i = 0; i < rawKeys.length; i++) {
+        if (!Object.hasOwn(rawKeys, i)) continue;
+        const k = rawKeys[i];
+        if (typeof k === 'string' && !DANGEROUS_DUMP_KEYS.has(k)) {
+          safeKeys.push(k);
+        }
+      }
+      return hostValueToQuickJS(ctx, safeKeys, intrinsicJsonParse);
     });
     ctx.setProp(ctx.global, 'listStoreKeys', listKeysFn);
     listKeysFn.dispose();
@@ -616,7 +896,7 @@ async function executeCodemodeScriptInner(
       description,
       category,
     }));
-    const allToolsHandle = hostValueToQuickJS(ctx, allToolsSummary);
+    const allToolsHandle = hostValueToQuickJS(ctx, allToolsSummary, intrinsicJsonParse);
     ctx.setProp(ctx.global, 'ALL_TOOLS', allToolsHandle);
     allToolsHandle.dispose();
 
@@ -624,21 +904,21 @@ async function executeCodemodeScriptInner(
       const query = queryHandle ? String(safeDumpQuickJS(ctx, queryHandle) ?? '') : '';
       const limitRaw = limitHandle ? Number(safeDumpQuickJS(ctx, limitHandle)) : 10;
       const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(50, Math.floor(limitRaw)) : 10;
-      return hostValueToQuickJS(ctx, searchToolCatalog(host.catalog, query, limit));
+      return hostValueToQuickJS(ctx, searchToolCatalog(host.catalog, query, limit), intrinsicJsonParse);
     });
     ctx.setProp(ctx.global, 'searchTools', searchFn);
     searchFn.dispose();
 
     const describeToolFn = ctx.newFunction('describeTool', (nameHandle) => {
       const name = nameHandle ? String(safeDumpQuickJS(ctx, nameHandle) ?? '') : '';
-      return hostValueToQuickJS(ctx, describeToolSchema(host.catalog, name));
+      return hostValueToQuickJS(ctx, describeToolSchema(host.catalog, name), intrinsicJsonParse);
     });
     ctx.setProp(ctx.global, 'describeTool', describeToolFn);
     describeToolFn.dispose();
 
     const describeNsFn = ctx.newFunction('describeNamespace', (prefixHandle) => {
       const prefix = prefixHandle ? String(safeDumpQuickJS(ctx, prefixHandle) ?? '') : '';
-      return hostValueToQuickJS(ctx, describeToolNamespace(host.catalog, prefix));
+      return hostValueToQuickJS(ctx, describeToolNamespace(host.catalog, prefix), intrinsicJsonParse);
     });
     ctx.setProp(ctx.global, 'describeNamespace', describeNsFn);
     describeNsFn.dispose();
@@ -691,7 +971,7 @@ async function executeCodemodeScriptInner(
                 try { payload = JSON.parse(trimmed); } catch { /* Keep raw string */ }
               }
             }
-            const valHandle = hostValueToQuickJS(ctx, payload);
+            const valHandle = hostValueToQuickJS(ctx, payload, intrinsicJsonParse);
             try { deferred.resolve(valHandle); } finally { if (valHandle.alive) valHandle.dispose(); }
             pendingDeferreds.delete(deferred);
             drainPendingJobs();
@@ -725,7 +1005,7 @@ async function executeCodemodeScriptInner(
         .then((res) => {
           if (disposed || aborted) return;
           try {
-            const h = hostValueToQuickJS(ctx, res);
+            const h = hostValueToQuickJS(ctx, res, intrinsicJsonParse);
             try { deferred.resolve(h); } finally { h.dispose(); }
             pendingDeferreds.delete(deferred);
             drainPendingJobs();
@@ -760,7 +1040,7 @@ async function executeCodemodeScriptInner(
         .then((res) => {
           if (disposed || aborted) return;
           try {
-            const h = hostValueToQuickJS(ctx, res);
+            const h = hostValueToQuickJS(ctx, res, intrinsicJsonParse);
             try { deferred.resolve(h); } finally { h.dispose(); }
             pendingDeferreds.delete(deferred);
             drainPendingJobs();
@@ -778,7 +1058,7 @@ async function executeCodemodeScriptInner(
     ctx.setProp(ctx.global, 'models', modelsObj);
     modelsObj.dispose();
 
-    // 7. Capture untamperable %Error% and %Promise.prototype.then% intrinsics before guest code runs,
+    // 7. Capture untamperable %Error%, %JSON.parse%, and %Promise.prototype.then% intrinsics before guest code runs,
     //    lock Promise species/constructor so guest mutations cannot hijack top-level settlement,
     //    and build ergonomic `tools` object with flat calls + nested namespace proxies.
     const toolNamesJson = JSON.stringify(host.catalog.map((c) => c.name));
@@ -787,6 +1067,7 @@ async function executeCodemodeScriptInner(
         const IntrinsicError = Error;
         const IntrinsicPromise = Promise;
         const intrinsicPromiseThen = IntrinsicPromise.prototype.then;
+        const intrinsicJsonParse = JSON.parse;
         Object.defineProperty(IntrinsicPromise.prototype, 'constructor', {
           value: IntrinsicPromise,
           writable: false,
@@ -823,6 +1104,7 @@ async function executeCodemodeScriptInner(
         return {
           makeError: (msg) => new IntrinsicError(msg),
           promiseThen: intrinsicPromiseThen,
+          jsonParse: intrinsicJsonParse,
         };
       })();
     `);
@@ -834,6 +1116,7 @@ async function executeCodemodeScriptInner(
     try {
       intrinsicMakeError = ctx.getProp(bootstrapResult.value, 'makeError');
       intrinsicPromiseThen = ctx.getProp(bootstrapResult.value, 'promiseThen');
+      intrinsicJsonParse = ctx.getProp(bootstrapResult.value, 'jsonParse');
     } finally {
       if (bootstrapResult.value.alive) bootstrapResult.value.dispose();
     }
@@ -865,19 +1148,6 @@ async function executeCodemodeScriptInner(
     if (ctx.typeof(onOkHandle) !== 'function' || ctx.typeof(onErrHandle) !== 'function') {
       throw new Error('Codemode bootstrap failed: unable to allocate settlement callbacks.');
     }
-
-    const failureResult = (error: string): CodemodeExecutionResult => {
-      const rawPartial = [...consoleLines, ...textOutputs].join('\n');
-      const budgeted = rawPartial.length > 0 ? applyOutputBudget(rawPartial, options.maxOutputTokens) : { text: '' };
-      return {
-        success: false,
-        output: budgeted.text,
-        error: capErrorText(error),
-        images,
-        toolCallsInvoked,
-        ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
-      };
-    };
 
     // 8. Evaluate transpiled script and await top-level promise via C-FFI + captured %Promise.prototype.then%
     if (signal?.aborted) {
@@ -949,14 +1219,14 @@ async function executeCodemodeScriptInner(
     if (returnVal !== undefined) {
       const serializedReturn = typeof returnVal === 'string' ? returnVal : safeJsonStringify(returnVal, 2);
       sections.push(
-        serializedReturn.length > MAX_BUFFERED_OUTPUT_CHARS
-          ? `${serializedReturn.slice(0, MAX_BUFFERED_OUTPUT_CHARS)}\n[codemode return value truncated]`
+        serializedReturn.length > CODEMODE_MAX_BUFFERED_OUTPUT_CHARS
+          ? `${serializedReturn.slice(0, CODEMODE_MAX_BUFFERED_OUTPUT_CHARS)}\n[codemode return value truncated]`
           : serializedReturn,
       );
     }
 
     const rawOutput = sections.join('\n\n').trim() || '(codemode script completed with no output)';
-    const budgeted = applyOutputBudget(rawOutput, options.maxOutputTokens);
+    const budgeted = applyOutputBudget(rawOutput, options.maxOutputTokens, spillOptions);
     return {
       success: true,
       output: budgeted.text,
@@ -965,17 +1235,7 @@ async function executeCodemodeScriptInner(
       ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
     };
   } catch (err) {
-    const message = capErrorText(interruptedReason ?? (err instanceof Error ? err.message : String(err)));
-    const rawPartial = [...consoleLines, ...textOutputs].join('\n');
-    const budgeted = rawPartial.length > 0 ? applyOutputBudget(rawPartial, options.maxOutputTokens) : { text: '' };
-    return {
-      success: false,
-      output: budgeted.text,
-      error: message,
-      images,
-      toolCallsInvoked,
-      ...(budgeted.spilledToFile ? { spilledToFile: budgeted.spilledToFile } : {}),
-    };
+    return failureResult(interruptedReason ?? (err instanceof Error ? err.message : String(err)));
   } finally {
     if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
     if (signal && onAbort) {
@@ -1000,6 +1260,10 @@ async function executeCodemodeScriptInner(
     if (intrinsicPromiseThen) {
       try { if (intrinsicPromiseThen.alive) intrinsicPromiseThen.dispose(); } catch { /* ignore */ }
       intrinsicPromiseThen = undefined;
+    }
+    if (intrinsicJsonParse) {
+      try { if (intrinsicJsonParse.alive) intrinsicJsonParse.dispose(); } catch { /* ignore */ }
+      intrinsicJsonParse = undefined;
     }
     if (onOkHandle) {
       try { if (onOkHandle.alive) onOkHandle.dispose(); } catch { /* ignore */ }

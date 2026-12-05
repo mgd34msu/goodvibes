@@ -9,6 +9,7 @@
 
 import type { FailureReadOptions } from '@goodvibes/engine/errors';
 import type { SessionLiveTurnControls } from '../control-plane/routes/session-runtime.js';
+import type { HostedHarnessManager, HostedHarnessSelectionId } from '../harnesses/index.js';
 import type { AnyRuntimeEvent, RuntimeEventBus, RuntimeEventEnvelope } from '../runtime/events/index.js';
 import type {
   createNativeContinuationSnapshotOwner,
@@ -76,6 +77,8 @@ export interface HostedSessionSettings {
   maxSessions(): number;
   /** `hostedSessions.attachmentTtlMs`, how long an attachment stands unrenewed. */
   attachmentTtlMs?(): number;
+  /** `provider.harness`, the default session harness when a session carries no explicit override. */
+  defaultHarness?(): HostedHarnessSelectionId;
 }
 
 /**
@@ -135,6 +138,8 @@ export interface HostedSessionManagerOptions {
   readonly artifacts?: Pick<import('../companion/companion-chat-attachments.js').CompanionChatArtifactStore, 'readContent'> | undefined;
   /** The daemon's project work plan, for each hosted session's `work_plan` tool. */
   readonly workPlan?: import('./session-runtime.js').HostedSessionRuntimeOptions['workPlan'];
+  /** Unified manager for ToS-safe hosted CLI harnesses (`claude-code`, `codex`, `antigravity`, `opencode`, `acp`). */
+  readonly hostedHarnesses?: HostedHarnessManager | undefined;
   /** Whether a workspace root is acceptable. Omitted ⇒ any absolute path. */
   readonly isWorkspaceUsable?: ((workspaceRoot: string) => boolean) | undefined;
   /**
@@ -235,6 +240,8 @@ export interface HostedSessionManagerState {
   /** The last transcript this process saved durably, by conversation revision. */
   readonly nativeDurable: Map<string, NativeDurableEntry>;
   readonly nativeContinuationOwners: WeakMap<LiveSession, NativeContinuationSnapshotOwner>;
+  /** Per-session serialization chain for concurrent harness selection writes. */
+  readonly harnessSelectionWrites: Map<string, Promise<unknown>>;
 }
 
 /** The product turn a session created for `originSurface` runs as, spread into its runtime options. */
@@ -255,6 +262,11 @@ export function attachmentLeaseMs(state: HostedSessionManagerState): number {
 /** The policy that applies to a session right now. */
 export function effectivePolicy(state: HostedSessionManagerState, override: HostedDetachPolicy | null): HostedDetachPolicy {
   return override ?? state.options.settings.detachPolicy();
+}
+
+/** The configured default session harness (`provider.harness`), falling back to `'native'`. */
+export function defaultHarness(state: HostedSessionManagerState): HostedHarnessSelectionId {
+  return state.options.settings.defaultHarness?.() ?? 'native';
 }
 
 export function refreshEffective(state: HostedSessionManagerState, live: LiveSession): HostedSessionRecord {

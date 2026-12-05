@@ -848,7 +848,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
   const projectEnvironment = createProjectEnvironment({
     folder: workingDirectory, homeDirectory, trust: repositoryTrust, hookDispatcher,
     hooksFile: () => String(configManager.get('tools.hooksFile')),
-    toolServers: { configManager, runtimeBus, sandboxSessions: sandboxSessionRegistry },
+    toolServers: { configManager, runtimeBus, sandboxSessions: sandboxSessionRegistry, secretsManager },
     // Long output is kept with this host's records: a program's project, the daemon's records (never its own folder).
     overflow: { featureFlags, spillBackend: configManager.get('tools.overflowSpillBackend'), baseDir: shellPaths.recordsRoot },
   });

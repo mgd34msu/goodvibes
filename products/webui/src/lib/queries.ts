@@ -81,6 +81,8 @@ export const queryKeys = {
   // once (non-exact invalidateQueries match), the same "prefix sweeps every variant"
   // convention queryKeys.sessions already documents for sessionDetail/sessionMessages.
   hostedSessionsAll: ['hosted-sessions'] as const,
+  // harnesses.list: read-only CLI harness availability + per-session active harness.
+  harnesses: (sessionId?: string) => ['harnesses', sessionId ?? ''] as const,
   // cost.attribution.get (platform 1.6.1), keyed by window+dimension so switching either
   // refetches honestly rather than serving a stale slice from cache.
   costAttribution: (window: string, dimension: string) => ['cost', 'attribution', window, dimension] as const,

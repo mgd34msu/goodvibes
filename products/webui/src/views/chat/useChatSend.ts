@@ -2,7 +2,7 @@ import { Dispatch, SetStateAction, useCallback, useEffect, useRef } from 'react'
 import { getClientLifetime, isClientLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../../lib/client-lifetime';
 import type { ChatSelection, ChatSelectionTracker } from '../../lib/chat-selection';
 import { useMutation } from '@tanstack/react-query';
-import { client as platformClient, IntentKey, isPressRefused, MAY_HAVE_BEEN_DONE } from '../../lib/goodvibes';
+import { client as platformClient, IntentKey, isPressRefused, MAY_HAVE_BEEN_DONE, type HostedHarnessSelectionId } from '../../lib/goodvibes';
 import { bestId } from '../../lib/object';
 import {
   companionSessionFromDetail,
@@ -38,6 +38,8 @@ interface UseChatSendOptions {
   activeSessionId: string;
   /** What a send that creates the chat creates it with; null uses the saved default. */
   newChatRoute: NewChatRoute | null;
+  /** Draft harness selection to bind to a newly created session before posting its first message. */
+  newChatHarness?: HostedHarnessSelectionId | null;
   chatSelection: ChatSelectionTracker;
   onActiveSessionChange: (sessionId: string) => void;
   onDraftSessionRequestedChange: (requested: boolean) => void;
@@ -88,6 +90,8 @@ interface OwnedSendInput extends SendInput {
   readonly controller: AbortController;
   /** The new chat's model and effort as they were when Send was pressed. */
   readonly route: NewChatRoute | null;
+  /** The new chat's explicitly selected harness when Send was pressed. */
+  readonly harness: HostedHarnessSelectionId | null;
 }
 
 /** A send given up before the daemon had the message; nothing was posted. */
@@ -224,6 +228,7 @@ async function withReopen<T>(sessionId: string, run: () => Promise<T>): Promise<
 export function useChatSend({
   activeSessionId,
   newChatRoute,
+  newChatHarness = null,
   chatSelection,
   onActiveSessionChange,
   onDraftSessionRequestedChange,
@@ -303,7 +308,7 @@ export function useChatSend({
   // Core send mutation (unchanged API, still used by Composer)
   // -------------------------------------------------------------------------
   const ownedSendMutation = useMutation<undefined, Error, OwnedSendInput>({
-    mutationFn: async ({ body, files, steer: steerAsked, localMessageId: retriedMessageId, lease, controller, route }) => {
+    mutationFn: async ({ body, files, steer: steerAsked, localMessageId: retriedMessageId, lease, controller, route, harness }) => {
       if (!body && !files.length && !heldIdOf(retriedMessageId)) throw new Error('There is nothing to send: write a message or attach a file.');
       const { signal } = controller;
       inFlightRef.current = { lease, controller };
@@ -354,6 +359,20 @@ export function useChatSend({
         }
         ensureCurrent();
         sessionId = extractSessionId(created);
+        // Bind the draft harness selection BEFORE posting the first message so
+        // the first turn runs on the chosen harness instead of racing on native.
+        if (harness !== null) {
+          try {
+            await untilAborted(platformClient.operator.harnesses.select(sessionId, harness, signal), signal);
+          } catch (error) {
+            if (signal.aborted) throw error;
+            held.accepted(heldId);
+            const reason = formatError(error);
+            if (mounted.current) onSendRefused?.({ body, files, reason });
+            throw new ChatNotCreatedError(reason, { cause: error });
+          }
+          ensureCurrent();
+        }
         held.moveToSession(heldId, sessionId);
         const createdSession = companionSessionFromDetail(created);
         onLocalSessionCreated(bestId(createdSession) ? createdSession : {
@@ -621,7 +640,7 @@ export function useChatSend({
         if (mounted.current) onSendAbandoned?.({ body: input.body, files: input.files });
         return;
       }
-      ownedSendMutation.mutate({ ...input, lease, controller: new AbortController(), route: newChatRoute }, callbackOptions(input, lease, options));
+      ownedSendMutation.mutate({ ...input, lease, controller: new AbortController(), route: newChatRoute, harness: newChatHarness }, callbackOptions(input, lease, options));
     },
     mutateAsync(input, options) {
       const lease = captureLease();
@@ -629,7 +648,7 @@ export function useChatSend({
         if (mounted.current) onSendAbandoned?.({ body: input.body, files: input.files });
         return Promise.reject(new SendAbandonedError());
       }
-      return ownedSendMutation.mutateAsync({ ...input, lease, controller: new AbortController(), route: newChatRoute }, callbackOptions(input, lease, options));
+      return ownedSendMutation.mutateAsync({ ...input, lease, controller: new AbortController(), route: newChatRoute, harness: newChatHarness }, callbackOptions(input, lease, options));
     },
     reset() {
       if (isCurrent(captureLease())) ownedSendMutation.reset();

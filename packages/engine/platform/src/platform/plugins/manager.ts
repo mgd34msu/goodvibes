@@ -15,6 +15,7 @@ import {
   getUserPluginDirectory,
   loadPlugin,
   pluginContentDigest,
+  snapshotPluginCopyIdentity,
   unloadPlugin,
   PluginCleanupError,
   type DiscoveredPlugin,
@@ -400,13 +401,16 @@ export class PluginManager {
   }
 
   /**
-   * trustSigned, Elevate a plugin to `trusted` after validating its manifest signature.
+   * trustSigned, Elevate a plugin to `trusted` after validating its manifest
+   * signature (and code-byte digests on disk when present or required).
    */
   trustSigned(
     name: string,
     publicKey: string | undefined = this.currentState().publisherKeys[name],
+    options: { readonly requireCodeDigests?: boolean | undefined } = {},
   ): PluginTrustChangeResult & {
     fingerprint?: string | undefined;
+    codeVerified?: boolean | undefined;
     /** Set only when the manifest's signature did not verify; any other failure (closed manager, unknown plugin, unsaved record) leaves it unset. */
     signatureRejected?: true | undefined;
   } {
@@ -415,17 +419,23 @@ export class PluginManager {
     if (!discovered) {
       return { ok: false, error: this.notFoundError(name) };
     }
-    const copy = copyIdentity(discovered);
-    if (copy.digest === null) return { ok: false, error: `Trust for '${name}' was not set: a file in ${copy.dir} cannot be read` };
+    // Single-pass snapshot: read every file once to compute both contentDigest and
+    // codeDigests from the exact same in-memory buffers (eliminates ABA TOCTOU).
+    const snapshot = snapshotPluginCopyIdentity(discovered);
+    if (snapshot.digest === null || snapshot.codeDigests === null) {
+      const reason = snapshot.error ?? `a file in ${snapshot.dir} cannot be read`;
+      return {
+        ok: false,
+        error: `Trust for '${name}' was not set: ${reason}`,
+      };
+    }
 
-    const manifest = discovered.manifest as {
-      name: string;
-      version: string;
-      capabilities?: string[] | undefined;
-      signature?: string | undefined;
-    };
-
-    const result = new PluginTrustStore().trustSigned(name, manifest, publicKey, { boundDir: copy.dir, contentDigest: copy.digest });
+    const result = new PluginTrustStore().trustSigned(name, discovered.manifest, publicKey, {
+      boundDir: snapshot.dir,
+      contentDigest: snapshot.digest,
+      precomputedCodeDigests: snapshot.codeDigests,
+      ...(options.requireCodeDigests !== undefined ? { requireCodeDigests: options.requireCodeDigests } : {}),
+    });
     if (!result.ok) {
       return { ok: false, error: result.reason, signatureRejected: true };
     }
@@ -435,7 +445,12 @@ export class PluginManager {
     this.trustStore.importRecords({ [name]: result.record });
     this.notifySubscribers();
     const restarting = this.restartAfterTrustChange(name);
-    return { ok: true, fingerprint: result.record.signatureFingerprint, ...(restarting ? { restarting } : {}) };
+    return {
+      ok: true,
+      fingerprint: result.record.signatureFingerprint,
+      ...(result.record.codeVerified !== undefined ? { codeVerified: result.record.codeVerified } : {}),
+      ...(restarting ? { restarting } : {}),
+    };
   }
 
   /**
@@ -458,22 +473,23 @@ export class PluginManager {
   }
 
   /**
-   * verify, Inspect a plugin's manifest signature without changing its tier.
+   * verify, Inspect a plugin's manifest signature (and on-disk code-byte digests)
+   * without changing its tier.
    */
-  verify(name: string, publicKey: string | undefined = this.currentState().publisherKeys[name]): { ok: boolean } & SignatureValidationResult {
+  verify(
+    name: string,
+    publicKey: string | undefined = this.currentState().publisherKeys[name],
+    options: { readonly requireCodeDigests?: boolean | undefined } = {},
+  ): { ok: boolean } & SignatureValidationResult {
     const discovered = this.copyOf(name) ?? this.findDiscoveredPlugin(name);
     if (!discovered) {
-      return { ok: false, valid: false, reason: this.notFoundError(name) };
+      return { ok: false, valid: false, codeVerified: false, reason: this.notFoundError(name) };
     }
 
-    const manifest = discovered.manifest as {
-      name: string;
-      version: string;
-      capabilities?: string[] | undefined;
-      signature?: string | undefined;
-    };
-
-    const result = this.trustStore.verify(manifest, publicKey);
+    const result = this.trustStore.verify(discovered.manifest, publicKey, {
+      pluginDir: discovered.pluginDir,
+      ...(options.requireCodeDigests !== undefined ? { requireCodeDigests: options.requireCodeDigests } : {}),
+    });
     return { ok: result.valid, ...result };
   }
 

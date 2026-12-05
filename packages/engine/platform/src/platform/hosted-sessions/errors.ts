@@ -37,6 +37,18 @@ export class HostedSessionTerminatedError extends HostedSessionUnavailableError 
 }
 
 /**
+ * The session currently has a turn in flight and cannot switch its execution
+ * harness until the active turn finishes or is cancelled.
+ */
+export class HostedSessionBusyError extends HostedSessionUnavailableError {
+  readonly code = 'SESSION_BUSY';
+  constructor(sessionId: string, action = 'change its execution harness') {
+    super(sessionId, `a turn is currently in flight; wait for it to finish or cancel it before attempting to ${action}`);
+    this.name = 'HostedSessionBusyError';
+  }
+}
+
+/**
  * A live hosted session whose loop cannot be built yet: its workspace floor is
  * still being acquired or its provider registry is not ready. Nothing ran, so
  * the same request can be sent again shortly.

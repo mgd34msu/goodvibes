@@ -1,0 +1,8 @@
+{
+  "id": "multi-file-cache-invalidation",
+  "language": "typescript",
+  "category": "multi-file-regression",
+  "instruction": "Fix the multi-file cache invalidation regression across tags.ts, cache.ts, and repo.ts: (1) overwriting an existing key with new tags must remove stale tag index entries from the old tags so invalidating an old tag does not evict the updated key, (2) invalidateTag(tag) must evict every key carrying that tag and clean up all reverse tag references for those evicted keys, and (3) ItemRepository.update(id, patch) must invalidate both the item key and its old and new category tags so subsequent listByCategory() calls never return stale data.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

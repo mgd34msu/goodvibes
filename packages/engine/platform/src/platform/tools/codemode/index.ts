@@ -9,16 +9,43 @@ import type { ConversationManager } from '../../core/conversation.js';
 import type { MediaGenerationRequest, MediaGenerationResult, MediaProviderRegistry } from '../../media/index.js';
 import { codemodeClassify } from './classify-decision.js';
 import {
+  CODEMODE_CLASSIFY_DEFINITION,
+  CODEMODE_CLASSIFY_TOOL_NAME,
   CODEMODE_DEFINITION,
+  CODEMODE_GENERATE_IMAGES_DEFINITION,
+  CODEMODE_GENERATE_IMAGES_TOOL_NAME,
   CODEMODE_TOOL_NAME,
   type CodemodeToolCatalogEntry,
 } from './schema.js';
-import { executeCodemodeScript, type CodemodeSandboxHost } from './sandbox.js';
+import {
+  cleanupCodemodeSpillFiles,
+  executeCodemodeScript,
+  type CodemodeSandboxHost,
+} from './sandbox.js';
 
-export { CODEMODE_DEFINITION, CODEMODE_TOOL_NAME } from './schema.js';
+export {
+  CODEMODE_CLASSIFY_DEFINITION,
+  CODEMODE_CLASSIFY_TOOL_NAME,
+  CODEMODE_DEFINITION,
+  CODEMODE_GENERATE_IMAGES_DEFINITION,
+  CODEMODE_GENERATE_IMAGES_TOOL_NAME,
+  CODEMODE_TOOL_NAME,
+} from './schema.js';
 export { codemodeClassify } from './classify-decision.js';
 export {
+  CODEMODE_MAX_BUFFERED_OUTPUT_CHARS,
+  CODEMODE_MAX_CONSOLE_LINES,
+  CODEMODE_MAX_IMAGE_DATA_CHARS,
+  CODEMODE_MAX_IMAGES,
+  CODEMODE_MAX_TEXT_OUTPUTS,
+  CODEMODE_MAX_TOTAL_IMAGE_CHARS,
+  CODEMODE_MAX_TRACKED_SPILL_FILES,
+  CODEMODE_SPILL_TTL_MS,
+  cleanupCodemodeSpillFile,
+  cleanupCodemodeSpillFiles,
   executeCodemodeScript,
+  getTrackedCodemodeSpillCount,
+  reapStaleCodemodeSpillFiles,
   transpileCodemodeTypeScript,
   type CodemodeExecutionOptions,
   type CodemodeExecutionResult,
@@ -35,11 +62,116 @@ export interface CodemodeToolDeps {
   readonly configManager?: Pick<ConfigManager, 'get'> | undefined;
   readonly resolveConversation?: (() => ConversationManager | undefined) | undefined;
   readonly generateImage?: ((request: CodemodeImageGenerationRequest, lifetime?: { readonly signal?: AbortSignal | undefined }) => Promise<MediaGenerationResult>) | undefined;
+  /** Optional custom directory for spill files (defaults to `os.tmpdir()`). */
+  readonly spillDir?: string | undefined;
+  /** Optional session key tagging spill files for teardown GC via `cleanupCodemodeSpillFiles`. */
+  readonly spillSessionKey?: string | undefined;
+  /** Optional hook called with a teardown callback that removes this tool instance's spill files. */
+  readonly onRegisterCleanup?: ((cleanup: () => void) => void) | undefined;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_MEMORY_MB = 256;
 const DEFAULT_MAX_OUTPUT_TOKENS = 8_000;
+
+interface RegisteredCodemodeNestedTools {
+  classifyTool?: Tool | undefined;
+  generateImagesTool?: Tool | undefined;
+}
+
+const registeredNestedTools = new WeakMap<ToolRegistry, RegisteredCodemodeNestedTools>();
+
+function registerNestedGateTools(deps: CodemodeToolDeps): void {
+  const registry = deps.registry;
+  if (typeof registry.register !== 'function' || typeof registry.unregister !== 'function') {
+    return;
+  }
+
+  let slot = registeredNestedTools.get(registry);
+  if (!slot) {
+    slot = {};
+    registeredNestedTools.set(registry, slot);
+  }
+
+  if (slot.classifyTool) {
+    registry.unregister(CODEMODE_CLASSIFY_TOOL_NAME, slot.classifyTool);
+    slot.classifyTool = undefined;
+  }
+  const classifyTool: Tool = {
+    definition: CODEMODE_CLASSIFY_DEFINITION,
+    async execute(toolArgs: Record<string, unknown>, toolOpts?: ToolExecuteOptions): Promise<ToolResult> {
+      const callId = toolOpts?.callId ?? randomUUID();
+      const prompt = typeof toolArgs['prompt'] === 'string' ? toolArgs['prompt'] : '';
+      const rawLabels = Array.isArray(toolArgs['labels']) ? toolArgs['labels'] : [];
+      const labels = rawLabels.filter((entry): entry is string => typeof entry === 'string');
+      if (labels.length === 0) {
+        return { callId, success: true, output: JSON.stringify({ label: null }) };
+      }
+      const { port } = captureJudgmentPort('tools.codemode.classify');
+      const candidates = labels.map((label, index) => ({
+        id: String(index),
+        content: { label },
+      }));
+      const selection = await codemodeClassify.select(
+        port,
+        { prompt },
+        candidates,
+        { site: 'tools.codemode.classify', ...(toolOpts?.signal ? { signal: toolOpts.signal } : {}) },
+      );
+      if (!selection.chosen || selection.chosen === NONE) {
+        return { callId, success: true, output: JSON.stringify({ label: null }) };
+      }
+      const idx = Number(selection.chosen);
+      const label = Number.isInteger(idx) && idx >= 0 && idx < labels.length ? labels[idx]! : null;
+      return { callId, success: true, output: JSON.stringify({ label }) };
+    },
+  };
+  if (!registry.has(CODEMODE_CLASSIFY_TOOL_NAME)) {
+    registry.register(classifyTool);
+    slot.classifyTool = classifyTool;
+  }
+
+  if (slot.generateImagesTool) {
+    registry.unregister(CODEMODE_GENERATE_IMAGES_TOOL_NAME, slot.generateImagesTool);
+    slot.generateImagesTool = undefined;
+  }
+  if (deps.generateImage) {
+    const generateImage = deps.generateImage;
+    const generateImagesTool: Tool = {
+      definition: CODEMODE_GENERATE_IMAGES_DEFINITION,
+      async execute(toolArgs: Record<string, unknown>, toolOpts?: ToolExecuteOptions): Promise<ToolResult> {
+        const callId = toolOpts?.callId ?? randomUUID();
+        const prompt = typeof toolArgs['prompt'] === 'string' ? toolArgs['prompt'] : '';
+        const requestedProvider = typeof toolArgs['providerId'] === 'string' ? toolArgs['providerId'] : undefined;
+        const requestedModel = typeof toolArgs['modelId'] === 'string' ? toolArgs['modelId'] : undefined;
+        const extraOptions: Record<string, unknown> = {
+          ...(typeof toolArgs['size'] === 'string' ? { size: toolArgs['size'] } : {}),
+          ...(typeof toolArgs['aspectRatio'] === 'string' ? { aspectRatio: toolArgs['aspectRatio'] } : {}),
+        };
+        const generated = await generateImage(
+          {
+            prompt,
+            ...(requestedProvider ? { providerId: requestedProvider } : {}),
+            ...(requestedModel ? { modelId: requestedModel } : {}),
+            ...(Object.keys(extraOptions).length > 0 ? { options: extraOptions } : {}),
+          },
+          toolOpts?.signal ? { signal: toolOpts.signal } : {},
+        );
+        const mapped = generated.artifacts.map((item) => ({
+          mediaType: item.mimeType,
+          ...(item.dataBase64 ? { data: item.dataBase64 } : {}),
+          ...(item.filename ? { path: item.filename } : {}),
+          ...(item.uri ? { url: item.uri } : {}),
+        }));
+        return { callId, success: true, output: JSON.stringify(mapped) };
+      },
+    };
+    if (!registry.has(CODEMODE_GENERATE_IMAGES_TOOL_NAME)) {
+      registry.register(generateImagesTool);
+      slot.generateImagesTool = generateImagesTool;
+    }
+  }
+}
 
 function readCodemodeSettings(configManager?: Pick<ConfigManager, 'get'>): {
   readonly enabled: boolean;
@@ -71,14 +203,6 @@ function readCodemodeSettings(configManager?: Pick<ConfigManager, 'get'>): {
 }
 
 /**
- * Create the sandboxed TypeScript `codemode` tool.
- *
- * Every nested tool call inside the script routes through `runRegisteredTool`
- * with the exact unmodified `executeOptions` passed to `execute`, so the real
- * 2-pass `/v1/systemone` gate, permission rules, and Pre/Post/Fail hooks apply
- * identically to direct tool calls.
- */
-/**
  * Bridge a {@link MediaProviderRegistry} into `codemode`'s `models.generateImages(...)` helper.
  */
 export function createCodemodeImageGenerator(
@@ -94,8 +218,21 @@ export function createCodemodeImageGenerator(
   };
 }
 
+/**
+ * Create the sandboxed TypeScript `codemode` tool.
+ *
+ * Every nested tool call — including `models.classify` and `models.generateImages` —
+ * routes through `runRegisteredTool` with the exact unmodified `executeOptions`
+ * passed to `execute`, so the real 2-pass `/v1/systemone` gate, permission rules,
+ * and Pre/Post/Fail hooks apply identically to direct tool calls.
+ */
 export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
   const fallbackStore = new Map<string, unknown>();
+  const spillSessionKey = deps.spillSessionKey ?? `codemode-session-${randomUUID()}`;
+  registerNestedGateTools(deps);
+  deps.onRegisterCleanup?.(() => {
+    cleanupCodemodeSpillFiles(spillSessionKey);
+  });
 
   return {
     definition: CODEMODE_DEFINITION,
@@ -131,7 +268,7 @@ export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
 
       const catalog: CodemodeToolCatalogEntry[] = deps.registry
         .list()
-        .filter((tool) => tool.definition.name !== CODEMODE_TOOL_NAME)
+        .filter((tool) => tool.definition.name !== CODEMODE_TOOL_NAME && tool.definition.nestedOnly !== true)
         .map((tool) => ({
           name: tool.definition.name,
           description: tool.definition.description,
@@ -151,8 +288,21 @@ export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
               error: 'Recursive codemode calls are not permitted.',
             };
           }
+          if (execOpts?.signal?.aborted) {
+            return {
+              callId: randomUUID(),
+              success: false,
+              cancelled: true,
+              error: 'Codemode execution aborted.',
+            };
+          }
           const nestedCallId = `cm_${randomUUID().slice(0, 12)}`;
-          const result = await runRegisteredTool(nestedCallId, toolName, toolArgs, execOpts);
+          // Pass the exact `options` object received by `codemode.execute` so
+          // `currentToolExecutions` / `ordinaryCallRegistries` WeakMaps resolve
+          // the real ToolRegistry and its PermissionManager owner, while
+          // forwarding `execOpts?.signal` (`localSignal`) via `signalOverride`
+          // so codemode timeout/exit immediately aborts hung nested tools.
+          const result = await runRegisteredTool(nestedCallId, toolName, toolArgs, options, execOpts?.signal);
           if (!result) {
             return {
               callId: nestedCallId,
@@ -164,7 +314,9 @@ export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
         },
         storeValue(key: string, value: unknown): void {
           if (conversation) {
-            conversation.recordCodemodeStore({ [key]: value });
+            const entry = Object.create(null) as Record<string, unknown>;
+            entry[key] = value;
+            conversation.recordCodemodeStore(entry);
           } else {
             fallbackStore.set(key, structuredClone(value));
           }
@@ -172,39 +324,51 @@ export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
         loadValue(key: string): unknown {
           if (conversation) {
             const state = conversation.getCodemodeStore();
-            return state[key];
+            return Object.hasOwn(state, key) ? state[key] : undefined;
           }
           return fallbackStore.get(key);
         },
         listStoreKeys(): readonly string[] {
           if (conversation) {
-            return Object.keys(conversation.getCodemodeStore());
+            const state = conversation.getCodemodeStore();
+            return Object.keys(state).filter((k) => Object.hasOwn(state, k));
           }
           return [...fallbackStore.keys()];
         },
         async classify(prompt: string, labels: readonly string[], signal?: AbortSignal) {
-          if (labels.length === 0) return { label: null };
-          const { port } = captureJudgmentPort('tools.codemode.classify');
-          const candidates = labels.map((label, index) => ({
-            id: String(index),
-            content: { label },
-          }));
-          const selection = await codemodeClassify.select(
-            port,
-            { prompt },
-            candidates,
-            { site: 'tools.codemode.classify', ...(signal ? { signal } : {}) },
+          if (signal?.aborted) {
+            throw new Error('Codemode execution aborted.');
+          }
+          const nestedCallId = `cm_cls_${randomUUID().slice(0, 12)}`;
+          const gated = await runRegisteredTool(
+            nestedCallId,
+            CODEMODE_CLASSIFY_TOOL_NAME,
+            { prompt, labels: [...labels] },
+            options,
+            signal,
           );
-          if (!selection.chosen || selection.chosen === NONE) return { label: null };
-          const idx = Number(selection.chosen);
+          if (!gated) {
+            throw new Error(
+              'models.classify was not run: the codemode call was not admitted through a tool permission owner.',
+            );
+          }
+          if (!gated.success) {
+            throw new Error(gated.error ?? 'models.classify was denied by the tool permission gate.');
+          }
+          const parsed = gated.output ? (JSON.parse(gated.output) as { readonly label?: unknown; readonly confidence?: unknown }) : {};
           return {
-            label: Number.isInteger(idx) && idx >= 0 && idx < labels.length ? labels[idx]! : null,
+            label: typeof parsed.label === 'string' ? parsed.label : null,
+            ...(typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
+              ? { confidence: parsed.confidence }
+              : {}),
           };
         },
         ...(deps.generateImage
           ? {
               async generateImages(prompt: string, genOpts?: Record<string, unknown>, signal?: AbortSignal) {
-                const generateImage = deps.generateImage!;
+                if (signal?.aborted) {
+                  throw new Error('Codemode execution aborted.');
+                }
                 const requestedProvider = typeof genOpts?.['providerId'] === 'string'
                   ? genOpts['providerId']
                   : typeof genOpts?.['provider'] === 'string'
@@ -215,25 +379,39 @@ export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
                   : typeof genOpts?.['model'] === 'string'
                     ? genOpts['model']
                     : undefined;
-                const extraOptions: Record<string, unknown> = {
-                  ...(typeof genOpts?.['size'] === 'string' ? { size: genOpts['size'] } : {}),
-                  ...(typeof genOpts?.['aspectRatio'] === 'string' ? { aspectRatio: genOpts['aspectRatio'] } : {}),
-                };
-                const generated = await generateImage(
+                const size = typeof genOpts?.['size'] === 'string' ? genOpts['size'] : undefined;
+                const aspectRatio = typeof genOpts?.['aspectRatio'] === 'string' ? genOpts['aspectRatio'] : undefined;
+                const nestedCallId = `cm_img_${randomUUID().slice(0, 12)}`;
+                const gated = await runRegisteredTool(
+                  nestedCallId,
+                  CODEMODE_GENERATE_IMAGES_TOOL_NAME,
                   {
                     prompt,
                     ...(requestedProvider ? { providerId: requestedProvider } : {}),
                     ...(requestedModel ? { modelId: requestedModel } : {}),
-                    ...(Object.keys(extraOptions).length > 0 ? { options: extraOptions } : {}),
+                    ...(size ? { size } : {}),
+                    ...(aspectRatio ? { aspectRatio } : {}),
                   },
-                  signal ? { signal } : {},
+                  options,
+                  signal,
                 );
-                return generated.artifacts.map((item) => ({
-                  mediaType: item.mimeType,
-                  ...(item.dataBase64 ? { data: item.dataBase64 } : {}),
-                  ...(item.filename ? { path: item.filename } : {}),
-                  ...(item.uri ? { url: item.uri } : {}),
-                }));
+                if (!gated) {
+                  throw new Error(
+                    'models.generateImages was not run: the codemode call was not admitted through a tool permission owner.',
+                  );
+                }
+                if (!gated.success) {
+                  throw new Error(gated.error ?? 'models.generateImages was denied by the tool permission gate.');
+                }
+                const parsed = gated.output
+                  ? (JSON.parse(gated.output) as ReadonlyArray<{
+                      readonly mediaType: string;
+                      readonly data?: string | undefined;
+                      readonly path?: string | undefined;
+                      readonly url?: string | undefined;
+                    }>)
+                  : [];
+                return Array.isArray(parsed) ? parsed : [];
               },
             }
           : {}),
@@ -244,6 +422,8 @@ export function createCodemodeTool(deps: CodemodeToolDeps): Tool {
         maxMemoryMb: settings.maxMemoryMb,
         maxOutputTokens,
         executeOptions: options,
+        spillSessionKey,
+        ...(deps.spillDir !== undefined ? { spillDir: deps.spillDir } : {}),
       });
 
       const result: ToolResult = {

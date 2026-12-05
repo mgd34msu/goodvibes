@@ -1,0 +1,9 @@
+{
+  "id": "yaml-ci-pipeline-debug",
+  "language": "python",
+  "category": "config-debugging",
+  "instruction": "Fix pipeline.py so expand_pipeline(yaml_text) parses the restricted YAML pipeline format (defaults, stages with needs/env/matrix), merges stage env over defaults.env (stage overrides defaults without mutating defaults), expands matrix axes in deterministic sorted key order into job IDs '<stage>[k1=v1,k2=v2]', validates that all needs reference defined stages, and raises ValueError on unknown dependencies or dependency cycles.",
+  "verify": "verify.sh",
+  "verifyFiles": ["sample.yaml"],
+  "timeoutMs": 180000
+}

@@ -24,7 +24,9 @@ import { registerProviderSignInGatewayMethods, type ProviderSignInDeps } from '.
 import { pairingReachFromSettings } from '../../pairing/web-origin.js';
 import { registerTailscaleGatewayMethods } from './tailscale.js';
 import { registerAcpGatewayMethods } from './acp.js';
+import { registerHarnessGatewayMethods } from './harnesses.js';
 import { discoverAcpAgents, type AcpHostService } from '../../acp/host.js';
+import { discoverHostedHarnesses, type HostedHarnessManager } from '../../harnesses/index.js';
 import { createFleetConflictsListHandler, createFleetConflictsResolveHandler, createFleetConflictsRetryHandler, type FleetConflictsDeps } from './fleet.js';
 import { CONFLICT_RESOLUTION_SESSION_PREFIX, startConflictResolutionSession } from './seeded-sessions.js';
 import { attachHandler } from './attach-handler.js';
@@ -228,6 +230,8 @@ export interface GatewayVerbGroupDeps extends FleetCheckpointsSearchGatewayDeps,
   readonly acpHost?: Pick<AcpHostService, 'spawnAgent' | 'list'> | undefined;
   /** Injectable discovery seam for the acp verbs (tests); absent ⇒ the real read-only discovery. */
   readonly acpDiscover?: (() => ReturnType<typeof discoverAcpAgents>) | undefined;
+  /** Optional hosted CLI harness manager for `harnesses.list` / `harnesses.select`. */
+  readonly hostedHarnesses?: Pick<HostedHarnessManager, 'discover'> | undefined;
   /**
    * Config surface backing the session-scoped permission-mode verbs
    * (sessions.permissionMode.get/set): the daemon's own `permissions.mode`
@@ -769,6 +773,12 @@ export function registerGatewayVerbGroups(catalog: GatewayMethodCatalog, deps: G
       discover: deps.acpDiscover ?? ((): ReturnType<typeof discoverAcpAgents> => discoverAcpAgents()),
     });
   }
+  registerHarnessGatewayMethods(catalog, {
+    discover: deps.hostedHarnesses
+      ? () => deps.hostedHarnesses!.discover()
+      : () => discoverHostedHarnesses(),
+    defaultHarness: () => deps.configManager.get('provider.harness'),
+  });
 
   // Tailscale auto-wire: read-only detection + the one-action serve affordance
   // (the recommended https path, the daemon never mints certificates). Where

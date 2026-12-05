@@ -49,6 +49,7 @@ import type {
   McpIsolationChange,
   McpRegistryState,
   McpReloadResult,
+  McpSecretsStore,
   McpServerHealth,
   RegisteredTool,
 } from './registry-types.js';
@@ -70,9 +71,12 @@ import {
 } from './registry-policy.js';
 import {
   applyMcpIsolation,
+  authenticateServerOAuth,
   disconnectAll,
   disconnectServer,
   reconnectServer,
+  type McpOAuthAuthenticateOptions,
+  type McpOAuthAuthenticateResult,
 } from './registry-connection.js';
 import {
   applyConfig,
@@ -103,9 +107,14 @@ export type {
   McpIsolationChange,
   McpReloadResult,
   McpReloadServerResult,
+  McpSecretsStore,
   McpServerHealth,
   RegisteredTool,
 } from './registry-types.js';
+export type {
+  McpOAuthAuthenticateOptions,
+  McpOAuthAuthenticateResult,
+} from './registry-connection.js';
 
 export class McpRegistry {
   readonly #state: McpRegistryState;
@@ -113,12 +122,19 @@ export class McpRegistry {
   constructor(options: {
     readonly hookDispatcher: Pick<HookDispatcher, 'fire'>;
     readonly sandboxSessions: SandboxSessionRegistry;
+    readonly secretsManager?: McpSecretsStore | null | undefined;
   }) {
     this.#state = createMcpRegistryState({
       hookDispatcher: options.hookDispatcher,
       sandboxSessions: options.sandboxSessions,
       connector: (name) => reconnectServer(this.#state, name),
+      ...(options.secretsManager !== undefined ? { secretsManager: options.secretsManager } : {}),
     });
+  }
+
+  /** Attach or replace the SecretStore used to automatically load and persist MCP OAuth tokens. */
+  setSecretsManager(secretsManager: McpSecretsStore | null): void {
+    this.#state.secretsManager = secretsManager;
   }
 
   setPermissionHost(host: ExternalPermissionHost): void {
@@ -406,6 +422,8 @@ export class McpRegistry {
     phase: McpClientPhase;
     lastError?: string | undefined;
     reconnect?: McpReconnectStatus | undefined;
+    driftedToolCount?: number | undefined;
+    driftedTools?: readonly string[] | undefined;
   }> {
     return listServerSecurity(this.#state);
   }
@@ -532,6 +550,18 @@ export class McpRegistry {
   /** Structured OAuth 2.1 discovery metadata recorded for a 401 HTTP MCP server, if available. */
   getServerOAuthDiscovery(serverName: string): McpOAuthDiscoveryResult | null {
     return this.#state.oauthDiscoveryByServer.get(serverName) ?? null;
+  }
+
+  /**
+   * Perform OAuth 2.1 sign-in (RFC 9728/8414 discovery, optional RFC 7591 DCR,
+   * PKCE + local loopback callback, SecretStore persistence, and reconnect) for
+   * an HTTP/SSE MCP server. Intended for UI menus and settings screens.
+   */
+  async authenticateServerOAuth(
+    serverName: string,
+    options?: McpOAuthAuthenticateOptions,
+  ): Promise<McpOAuthAuthenticateResult> {
+    return authenticateServerOAuth(this.#state, serverName, options);
   }
 
   /** Override the persistence path for MCP tool-schema pins (defaults to `<workspace>/.goodvibes/mcp-tool-pins.json`). */

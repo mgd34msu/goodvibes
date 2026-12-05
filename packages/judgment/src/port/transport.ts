@@ -17,6 +17,46 @@ import { captureJudgmentInput } from './input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, missedDeadlineNotice, slowTargetsNotice } from './availability-notice.ts';
 import type { EntryType, JudgmentAttempt, JudgmentEndpointHealth, JudgmentPort, JudgmentRequest, JudgmentResult } from './types.ts';
 
+/** Optional ambient provider supplying W3C trace headers (`traceparent`, `tracestate`) for outbound judgment requests. */
+export type JudgmentTraceHeaderProvider = () => Readonly<Record<string, string>> | undefined;
+
+let judgmentTraceHeaderProvider: JudgmentTraceHeaderProvider | null = null;
+
+/**
+ * Register an optional ambient provider that supplies W3C trace propagation
+ * headers (`traceparent`, `tracestate`) for outbound judgment requests without
+ * coupling `@goodvibes/judgment` to host telemetry implementations.
+ */
+export function registerJudgmentTraceHeaderProvider(
+  provider: JudgmentTraceHeaderProvider | null,
+): void {
+  judgmentTraceHeaderProvider = provider;
+}
+
+function readAmbientTraceHeaders(): Record<string, string> | undefined {
+  if (!judgmentTraceHeaderProvider) return undefined;
+  let supplied: Readonly<Record<string, string>> | undefined;
+  try {
+    supplied = judgmentTraceHeaderProvider();
+  } catch {
+    return undefined;
+  }
+  if (!supplied) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(supplied)) {
+    const lower = key.toLowerCase();
+    if (
+      (lower === 'traceparent' || lower === 'tracestate')
+      && typeof value === 'string'
+      && value.length > 0
+      && !/[\r\n\0]/.test(value)
+    ) {
+      out[lower] = value;
+    }
+  }
+  return out['traceparent'] ? out : undefined;
+}
+
 /** The reason AbortSignal.timeout gives; the owner's deadline passed. */
 function isTimeoutReason(reason: unknown): boolean {
   return reason instanceof DOMException && reason.name === 'TimeoutError';
@@ -204,8 +244,12 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               if (target.endpoint.authentication !== 'none' && !target.endpoint.apiKey.trim()) {
                 throw new JudgmentError('unavailable', 'this judgment target has no resolved credential', { reason: 'no-credential' });
               }
+              const traceHeaders = readAmbientTraceHeaders();
+              const attemptHeaders = traceHeaders || headers
+                ? { ...traceHeaders, ...headers }
+                : undefined;
               const { result } = await interruptible(withRequestId(
-                () => askBackend<Q>({ ...target, timeoutMs, retry: {}, fetch: (input, init) => { dispatched = true; return fetch ? fetch(input, init) : globalThis.fetch(input, init); } }, body, attemptController.signal, headers),
+                () => askBackend<Q>({ ...target, timeoutMs, retry: {}, fetch: (input, init) => { dispatched = true; return fetch ? fetch(input, init) : globalThis.fetch(input, init); } }, body, attemptController.signal, attemptHeaders),
                 (id) => { requestId = safeId(id); },
               ), attemptController.signal);
               checkCancellation();

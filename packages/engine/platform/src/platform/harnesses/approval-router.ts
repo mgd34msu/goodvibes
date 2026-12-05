@@ -28,12 +28,12 @@ export interface HostedHarnessApprovalRouterOptions {
   readonly getPermissionMode?: (() => HostedHarnessPermissionMode) | undefined;
   /** Interactive user confirmation callback (used in `ask-me`, and `jev-decides` when Jev defers). */
   readonly askUser?: HostedHarnessApprovalHandler | undefined;
-  /** Jev / autonomous policy evaluator (used in `jev-decides` and `autonomous` mode). */
+  /** Jev / autonomous policy evaluator (used in `jev-decides`, `just-vibes`, and `autonomous` mode). */
   readonly evaluateAutonomous?: ((
     request: HostedHarnessApprovalRequest,
     signal: AbortSignal,
   ) => Promise<HostedHarnessJevOutcome>) | undefined;
-  /** Optional hard policy check applied even in `yolo` mode (e.g. never-run rules). */
+  /** Optional hard policy check applied first across every mode, including `yolo` and `just-vibes` (e.g. never-run rules). */
   readonly checkPolicyDeny?: ((request: HostedHarnessApprovalRequest) => string | undefined) | undefined;
 }
 
@@ -102,11 +102,37 @@ export function createHostedHarnessApprovalHandler(
 
     const permissionMode = options.getPermissionMode?.() ?? 'ask-me';
 
-    if (permissionMode === 'yolo' || permissionMode === 'just-vibes') {
+    if (permissionMode === 'yolo') {
       return {
         approved: true,
         scope: 'once',
         reason: `Allowed by active GoodVibes permission mode (${permissionMode}).`,
+      };
+    }
+
+    if (permissionMode === 'just-vibes') {
+      if (options.evaluateAutonomous) {
+        const outcome = await options.evaluateAutonomous(request, signal);
+        if (outcome.action === 'allow') {
+          return {
+            approved: true,
+            ...(outcome.scope !== undefined ? { scope: outcome.scope } : {}),
+            ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
+          };
+        }
+        if (outcome.action === 'deny') {
+          return { approved: false, reason: outcome.reason };
+        }
+        return {
+          approved: false,
+          reason: outcome.reason
+            ? `Held for owner review in just-vibes mode: ${outcome.reason}`
+            : 'Held for owner review in just-vibes mode.',
+        };
+      }
+      return {
+        approved: false,
+        reason: 'Held for owner review in just-vibes mode.',
       };
     }
 

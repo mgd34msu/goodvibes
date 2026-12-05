@@ -16,7 +16,12 @@ import type { WebSearchProviderRegistry } from '../web-search/index.js';
 import { summarizeError } from '../utils/error-display.js';
 import { PluginInFlightTracker } from './in-flight.js';
 import { PLUGIN_NAME_PATTERN, resolvePluginGrant } from '../runtime/plugins/manifest.js';
-import { describeUnappliedTier, type PluginTrustTier, type PluginUnappliedTier } from '../runtime/plugins/trust.js';
+import {
+  computePluginDirectorySnapshot,
+  describeUnappliedTier,
+  type PluginTrustTier,
+  type PluginUnappliedTier,
+} from '../runtime/plugins/trust.js';
 import { readInstalledBundleGuard } from '../runtime/ecosystem/installed-bundle-guard.js';
 import { contentDigest } from '../utils/target-ref.js';
 import { sha256Base64Url } from '../utils/sha256.js';
@@ -67,6 +72,10 @@ export interface PluginManifest {
    * decides which are granted; a registration it does not declare is refused.
    */
   capabilities?: string[] | undefined;
+  /** Canonical SHA-256 digests (`sha256:<hex>`) of plugin JS/TS/MJS/CJS code files, signed in `signature`. */
+  codeDigests?: Record<string, string> | undefined;
+  /** Base64-encoded Ed25519 signature covering the canonical manifest and `codeDigests`. */
+  signature?: string | undefined;
 }
 
 /**
@@ -270,6 +279,34 @@ export function pluginContentDigest(discovered: DiscoveredPlugin): string | null
   }
   files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return contentDigest({ manifest: discovered.manifest, files });
+}
+
+/**
+ * Single-pass atomic snapshot of a discovered plugin copy: reads every file
+ * once into memory and derives BOTH the full-tree `contentDigest` and the
+ * `codeDigests` map from the exact same file bytes (zero ABA TOCTOU window).
+ */
+export function snapshotPluginCopyIdentity(discovered: DiscoveredPlugin): {
+  readonly dir: string;
+  readonly digest: string | null;
+  readonly codeDigests: Readonly<Record<string, string>> | null;
+  readonly error?: string | undefined;
+} {
+  const dir = resolve(discovered.pluginDir);
+  try {
+    const snap = computePluginDirectorySnapshot(dir, {
+      main: typeof discovered.manifest.main === 'string' ? discovered.manifest.main : undefined,
+    });
+    const digest = contentDigest({ manifest: discovered.manifest, files: snap.allFiles });
+    return { dir, digest, codeDigests: snap.codeDigests };
+  } catch (err) {
+    return {
+      dir,
+      digest: null,
+      codeDigests: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /** Cleanup failures remain observable to an awaited lifetime owner. */

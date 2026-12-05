@@ -16,6 +16,7 @@ import { ArrowUp, Paperclip, Plus, X } from 'lucide-react';
 import { formatError } from '../../lib/errors';
 import { formatShortcut } from '../../lib/shortcut-keys';
 import { ModelPicker, type ModelPickerProps } from './ModelPicker';
+import { HarnessPicker, type HarnessPickerProps } from './HarnessPicker';
 import { dragHasFiles, filesFromDrop, imageFilesFromPaste, isImageFile, previewUrl } from './composer-attachments';
 import { MicButton } from '../../components/voice/MicButton';
 import { VoiceSettings } from '../../components/voice/VoiceSettings';
@@ -45,8 +46,11 @@ export interface ComposerProps {
   turnError: string;
   renameSessionError: unknown;
   selectModelError: unknown;
+  selectHarnessError?: unknown;
   /** The model control: provider, then model, then effort, in one menu. */
   modelPicker: ModelPickerProps;
+  /** Optional per-session hosted CLI harness selector alongside the model picker. */
+  harnessPicker?: HarnessPickerProps;
   composerRef: RefObject<HTMLTextAreaElement | null>;
   fileInputRef: RefObject<HTMLInputElement | null>;
   onDraftChange: (value: string) => void;
@@ -202,7 +206,9 @@ export function Composer({
   turnError,
   renameSessionError,
   selectModelError,
+  selectHarnessError,
   modelPicker,
+  harnessPicker,
   composerRef,
   fileInputRef,
   onDraftChange,
@@ -431,6 +437,7 @@ export function Composer({
       {turnError && <div className="composer-error" role="alert">{turnError}</div>}
       {Boolean(renameSessionError) && <div className="composer-error" role="alert">{formatError(renameSessionError)}</div>}
       {Boolean(selectModelError) && <div className="composer-error" role="alert">{formatError(selectModelError)}</div>}
+      {Boolean(selectHarnessError) && <div className="composer-error" role="alert">{formatError(selectHarnessError)}</div>}
       {heldCommand && (
         <div className="composer-error composer-command-note" role="alert">
           <span>
@@ -499,6 +506,7 @@ export function Composer({
           </button>
 
           <div className="composer-toolbar__end">
+            {harnessPicker && <HarnessPicker {...harnessPicker} boxRef={boxRef} />}
             <ModelPicker {...modelPicker} boxRef={boxRef} />
             <MicButton onTranscript={handleTranscript} disabled={isSendPending} />
             <VoiceSettings />

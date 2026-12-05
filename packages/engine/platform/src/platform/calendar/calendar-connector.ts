@@ -16,8 +16,8 @@ import {
   beginPastedCodeFlow,
   completeAuthCodeFlow,
   OAuthFlowError,
+  parsePastedAuthorization,
   pollDeviceCodeFlow,
-  readPastedAuthorization,
   type Sleep,
 } from './oauth-flow.js';
 import {
@@ -238,10 +238,14 @@ export class CalendarConnector {
     start: AuthCodeFlowStart,
     pasted: string,
   ): Promise<ConnectedAccount> {
-    const code = readPastedAuthorization(pasted, start.state, config.issuer);
-    // `readPastedAuthorization` already verified RFC 9207 `iss` when a callback URL was pasted
-    // (and bare codes carry no query parameters).
-    return this.completeConnectAuthCode(config, { code, verifier: start.verifier, redirectUri: start.redirectUri, requireIssuer: false });
+    const parsed = parsePastedAuthorization(pasted, start.state, config.issuer);
+    return this.completeConnectAuthCode(config, {
+      code: parsed.code,
+      verifier: start.verifier,
+      redirectUri: start.redirectUri,
+      ...(parsed.iss !== undefined ? { iss: parsed.iss } : {}),
+      ...(config.requireIssuer === true || config.issuer !== undefined ? { requireIssuer: true } : {}),
+    });
   }
 
   /** Poll until the device code is approved, then save tokens. */

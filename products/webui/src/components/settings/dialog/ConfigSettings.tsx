@@ -180,6 +180,7 @@ export function ConfigSettingsProvider({ enabled = true, children }: { enabled?:
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: queryKeys.config }),
           RESTART_GATED_KEYS.has(key) ? queryClient.invalidateQueries({ queryKey: queryKeys.featureRestartStatus }) : undefined,
+          key === 'provider.harness' ? queryClient.invalidateQueries({ queryKey: ['harnesses'] }) : undefined,
         ]);
         toast({
           title: 'Config saved',
@@ -207,6 +208,7 @@ export function ConfigSettingsProvider({ enabled = true, children }: { enabled?:
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: queryKeys.config }),
           keys.some((key) => RESTART_GATED_KEYS.has(key)) ? queryClient.invalidateQueries({ queryKey: queryKeys.featureRestartStatus }) : undefined,
+          keys.includes('provider.harness') ? queryClient.invalidateQueries({ queryKey: ['harnesses'] }) : undefined,
         ]);
         toast({ title: 'Config saved', description: `${keys.join(' and ')} updated together.`, tone: 'success' });
       } catch (error) {
@@ -226,6 +228,7 @@ export function ConfigSettingsProvider({ enabled = true, children }: { enabled?:
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: queryKeys.config }),
           RESTART_GATED_KEYS.has(key) ? queryClient.invalidateQueries({ queryKey: queryKeys.featureRestartStatus }) : undefined,
+          key === 'provider.harness' ? queryClient.invalidateQueries({ queryKey: ['harnesses'] }) : undefined,
         ]);
         toast({ title: 'Setting reset', description: `${key} is back to its default.`, tone: 'success' });
       } catch (error) {

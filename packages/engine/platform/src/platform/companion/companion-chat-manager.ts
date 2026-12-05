@@ -64,12 +64,14 @@ import {
   GC_INTERVAL_MS,
   MAX_MESSAGE_PAGE,
   assertCompleteProviderModelRoute,
+  chatClosedRefusal,
   parseSessionListCursor,
   prepareSessionPatch,
   type CompanionChatManagerConfig,
   type CompanionChatReplyResult,
   type InternalSession,
 } from './companion-chat-manager-state.js';
+import type { HostedHarnessSelectionId } from '../harnesses/index.js';
 import { CompanionChatSessionStore } from './companion-chat-session-store.js';
 import { CompanionChatTurnRunner } from './companion-chat-turn-runner.js';
 import { CompanionChatMessaging } from './companion-chat-messaging.js';
@@ -111,6 +113,8 @@ export class CompanionChatManager {
   /** Tracks whether the async init() has completed. */
   private initCompleted = false;
   private closing: Promise<void> | undefined;
+  /** Per-session serialization chain for concurrent harness selection writes. */
+  private readonly harnessSelectionWrites = new Map<string, Promise<unknown>>();
 
   constructor(config: CompanionChatManagerConfig) {
     this.store = new CompanionChatSessionStore(config);
@@ -125,6 +129,10 @@ export class CompanionChatManager {
       turnEnvironment: config.turnEnvironment,
       automaticProject: config.automaticProject,
       permissionManager: config.permissionManager ?? null,
+      hostedHarnesses: config.hostedHarnesses,
+      requestApproval: config.requestApproval,
+      userRuleStore: config.userRuleStore,
+      workingDirectory: config.workingDirectory,
       hookDispatcher: config.hookDispatcher ?? null,
       runtimeBus: config.runtimeBus ?? null,
       configManager: config.configManager,
@@ -240,6 +248,78 @@ export class CompanionChatManager {
   getSession(sessionId: string): CompanionChatSession | null {
     if (this.store.disposed) return null;
     return this.store.sessions.get(sessionId)?.meta ?? null;
+  }
+
+  /** Whether a turn is currently active or being prepared on this chat session. */
+  isTurnInFlight(sessionId: string): boolean {
+    const session = this.store.sessions.get(sessionId);
+    if (!session) return false;
+    return Boolean(session.activeTurn || session.preparingTurns || session.acceptingSends);
+  }
+
+  /** Active execution harness for a companion chat session (`'native'` when unset). */
+  getHarness(sessionId: string): HostedHarnessSelectionId | null {
+    if (this.store.disposed) return null;
+    const session = this.store.sessions.get(sessionId);
+    if (!session) return null;
+    return session.meta.harness ?? 'native';
+  }
+
+  /**
+   * Select or clear the hosted CLI harness for a companion chat session,
+   * serialized per session, refusing active turns (409 SESSION_BUSY) and
+   * closed sessions (409 SESSION_CLOSED), and persisting to disk.
+   */
+  async setHarness(sessionId: string, harness: HostedHarnessSelectionId): Promise<CompanionChatSession> {
+    const previous = this.harnessSelectionWrites.get(sessionId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(async () => {
+      this.store.assertAvailable();
+      const session = this.store.sessions.get(sessionId);
+      if (!session) {
+        throw Object.assign(new Error(`Session not found: ${sessionId}`), { code: 'SESSION_NOT_FOUND', status: 404 });
+      }
+      if (session.meta.status === 'closed') {
+        throw chatClosedRefusal('This chat is closed and cannot change its execution harness.');
+      }
+      if (this.isTurnInFlight(sessionId)) {
+        throw Object.assign(
+          new Error('Cannot change execution harness while a reply is in flight. Wait for the turn to finish or cancel it first.'),
+          { code: 'SESSION_BUSY', status: 409 },
+        );
+      }
+      if (session.harnessSession && (harness === 'native' || session.harnessSessionId !== harness)) {
+        const oldHarness = session.harnessSession;
+        session.harnessSession = null;
+        session.harnessSessionId = null;
+        await oldHarness.stop().catch(() => {});
+      }
+      this.store.assertAvailable();
+      const current = this.store.sessions.get(sessionId);
+      if (!current) {
+        throw Object.assign(new Error(`Session not found: ${sessionId}`), { code: 'SESSION_NOT_FOUND', status: 404 });
+      }
+      if (current.meta.status === 'closed') {
+        throw chatClosedRefusal('This chat is closed and cannot change its execution harness.');
+      }
+      if (this.isTurnInFlight(sessionId)) {
+        throw Object.assign(
+          new Error('Cannot change execution harness while a reply is in flight. Wait for the turn to finish or cancel it first.'),
+          { code: 'SESSION_BUSY', status: 409 },
+        );
+      }
+      const updated: CompanionChatSession = { ...current.meta, harness, updatedAt: Date.now() };
+      this.store.saveForRequest(current, [], updated);
+      current.meta = updated;
+      return updated;
+    });
+    this.harnessSelectionWrites.set(sessionId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.harnessSelectionWrites.get(sessionId) === run) {
+        this.harnessSelectionWrites.delete(sessionId);
+      }
+    }
   }
 
   /**
@@ -394,6 +474,12 @@ export class CompanionChatManager {
     const updated: CompanionChatSession = { ...session.meta, status: 'closed', closedAt: now, updatedAt: now };
     this.store.saveForRequest(session, [], updated);
     session.abortController.abort();
+    if (session.harnessSession) {
+      const harness = session.harnessSession;
+      session.harnessSession = null;
+      session.harnessSessionId = null;
+      void harness.stop().catch(() => {});
+    }
     session.meta = updated;
     this.store.abandonQueuedTurns(session, 'This chat was closed before this queued message was answered.');
     // Live spine: flip the shared broker record to closed at write time.
@@ -464,6 +550,7 @@ export class CompanionChatManager {
     }
 
     session.abortController.abort();
+    this.harnessSelectionWrites.delete(sessionId);
     await this.store.hardRemove(sessionId);
     // Live spine: drop the mirrored shared broker record entirely (not just closed).
     this._brokerSync.track(sessionId, () => this._brokerSync.deleteSession(sessionId));
@@ -489,6 +576,17 @@ export class CompanionChatManager {
     }
     void (async () => {
       while (this.store.activeWork.size) await Promise.allSettled([...this.store.activeWork]);
+      const harnessStops: Promise<void>[] = [];
+      for (const session of this.store.sessions.values()) {
+        if (session.harnessSession) {
+          const harness = session.harnessSession;
+          session.harnessSession = null;
+          session.harnessSessionId = null;
+          harnessStops.push(harness.stop().catch(() => {}));
+        }
+      }
+      if (harnessStops.length > 0) await Promise.allSettled(harnessStops);
+      this.harnessSelectionWrites.clear();
       await this._brokerSync.flush();
       // One last attempt for changes whose save failed earlier; what still fails is reported.
       const owes = (session: InternalSession): boolean => Boolean(session.unsaved?.size || session.metaUnsaved);

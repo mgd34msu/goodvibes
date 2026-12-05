@@ -31,6 +31,7 @@ import { AgentPromptContextReceiptStore, composeRuntimePromptWithReceipt, inject
 import { GOODVIBES_AGENT_SURFACE_ROOT } from './surface.js';
 import { createProfileGatewayInvoke } from './profile-gateway.js';
 import { createOccasionsGatewayInvoke } from './occasions-gateway.js';
+import { OCCASIONS_METHOD_IDS, narrowOccasionsPending, type OccasionsPendingResponse } from './occasions-types.js';
 import { registerAgentProfileTool } from './profile-tool.js';
 import { registerAgentOccasionsTool } from './occasions-tool.js';
 import type { FamilyGatewayRemote } from './family-gateway.js';
@@ -302,6 +303,22 @@ export interface AgentHostedTurnDeps {
   readonly memoryUsage?: { onComposed(turnId: string | null, injectedIds: readonly string[]): void } | undefined;
 }
 
+function formatActiveOccasionPrompt(pending: OccasionsPendingResponse): string | null {
+  const parts: string[] = [];
+  const nudgeMessage = pending.nudge?.message?.trim();
+  if (nudgeMessage) parts.push(nudgeMessage);
+  for (const conflict of pending.conflicts) {
+    const msg = conflict.message.trim();
+    if (msg) parts.push(msg);
+  }
+  for (const interview of pending.interviews) {
+    if (interview.complete || !interview.nextStep) continue;
+    const stepPrompt = interview.nextStep.prompt.trim();
+    if (stepPrompt) parts.push(stepPrompt);
+  }
+  return parts.length > 0 ? parts.join('\n') : null;
+}
+
 export function createAgentHostedTurn(deps: AgentHostedTurnDeps): HostedSurfaceTurn {
   const receipts = new AgentPromptContextReceiptStore(
     createShellPathService({ workingDirectory: deps.homeDirectory, homeDirectory: deps.homeDirectory })
@@ -344,6 +361,29 @@ export function createAgentHostedTurn(deps: AgentHostedTurnDeps): HostedSurfaceT
     return host;
   };
   const browser = deps.browser;
+  const readActiveOccasionPrompt = async (sessionId: string, signal?: AbortSignal): Promise<string | null> => {
+    if (!deps.configManager.get('occasions.enabled')) return null;
+    const operatorHost = inProcess?.host;
+    if (!operatorHost) return null;
+    try {
+      const invoke = createOccasionsGatewayInvoke({
+        remote: connectedHostFamilyRemote({
+          configManager: deps.settings,
+          homeDirectory: deps.homeDirectory,
+          actor: 'agent',
+          inProcess: operatorHost,
+        }),
+      });
+      const result = await invoke(OCCASIONS_METHOD_IDS.pending, {}, signal ? { signal } : {});
+      if (!result.ok) return null;
+      const pending = narrowOccasionsPending(result.data);
+      return pending ? formatActiveOccasionPrompt(pending) : null;
+    } catch (error: unknown) {
+      signal?.throwIfAborted();
+      logger.debug('Hosted turn active occasion prompt read failed', { sessionId, error: summarizeError(error) });
+      return null;
+    }
+  };
   return {
     // read and goodvibes_settings are built with the Agent's admission, as in the Agent's own registries.
     platformToolAdmission: AGENT_PLATFORM_TOOL_ADMISSION,
@@ -442,12 +482,15 @@ export function createAgentHostedTurn(deps: AgentHostedTurnDeps): HostedSurfaceT
       signal?.throwIfAborted();
       const providerRegistry = input.providerRegistry;
       const model = providerRegistry.getCurrentModel();
-      const tierPrompt = await readTierPromptSupplement(
-        factsFor({ catalog: providerRegistry }, model),
-        providerRegistry.modelTiers,
-        'agent.conversation-system-prompt',
-        { audience: 'conversation', signal },
-      );
+      const [tierPrompt, activeOccasionPrompt] = await Promise.all([
+        readTierPromptSupplement(
+          factsFor({ catalog: providerRegistry }, model),
+          providerRegistry.modelTiers,
+          'agent.conversation-system-prompt',
+          { audience: 'conversation', signal },
+        ),
+        readActiveOccasionPrompt(input.sessionId, signal),
+      ]);
       signal?.throwIfAborted();
       const composed = await composeRuntimePromptWithReceipt({
         sessionId: input.sessionId,
@@ -465,6 +508,7 @@ export function createAgentHostedTurn(deps: AgentHostedTurnDeps): HostedSurfaceT
         // The rules name only tools this hosted registry has: no capability_status here, and no browser without one.
         hasTool: (name: string) => !AGENT_SHELL_TOOL_NAMES.includes(name) && !AGENT_NOT_YET_HOSTED_TOOL_NAMES.includes(name) && (name !== 'browser' || Boolean(deps.browser)),
         turnText: input.turnText,
+        activeOccasionPrompt,
       });
       signal?.throwIfAborted();
       try {

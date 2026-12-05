@@ -1,0 +1,8 @@
+{
+  "id": "sh-env-template-render",
+  "language": "shell",
+  "category": "bugfix",
+  "instruction": "Fix render.sh (a POSIX sh script taking <template_file>) so it replaces every {{VAR_NAME}} placeholder with the value of the corresponding environment variable VAR_NAME, preserves special characters like '&', '/', '\\', and '$' literally in replacement values without sed corruption, leaves non-placeholder text untouched, and exits non-zero with an error message on stderr if any referenced placeholder variable is unset.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

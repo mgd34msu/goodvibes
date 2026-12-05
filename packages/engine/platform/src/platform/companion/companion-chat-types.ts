@@ -10,6 +10,7 @@
 import type { TurnFailureReading } from '../core/turn-failure.js';
 import type { ConversationMessageEnvelope } from '../control-plane/conversation-message.js';
 import type { ArtifactDescriptor } from '../artifacts/index.js';
+import type { HostedHarnessSelectionId } from '../harnesses/types.js';
 import type { ToolActivityWords } from '@goodvibes/engine/contracts';
 
 /**
@@ -175,6 +176,8 @@ export interface CompanionChatSession {
   readonly provider: string | null;
   /** Requested session override; absent historical records and null use provider defaults. */
   readonly reasoningEffort?: string | null | undefined;
+  /** Selected hosted CLI harness for this chat (`'native'` or omitted uses GoodVibes Native). */
+  readonly harness?: HostedHarnessSelectionId | undefined;
   readonly systemPrompt: string | null;
   /**
    * The project folder the chat works in (the web UI's chosen project, given at create): its tools are rooted there,

@@ -27,7 +27,7 @@ import { classifyBindPosture, isNetworkFacing } from '@goodvibes/engine/terminal
 import type { CliCommandRuntime } from '@goodvibes/engine/terminal-shell';
 import type { DaemonVerbCaller } from '@goodvibes/engine/platform/platform/runtime/client';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
-import { discoverRemoteNodes, readLocalTailscaleStatusJson } from '@goodvibes/engine/platform/platform/runtime/remote';
+import { collectDaemonRemoteDiscoverySources, discoverRemoteNodes, readLocalTailscaleStatusJson } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { createDaemonVerbCaller } from '../runtime/client/operator-endpoint.ts';
 import { withProviderServices, withSessionServices, type OneShotProviderServices, type OneShotSessionServices } from './one-shot-services.ts';
 import {
@@ -314,26 +314,31 @@ async function renderPairingHttpsLines(
 }
 
 export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' | 'bridge'): Promise<string> {
+  const daemonVerbs = createDaemonVerbCaller({ configManager: runtime.configManager, homeDirectory: runtime.homeDirectory });
   if (label === 'remote' && runtime.cli.commandArgs[0]?.toLowerCase() === 'discover') {
     const tailscaleStatusJson = readLocalTailscaleStatusJson();
+    const daemonSources = await collectDaemonRemoteDiscoverySources(daemonVerbs);
     const nodes = discoverRemoteNodes({
       ...(tailscaleStatusJson ? { tailscaleStatusJson } : {}),
+      ...daemonSources,
     });
     return formatJsonOrText(runtime.cli)(
       { nodes },
       nodes.length === 0
-        ? 'No remote SSH or Tailscale nodes discovered (checked ~/.ssh/config and tailscale status).'
+        ? 'No remote SSH, Tailscale, or cluster/daemon nodes discovered (checked ~/.ssh/config, tailscale status, and daemon peer/cluster registries).'
         : [
             `Discovered remote nodes (${nodes.length})`,
             ...nodes.map((node) => {
               const userPart = node.user ? `${node.user}@` : '';
               const portPart = node.port ? `:${node.port}` : '';
               const state = node.online ? 'online' : 'offline';
-              return `  ${node.label}  [${node.source}, ${state}]  ${userPart}${node.address}${portPart}`;
+              const sourcesLabel = node.sources.length > 0 ? node.sources.join('+') : node.source;
+              return `  ${node.label}  [${sourcesLabel}, ${state}]  ${userPart}${node.address}${portPart}`;
             }),
           ].join('\n'),
     );
   }
+  const daemonSources = await collectDaemonRemoteDiscoverySources(daemonVerbs);
   return await withRuntimeServices(runtime, (services) => {
     const pools = services.remoteRunnerRegistry.listPools?.() ?? [];
     const contracts = services.remoteRunnerRegistry.listContracts();
@@ -341,6 +346,7 @@ export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' |
     const tailscaleStatusJson = readLocalTailscaleStatusJson();
     const discoveredNodes = discoverRemoteNodes({
       ...(tailscaleStatusJson ? { tailscaleStatusJson } : {}),
+      ...daemonSources,
     });
     const value = {
       pools: pools.length,
@@ -356,7 +362,7 @@ export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' |
         `  runner pools: ${value.pools}`,
         `  contracts: ${value.contracts}`,
         `  review artifacts: ${value.artifacts}`,
-        `  discovered SSH/Tailscale nodes: ${value.discoveredNodes}`,
+        `  discovered SSH/Tailscale/cluster nodes: ${value.discoveredNodes}`,
         `  private-host remote fetch: ${yesNo(value.remoteFetchPrivateHosts)}`,
       ].join('\n'),
     );

@@ -40,12 +40,19 @@ export type {
   PluginTrustUnappliedReason,
   PluginUnappliedTier,
   SignatureValidationResult,
+  PluginSignatureVerifyOptions,
+  PluginCodeDigestVerificationResult,
+  SignablePluginManifest,
 } from './trust.js';
 export {
   PluginTrustStore,
   describeUnappliedTier,
   validatePluginSignature,
   pluginManifestSignaturePayload,
+  computePluginCodeDigests,
+  verifyPluginCodeDigests,
+  signPluginManifest,
+  PLUGIN_CODE_EXTENSIONS,
   filterCapabilitiesByTrust,
   SAFE_CAPABILITIES,
 } from './trust.js';

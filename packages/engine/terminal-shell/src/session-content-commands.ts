@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, existsSync, statSync } from 'node:fs';
-import { rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { exportToHTML, type ExportMessage } from '@goodvibes/engine/platform/platform/export';
 import { redactSensitiveDataAsync } from '@goodvibes/engine/platform/platform/utils';
@@ -140,6 +140,7 @@ export function createSessionContentCommands<Context extends ContentContext, Mes
       try {
         await writeFile(tmpPath, fileContent, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
         tmpCreated = true;
+        await chmod(tmpPath, 0o600);
         await rename(tmpPath, resolvedPath);
       } catch (writeErr) {
         if (tmpCreated) {

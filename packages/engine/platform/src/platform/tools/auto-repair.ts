@@ -2,7 +2,7 @@ import type { ToolDefinition } from '../types/tools.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { judgmentPort } from '@goodvibes/engine/errors';
-import { JudgmentError, type JudgmentPort } from '@goodvibes/judgment';
+import { JudgmentError, type JudgmentPort, type Outcome } from '@goodvibes/judgment';
 import { executePolicyCheck } from '../gate/execute-policy-check.js';
 import { paramFill, paramFillCandidate, paramFillContext } from './batteries/param-fill.js';
 import { booleanValue, booleanValueView } from './batteries/boolean-value.js';
@@ -10,6 +10,28 @@ import { decisionOrClassic, endDecisionPhaseWithoutModel, isClassicOperation, wi
 
 const PARAM_FILL_SITE = 'tools.auto-repair.param-fill';
 const BOOLEAN_VALUE_SITE = 'tools.auto-repair.boolean-value';
+
+/** Passive measurement metadata captured when Jev repairs a tool argument. */
+export interface RepairTruthObservation {
+  readonly decisionId: string;
+  readonly site: string;
+  readonly fixture: string;
+  readonly aspect: string;
+  readonly key: string;
+  readonly got: string;
+  readonly signal: number;
+  readonly outcome: Outcome;
+  readonly answers: readonly string[];
+}
+
+const repairTruthMap = new WeakMap<RepairResult, readonly RepairTruthObservation[]>();
+
+/** Retrieve and clear passive repair truth observations attached to a RepairResult. */
+export function consumeRepairTruthObservations(result: RepairResult): readonly RepairTruthObservation[] {
+  const obs = repairTruthMap.get(result);
+  if (obs) repairTruthMap.delete(result);
+  return obs ?? [];
+}
 
 /** Result of a tool call repair attempt. */
 export interface RepairResult {
@@ -196,6 +218,7 @@ async function readValues(
   signal?: AbortSignal, scopedPort?: JudgmentPort,
 ): Promise<RepairResult> {
   const warnings: string[] = [];
+  const truthObservations: RepairTruthObservation[] = [];
   // Without a decision model the format repairs above stand, and the values only a reading could settle
   // are left as sent: the call goes on to schema validation, whose error names what to supply.
   const classic = () => {
@@ -222,6 +245,19 @@ async function readValues(
       if (meant !== undefined) {
         fixed[key] = meant;
         repairs.push(`coerced ${key} from '${value}' to boolean ${meant}`);
+        if (run.result.decisionId) {
+          truthObservations.push({
+            decisionId: run.result.decisionId,
+            site: BOOLEAN_VALUE_SITE,
+            fixture: 'live:auto-repair-boolean-value',
+            aspect: 'boolean_value',
+            key,
+            got: reading.choice,
+            signal: Number.isFinite(reading.confidence) ? Math.max(0, Math.min(1, reading.confidence)) : 0.5,
+            outcome: reading.outcome,
+            answers: ['true', 'false', 'neither'],
+          });
+        }
       }
     }
 
@@ -238,6 +274,7 @@ async function readValues(
         repairs.push(
           `filled missing required param '${requiredKey}' from non-required param '${candidate.sourceKey}'`,
         );
+        if (candidate.observation) truthObservations.push(candidate.observation);
       }
     }
 
@@ -258,11 +295,13 @@ async function readValues(
     });
   }
 
-  return { repaired, original: args, fixed, repairs,
+  const result: RepairResult = { repaired, original: args, fixed, repairs,
     ...(warnings.length ? { warnings } : {}),
     ...(unknownParameters.length ? { unknownParameters } : {}),
     ...(isClassicOperation() ? { provenance: 'classic' as const } : {}),
   };
+  if (truthObservations.length > 0) repairTruthMap.set(result, truthObservations);
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +651,7 @@ async function _pickStringCandidate(
   required: string[],
   signal?: AbortSignal,
   scopedPort?: JudgmentPort,
-): Promise<{ sourceKey: string; value: string } | null> {
+): Promise<{ sourceKey: string; value: string; observation?: RepairTruthObservation | undefined } | null> {
   const spare = Object.entries(args).filter(([key, value]) => {
     if (required.includes(key)) return false;
     if (typeof value !== 'string' || value.length === 0) return false;
@@ -637,5 +676,21 @@ async function _pickStringCandidate(
   assertRepairActive(signal);
   if (!filled) return null;
   const picked = spare.find(([key]) => key === selection.chosen);
-  return picked ? { sourceKey: picked[0], value: picked[1] } : null;
+  if (!picked) return null;
+  const chosenFit = selection.fits[picked[0]];
+  const rawSig = chosenFit?.probability;
+  const observation: RepairTruthObservation | undefined = selection.decisionId
+    ? {
+        decisionId: selection.decisionId,
+        site: PARAM_FILL_SITE,
+        fixture: 'live:auto-repair-param-fill',
+        aspect: 'chosen',
+        key: targetKey,
+        got: picked[0],
+        signal: typeof rawSig === 'number' && Number.isFinite(rawSig) ? Math.max(0, Math.min(1, rawSig)) : 0.5,
+        outcome: selection.outcome,
+        answers: spare.map(([k]) => k),
+      }
+    : undefined;
+  return { sourceKey: picked[0], value: picked[1], ...(observation ? { observation } : {}) };
 }

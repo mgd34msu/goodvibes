@@ -134,6 +134,8 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
   private nextRequestId = 1;
   private readonly pendingRequests = new Map<number, PendingRpcRequest>();
   private activeTurnOutput: string | null = null;
+  private turnAbort: AbortController | null = null;
+  private turnAbortCleanup: (() => void) | null = null;
   private readonly lifetime = new AbortController();
   private readonly listeners = new Set<(event: HostedHarnessEvent) => void>();
   private readonly now: () => number;
@@ -305,12 +307,39 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     }
   }
 
+  private beginTurnAbort(): void {
+    this.clearTurnAbort(false);
+    const controller = new AbortController();
+    if (this.lifetime.signal.aborted) {
+      controller.abort();
+      this.turnAbort = controller;
+      this.turnAbortCleanup = null;
+      return;
+    }
+    const onLifetimeAbort = (): void => controller.abort();
+    this.lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true });
+    this.turnAbort = controller;
+    this.turnAbortCleanup = () => {
+      this.lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+    };
+  }
+
+  private clearTurnAbort(abort: boolean): void {
+    if (abort) {
+      this.turnAbort?.abort();
+    }
+    this.turnAbortCleanup?.();
+    this.turnAbortCleanup = null;
+    this.turnAbort = null;
+  }
+
   private failSession(stage: HostedHarnessErrorStage, message: string): void {
     if (this.state === 'stopped' || this.state === 'failed') return;
     this.state = 'failed';
     this.completedAt = this.now();
     this.error = { stage, message };
     this.pendingApproval = undefined;
+    this.clearTurnAbort(true);
     this.lifetime.abort();
     const err = new Error(message);
     for (const pending of this.pendingRequests.values()) {
@@ -487,9 +516,10 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       request,
     });
 
+    const approvalSignal = this.turnAbort?.signal ?? this.lifetime.signal;
     let decision: HostedHarnessApprovalDecision;
     try {
-      decision = await this.approvalHandler(request, this.lifetime.signal);
+      decision = await this.approvalHandler(request, approvalSignal);
     } catch (error) {
       decision = { approved: false, reason: summarizeError(error) };
     } finally {
@@ -595,6 +625,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     this.turnCount += 1;
     const turnId = `acp-turn-${this.turnCount}`;
     this.activeTurnOutput = '';
+    this.beginTurnAbort();
     this.state = 'running';
     this.emit({
       type: 'turn.started',
@@ -614,6 +645,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       const stopReason = asString(rec?.['stopReason']) ?? 'end_turn';
       const output = this.activeTurnOutput ?? '';
       this.activeTurnOutput = null;
+      this.clearTurnAbort(false);
       if (this.isLive()) {
         this.state = 'idle';
       }
@@ -629,6 +661,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       return { output, stopReason, turnId };
     } catch (error) {
       this.activeTurnOutput = null;
+      this.clearTurnAbort(false);
       const message = summarizeError(error);
       if (isRateLimitOrQuotaError(message)) {
         this.emit({
@@ -673,6 +706,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
 
   async interrupt(): Promise<boolean> {
     if (!this.acpSessionId || !this.stdinSink || this.activeTurnOutput === null) return false;
+    this.turnAbort?.abort();
     try {
       this.sendNotification('session/cancel', { sessionId: this.acpSessionId });
       return true;
@@ -695,6 +729,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     this.state = 'stopped';
     this.completedAt = this.now();
     this.pendingApproval = undefined;
+    this.clearTurnAbort(true);
     this.lifetime.abort();
     if (this.acpSessionId && this.stdinSink) {
       try {

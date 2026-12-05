@@ -35,8 +35,12 @@ import {
   emitMcpReconnecting,
 } from '../runtime/emitters/mcp.js';
 import type { ConfigManager } from '../config/manager.js';
+import type { SecretsManager } from '../config/secrets.js';
 import type { SandboxSessionRegistry } from '../runtime/sandbox/session-registry.js';
 import type { ExternalPermissionHost } from '../permissions/external-request.js';
+
+/** Minimal SecretStore surface used by McpRegistry to persist and load MCP OAuth tokens. */
+export type McpSecretsStore = Pick<SecretsManager, 'get' | 'set'>;
 
 export interface RegisteredTool {
   /** Fully-qualified tool name: mcp:<server>:<tool> */
@@ -177,6 +181,8 @@ export interface McpRegistryState {
   readonly verifiedCatalogRevision: WeakMap<McpClient, number>;
   /** Optional explicit file path for persisted tool pins (defaults to `<workspace>/.goodvibes/mcp-tool-pins.json`). */
   toolPinsPathOverride: string | null;
+  /** Optional SecretStore backing automatic MCP OAuth token loading and persistence. */
+  secretsManager: McpSecretsStore | null;
 }
 
 /** The reason a refused call names for each kind of per-tool rule. */
@@ -202,6 +208,7 @@ export function createMcpRegistryState(options: {
   readonly hookDispatcher: Pick<HookDispatcher, 'fire'>;
   readonly sandboxSessions: SandboxSessionRegistry;
   readonly connector: (name: string) => Promise<boolean>;
+  readonly secretsManager?: McpSecretsStore | null | undefined;
 }): McpRegistryState {
   let currentState: McpRegistryState | undefined;
   const lifecycle = new McpLifecycleManager({
@@ -248,6 +255,7 @@ export function createMcpRegistryState(options: {
     driftedToolsByServer: new Map(),
     verifiedCatalogRevision: new WeakMap(),
     toolPinsPathOverride: null,
+    secretsManager: options.secretsManager ?? null,
   };
   currentState = state;
   return state;

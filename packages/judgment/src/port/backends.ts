@@ -80,8 +80,21 @@ export async function askBackend<Q extends Questions>(
   headers?: Readonly<Record<string, string>>,
 ): Promise<SystemOneResult<Q>> {
   const adapter = judgmentAdapter(config.endpoint);
+  const cloudflareHeaders = headers
+    ? Object.fromEntries(Object.entries(headers).filter(([k]) => {
+      const lower = k.toLowerCase();
+      return lower === 'traceparent' || lower === 'tracestate';
+    }))
+    : undefined;
   let raw: unknown = adapter === 'cloudflare-workers-ai'
-    ? await requestWithoutDeadline(config, 'POST', '', signal, request)
+    ? await requestWithoutDeadline(
+        config,
+        'POST',
+        '',
+        signal,
+        request,
+        cloudflareHeaders && Object.keys(cloudflareHeaders).length > 0 ? cloudflareHeaders : undefined,
+      )
     : await systemOneWithoutDeadline(config, request, signal, headers);
   if (adapter === 'cloudflare-workers-ai') {
     if (!record(raw) || raw.success !== true || !record(raw.result)) {

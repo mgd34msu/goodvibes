@@ -228,6 +228,8 @@ const DECLARED: Readonly<Record<string, MethodRisk>> = {
   'capabilities.run': N, 'hooks.trace.post': N, 'context.windows.learned.post': N, 'permissions.audit.post': N,
   // Another coding agent, long-running, that runs its own tools under its own rules (agents.host, its capability).
   'acp.sessions.create': L,
+  // Switching a session onto a hosted CLI harness delegates turns to an external CLI process.
+  'harnesses.select': L,
   // Skills are the owner's, read by every project's turns: the owner's own acts.
   'skills.create': O, 'skills.update': O, 'skills.delete': O,
   'principals.create': O, 'principals.update': O, 'principals.delete': O,

@@ -250,6 +250,30 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "description": "The model new conversations use, written as provider:model"
   },
   {
+    "key": "provider.harness",
+    "label": "Session harness",
+    "appliesWhen": "next-session",
+    "type": "enum",
+    "default": "native",
+    "description": "Which harness runs interactive sessions by default. 'native' uses GoodVibes's built-in orchestrator, while 'claude-code', 'codex', 'antigravity', 'opencode', and 'acp' delegate interactive sessions to your locally installed CLI harness using your own sign-in.",
+    "enumValues": [
+      "native",
+      "claude-code",
+      "codex",
+      "antigravity",
+      "opencode",
+      "acp"
+    ],
+    "enumLabels": {
+      "native": "GoodVibes Native",
+      "claude-code": "Claude Code",
+      "codex": "Codex CLI",
+      "antigravity": "Antigravity (agy)",
+      "opencode": "OpenCode",
+      "acp": "ACP bridge"
+    }
+  },
+  {
     "key": "provider.embeddingProvider",
     "label": "Embedding provider",
     "type": "string",

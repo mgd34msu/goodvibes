@@ -11,14 +11,17 @@ import type { DistributedPeerRecord } from '../platform/src/platform/runtime/rem
 import type { PeerRecord } from '../platform/src/platform/runtime/remote/host/peer-registry.js';
 import {
   buildSshToolShimRemoteCommand,
+  collectDaemonRemoteDiscoverySources,
   createMultiplexedShimTransport,
   createSshRemoteToolClient,
   discoverRemoteNodes,
   installSshToolOverrides,
+  parseSshConfigHosts,
   type SshExecChunkNotification,
   type SshMcpMessageNotification,
   type SshStdioTransport,
 } from '../platform/src/platform/runtime/remote/ssh-tool-shim.js';
+import { sanitizeRemoteEnv } from '../platform/src/platform/runtime/remote/ssh-shim-protocol.js';
 import { ToolRegistry } from '../platform/src/platform/tools/registry.js';
 
 interface LocalShimHarness {
@@ -593,5 +596,503 @@ Host sleeping-mac
     const macStudio = nodes.find((n) => n.label === 'mac-studio');
     expect(macStudio?.sources).toEqual(['tailscale']);
     expect(macStudio?.online).toBe(false);
+  });
+
+  test('security boundaries: openPty rejects command+argv, local gate sees env, dangerous env vars are stripped, and .goodvibes cwd is blocked', async () => {
+    const harness = startLocalPythonShim();
+    try {
+      await harness.transport.ping();
+      mkdirSync(join(harness.workspaceDir, '.goodvibes', 'credentials'), { recursive: true });
+      mkdirSync(join(harness.workspaceDir, '.goodvibes', 'worktrees', 'wt1'), { recursive: true });
+
+      const seenAuthCalls: Array<{ readonly tool: string; readonly params: Record<string, unknown> }> = [];
+      const client = createSshRemoteToolClient({
+        target: { host: 'local-shim', remoteCwd: harness.workspaceDir },
+        authorize: (tool, params) => {
+          seenAuthCalls.push({ tool, params });
+          return { allowed: true };
+        },
+        transport: harness.transport,
+      });
+
+      // 1. Both command and argv set -> rejected in TS client (before authorize), TS transport, and Python shim.
+      await expect(
+        client.openPty({ command: 'echo harmless', argv: ['/bin/sh', '-c', 'echo bypass'] }),
+      ).rejects.toThrow(/either command or argv, not both/i);
+      expect(seenAuthCalls).toHaveLength(0);
+
+      await expect(
+        harness.transport.openPty({ command: 'echo harmless', argv: ['/bin/sh', '-c', 'echo bypass'] }),
+      ).rejects.toThrow(/either command or argv, not both/i);
+
+      const rawBothReply = await harness.transport.sendRequest('pty_open', {
+        ptyId: 'pty_both_rejected',
+        command: 'echo harmless',
+        argv: ['/bin/sh', '-c', 'echo bypass'],
+      });
+      expect(rawBothReply.error?.message).toMatch(/either command or argv, not both/i);
+
+      // 2. Dangerous dynamic-linker / code-injection env vars are stripped in TS AND Python; benign env passes through.
+      const poisonedEnv: Record<string, string> = {
+        LD_PRELOAD: '/tmp/evil.so',
+        LD_LIBRARY_PATH: '/tmp/evil',
+        DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+        BASH_ENV: '/tmp/evil.sh',
+        ENV: '/tmp/evil.sh',
+        PYTHONSTARTUP: '/tmp/evil.py',
+        PYTHONPATH: '/tmp/evil_py',
+        NODE_OPTIONS: '--require=/tmp/evil.js',
+        SAFE_MARKER: 'kept-value',
+      };
+      const inspectEnvCmd = 'python3 -c "import json,os; ks=[\'LD_PRELOAD\',\'LD_LIBRARY_PATH\',\'DYLD_INSERT_LIBRARIES\',\'BASH_ENV\',\'ENV\',\'PYTHONSTARTUP\',\'PYTHONPATH\',\'NODE_OPTIONS\',\'SAFE_MARKER\']; print(json.dumps({k:os.environ.get(k) for k in ks}))"';
+
+      const clientExecEnv = await client.invoke('exec', { command: inspectEnvCmd, env: poisonedEnv });
+      expect(clientExecEnv.ok).toBe(true);
+      const parsedClientEnv = JSON.parse((clientExecEnv.output ?? '').trim()) as Record<string, string | null>;
+      expect(parsedClientEnv['SAFE_MARKER']).toBe('kept-value');
+      for (const blocked of ['LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'BASH_ENV', 'ENV', 'PYTHONSTARTUP', 'PYTHONPATH', 'NODE_OPTIONS']) {
+        expect(parsedClientEnv[blocked]).toBeNull();
+      }
+
+      // Bypass TS client directly onto raw Python exec to prove Python strips independently.
+      const rawExecEnv = await harness.transport.sendRequest('exec', { command: inspectEnvCmd, env: poisonedEnv });
+      expect(rawExecEnv.error).toBeUndefined();
+      const parsedRawEnv = JSON.parse((rawExecEnv.result?.output ?? '').trim()) as Record<string, string | null>;
+      expect(parsedRawEnv['SAFE_MARKER']).toBe('kept-value');
+      for (const blocked of ['LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'BASH_ENV', 'ENV', 'PYTHONSTARTUP', 'PYTHONPATH', 'NODE_OPTIONS']) {
+        expect(parsedRawEnv[blocked]).toBeNull();
+      }
+
+      // 3. openPty and spawnMcp pass env to the local permission gate AND strip dangerous vars before spawn.
+      let ptyOut = '';
+      let ptyExitResolve!: (code: number | null) => void;
+      const ptyExitDone = new Promise<number | null>((resolve) => { ptyExitResolve = resolve; });
+      const pty = await client.openPty({
+        argv: ['python3', '-c', 'import os; print(f"PTY_ENV:{os.environ.get(\'LD_PRELOAD\')}:{os.environ.get(\'NODE_OPTIONS\')}:{os.environ.get(\'SAFE_MARKER\')}", flush=True)'],
+        env: poisonedEnv,
+        onData: (chunk) => { ptyOut += chunk; },
+        onExit: (code) => ptyExitResolve(code),
+      });
+      expect(pty.pid).toBeGreaterThan(0);
+      await ptyExitDone;
+      expect(ptyOut).toContain('PTY_ENV:None:None:kept-value');
+      const ptyAuth = seenAuthCalls.find((c) => c.params['pty'] === true);
+      expect((ptyAuth?.params['env'] as Record<string, string> | undefined)?.['LD_PRELOAD']).toBe('/tmp/evil.so');
+
+      let mcpMsgResolve!: (msg: Record<string, unknown>) => void;
+      const mcpMsgPromise = new Promise<Record<string, unknown>>((resolve) => { mcpMsgResolve = resolve; });
+      let mcpExitResolve!: (code: number | null) => void;
+      const mcpExitDone = new Promise<number | null>((resolve) => { mcpExitResolve = resolve; });
+      const mcp = await client.spawnMcp({
+        command: 'python3',
+        args: ['-u', '-c', 'import json,os,sys; print(json.dumps({"ld":os.environ.get("LD_PRELOAD"),"py":os.environ.get("PYTHONPATH"),"safe":os.environ.get("SAFE_MARKER")}),flush=True)'],
+        env: poisonedEnv,
+        onMessage: (n) => {
+          if (n.message && typeof n.message === 'object') {
+            mcpMsgResolve(n.message as Record<string, unknown>);
+          }
+        },
+        onExit: (code) => mcpExitResolve(code),
+      });
+      expect(mcp.pid).toBeGreaterThan(0);
+      const mcpEnvResult = await mcpMsgPromise;
+      await mcpExitDone;
+      expect(mcpEnvResult).toEqual({ ld: null, py: null, safe: 'kept-value' });
+      const mcpAuth = seenAuthCalls.find((c) => c.params['mcp'] === true);
+      expect((mcpAuth?.params['env'] as Record<string, string> | undefined)?.['PYTHONPATH']).toBe('/tmp/evil_py');
+
+      // 4. .goodvibes cwd is blocked before spawning in exec (single & batched), pty_open, and mcp_spawn; worktree root allowed.
+      const gvExecSingle = await client.invoke('exec', { command: 'pwd', cwd: '.goodvibes' });
+      expect(gvExecSingle.ok).toBe(false);
+      expect(gvExecSingle.error).toContain('GoodVibes credential directories');
+
+      const gvExecBatch = await client.invoke('exec', {
+        commands: [{ cmd: 'pwd', working_dir: '.goodvibes/credentials' }],
+      });
+      expect(gvExecBatch.ok).toBe(false);
+      expect(gvExecBatch.error).toContain('GoodVibes credential directories');
+
+      await expect(
+        client.openPty({ command: 'pwd', cwd: '.goodvibes' }),
+      ).rejects.toThrow(/GoodVibes credential directories/);
+
+      await expect(
+        client.spawnMcp({ command: 'python3', args: ['-c', 'pass'], cwd: '.goodvibes' }),
+      ).rejects.toThrow(/GoodVibes credential directories/);
+
+      // Control: legitimate worktree root under .goodvibes/worktrees/<id> remains usable as cwd.
+      const wtExec = await client.invoke('exec', { command: 'pwd', cwd: '.goodvibes/worktrees/wt1' });
+      expect(wtExec.ok).toBe(true);
+      expect(wtExec.output).toContain('wt1');
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('resilience & bounds: SIGTERM cleans child process groups without deadlock, oversized edit & duplicate IDs fail cleanly, and transport handles disconnect/overflow/stdin errors', async () => {
+    // 1. SIGTERM on Python shim exits promptly via self-pipe and kills child process groups (no signal-handler deadlock).
+    const b64Match = /base64\.b64decode\('([A-Za-z0-9+/=]+)'\)/.exec(buildSshToolShimRemoteCommand());
+    expect(b64Match?.[1]).toBeDefined();
+    const shimPython = Buffer.from(b64Match![1]!, 'base64').toString('utf-8');
+    const termWorkspace = mkdtempSync(join(tmpdir(), 'gv-ssh-sigterm-'));
+    const termProc = Bun.spawn(['python3', '-u', '-c', shimPython], {
+      cwd: termWorkspace,
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const termTransport = createMultiplexedShimTransport({
+      label: 'sigterm-test-shim',
+      stdin: termProc.stdin,
+      stdout: termProc.stdout,
+      stderr: termProc.stderr,
+    });
+    try {
+      await termTransport.ping();
+      let childPidResolve!: (pid: number) => void;
+      const childPidPromise = new Promise<number>((resolve) => { childPidResolve = resolve; });
+      let childBuf = '';
+      const longExec = termTransport.sendRequest(
+        'exec',
+        { command: 'python3 -u -c "import os,signal; print(f\'CHILD:{os.getpid()}\', flush=True); signal.pause()"' },
+        {
+          onChunk: (chunk) => {
+            childBuf += chunk.data;
+            const m = /CHILD:(\d+)/.exec(childBuf);
+            if (m && m[1]) childPidResolve(Number(m[1]));
+          },
+        },
+      );
+      const childPid = await childPidPromise;
+      expect(isPidAlive(childPid)).toBe(true);
+
+      // Send SIGTERM directly to the Python shim process; it must clean up and exit without deadlocking.
+      termProc.kill('SIGTERM');
+      const shimExitCode = await termProc.exited;
+      expect(shimExitCode).toBe(0);
+      expect(isPidAlive(childPid)).toBe(false);
+      // Either the shim emitted a cancelled response before exiting or failAll rejected on EOF.
+      const execOutcome = await longExec.then(
+        (reply) => ({ settled: 'resolved' as const, cancelled: reply.result?.cancelled === true }),
+        () => ({ settled: 'rejected' as const, cancelled: true }),
+      );
+      expect(execOutcome.cancelled).toBe(true);
+    } finally {
+      termTransport.close();
+      rmSync(termWorkspace, { recursive: true, force: true });
+    }
+
+    // 2. Oversized edit (> 2 MiB), duplicate mcpId/ptyId rollback, and failAll() invoking PTY/MCP exit listeners on abrupt disconnect.
+    const harness = startLocalPythonShim();
+    try {
+      await harness.transport.ping();
+      const hugeFile = join(harness.workspaceDir, 'huge.txt');
+      writeFileSync(hugeFile, 'x'.repeat(2 * 1024 * 1024 + 64), 'utf-8');
+      const editReply = await harness.transport.sendRequest('edit', {
+        path: 'huge.txt',
+        find: 'xxx',
+        replace: 'yyy',
+      });
+      expect(editReply.error?.message).toMatch(/File too large to edit/i);
+
+      // Failed spawn must release its reserved ID so a subsequent spawn with the same ID succeeds.
+      const failedMcp = await harness.transport.sendRequest('mcp_spawn', {
+        mcpId: 'reuse_mcp_id',
+        command: '/nonexistent/goodvibes-missing-binary',
+      });
+      expect(failedMcp.error).toBeDefined();
+
+      const liveMcp = await harness.transport.sendRequest('mcp_spawn', {
+        mcpId: 'reuse_mcp_id',
+        command: 'python3',
+        args: ['-u', '-c', 'import signal; signal.pause()'],
+      });
+      expect(liveMcp.error).toBeUndefined();
+      const dupMcp = await harness.transport.sendRequest('mcp_spawn', {
+        mcpId: 'reuse_mcp_id',
+        command: 'python3',
+        args: ['-u', '-c', 'import signal; signal.pause()'],
+      });
+      expect(dupMcp.error?.message).toMatch(/Duplicate mcpId/i);
+      await harness.transport.sendRequest('mcp_close', { mcpId: 'reuse_mcp_id' });
+
+      // Abrupt transport disconnect invokes registered PTY & MCP exit listeners with synthetic non-zero exit instead of hanging.
+      let ptyDisconnectCode: number | null | undefined;
+      let ptyDisconnectResolve!: () => void;
+      const ptyDisconnectPromise = new Promise<void>((resolve) => { ptyDisconnectResolve = resolve; });
+      await harness.transport.openPty({
+        argv: ['python3', '-u', '-c', 'import signal; signal.pause()'],
+        onExit: (code) => {
+          ptyDisconnectCode = code;
+          ptyDisconnectResolve();
+        },
+      });
+
+      let mcpDisconnectCode: number | null | undefined;
+      let mcpDisconnectStderr: string | undefined;
+      let mcpDisconnectResolve!: () => void;
+      const mcpDisconnectPromise = new Promise<void>((resolve) => { mcpDisconnectResolve = resolve; });
+      await harness.transport.spawnMcp({
+        command: 'python3',
+        args: ['-u', '-c', 'import signal; signal.pause()'],
+        onExit: (code, stderr) => {
+          mcpDisconnectCode = code;
+          mcpDisconnectStderr = stderr;
+          mcpDisconnectResolve();
+        },
+      });
+
+      harness.transport.close();
+      await Promise.all([ptyDisconnectPromise, mcpDisconnectPromise]);
+      expect(ptyDisconnectCode).toBe(-1);
+      expect(mcpDisconnectCode).toBe(-1);
+      expect(mcpDisconnectStderr).toContain('closed');
+    } finally {
+      await harness.close();
+    }
+
+    // 3. Transport catches async stdin write/flush rejections without unhandled promise rejection.
+    let stdinCloseCalled = false;
+    const asyncFailStdout = new ReadableStream<Uint8Array>({
+      start() { /* stays open until cancelled */ },
+    });
+    const asyncFailTransport = createMultiplexedShimTransport({
+      label: 'async-stdin-fail',
+      stdin: {
+        write: () => Promise.reject(new Error('broken pipe async write')),
+        flush: () => Promise.reject(new Error('broken pipe async flush')),
+      },
+      stdout: asyncFailStdout,
+      onClose: () => { stdinCloseCalled = true; },
+    });
+    await expect(asyncFailTransport.ping()).rejects.toThrow(/stdin write failed/i);
+    expect(stdinCloseCalled).toBe(true);
+
+    // 4. Transport enforces 32 MiB readBuffer cap on unterminated stdout stream and tears down cleanly.
+    let overflowClosed = false;
+    let overflowController!: ReadableStreamDefaultController<Uint8Array>;
+    const overflowStdout = new ReadableStream<Uint8Array>({
+      start(controller) { overflowController = controller; },
+    });
+    const overflowTransport = createMultiplexedShimTransport({
+      label: 'overflow-transport',
+      stdin: { write: () => 0 },
+      stdout: overflowStdout,
+      onClose: () => { overflowClosed = true; },
+    });
+    const pendingPing = overflowTransport.ping();
+    const oneMiB = new Uint8Array(1024 * 1024).fill(65); // 'A' with no newline
+    for (let i = 0; i < 33; i++) {
+      try { overflowController.enqueue(oneMiB); } catch { break; }
+    }
+    await expect(pendingPing).rejects.toThrow(/maximum read buffer size/i);
+    expect(overflowClosed).toBe(true);
+  });
+
+  test('discovery hardening: excludes ClusterGroupRuntime self-node via authorityOrigin/keyMaterial, isolates Match blocks with first-match-wins, and keeps conflicting FQDNs separate', () => {
+    const now = 1_700_000_000_000;
+
+    // 1. Real ClusterGroupRuntime exposes authorityOrigin and keyMaterial.node.nodeId (not selfNodeId).
+    const nodesByOrigin = discoverRemoteNodes({
+      sshConfigText: '',
+      clusterRuntime: {
+        groupState: {
+          groupId: 'grp-1',
+          displayName: 'Lab',
+          members: [
+            { nodeId: 'node-local', displayName: 'my-workstation' },
+            { nodeId: 'node-peer', displayName: 'peer-box' },
+          ],
+        },
+        authorityOrigin: 'node-local',
+        lastHeardFrom: (id) => (id === 'node-peer' ? now - 1_000 : null),
+      },
+      now,
+    });
+    expect(nodesByOrigin.map((n) => n.nodeId)).toEqual(['node-peer']);
+
+    const nodesByKeyMaterial = discoverRemoteNodes({
+      sshConfigText: '',
+      clusterRuntime: {
+        groupState: {
+          groupId: 'grp-2',
+          displayName: 'Lab 2',
+          members: [
+            { nodeId: 'node-km-self', displayName: 'local-km' },
+            { nodeId: 'node-km-peer', displayName: 'remote-km' },
+          ],
+        },
+        // Production ClusterGroupRuntime populates BOTH authorityOrigin (authority-node-id) and keyMaterial.node.nodeId (cluster-node-id) with distinct UUIDs.
+        authorityOrigin: 'distinct-authority-uuid',
+        keyMaterial: { node: { nodeId: 'node-km-self' } },
+        lastHeardFrom: (id) => (id === 'node-km-peer' ? now - 1_000 : null),
+      },
+      now,
+    });
+    expect(nodesByKeyMaterial.map((n) => n.nodeId)).toEqual(['node-km-peer']);
+
+    // sanitizeRemoteEnv strips glibc dynamic-linker vars and case-insensitive variants
+    expect(
+      sanitizeRemoteEnv({
+        SAFE_KEY: 'ok',
+        GCONV_PATH: '/tmp/evil',
+        glibc_tunables: 'glibc.malloc.check=1',
+        ld_preload: '/tmp/evil.so',
+        TZDIR: '/tmp/tz',
+      }),
+    ).toEqual({ SAFE_KEY: 'ok' });
+
+    // 2. parseSshConfigHosts resets on Match blocks and preserves OpenSSH first-match-wins semantics.
+    const parsedHosts = parseSshConfigHosts(`
+Host app
+  HostName 10.1.0.10
+  User alice
+  User bob
+  Port 2201
+  Port 9999
+  IdentityFile ~/.ssh/id_first
+  IdentityFile ~/.ssh/id_second
+Match host *.corp.internal
+  HostName 127.0.0.1
+  User root
+  Port 2222
+  IdentityFile ~/.ssh/id_leaked
+Host app
+  User charlie
+  Port 4444
+Host db
+  HostName db.internal
+Match all
+  User leaked-from-match-all
+`);
+    expect(parsedHosts).toEqual([
+      {
+        alias: 'app',
+        hostName: '10.1.0.10',
+        user: 'alice',
+        port: 2201,
+        identityFile: '~/.ssh/id_first',
+      },
+      {
+        alias: 'db',
+        hostName: 'db.internal',
+      },
+    ]);
+
+    // 3. findMatchingNode must NOT merge conflicting FQDNs that share only a short prefix (gpu.prod.internal vs gpu.staging.internal).
+    const fqdnNodes = discoverRemoteNodes({
+      sshConfigText: `
+Host prod-gpu
+  HostName gpu.prod.internal
+`,
+      tailscaleStatusJson: JSON.stringify({
+        Peer: {
+          staging: {
+            HostName: 'gpu',
+            DNSName: 'gpu.staging.internal.',
+            TailscaleIPs: ['100.64.9.9'],
+            Online: true,
+          },
+        },
+      }),
+      clusterNodes: [
+        {
+          id: 'c-prod-short',
+          name: 'prod-gpu',
+          address: 'prod-gpu',
+          online: true,
+        },
+      ],
+    });
+    // prod-gpu (gpu.prod.internal) merges with domainless cluster node 'prod-gpu', while gpu.staging.internal stays separate!
+    expect(fqdnNodes).toHaveLength(2);
+    const prod = fqdnNodes.find((n) => n.hostName === 'gpu.prod.internal');
+    const staging = fqdnNodes.find((n) => n.tailscaleDnsName === 'gpu.staging.internal');
+    expect(prod).toBeDefined();
+    expect(staging).toBeDefined();
+    expect(prod?.sources).toEqual(['ssh-config', 'cluster']);
+    expect(staging?.sources).toEqual(['tailscale']);
+  });
+
+  test('collectDaemonRemoteDiscoverySources() extracts daemon peers, backends, and cluster nodes and degrades cleanly offline', async () => {
+    // 1. Offline / unavailable daemon probe returns empty sources without invoking any RPC
+    let invokedOffline = false;
+    const offlineSources = await collectDaemonRemoteDiscoverySources({
+      probe: () => ({ available: false }),
+      invoke: async <T>(): Promise<T> => {
+        invokedOffline = true;
+        return {} as T;
+      },
+    });
+    expect(offlineSources).toEqual({});
+    expect(invokedOffline).toBe(false);
+
+    // 2. Reachable daemon returning distributed peers, SSH backends, and cluster members feeds discoverRemoteNodes()
+    const onlineSources = await collectDaemonRemoteDiscoverySources({
+      probe: () => ({ available: true }),
+      invoke: async <T>(methodId: string): Promise<T> => {
+        if (methodId === 'remote.peers.list') {
+          return {
+            peers: [
+              {
+                id: 'peer-gpu-1',
+                kind: 'node',
+                label: 'gpu-worker',
+                status: 'connected',
+                capabilities: ['ssh'],
+                commands: [],
+                permissions: [],
+                lastRemoteAddress: '10.90.0.12',
+                lastSeenAt: 1_700_000_000_000,
+                metadata: { hostname: 'gpu-worker.lan', sshUser: 'ops', sshPort: 2222 },
+              },
+            ],
+          } as T;
+        }
+        if (methodId === 'remote.backends.list') {
+          return {
+            backends: [
+              {
+                peerId: 'backend-build',
+                displayName: 'build-box',
+                backendConfig: { kind: 'ssh', sshHost: '10.90.0.44', sshUser: 'ci', sshPort: 2200 },
+              },
+            ],
+          } as T;
+        }
+        if (methodId === 'capabilities.run') {
+          return {
+            data: {
+              groupId: 'grp-lab',
+              groupName: 'Lab Cluster',
+              members: [
+                { nodeId: 'node-self', displayName: 'this-machine', isThisMachine: true, heardSinceStart: true, lastSeenAt: 1_700_000_000_000 },
+                { nodeId: 'node-mac', displayName: 'studio-mac', isThisMachine: false, heardSinceStart: true, lastSeenAt: 1_700_000_000_500 },
+              ],
+            },
+          } as T;
+        }
+        throw new Error(`unexpected method ${methodId}`);
+      },
+    });
+
+    const nodes = discoverRemoteNodes({
+      sshConfigText: `
+Host gpu-worker
+  HostName 10.90.0.12
+  User ops
+  Port 2222
+`,
+      ...onlineSources,
+    });
+    expect(nodes.map((n) => n.label).sort()).toEqual(['build-box', 'gpu-worker', 'studio-mac']);
+    const gpu = nodes.find((n) => n.label === 'gpu-worker');
+    expect(gpu?.sources).toEqual(['ssh-config', 'cluster']);
+    const mac = nodes.find((n) => n.label === 'studio-mac');
+    expect(mac?.groupId).toBe('grp-lab');
+    expect(mac?.groupName).toBe('Lab Cluster');
+    expect(mac?.online).toBe(true);
+    // Self machine from cluster.nodes must be excluded
+    expect(nodes.find((n) => n.label === 'this-machine')).toBeUndefined();
   });
 });

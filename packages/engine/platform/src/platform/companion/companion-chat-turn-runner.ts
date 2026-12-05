@@ -8,6 +8,16 @@
 
 import { randomUUID } from 'node:crypto';
 import type { ConversationManager } from '../core/conversation.js';
+import { effectivePermissionMode, type GatePresetName } from '../gate/presets.js';
+import type {
+  HostedHarnessEvent,
+  HostedHarnessId,
+  HostedHarnessManager,
+  HostedHarnessSelectionId,
+  HostedHarnessSession,
+} from '../harnesses/index.js';
+import { createDaemonHostedHarnessApprovalHandler } from '../hosted-sessions/harness-turn-bridge.js';
+import type { ApprovalRaiser, UserPermissionRuleAccess } from '../runtime/permissions/permission-composition.js';
 import { startTurnForOwnerInput } from '../security/turn-boundary.js';
 import { turnInputParty, withOtherPartyInput, withOwnerInput } from '../security/turn-input-party.js';
 import { callNeedsProject } from '../workspace/call-needs-project.js';
@@ -72,6 +82,10 @@ export interface CompanionChatTurnRunnerDeps {
   readonly turnEnvironment?: CompanionChatManagerConfig['turnEnvironment'];
   readonly automaticProject?: CompanionChatManagerConfig['automaticProject'];
   readonly permissionManager: PermissionManager | null;
+  readonly hostedHarnesses?: HostedHarnessManager | undefined;
+  readonly requestApproval?: ApprovalRaiser | undefined;
+  readonly userRuleStore?: Pick<UserPermissionRuleAccess, 'rules'> | null | undefined;
+  readonly workingDirectory?: string | undefined;
   readonly hookDispatcher: HookDispatcherLike | null;
   readonly runtimeBus: RuntimeEventBus | null;
   readonly configManager?: Pick<ConfigManager, 'get'> | undefined;
@@ -87,6 +101,10 @@ export class CompanionChatTurnRunner {
   private readonly turnEnvironment: CompanionChatManagerConfig['turnEnvironment'];
   private readonly automaticProject: CompanionChatManagerConfig['automaticProject'];
   private readonly permissionManager: PermissionManager | null;
+  private readonly hostedHarnesses: HostedHarnessManager | undefined;
+  private readonly requestApproval: ApprovalRaiser | undefined;
+  private readonly userRuleStore: Pick<UserPermissionRuleAccess, 'rules'> | null | undefined;
+  private readonly workingDirectory: string | undefined;
   private readonly hookDispatcher: HookDispatcherLike | null;
   private readonly runtimeBus: RuntimeEventBus | null;
   private readonly configManager: Pick<ConfigManager, 'get'> | undefined;
@@ -101,6 +119,10 @@ export class CompanionChatTurnRunner {
     this.turnEnvironment = deps.turnEnvironment;
     this.automaticProject = deps.automaticProject;
     this.permissionManager = deps.permissionManager;
+    this.hostedHarnesses = deps.hostedHarnesses;
+    this.requestApproval = deps.requestApproval;
+    this.userRuleStore = deps.userRuleStore;
+    this.workingDirectory = deps.workingDirectory;
     this.hookDispatcher = deps.hookDispatcher;
     this.runtimeBus = deps.runtimeBus;
     this.configManager = deps.configManager;
@@ -343,6 +365,67 @@ export class CompanionChatTurnRunner {
       }
       const history = new TurnHistoryWriter(conversation, (name, args) => toolCallActivity(toolRegistry?.definitionOf(name)?.activity, args));
       writer = history;
+
+      // Route the turn through HostedHarnessManager when this chat selected a
+      // non-native hosted CLI harness (e.g. Claude Code, Codex, Antigravity,
+      // OpenCode, ACP), bridging approvals through the daemon's real
+      // PermissionManager and ApprovalBroker.
+      const configuredDefaultHarness = (this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined) ?? 'native';
+      const selectedHarness: HostedHarnessSelectionId = session.meta.harness ?? configuredDefaultHarness;
+      if (selectedHarness !== 'native') {
+        const harnessOutput = await this.executeHostedHarnessTurn({
+          session,
+          harnessId: selectedHarness,
+          promptText: userMsg?.content ?? '',
+          turnId,
+          cwd: turnProject ?? this.workingDirectory ?? process.cwd(),
+          abortSignal,
+          publish,
+          onDelta: (delta) => {
+            uncommittedContent += delta;
+            assistantContent += delta;
+          },
+        });
+        if (abortSignal.aborted) {
+          finalizeCancelled();
+          checkpointUnfinishedTurn('cancelled');
+          return;
+        }
+        if (harnessOutput && assistantContent.length === 0) {
+          uncommittedContent += harnessOutput;
+          assistantContent = harnessOutput;
+          publish({ type: 'turn.delta', sessionId, turnId, delta: harnessOutput });
+        }
+        history.addAssistantMessage(assistantContent);
+        const now = Date.now();
+        const modelHistory = history.entriesToSave();
+        this.store.recordReply(session, {
+          id: assistantMessageId,
+          sessionId,
+          role: 'assistant',
+          content: assistantContent,
+          attachments: [],
+          createdAt: now,
+          inReplyTo: userMessageId,
+          metadata: { harness: selectedHarness },
+          ...(modelHistory ? { modelHistory } : {}),
+        });
+        const completedEnvelope: ConversationMessageEnvelope = {
+          sessionId,
+          messageId: assistantMessageId,
+          body: assistantContent,
+          source: 'companion-chat-assistant',
+          timestamp: now,
+          metadata: { harness: selectedHarness },
+        };
+        publish({ type: 'turn.completed', sessionId, turnId, assistantMessageId, envelope: completedEnvelope });
+        environment?.afterTurn({ sessionId, turnId });
+        if (this.runtimeBus && environment) {
+          emitTurnCompleted(this.runtimeBus, { sessionId, traceId: `${sessionId}:${turnId}`, source: `hosted-harness:${selectedHarness}` }, { turnId, response: assistantContent, stopReason: assistantContent ? 'completed' : 'empty_response' });
+        }
+        this.store.resolvePendingReply(userMessageId, { messageId: userMessageId, assistantMessageId, response: assistantContent });
+        return;
+      }
 
       // A provider failure moves the turn along provider.fallbackModels (providers/failover.ts); the
       // reply's metadata says which model answered, and a stop says why on the error.
@@ -662,6 +745,147 @@ export class CompanionChatTurnRunner {
       });
       // Drain: a queued send (or a steer that jumped the queue) starts now.
       this.startNextTurn(session);
+    }
+  }
+
+  private async executeHostedHarnessTurn(input: {
+    readonly session: InternalSession;
+    readonly harnessId: HostedHarnessId;
+    readonly promptText: string;
+    readonly turnId: string;
+    readonly cwd: string;
+    readonly abortSignal: AbortSignal;
+    readonly publish: (event: CompanionChatTurnEvent) => void;
+    readonly onDelta: (delta: string) => void;
+  }): Promise<string> {
+    const manager = this.hostedHarnesses;
+    if (!manager) {
+      throw new Error(`Hosted CLI harness "${input.harnessId}" cannot run: no HostedHarnessManager is configured on this daemon.`);
+    }
+    const { session, harnessId, promptText, turnId, cwd, abortSignal, publish, onDelta } = input;
+    const sessionId = session.meta.id;
+    const readPermissionMode = (): GatePresetName => effectivePermissionMode(
+      this.configManager?.get('permissions.mode'),
+      this.configManager?.get('behavior.autoApprove') === true,
+    );
+
+    let harnessSession: HostedHarnessSession | null = session.harnessSession ?? null;
+    if (harnessSession && session.harnessSessionId === harnessId) {
+      const snap = harnessSession.snapshot();
+      if (snap.state === 'stopped' || snap.state === 'failed') {
+        session.harnessSession = null;
+        session.harnessSessionId = null;
+        await harnessSession.stop().catch(() => {});
+        harnessSession = null;
+      }
+    } else if (harnessSession) {
+      session.harnessSession = null;
+      session.harnessSessionId = null;
+      await harnessSession.stop().catch(() => {});
+      harnessSession = null;
+    }
+
+    if (!harnessSession) {
+      if (abortSignal.aborted || this.store.disposed || session.meta.status === 'closed') {
+        return '';
+      }
+      const approvalHandler = createDaemonHostedHarnessApprovalHandler({
+        sessionId,
+        getPermissionMode: readPermissionMode,
+        permissionManager: this.permissionManager ?? {
+          checkDetailed: async (toolName) => ({
+            approved: false,
+            persisted: false,
+            sourceLayer: 'runtime_mode',
+            reasonCode: 'mode_denied',
+            detail: `Permission manager is unavailable; refusing ${toolName}.`,
+            analysis: {
+              classification: 'hosted-harness:unavailable',
+              riskLevel: 'high',
+              summary: `Refused ${toolName}: no permission manager configured.`,
+              reasons: ['No permission manager is configured for this companion chat session.'],
+            },
+          }),
+        },
+        requestApproval: this.requestApproval ?? (async () => ({
+          approved: false,
+          reason: 'No interactive approval broker is attached to this companion chat session.',
+        })),
+        workspaceRoot: cwd,
+        getTurnAbortSignal: () => session.activeTurn?.controller.signal ?? session.abortController.signal,
+        ...(this.userRuleStore !== undefined ? { userRuleStore: this.userRuleStore } : {}),
+      });
+
+      const started = await manager.start({
+        harness: harnessId,
+        cwd,
+        title: `Chat ${session.meta.title || sessionId} (${harnessId})`,
+        approvalMode: 'interactive',
+        permissionMode: readPermissionMode(),
+        approvalHandler,
+      });
+
+      const latestMeta = this.store.sessions.get(sessionId)?.meta;
+      const currentHarness: HostedHarnessSelectionId = latestMeta?.harness
+        ?? ((this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined) ?? 'native');
+      if (abortSignal.aborted || this.store.disposed || !latestMeta || latestMeta.status === 'closed' || currentHarness !== harnessId) {
+        await started.stop().catch(() => {});
+        if (abortSignal.aborted) return '';
+        throw new Error(`Chat session ${sessionId} changed state while starting harness "${harnessId}".`);
+      }
+      session.harnessSession = started;
+      session.harnessSessionId = harnessId;
+      harnessSession = started;
+    }
+
+    const onAbort = (): void => {
+      void harnessSession?.interrupt().catch(() => false);
+    };
+    abortSignal.addEventListener('abort', onAbort, { once: true });
+    let streamed = '';
+    const unsubscribe = harnessSession.subscribe((event: HostedHarnessEvent) => {
+      switch (event.type) {
+        case 'text.delta':
+          streamed += event.text;
+          onDelta(event.text);
+          publish({ type: 'turn.delta', sessionId, turnId, delta: event.text });
+          break;
+        case 'tool.started': {
+          const toolCallId = event.toolCallId ?? `harness-tool-${randomUUID().slice(0, 8)}`;
+          publish({
+            type: 'turn.tool_call',
+            sessionId,
+            turnId,
+            toolCallId,
+            toolName: `${event.harnessId}:${event.toolName}`,
+            toolInput: event.summary ? { summary: event.summary } : {},
+          });
+          break;
+        }
+        case 'tool.completed': {
+          const toolCallId = event.toolCallId ?? `harness-tool-${event.toolName}`;
+          publish({
+            type: 'turn.tool_result',
+            sessionId,
+            turnId,
+            toolCallId,
+            toolName: `${event.harnessId}:${event.toolName}`,
+            result: event.summary ?? '',
+            isError: !event.ok,
+          });
+          break;
+        }
+        default:
+          break;
+      }
+    });
+
+    try {
+      const result = await harnessSession.prompt(promptText);
+      return result.output || streamed;
+    } finally {
+      unsubscribe();
+      abortSignal.removeEventListener('abort', onAbort);
     }
   }
 

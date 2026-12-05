@@ -141,11 +141,18 @@ async function resolveOwnedProposalReply(input: ChannelIngressPolicyInput, deps:
   const text = input.text ?? '';
   // With no decision model in use the reply is read literally; nothing is asked.
   // A reading the set model did not answer (failed, slow) is read literally too.
-  const answer = isClassicOperation() ? proposalAnswerLiterally(text)
-    : deps.reading?.target === target
-      ? deps.reading.answer
-      : await readInboundMessage({ message: text, proposal: { task: target.task, summary: target.summary } }, { signal: deps.readingOptions?.signal })
-        .then((read) => read.source === 'fallback' && read.proposal === 'unsure' ? proposalAnswerLiterally(text) : read.proposal);
+  let inboundReading: InboundReading | undefined;
+  let answer: InboundReading['proposal'];
+  if (isClassicOperation()) {
+    answer = proposalAnswerLiterally(text);
+  } else if (deps.reading?.target === target) {
+    answer = deps.reading.answer;
+  } else {
+    inboundReading = await readInboundMessage({ message: text, proposal: { task: target.task, summary: target.summary } }, { signal: deps.readingOptions?.signal });
+    answer = inboundReading.source === 'fallback' && inboundReading.proposal === 'unsure'
+      ? proposalAnswerLiterally(text)
+      : inboundReading.proposal;
+  }
   // An unsure reading answers nothing: the message goes on as conversation and the proposal stays pending.
   if (answer === undefined || answer === 'unsure' || answer === 'message') return { consumed: false };
   // Checked once, where the answer is acted on.

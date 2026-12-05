@@ -1,5 +1,5 @@
-// Proves: `spawnContained` enforces its containment contract for streaming/long-lived processes: `sandboxPolicy: 'host'` refuses `boundary: 'required'` and `network: 'off'`, `sandboxPolicy: 'pre-wrapped'` strips dynamic-linker injection variables, and default `'contain'` applies real OS containment when available.
-// Red when: `spawnContained` silently starts a host process despite `boundary: 'required'` or `network: 'off'`, passes `LD_PRELOAD` / `GCONV_PATH` to a pre-wrapped sandbox wrapper, or fails to stream stdio cleanly.
+// Proves: `spawnContained` enforces its containment contract for streaming/long-lived processes: `sandboxPolicy: 'host'` refuses `boundary: 'required'` and `network: 'off'` and still strips dynamic-linker env vars for untrusted origins; `sandboxPolicy: 'pre-wrapped'` refuses unverified wrapper executables and strips linker env for verified wrappers; default `'contain'` applies real OS containment when available; and `McpClient` honors `sandbox: { enabled: false }` opt-out without inverting it into forced containment.
+// Red when: `spawnContained` silently starts a host process despite `boundary: 'required'` or `network: 'off'`, leaks `LD_PRELOAD` / `GCONV_PATH` on host or pre-wrapped runs, accepts arbitrary executables under `sandboxPolicy: 'pre-wrapped'`, or `McpClient` forces containment when `sandbox: { enabled: false }`.
 import { afterEach, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,14 +8,16 @@ import {
   ContainmentUnavailableError,
   spawnContained,
 } from '../platform/src/platform/runtime/sandbox/contained-spawn.ts';
+import { containedArgv } from '../platform/src/platform/runtime/sandbox/backend.ts';
 import { hostSandboxAvailability } from '../platform/src/platform/tools/exec/sandbox.ts';
+import { McpClient } from '../platform/src/platform/mcp/client.ts';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-test('spawnContained refuses host policy for required boundary or network off, strips linker env when pre-wrapped, and enforces default containment', async () => {
+test('spawnContained refuses host policy for required boundary or network off, strips linker env on host and verified pre-wrapped spawns, refuses unverified pre-wrapped binaries, and enforces default containment', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gv-spawn-contained-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const marker = join(dir, 'should-not-exist');
@@ -42,11 +44,17 @@ test('spawnContained refuses host policy for required boundary or network off, s
   })).toThrow(ContainmentUnavailableError);
   expect(existsSync(marker)).toBe(false);
 
-  // 3. Control: host policy with host-allowed + network: 'on' streams stdin/stdout cleanly.
+  // 3. Control + W4-4C-2: host policy with host-allowed + network: 'on' streams stdin/stdout cleanly
+  //    AND still strips dynamic-linker injection variables for untrusted origins ('project'|'plugin'|'model').
   const hostProc = spawnContained({
-    argv: ['/bin/sh', '-c', 'cat'],
+    argv: ['/bin/sh', '-c', 'printf "%s|%s|%s|" "${LD_PRELOAD:-}" "${GCONV_PATH:-}" "${SAFE_MARKER:-}"; cat'],
     cwd: dir,
-    env: 'scrubbed',
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      LD_PRELOAD: '/tmp/evil.so',
+      GCONV_PATH: '/tmp/evil-gconv',
+      SAFE_MARKER: 'kept',
+    },
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -62,35 +70,66 @@ test('spawnContained refuses host policy for required boundary or network off, s
     new Response(hostProc.stdout as ReadableStream<Uint8Array>).text(),
     hostProc.exited,
   ]);
-  expect({ hostExit, hostOut }).toEqual({ hostExit: 0, hostOut: 'hello-contained\n' });
+  expect({ hostExit, hostOut }).toEqual({ hostExit: 0, hostOut: '||kept|hello-contained\n' });
 
-  // 4. Pre-wrapped policy strips dynamic-linker env vars while preserving ordinary env vars.
-  const wrappedProc = spawnContained({
-    argv: ['/bin/sh', '-c', 'printf "%s|%s|%s" "${LD_PRELOAD:-}" "${GCONV_PATH:-}" "${SAFE_MARKER:-}"'],
+  // 4. W4-4C-2: pre-wrapped policy MUST refuse arbitrary/unverified binaries without spawning them.
+  expect(() => spawnContained({
+    argv: ['/bin/sh', '-c', `touch "${marker}"`],
     cwd: dir,
-    env: {
-      PATH: process.env.PATH ?? '/usr/bin:/bin',
-      LD_PRELOAD: '/tmp/evil.so',
-      GCONV_PATH: '/tmp/evil-gconv',
-      SAFE_MARKER: 'kept',
-    },
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
+    env: 'scrubbed',
     origin: 'plugin',
     sandboxPolicy: 'pre-wrapped',
-    containment: { boundary: 'host-allowed', network: 'off', writable: [dir], reason: 'pre-wrapped sandbox test' },
-  });
-  expect(wrappedProc.applied).toEqual({ backend: 'pre-wrapped', network: 'off' });
-  const [wrappedOut, wrappedExit] = await Promise.all([
-    new Response(wrappedProc.stdout as ReadableStream<Uint8Array>).text(),
-    wrappedProc.exited,
-  ]);
-  expect({ wrappedExit, wrappedOut }).toEqual({ wrappedExit: 0, wrappedOut: '||kept' });
+    containment: { boundary: 'host-allowed', network: 'off', writable: [dir], reason: 'unverified pre-wrapped binary' },
+  })).toThrow(ContainmentUnavailableError);
+  expect(existsSync(marker)).toBe(false);
 
-  // 5. Default policy ('contain') applies real OS containment when available on this host.
+  // 5. Verified pre-wrapped invocation & default 'contain' policy when an OS sandbox is available on this host.
   const availability = hostSandboxAvailability();
   if (availability.available && (availability.backend === 'bubblewrap' || availability.backend === 'seatbelt')) {
+    const wrappedArgv = availability.backend === 'bubblewrap'
+      ? containedArgv({
+          backend: 'bubblewrap',
+          bwrapPath: availability.bwrapPath!,
+          command: '/bin/sh',
+          args: ['-c', 'printf "%s|%s|%s" "${LD_PRELOAD:-}" "${GCONV_PATH:-}" "${SAFE_MARKER:-}"'],
+          cwd: dir,
+          writable: [dir],
+          readOnly: [],
+          network: 'off',
+        })
+      : containedArgv({
+          backend: 'seatbelt',
+          seatbeltPath: availability.seatbeltPath!,
+          command: '/bin/sh',
+          args: ['-c', 'printf "%s|%s|%s" "${LD_PRELOAD:-}" "${GCONV_PATH:-}" "${SAFE_MARKER:-}"'],
+          cwd: dir,
+          writable: [dir],
+          readOnly: [],
+          network: 'off',
+        });
+    const wrappedProc = spawnContained({
+      argv: wrappedArgv,
+      cwd: dir,
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        LD_PRELOAD: '/tmp/evil.so',
+        GCONV_PATH: '/tmp/evil-gconv',
+        SAFE_MARKER: 'kept',
+      },
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      origin: 'plugin',
+      sandboxPolicy: 'pre-wrapped',
+      containment: { boundary: 'host-allowed', network: 'off', writable: [dir], reason: 'verified pre-wrapped sandbox test' },
+    });
+    expect(wrappedProc.applied).toEqual({ backend: 'pre-wrapped', network: 'off' });
+    const [wrappedOut, wrappedExit] = await Promise.all([
+      new Response(wrappedProc.stdout as ReadableStream<Uint8Array>).text(),
+      wrappedProc.exited,
+    ]);
+    expect({ wrappedExit, wrappedOut }).toEqual({ wrappedExit: 0, wrappedOut: '||kept' });
+
     const outsideMarker = join(dir, 'outside-ro');
     const containedProc = spawnContained({
       argv: ['/bin/sh', '-c', `touch "${outsideMarker}" 2>/dev/null; echo "ran"`],
@@ -112,5 +151,46 @@ test('spawnContained refuses host policy for required boundary or network off, s
       containedOut: 'ran',
       wroteOutside: false,
     });
+  }
+});
+
+test('McpClient honors sandbox: { enabled: false } opt-out instead of inverting it into forced containment', async () => {
+  const cwdDir = mkdtempSync(join(tmpdir(), 'gv-mcp-cwd-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'gv-mcp-out-'));
+  cleanups.push(() => rmSync(cwdDir, { recursive: true, force: true }));
+  cleanups.push(() => rmSync(outsideDir, { recursive: true, force: true }));
+
+  const optOutMarker = join(outsideDir, 'opt-out-ran');
+  const optOutClient = new McpClient(
+    {
+      name: 'opt-out-server',
+      command: '/bin/sh',
+      args: ['-c', `touch "${optOutMarker}" 2>/dev/null; exit 0`],
+      sandbox: { enabled: false, network: 'off' },
+    },
+    { processSpec: { command: '/bin/sh', args: ['-c', `touch "${optOutMarker}" 2>/dev/null; exit 0`], cwd: cwdDir }, initializeTimeoutMs: 5_000 },
+  );
+  // Handshake fails because the test script exits after touching the marker, which is expected;
+  // what matters is that spawn ran unconfined on the host and wrote outside cwdDir.
+  await optOutClient.connect().catch(() => {});
+  await optOutClient.disconnect().catch(() => {});
+  expect(existsSync(optOutMarker)).toBe(true);
+
+  // Control: sandbox: { enabled: true } contains the process and blocks writing outside cwdDir when an OS sandbox is available.
+  const availability = hostSandboxAvailability();
+  if (availability.available && (availability.backend === 'bubblewrap' || availability.backend === 'seatbelt')) {
+    const containedMarker = join(outsideDir, 'contained-should-not-exist');
+    const containedClient = new McpClient(
+      {
+        name: 'contained-server',
+        command: '/bin/sh',
+        args: ['-c', `touch "${containedMarker}" 2>/dev/null; exit 0`],
+        sandbox: { enabled: true },
+      },
+      { processSpec: { command: '/bin/sh', args: ['-c', `touch "${containedMarker}" 2>/dev/null; exit 0`], cwd: cwdDir }, initializeTimeoutMs: 5_000 },
+    );
+    await containedClient.connect().catch(() => {});
+    await containedClient.disconnect().catch(() => {});
+    expect(existsSync(containedMarker)).toBe(false);
   }
 });

@@ -20,7 +20,9 @@ import { calculateRetryDelay, type AutomationRetryPolicy } from './failures.js';
 import type { AutomationJob } from './jobs.js';
 import type { AutomationRouteBinding } from './routes.js';
 import type { AutomationRun } from './runs.js';
+import type { Outcome } from '@goodvibes/judgment';
 import { readFailureTransience } from '../integrations/delivery.js';
+import { recordDecisionTruth } from '../runtime/judge.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
 import type { FeatureFlagReader } from '../runtime/feature-flags/index.js';
@@ -258,6 +260,13 @@ export class AutomationDeliveryManager {
       const retryPolicy = this.retryPolicy;
       let attemptIndex = 0;
       let lastError = '';
+      const pendingRetryTruth: Array<{
+        readonly decisionId: string;
+        readonly aspect: 'transient_network' | 'rate_limited';
+        readonly signal: number;
+        readonly outcome: Outcome;
+        readonly priorError: string;
+      }> = [];
       while (attemptIndex < Math.max(1, retryPolicy.maxAttempts)) {
         attemptIndex += 1;
         attempt = {
@@ -291,6 +300,24 @@ export class AutomationDeliveryManager {
           attempts[attempts.length - 1] = attempt;
           try { this.syncAttempt(attempt, run, 'succeeded', reply); }
           catch (error) { logger.warn('Delivery succeeded but its receipt could not be saved', { deliveryId, error: summarizeError(error) }); }
+          if (pendingRetryTruth.length > 0) {
+            for (const obs of pendingRetryTruth) {
+              recordDecisionTruth(obs.decisionId, {
+                source: 'outcome',
+                checks: [{
+                  fixture: 'live:automation-delivery-retry',
+                  aspect: obs.aspect,
+                  expected: 'yes',
+                  got: 'yes',
+                  correct: true,
+                  signal: obs.signal,
+                  outcome: obs.outcome,
+                  answers: ['yes', 'no'],
+                }],
+              }, { site: 'automation.delivery.attempt' });
+            }
+            pendingRetryTruth.length = 0;
+          }
           lastError = '';
           break;
         } catch (error) {
@@ -307,6 +334,26 @@ export class AutomationDeliveryManager {
           });
           const lastTry = attemptIndex >= Math.max(1, retryPolicy.maxAttempts);
           if (!retryable || lastTry) {
+            if (pendingRetryTruth.length > 0) {
+              for (const obs of pendingRetryTruth) {
+                if (obs.priorError.length > 0 && lastError === obs.priorError) {
+                  recordDecisionTruth(obs.decisionId, {
+                    source: 'outcome',
+                    checks: [{
+                      fixture: 'live:automation-delivery-retry',
+                      aspect: obs.aspect,
+                      expected: 'no',
+                      got: 'yes',
+                      correct: false,
+                      signal: obs.signal,
+                      outcome: obs.outcome,
+                      answers: ['yes', 'no'],
+                    }],
+                  }, { site: 'automation.delivery.attempt' });
+                }
+              }
+              pendingRetryTruth.length = 0;
+            }
             attempt = {
               ...attempt,
               status: retryable ? 'dead_lettered' : 'failed',
@@ -319,6 +366,20 @@ export class AutomationDeliveryManager {
             try { this.syncAttempt(attempt, run, 'failed', reply, lastError, retryable, attemptIndex); }
             catch (reportError) { logger.warn('Delivery failed and its failure could not be reported', { deliveryId, error: summarizeError(reportError) }); }
             break;
+          }
+          if (
+            transience.basis === 'reading'
+            && transience.decisionId
+            && (transience.aspect === 'transient_network' || transience.aspect === 'rate_limited')
+            && transience.got === 'yes'
+          ) {
+            pendingRetryTruth.push({
+              decisionId: transience.decisionId,
+              aspect: transience.aspect,
+              signal: transience.signal ?? 0.5,
+              outcome: transience.outcome ?? 'act',
+              priorError: lastError,
+            });
           }
           const delayMs = calculateRetryDelay(
             retryPolicy.delayMs,

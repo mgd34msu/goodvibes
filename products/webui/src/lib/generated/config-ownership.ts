@@ -50,6 +50,7 @@ export const DAEMON_OWNED_CONFIG_KEYS: readonly string[] = [
   "update.autoUpdateAtLaunch",
   "power.keepAwake",
   "provider.model",
+  "provider.harness",
   "provider.reasoningEffort",
   "provider.fallbackModels",
   "provider.optimizerMode",

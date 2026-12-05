@@ -3,10 +3,18 @@ import type { ModelBenchmarks } from './model-benchmarks.js';
 import type { ResolvedModelPricing } from './model-pricing.js';
 import type { ModelDefinition } from './registry-types.js';
 
+export type ModelPoolPricingResolver = (modelRef: string, providerId?: string) => ResolvedModelPricing;
+
+export interface ModelPoolCostDeps {
+  readonly resolveModelPricing?: ModelPoolPricingResolver | undefined;
+  readonly models?: readonly ModelDefinition[] | undefined;
+}
+
 export interface ModelPoolSummaryDeps {
   readonly getBenchmarks?: ((modelId: string) => ModelBenchmarks | undefined) | undefined;
   readonly getCompositeScore?: ((modelId: string) => number | undefined) | undefined;
-  readonly resolveModelPricing?: ((modelRef: string, providerId?: string) => ResolvedModelPricing) | undefined;
+  readonly resolveModelPricing?: ModelPoolPricingResolver | undefined;
+  readonly models?: readonly ModelDefinition[] | undefined;
   readonly getContextWindow?: ((provider: string, model: string) => number | undefined) | undefined;
   readonly isProviderConfigured?: ((provider: string) => boolean) | undefined;
 }
@@ -19,6 +27,8 @@ export interface ModelPoolCandidateSummary {
   readonly allowedEfforts?: readonly string[] | undefined;
   readonly defaultEffort?: string | undefined;
   readonly role?: string | undefined;
+  readonly maxCostUsdPerMTok?: number | undefined;
+  readonly exceedsCostCap?: boolean | undefined;
   readonly benchmarks?: ModelBenchmarks | undefined;
   readonly compositeScore?: number | undefined;
   readonly pricing?: {
@@ -27,6 +37,27 @@ export interface ModelPoolCandidateSummary {
     readonly outputPerMTok?: number | undefined;
   } | undefined;
   readonly contextWindow?: number | undefined;
+}
+
+export interface ModelPoolCostCheck {
+  readonly withinBudget: boolean;
+  readonly maxCostUsdPerMTok?: number | undefined;
+  readonly inputPerMTok?: number | undefined;
+  readonly unknownPricing?: boolean | undefined;
+  readonly reason?: string | undefined;
+}
+
+export interface ModelPoolCostExclusion {
+  readonly registryKey: string;
+  readonly inputPerMTok?: number | undefined;
+  readonly maxCostUsdPerMTok: number;
+  readonly unknownPricing?: boolean | undefined;
+}
+
+export interface ModelPoolFilterResult {
+  readonly models: ModelDefinition[];
+  readonly excludedByCostCap: readonly ModelPoolCostExclusion[];
+  readonly diagnostic?: string | undefined;
 }
 
 export interface PoolSelectionValidation {
@@ -41,24 +72,140 @@ export interface PoolSelectionValidation {
 function normalizeModelId(provider: string, model: string): string {
   const trimmed = model.trim();
   const prefix = `${provider.trim()}:`;
-  return trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+  return trimmed.toLowerCase().startsWith(prefix.toLowerCase()) ? trimmed.slice(prefix.length) : trimmed;
 }
 
 function entryMatches(entry: AgentModelPoolEntry, provider: string | undefined, model: string): boolean {
   const entryProvider = entry.provider.trim().toLowerCase();
   const entryModel = normalizeModelId(entry.provider, entry.model).toLowerCase();
-  const reqModelTrimmed = model.trim();
-  const colonIdx = reqModelTrimmed.indexOf(':');
-  const reqProvider = (provider ?? (colonIdx > 0 ? reqModelTrimmed.slice(0, colonIdx) : '')).trim().toLowerCase();
-  const reqModel = (colonIdx > 0 ? reqModelTrimmed.slice(colonIdx + 1) : reqModelTrimmed).trim().toLowerCase();
+  const explicitProvider = provider?.trim() ?? '';
+  const reqModelLower = model.trim().toLowerCase();
 
-  if (reqProvider && reqProvider !== entryProvider) return false;
-  return entryModel === reqModel || `${entryProvider}:${entryModel}` === reqModelTrimmed.toLowerCase();
+  if (explicitProvider) {
+    const reqProvider = explicitProvider.toLowerCase();
+    if (reqProvider !== entryProvider) return false;
+    const providerPrefix = `${reqProvider}:`;
+    const reqModel = reqModelLower.startsWith(providerPrefix)
+      ? reqModelLower.slice(providerPrefix.length).trim()
+      : reqModelLower;
+    return entryModel === reqModel || `${entryProvider}:${entryModel}` === reqModelLower;
+  }
+
+  // Provider omitted: accept exact `provider:model` qualification OR exact bare model ID
+  // (including colon-bearing IDs like `llama3.2:latest` or `openai/gpt-4o:free`), while
+  // rejecting requests explicitly qualified with a different provider (`anthropic:llama3.2:latest`).
+  return `${entryProvider}:${entryModel}` === reqModelLower || entryModel === reqModelLower;
+}
+
+/** Find the first enabled pool entry matching a provider + model reference (case-insensitive, colon-safe). */
+export function findMatchingPoolEntry(
+  pool: AgentModelPoolSettings | undefined,
+  provider: string | undefined,
+  model: string,
+): AgentModelPoolEntry | undefined {
+  if (!pool?.enabled || pool.entries.length === 0) return undefined;
+  const reqLower = model.trim().toLowerCase();
+  if (!provider?.trim()) {
+    const exactQualified = pool.entries.find(
+      (entry) => `${entry.provider.trim().toLowerCase()}:${normalizeModelId(entry.provider, entry.model).toLowerCase()}` === reqLower,
+    );
+    if (exactQualified) return exactQualified;
+  }
+  return pool.entries.find((entry) => entryMatches(entry, provider, model));
+}
+
+/** Resolve the effective per-1M-input-token cost cap for a pool entry (tighter of pool-level and entry-level caps). */
+export function resolveEffectiveMaxCostUsdPerMTok(
+  pool: AgentModelPoolSettings,
+  entry: AgentModelPoolEntry,
+): number | undefined {
+  const poolCap = pool.maxCostUsdPerMTok;
+  const entryCap = entry.maxCostUsdPerMTok;
+  if (poolCap !== undefined && entryCap !== undefined) return Math.min(poolCap, entryCap);
+  return entryCap ?? poolCap;
+}
+
+interface ResolvedCandidateCost {
+  readonly inputPerMTok?: number | undefined;
+  readonly unknownPricing: boolean;
+}
+
+function resolveCandidateCost(
+  resolvedPricing: ResolvedModelPricing | undefined,
+  modelDef: ModelDefinition | undefined,
+): ResolvedCandidateCost {
+  if (resolvedPricing?.status === 'priced') {
+    return { inputPerMTok: resolvedPricing.rates.inputPerMTok, unknownPricing: false };
+  }
+  if (resolvedPricing?.status === 'subscription') {
+    return { inputPerMTok: 0, unknownPricing: false };
+  }
+  if (modelDef?.local === true || modelDef?.tier === 'free' || modelDef?.tier === 'subscription') {
+    return { inputPerMTok: 0, unknownPricing: false };
+  }
+  if (modelDef?.pricing && Number.isFinite(modelDef.pricing.input)) {
+    return { inputPerMTok: modelDef.pricing.input, unknownPricing: false };
+  }
+  return { unknownPricing: true };
+}
+
+/** Check whether a pool entry's priced input cost satisfies its effective `maxCostUsdPerMTok` cap. */
+export function checkModelPoolCostCap(
+  pool: AgentModelPoolSettings,
+  entry: AgentModelPoolEntry,
+  resolvedPricing?: ResolvedModelPricing | undefined,
+  modelDef?: ModelDefinition | undefined,
+): ModelPoolCostCheck {
+  const cap = resolveEffectiveMaxCostUsdPerMTok(pool, entry);
+  if (cap === undefined) return { withinBudget: true };
+  const modelId = normalizeModelId(entry.provider, entry.model);
+  const registryKey = `${entry.provider}:${modelId}`;
+  const { inputPerMTok, unknownPricing } = resolveCandidateCost(resolvedPricing, modelDef);
+  if (unknownPricing || inputPerMTok === undefined) {
+    return {
+      withinBudget: false,
+      maxCostUsdPerMTok: cap,
+      unknownPricing: true,
+      reason: `Model "${registryKey}" has unknown pricing and cannot be verified against agents.modelPool maxCostUsdPerMTok cap of $${cap.toFixed(2)}/1M tokens. Configure pricing in pricing.modelPrices or raise/remove maxCostUsdPerMTok.`,
+    };
+  }
+  if (inputPerMTok > cap) {
+    return {
+      withinBudget: false,
+      maxCostUsdPerMTok: cap,
+      inputPerMTok,
+      reason: `Model "${registryKey}" costs $${inputPerMTok.toFixed(2)}/1M input tokens, exceeding agents.modelPool maxCostUsdPerMTok cap of $${cap.toFixed(2)}/1M tokens.`,
+    };
+  }
+  return {
+    withinBudget: true,
+    maxCostUsdPerMTok: cap,
+    inputPerMTok,
+  };
+}
+
+function findMatchingModelDef(
+  entry: AgentModelPoolEntry,
+  models: readonly ModelDefinition[] | undefined,
+): ModelDefinition | undefined {
+  if (!models) return undefined;
+  return models.find((m) => entryMatches(entry, m.provider, m.id));
+}
+
+function formatAllExceededDiagnostic(excluded: readonly ModelPoolCostExclusion[]): string {
+  const details = excluded
+    .map((item) =>
+      item.unknownPricing || item.inputPerMTok === undefined
+        ? `${item.registryKey} (unknown pricing; configure pricing.modelPrices or remove/raise maxCostUsdPerMTok cap of $${item.maxCostUsdPerMTok.toFixed(2)}/1M tok)`
+        : `${item.registryKey} ($${item.inputPerMTok.toFixed(2)} > $${item.maxCostUsdPerMTok.toFixed(2)}/1M tok)`,
+    )
+    .join(', ');
+  return `All ${excluded.length} candidate model(s) in agents.modelPool exceed maxCostUsdPerMTok: ${details}.`;
 }
 
 /**
  * Enrich every entry in `agents.modelPool` with live ZeroEval benchmarks,
- * pricing, and context window facts so an orchestrator can pick intelligently.
+ * pricing, cost-cap status, and context window facts so an orchestrator can pick intelligently.
  */
 export function summarizeModelPool(
   pool: AgentModelPoolSettings,
@@ -82,6 +229,8 @@ export function summarizeModelPool(
             : {}),
         }
       : undefined;
+    const modelDef = findMatchingModelDef(entry, deps.models);
+    const costCheck = checkModelPoolCostCap(pool, entry, resolvedPricing, modelDef);
     const contextWindow = deps.getContextWindow?.(entry.provider, modelId);
     const configured = deps.isProviderConfigured ? deps.isProviderConfigured(entry.provider) : true;
     return {
@@ -92,6 +241,8 @@ export function summarizeModelPool(
       ...(entry.allowedEfforts ? { allowedEfforts: entry.allowedEfforts } : {}),
       ...(entry.defaultEffort ? { defaultEffort: entry.defaultEffort } : {}),
       ...(entry.role ? { role: entry.role } : {}),
+      ...(costCheck.maxCostUsdPerMTok !== undefined ? { maxCostUsdPerMTok: costCheck.maxCostUsdPerMTok } : {}),
+      ...(!costCheck.withinBudget ? { exceedsCostCap: true } : {}),
       ...(benchmarks ? { benchmarks } : {}),
       ...(compositeScore !== undefined ? { compositeScore } : {}),
       ...(pricing ? { pricing } : {}),
@@ -102,8 +253,8 @@ export function summarizeModelPool(
 
 /**
  * Host-side validation of a subagent model + effort choice against the owner's
- * configured `agents.modelPool`. Never trusts model-supplied arbitrary targets
- * when the pool is enabled.
+ * configured `agents.modelPool`, including `maxCostUsdPerMTok` budget caps.
+ * Never trusts model-supplied arbitrary targets when the pool is enabled.
  */
 export function validateModelPoolSelection(
   pool: AgentModelPoolSettings,
@@ -112,6 +263,7 @@ export function validateModelPoolSelection(
     readonly model?: string | undefined;
     readonly reasoningEffort?: string | undefined;
   },
+  deps: ModelPoolCostDeps = {},
 ): PoolSelectionValidation {
   if (!pool.enabled || pool.entries.length === 0) {
     return {
@@ -122,9 +274,39 @@ export function validateModelPoolSelection(
     };
   }
 
+  const checkEntryCost = (entry: AgentModelPoolEntry): ModelPoolCostCheck => {
+    const modelId = normalizeModelId(entry.provider, entry.model);
+    const registryKey = `${entry.provider}:${modelId}`;
+    const resolvedPricing = deps.resolveModelPricing?.(registryKey, entry.provider);
+    const modelDef = findMatchingModelDef(entry, deps.models);
+    return checkModelPoolCostCap(pool, entry, resolvedPricing, modelDef);
+  };
+
   if (!requested.model) {
-    // Default to the first configured pool entry when none was specified.
-    const fallback = pool.entries[0]!;
+    // Default to the first configured pool entry that satisfies maxCostUsdPerMTok.
+    const excluded: ModelPoolCostExclusion[] = [];
+    let fallback: AgentModelPoolEntry | undefined;
+    for (const entry of pool.entries) {
+      const costCheck = checkEntryCost(entry);
+      if (!costCheck.withinBudget) {
+        const modelId = normalizeModelId(entry.provider, entry.model);
+        excluded.push({
+          registryKey: `${entry.provider}:${modelId}`,
+          ...(costCheck.inputPerMTok !== undefined ? { inputPerMTok: costCheck.inputPerMTok } : {}),
+          maxCostUsdPerMTok: costCheck.maxCostUsdPerMTok!,
+          ...(costCheck.unknownPricing ? { unknownPricing: true } : {}),
+        });
+        continue;
+      }
+      fallback = entry;
+      break;
+    }
+    if (!fallback) {
+      return {
+        allowed: false,
+        reason: formatAllExceededDiagnostic(excluded),
+      };
+    }
     const effort = requested.reasoningEffort ?? fallback.defaultEffort;
     if (effort && fallback.allowedEfforts && fallback.allowedEfforts.length > 0 && !fallback.allowedEfforts.includes(effort)) {
       return {
@@ -141,12 +323,20 @@ export function validateModelPoolSelection(
     };
   }
 
-  const matched = pool.entries.find((entry) => entryMatches(entry, requested.provider, requested.model!));
+  const matched = findMatchingPoolEntry(pool, requested.provider, requested.model);
   if (!matched) {
     const allowedList = pool.entries.map((e) => `${e.provider}:${normalizeModelId(e.provider, e.model)}`).join(', ');
     return {
       allowed: false,
       reason: `Model "${requested.provider ? `${requested.provider}:` : ''}${requested.model}" is not in the owner's configured agents.modelPool. Permitted pool models: ${allowedList}.`,
+    };
+  }
+
+  const costCheck = checkEntryCost(matched);
+  if (!costCheck.withinBudget) {
+    return {
+      allowed: false,
+      reason: costCheck.reason,
     };
   }
 
@@ -168,16 +358,55 @@ export function validateModelPoolSelection(
 }
 
 /**
- * Filter a catalog model list down to models authorized by `agents.modelPool`.
+ * Filter a catalog model list down to models authorized by `agents.modelPool`
+ * and within `maxCostUsdPerMTok`, returning diagnostics when candidates are excluded by budget.
+ */
+export function filterModelsByPoolWithDiagnostics(
+  models: readonly ModelDefinition[],
+  pool: AgentModelPoolSettings,
+  deps: Pick<ModelPoolCostDeps, 'resolveModelPricing'> = {},
+): ModelPoolFilterResult {
+  if (!pool.enabled || pool.entries.length === 0) {
+    return { models: [...models], excludedByCostCap: [] };
+  }
+  const kept: ModelDefinition[] = [];
+  const excludedByCostCap: ModelPoolCostExclusion[] = [];
+  for (const model of models) {
+    const entry = pool.entries.find((candidate) => entryMatches(candidate, model.provider, model.id));
+    if (!entry) continue;
+    const resolvedPricing = deps.resolveModelPricing?.(model.registryKey, model.provider);
+    const costCheck = checkModelPoolCostCap(pool, entry, resolvedPricing, model);
+    if (!costCheck.withinBudget) {
+      excludedByCostCap.push({
+        registryKey: model.registryKey,
+        ...(costCheck.inputPerMTok !== undefined ? { inputPerMTok: costCheck.inputPerMTok } : {}),
+        maxCostUsdPerMTok: costCheck.maxCostUsdPerMTok!,
+        ...(costCheck.unknownPricing ? { unknownPricing: true } : {}),
+      });
+      continue;
+    }
+    kept.push(model);
+  }
+  const diagnostic = kept.length === 0 && excludedByCostCap.length > 0
+    ? formatAllExceededDiagnostic(excludedByCostCap)
+    : undefined;
+  return {
+    models: kept,
+    excludedByCostCap,
+    ...(diagnostic ? { diagnostic } : {}),
+  };
+}
+
+/**
+ * Filter a catalog model list down to models authorized by `agents.modelPool`
+ * (including `maxCostUsdPerMTok` budget caps).
  */
 export function filterModelsByPool(
   models: readonly ModelDefinition[],
   pool: AgentModelPoolSettings,
+  deps: Pick<ModelPoolCostDeps, 'resolveModelPricing'> = {},
 ): ModelDefinition[] {
-  if (!pool.enabled || pool.entries.length === 0) return [...models];
-  return models.filter((model) =>
-    pool.entries.some((entry) => entryMatches(entry, model.provider, model.id)),
-  );
+  return filterModelsByPoolWithDiagnostics(models, pool, deps).models;
 }
 
 /**
@@ -189,8 +418,13 @@ export function formatModelPoolPromptBlock(summaries: readonly ModelPoolCandidat
   const lines = [
     'Subagent Model Pool (owner-configured): choose model + reasoningEffort to match task complexity and cost:',
   ];
+  const configuredExcludedByCost: ModelPoolCandidateSummary[] = [];
   for (const s of summaries) {
     if (!s.configured) continue;
+    if (s.exceedsCostCap) {
+      configuredExcludedByCost.push(s);
+      continue;
+    }
     const parts: string[] = [`- ${s.registryKey}`];
     if (s.role) parts.push(`[${s.role}]`);
     if (s.benchmarks) {
@@ -208,12 +442,25 @@ export function formatModelPoolPromptBlock(summaries: readonly ModelPoolCandidat
     } else if (s.pricing?.status === 'subscription') {
       parts.push('subscription');
     }
+    if (s.maxCostUsdPerMTok !== undefined) {
+      parts.push(`cap <= $${s.maxCostUsdPerMTok.toFixed(2)}/1M tok`);
+    }
     if (s.allowedEfforts?.length) {
       parts.push(`efforts: ${s.allowedEfforts.join('|')}`);
     } else if (s.defaultEffort) {
       parts.push(`defaultEffort: ${s.defaultEffort}`);
     }
     lines.push(parts.join(' · '));
+  }
+  if (lines.length === 1 && configuredExcludedByCost.length > 0) {
+    const details = configuredExcludedByCost
+      .map((s) =>
+        s.pricing?.inputPerMTok !== undefined
+          ? `${s.registryKey} ($${s.pricing.inputPerMTok.toFixed(2)} > $${(s.maxCostUsdPerMTok ?? 0).toFixed(2)}/1M tok)`
+          : `${s.registryKey} (unknown pricing; cap $${(s.maxCostUsdPerMTok ?? 0).toFixed(2)}/1M tok)`,
+      )
+      .join(', ');
+    return `Subagent Model Pool (owner-configured): all ${configuredExcludedByCost.length} configured candidate model(s) exceed maxCostUsdPerMTok: ${details}.`;
   }
   return lines.length > 1 ? lines.join('\n') : '';
 }

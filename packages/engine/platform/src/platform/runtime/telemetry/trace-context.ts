@@ -7,6 +7,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { registerNativeTraceContextProvider } from '@goodvibes/engine/transport-core';
+import { registerJudgmentTraceHeaderProvider } from '@goodvibes/judgment';
 import type { Span } from './types.js';
 
 const TRACEPARENT_V00_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
@@ -251,4 +252,12 @@ registerNativeTraceContextProvider(() => {
     traceFlags: ctx.sampled ? 1 : 0,
     ...(tracestate ? { traceState: { serialize: () => tracestate } } : {}),
   };
+});
+
+// Register W3C trace header injection for outbound @goodvibes/judgment requests
+// so Jev decision calls carry traceparent/tracestate without creating a package cycle.
+registerJudgmentTraceHeaderProvider(() => {
+  const headers: Record<string, string> = {};
+  injectTraceContextHeaders(headers);
+  return Object.keys(headers).length > 0 ? headers : undefined;
 });

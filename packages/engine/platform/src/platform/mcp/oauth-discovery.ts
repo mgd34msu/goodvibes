@@ -264,9 +264,10 @@ function normalizeOAuthIdentifierUrl(rawUrl: string, allowQuery: boolean): strin
   if (parsed.username || parsed.password || parsed.hash) return null;
   if (!allowQuery && parsed.search) return null;
 
-  const schemeEnd = rawUrl.indexOf('://');
-  const afterAuthority = schemeEnd >= 0 ? rawUrl.indexOf('/', schemeEnd + 3) : -1;
-  const rawPath = afterAuthority >= 0 ? rawUrl.slice(afterAuthority).split('?')[0] ?? '' : '';
+  const beforeQuery = rawUrl.split('?', 1)[0] ?? rawUrl;
+  const schemeEnd = beforeQuery.indexOf('://');
+  const afterAuthority = schemeEnd >= 0 ? beforeQuery.indexOf('/', schemeEnd + 3) : -1;
+  const rawPath = afterAuthority >= 0 ? beforeQuery.slice(afterAuthority) : '';
   if (rawPath) {
     for (const seg of rawPath.split('/')) {
       if (!seg) continue;
@@ -429,6 +430,19 @@ export function buildAuthorizationServerMetadataCandidates(issuerUrl: string): r
     `${parsed.origin}/.well-known/oauth-authorization-server`,
     `${parsed.origin}/.well-known/openid-configuration`,
   ];
+}
+
+/**
+ * Verify that a stored OAuth token's `resource` identifier matches the target
+ * MCP server URL per RFC 9728 §3.3 (preventing cross-origin / cross-project
+ * Bearer token exfiltration when two configs share the same MCP server name).
+ */
+export function oauthTokenMatchesServerUrl(tokenResource: string, serverUrl: string): boolean {
+  const actualNormalized = normalizeOAuthIdentifierUrl(tokenResource, true);
+  const expectedWithQuery = normalizeOAuthIdentifierUrl(serverUrl, true);
+  const expectedWithoutQuery = expectedWithQuery ? expectedWithQuery.split('?', 1)[0]! : null;
+  if (!actualNormalized) return false;
+  return actualNormalized === expectedWithQuery || actualNormalized === expectedWithoutQuery;
 }
 
 function parseProtectedResourceMetadata(body: unknown, expectedResourceUrl: string): McpProtectedResourceMetadata {

@@ -1,8 +1,8 @@
 /** Provision pinned local TTS and STT artifacts with checksum verification.
  * Completed components are reused; failures report their component and reason.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { withProcessLock } from '../../utils/process-lock.js';
@@ -15,9 +15,10 @@ import {
   DEFAULT_WHISPER_MODEL,
   PIPER_ENGINES,
   WHISPER_ENGINES,
-  WHISPER_UNSUPPORTED_REASON,
   currentVoicePlatform,
+  formatUnsupportedVoicePlatformReason,
   piperProvisionBytes,
+  resolveVoicePlatform,
   type PiperEngineManifest,
   type PiperVoiceManifest,
   type WhisperEngineManifest,
@@ -75,6 +76,51 @@ export function resolveManagedVoicePaths(managedRoot: string, platform?: VoicePl
     whisperBinary: join(enginesDir, whisperRelPath),
     whisperModel: join(modelsDir, `${DEFAULT_WHISPER_MODEL.id}.bin`),
   };
+}
+
+/**
+ * Resolve the dynamic-library search directories for a managed engine tree
+ * (`LD_LIBRARY_PATH` on Linux, `DYLD_LIBRARY_PATH` / `DYLD_FALLBACK_LIBRARY_PATH` on macOS).
+ */
+export function resolveManagedLibraryDirs(
+  managedRoot: string,
+  engine: 'piper' | 'whisper-cpp',
+  platform?: VoicePlatform | null,
+): readonly string[] {
+  const resolved = platform === undefined ? currentVoicePlatform() : platform;
+  const enginesDir = join(managedRoot, 'engines');
+  const manifest = engine === 'piper'
+    ? (resolved ? PIPER_ENGINES[resolved] : undefined)
+    : (resolved ? WHISPER_ENGINES[resolved] : undefined);
+  const relDirs = manifest?.libraryRelDirs;
+  if (relDirs && relDirs.length > 0) {
+    return relDirs.map((rel) => join(enginesDir, rel));
+  }
+  const paths = resolveManagedVoicePaths(managedRoot, resolved);
+  return [dirname(engine === 'piper' ? paths.piperBinary : paths.whisperBinary)];
+}
+
+export interface VoiceTargetOverride {
+  readonly platform: string;
+  readonly arch: string;
+}
+
+function resolveProvisionTarget(options: {
+  readonly platform?: VoicePlatform | null | undefined;
+  readonly target?: VoiceTargetOverride | undefined;
+}): { readonly platform: VoicePlatform | null; readonly label: string } {
+  if (options.platform !== undefined) {
+    const label = options.platform ?? (options.target ? `${options.target.platform}-${options.target.arch}` : `${process.platform}-${process.arch}`);
+    return { platform: options.platform, label };
+  }
+  if (options.target !== undefined) {
+    return {
+      platform: resolveVoicePlatform(options.target.platform, options.target.arch),
+      label: `${options.target.platform}-${options.target.arch}`,
+    };
+  }
+  const current = currentVoicePlatform();
+  return { platform: current, label: current ?? `${process.platform}-${process.arch}` };
 }
 
 /** Read the install stamp, or null when absent/corrupt. */
@@ -153,10 +199,29 @@ export type ArchiveExtractor = (archivePath: string, destDir: string) => Promise
 
 const defaultExtractor: ArchiveExtractor = async (archivePath, destDir) => {
   mkdirSync(destDir, { recursive: true });
-  const proc = Bun.spawn(['tar', '-xzf', archivePath, '-C', destDir], { stdout: 'pipe', stderr: 'pipe' });
-  const code = await proc.exited;
+  const listProc = Bun.spawn(['tar', '-tzf', archivePath], { stdout: 'pipe', stderr: 'pipe' });
+  const [listCode, listStdout, listStderr] = await Promise.all([
+    listProc.exited,
+    new Response(listProc.stdout).text(),
+    new Response(listProc.stderr).text(),
+  ]);
+  if (listCode !== 0) {
+    throw new Error(`tar list failed (exit ${listCode}): ${listStderr.slice(0, 500)}`);
+  }
+  for (const entry of listStdout.split(/\r?\n/)) {
+    if (entry.length === 0) continue;
+    const normalized = entry.replace(/\\/g, '/');
+    if (entry.includes('\0') || normalized.startsWith('/') || normalized.split('/').includes('..')) {
+      throw new Error(`tar archive contains unsafe path entry: ${entry}`);
+    }
+  }
+  const proc = Bun.spawn(['tar', '--no-same-owner', '-xzf', archivePath, '-C', destDir], { stdout: 'pipe', stderr: 'pipe' });
+  const [code, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stderr).text(),
+  ]);
   if (code !== 0) {
-    throw new Error(`tar extract failed (exit ${code}): ${(await new Response(proc.stderr).text()).slice(0, 500)}`);
+    throw new Error(`tar extract failed (exit ${code}): ${stderr.slice(0, 500)}`);
   }
 };
 
@@ -169,6 +234,8 @@ export interface VoiceProvisionOptions {
   readonly extractArchive?: ArchiveExtractor | undefined;
   /** Override the detected platform (tests). */
   readonly platform?: VoicePlatform | null | undefined;
+  /** Override raw OS platform + CPU arch for target resolution and diagnostics (tests). */
+  readonly target?: VoiceTargetOverride | undefined;
   /** Override the pinned engine manifest (tests / staged rollouts). */
   readonly engineOverride?: PiperEngineManifest | undefined;
   /** Override the pinned default voice manifest (tests / staged rollouts). */
@@ -181,7 +248,7 @@ export interface VoiceProvisionOptions {
 
 /** Provision the managed local voice runtime: the piper TTS half and the whisper STT half, each on its own. */
 async function provisionLocalVoiceRuntimeLocked(options: VoiceProvisionOptions): Promise<VoiceProvisionResult> {
-  const platform = options.platform === undefined ? currentVoicePlatform() : options.platform;
+  const { platform: resolvedPlatform, label: targetLabel } = resolveProvisionTarget(options);
   const emit = (
     component: string,
     phase: ProvisionPhase,
@@ -196,7 +263,6 @@ async function provisionLocalVoiceRuntimeLocked(options: VoiceProvisionOptions):
       ...(bytes?.bytesDone !== undefined ? { bytesDone: bytes.bytesDone } : {}),
     });
   };
-  const resolvedPlatform = platform ?? null;
   const paths = resolveManagedVoicePaths(options.managedRoot, resolvedPlatform);
   const components: VoiceComponentOutcome[] = [];
   const extractArchive = options.extractArchive ?? defaultExtractor;
@@ -209,7 +275,7 @@ async function provisionLocalVoiceRuntimeLocked(options: VoiceProvisionOptions):
       fetchImpl: options.fetchImpl,
       signal: options.signal,
       onProgress: (phase, message, bytesDone) => emit(id, phase, message, {
-        bytesTotal: spec.bytes,
+        ...(spec.bytes > 0 ? { bytesTotal: spec.bytes } : {}),
         ...(bytesDone !== undefined ? { bytesDone } : {}),
       }),
     });
@@ -223,10 +289,18 @@ async function provisionLocalVoiceRuntimeLocked(options: VoiceProvisionOptions):
 
   // The halves share nothing but the managed root: speech-to-text (what the
   // wake word and dictation need) never waits on, or fails with, text-to-speech.
-  const tts = await provisionPiperTts({ options, platform: resolvedPlatform, paths, priorStamp, components, extractArchive, download, emit });
+  const tts = await provisionPiperTts({ options, platform: resolvedPlatform, targetLabel, paths, priorStamp, components, extractArchive, download, emit });
   const whisperOutcome = resolvedPlatform
-    ? await provisionWhisperStt({ options, platform: resolvedPlatform, paths, priorStamp, components, extractArchive, download, emit })
-    : { stt: { engine: 'whisper-cpp' as const, state: 'unsupported-platform' as const, reason: WHISPER_UNSUPPORTED_REASON }, installedEngineVersion: null, installedModelId: null };
+    ? await provisionWhisperStt({ options, platform: resolvedPlatform, targetLabel, paths, priorStamp, components, extractArchive, download, emit })
+    : {
+        stt: {
+          engine: 'whisper-cpp' as const,
+          state: 'unsupported-platform' as const,
+          reason: formatUnsupportedVoicePlatformReason('whisper-cpp', targetLabel),
+        },
+        installedEngineVersion: null,
+        installedModelId: null,
+      };
 
   // Stamp the installed versions so a later manifest bump knows to replace. A
   // half that did not install this run keeps what the prior stamp recorded.
@@ -247,6 +321,7 @@ async function provisionLocalVoiceRuntimeLocked(options: VoiceProvisionOptions):
 
 interface ProvisionHalfContext {
   readonly options: VoiceProvisionOptions;
+  readonly targetLabel: string;
   readonly paths: ManagedVoicePaths;
   readonly priorStamp: VoiceInstallStamp | null;
   readonly components: VoiceComponentOutcome[];
@@ -264,13 +339,14 @@ interface PiperProvisionOutcome {
 
 /** Provision the TTS half: the default piper voice and the pinned piper engine. */
 async function provisionPiperTts(ctx: ProvisionHalfContext & { readonly platform: VoicePlatform | null }): Promise<PiperProvisionOutcome> {
-  const { options, platform, paths, priorStamp, components, extractArchive, download, emit } = ctx;
+  const { options, platform, targetLabel, paths, priorStamp, components, extractArchive, download, emit } = ctx;
   const engine = options.engineOverride ?? (platform ? PIPER_ENGINES[platform] : undefined);
   const voice = options.voiceOverride ?? DEFAULT_PIPER_VOICE;
   const unprovisioned = (tts: VoiceProvisionResult['tts']): PiperProvisionOutcome => ({ tts, installedEngineVersion: null, installedVoiceId: null });
   if (!platform || !engine) {
-    emit('piper-engine', 'error', 'no pinned piper build for this platform');
-    return unprovisioned({ engine: 'piper', state: 'unsupported-platform', reason: `No pinned, checksum-verified piper build for platform "${platform ?? `${process.platform}/${process.arch}`}".` });
+    const reason = formatUnsupportedVoicePlatformReason('piper', targetLabel);
+    emit('piper-engine', 'error', reason);
+    return unprovisioned({ engine: 'piper', state: 'unsupported-platform', reason });
   }
 
   // 1. Default voice (onnx + json), then 2. the engine archive.
@@ -294,7 +370,10 @@ async function provisionPiperTts(ctx: ProvisionHalfContext & { readonly platform
   if (needsExtract) {
     try {
       emit('piper-engine', 'extract', versionChanged ? `updating piper engine ${priorStamp?.engineVersion} -> ${engine.version}` : 'extracting piper engine');
-      await extractEngineAtomically(paths.enginesDir, paths.piperArchive, engine.binaryRelPath, extractArchive);
+      await extractEngineAtomically(paths.enginesDir, paths.piperArchive, engine.binaryRelPath, extractArchive, {
+        ...(engine.helperBinaryRelPaths !== undefined ? { helperBinaryRelPaths: engine.helperBinaryRelPaths } : {}),
+        platform,
+      });
     } catch (error) {
       const message = summarizeError(error);
       emit('piper-engine', 'error', message);
@@ -331,13 +410,17 @@ interface WhisperProvisionOutcome {
  * against the current pin.
  */
 async function provisionWhisperStt(ctx: ProvisionHalfContext & { readonly platform: VoicePlatform }): Promise<WhisperProvisionOutcome> {
-  const { options, platform, paths, priorStamp, components, extractArchive, download, emit } = ctx;
+  const { options, platform, targetLabel, paths, priorStamp, components, extractArchive, download, emit } = ctx;
   const whisper = options.whisperOverride ?? WHISPER_ENGINES[platform];
   const model = options.whisperModelOverride ?? DEFAULT_WHISPER_MODEL;
   const unprovisioned = (stt: VoiceProvisionResult['stt']): WhisperProvisionOutcome =>
     ({ stt, installedEngineVersion: null, installedModelId: null });
   if (!whisper) {
-    return unprovisioned({ engine: 'whisper-cpp', state: 'unsupported-platform', reason: WHISPER_UNSUPPORTED_REASON });
+    return unprovisioned({
+      engine: 'whisper-cpp',
+      state: 'unsupported-platform',
+      reason: formatUnsupportedVoicePlatformReason('whisper-cpp', targetLabel),
+    });
   }
 
   const bundle = await download('whisper-engine', whisper.bundle, paths.whisperArchive);
@@ -357,7 +440,10 @@ async function provisionWhisperStt(ctx: ProvisionHalfContext & { readonly platfo
   if (!isUsableBinary(paths.whisperBinary) || versionChanged || !bundle.skipped) {
     try {
       emit('whisper-engine', 'extract', versionChanged ? `updating whisper engine ${priorStamp?.sttEngineVersion} -> ${whisper.version}` : 'extracting whisper engine');
-      await extractEngineAtomically(paths.enginesDir, paths.whisperArchive, whisper.binaryRelPath, extractArchive);
+      await extractEngineAtomically(paths.enginesDir, paths.whisperArchive, whisper.binaryRelPath, extractArchive, {
+        ...(whisper.helperBinaryRelPaths !== undefined ? { helperBinaryRelPaths: whisper.helperBinaryRelPaths } : {}),
+        platform,
+      });
     } catch (error) {
       const message = summarizeError(error);
       emit('whisper-engine', 'error', message);
@@ -378,35 +464,185 @@ async function provisionWhisperStt(ctx: ProvisionHalfContext & { readonly platfo
   };
 }
 
-/** A binary is usable when it exists, is non-empty, and is executable. */
+/** A binary is usable when it exists as a non-empty, executable regular file (never a symlink). */
 function isUsableBinary(path: string): boolean {
   try {
-    const stat = statSync(path);
-    return stat.isFile() && stat.size > 0 && (stat.mode & 0o111) !== 0;
+    const stat = lstatSync(path);
+    return !stat.isSymbolicLink() && stat.isFile() && stat.size > 0 && (stat.mode & 0o111) !== 0;
   } catch {
     return false;
   }
 }
 
+export interface ExtractEngineOptions {
+  /** Additional helper binaries relative to the extract root that should be marked 0o755 when present. */
+  readonly helperBinaryRelPaths?: readonly string[] | undefined;
+  /** Target platform (for platform-specific shared library normalization). */
+  readonly platform?: VoicePlatform | null | undefined;
+}
+
+function isSharedLibraryName(name: string): boolean {
+  return name.endsWith('.dylib') || name.endsWith('.so') || /\.so(?:\.\d+)+$/.test(name);
+}
+
+function isWithinRoot(candidatePath: string, rootRealPath: string): boolean {
+  const rel = relative(rootRealPath, candidatePath);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function assertRegularDirChain(baseDir: string, relDir: string): boolean {
+  const normalized = relDir.replace(/\\/g, '/');
+  if (isAbsolute(normalized)) return false;
+  const parts = normalized.split('/').filter((part) => part.length > 0 && part !== '.');
+  let cur = baseDir;
+  for (const part of parts) {
+    if (part === '..') return false;
+    cur = join(cur, part);
+    try {
+      const stat = lstatSync(cur);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Atomic engine extraction: untar into a TEMP directory, verify the expected
- * binary exists non-empty and executable, then swap the extracted tree into
- * place (old tree renamed aside and removed). A kill mid-tar can never leave a
- * truncated binary at the final path reporting 'provisioned', the exact
+ * Recursively inspect an extracted archive tree using `lstatSync` and reject any
+ * symlink (resolved or dangling) whose target escapes `realpathSync(rootDir)`.
+ */
+function validateExtractedTree(rootDir: string): void {
+  const rootStat = lstatSync(rootDir);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new Error(`extracted root is not a regular directory: ${rootDir}`);
+  }
+  const rootReal = realpathSync(rootDir);
+  const walk = (dir: string): void => {
+    const dirReal = realpathSync(dir);
+    if (!isWithinRoot(dirReal, rootReal)) {
+      throw new Error(`extracted directory escapes extraction root: ${relative(rootDir, dir)}`);
+    }
+    for (const entry of readdirSync(dir)) {
+      const entryPath = join(dir, entry);
+      const stat = lstatSync(entryPath);
+      if (stat.isSymbolicLink()) {
+        const linkTarget = readlinkSync(entryPath);
+        const relEntry = relative(rootDir, entryPath);
+        if (isAbsolute(linkTarget)) {
+          throw new Error(`extracted archive contains absolute symlink: ${relEntry} -> ${linkTarget}`);
+        }
+        const lexicalTarget = resolve(dirReal, linkTarget);
+        if (!isWithinRoot(lexicalTarget, rootReal)) {
+          throw new Error(`extracted archive contains symlink escaping extraction root: ${relEntry} -> ${linkTarget}`);
+        }
+        let resolvedTarget: string;
+        try {
+          resolvedTarget = realpathSync(entryPath);
+        } catch (error) {
+          throw new Error(`extracted archive contains dangling or unresolvable symlink: ${relEntry} -> ${linkTarget} (${summarizeError(error)})`);
+        }
+        if (!isWithinRoot(resolvedTarget, rootReal)) {
+          throw new Error(`extracted archive symlink resolves outside extraction root: ${relEntry} -> ${resolvedTarget}`);
+        }
+        continue;
+      }
+      if (stat.isDirectory()) {
+        walk(entryPath);
+      }
+    }
+  };
+  walk(rootDir);
+}
+
+/** Ensure extracted binaries and bundled shared libraries carry 0o755 permission bits (regular files only, never following symlinks). */
+function normalizeExtractedPermissions(
+  tmpDir: string,
+  topDir: string,
+  binaryRelPath: string,
+  helperBinaryRelPaths?: readonly string[] | undefined,
+): void {
+  if (!assertRegularDirChain(tmpDir, dirname(binaryRelPath))) {
+    throw new Error(`extracted archive binary path traverses a symlink or missing directory: ${binaryRelPath}`);
+  }
+  const extractedBinary = join(tmpDir, binaryRelPath);
+  let binaryStat: ReturnType<typeof lstatSync>;
+  try {
+    binaryStat = lstatSync(extractedBinary);
+  } catch {
+    throw new Error(`extracted archive is missing a usable binary at ${binaryRelPath}`);
+  }
+  if (binaryStat.isSymbolicLink() || !binaryStat.isFile() || binaryStat.size === 0) {
+    throw new Error(`extracted archive binary at ${binaryRelPath} must be a non-empty regular file`);
+  }
+  chmodSync(extractedBinary, 0o755);
+
+  for (const helperRel of helperBinaryRelPaths ?? []) {
+    if (!assertRegularDirChain(tmpDir, dirname(helperRel))) continue;
+    const helperPath = join(tmpDir, helperRel);
+    try {
+      const helperStat = lstatSync(helperPath);
+      if (!helperStat.isSymbolicLink() && helperStat.isFile() && helperStat.size > 0) {
+        chmodSync(helperPath, 0o755);
+      }
+    } catch {
+      // Optional helper not present in this archive layout.
+    }
+  }
+
+  for (const libRelDir of [topDir, `${topDir}/lib`]) {
+    if (!assertRegularDirChain(tmpDir, libRelDir)) continue;
+    const libDir = join(tmpDir, libRelDir);
+    let entries: string[];
+    try {
+      entries = readdirSync(libDir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!isSharedLibraryName(entry)) continue;
+      const entryPath = join(libDir, entry);
+      try {
+        const entryStat = lstatSync(entryPath);
+        if (!entryStat.isSymbolicLink() && entryStat.isFile()) {
+          chmodSync(entryPath, 0o755);
+        }
+      } catch {
+        // Ignore unreadable entries; binary check runs next.
+      }
+    }
+  }
+}
+
+/**
+ * Atomic engine extraction: untar into a TEMP directory, validate the extracted
+ * tree contains no escaping symlinks, enforce 0o755 executable permission bits
+ * on the main binary + helpers + shared libs (regular files only), verify the
+ * expected binary exists non-empty and executable, then swap the extracted tree
+ * into place (old tree renamed aside and removed). A kill mid-tar can never
+ * leave a truncated binary at the final path reporting 'provisioned', the exact
  * partial-artifact class the download side already prevents via temp+rename.
  */
 export async function extractEngineAtomically(
   enginesDir: string,
   archivePath: string,
   binaryRelPath: string,
-  extractArchive: ArchiveExtractor,
+  extractArchive: ArchiveExtractor = defaultExtractor,
+  options?: ExtractEngineOptions,
 ): Promise<void> {
-  const topDir = binaryRelPath.split('/')[0]!; // the archive's root dir (e.g. 'piper', 'whisper')
+  const normalizedRelPath = binaryRelPath.replace(/\\/g, '/');
+  const topDir = normalizedRelPath.split('/')[0] ?? '';
+  if (!topDir || topDir === '.' || topDir === '..' || isAbsolute(normalizedRelPath) || normalizedRelPath.split('/').includes('..')) {
+    throw new Error(`unsafe binaryRelPath: ${binaryRelPath}`);
+  }
   const finalTree = join(enginesDir, topDir);
   const tmpDir = join(enginesDir, `.extract-${Date.now().toString(36)}`);
   try {
     mkdirSync(tmpDir, { recursive: true });
     await extractArchive(archivePath, tmpDir);
+    const extractedTopDir = join(tmpDir, topDir);
+    validateExtractedTree(extractedTopDir);
+    normalizeExtractedPermissions(tmpDir, topDir, binaryRelPath, options?.helperBinaryRelPaths);
     const extractedBinary = join(tmpDir, binaryRelPath);
     if (!isUsableBinary(extractedBinary)) {
       throw new Error(`extracted archive is missing a usable binary at ${binaryRelPath}`);
@@ -440,10 +676,11 @@ export interface VoiceRuntimeStatus {
     readonly voicePresent: boolean;
     readonly binaryPath: string;
     readonly modelPath: string;
+    readonly reason?: string | undefined;
   };
   readonly stt: {
     readonly engine: 'whisper-cpp';
-    /** A pinned goodvibes whisper bundle exists for this platform. */
+    /** A managed goodvibes whisper bundle exists for this platform. */
     readonly supported: boolean;
     readonly state: 'not-provisioned' | 'partial' | 'provisioned' | 'unsupported-platform';
     readonly binaryPresent: boolean;
@@ -464,8 +701,12 @@ export interface VoiceRuntimeStatus {
 }
 
 /** Report whether the managed voice runtime is installed, without touching the network. */
-export function localVoiceRuntimeStatus(options: { managedRoot: string; platform?: VoicePlatform | null | undefined }): VoiceRuntimeStatus {
-  const platform = options.platform === undefined ? currentVoicePlatform() : options.platform;
+export function localVoiceRuntimeStatus(options: {
+  managedRoot: string;
+  platform?: VoicePlatform | null | undefined;
+  target?: VoiceTargetOverride | undefined;
+}): VoiceRuntimeStatus {
+  const { platform, label: targetLabel } = resolveProvisionTarget(options);
   const paths = resolveManagedVoicePaths(options.managedRoot, platform);
   const whisper = platform ? WHISPER_ENGINES[platform] : undefined;
   const sttBinaryPresent = isUsableBinary(paths.whisperBinary);
@@ -488,13 +729,20 @@ export function localVoiceRuntimeStatus(options: { managedRoot: string; platform
         modelPresent: false,
         binaryPath: paths.whisperBinary,
         modelPath: paths.whisperModel,
-        reason: WHISPER_UNSUPPORTED_REASON,
+        reason: formatUnsupportedVoicePlatformReason('whisper-cpp', targetLabel),
       };
   if (!platform || !PIPER_ENGINES[platform]) {
     return {
       platform,
       state: 'unsupported-platform',
-      tts: { engine: 'piper', binaryPresent: false, voicePresent: false, binaryPath: paths.piperBinary, modelPath: paths.defaultVoiceOnnx },
+      tts: {
+        engine: 'piper',
+        binaryPresent: false,
+        voicePresent: false,
+        binaryPath: paths.piperBinary,
+        modelPath: paths.defaultVoiceOnnx,
+        reason: formatUnsupportedVoicePlatformReason('piper', targetLabel),
+      },
       stt,
       offerBytes: null,
     };
@@ -522,8 +770,9 @@ export function resolveManagedEngine(
   prefix: 'stt' | 'tts',
   managedRoot: string,
   fileExists: (path: string) => boolean = existsSync,
+  platform?: VoicePlatform | null,
 ): { engine: string; binary: string; modelPath: string } | null {
-  const paths = resolveManagedVoicePaths(managedRoot);
+  const paths = resolveManagedVoicePaths(managedRoot, platform);
   if (prefix === 'tts') {
     if (!fileExists(paths.piperBinary) || !fileExists(paths.defaultVoiceOnnx)) return null;
     return { engine: 'piper', binary: paths.piperBinary, modelPath: paths.defaultVoiceOnnx };
@@ -577,8 +826,9 @@ function reapProvisionLeftovers(paths: ManagedVoicePaths): void {
  */
 export async function provisionLocalVoiceRuntime(options: VoiceProvisionOptions): Promise<VoiceProvisionResult> {
   mkdirSync(options.managedRoot, { recursive: true });
+  const { platform } = resolveProvisionTarget(options);
   return withProcessLock(join(options.managedRoot, PROVISION_LOCK_FILE), async () => {
-    reapProvisionLeftovers(resolveManagedVoicePaths(options.managedRoot, options.platform));
+    reapProvisionLeftovers(resolveManagedVoicePaths(options.managedRoot, platform));
     return provisionLocalVoiceRuntimeLocked(options);
   }, { waitMs: PROVISION_LOCK_WAIT_MS });
 }

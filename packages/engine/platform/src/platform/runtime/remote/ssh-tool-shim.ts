@@ -15,6 +15,8 @@ import {
   decodeShimIncomingFrame,
   encodeShimFrame,
   parseSshTarget,
+  sanitizeRemoteEnv,
+  validatePtyOpenOptions,
   validateRemoteCwd,
   validateSshHost,
   validateSshPort,
@@ -43,6 +45,7 @@ import {
   type SshToolShimResult,
 } from './ssh-shim-protocol.js';
 import {
+  collectDaemonRemoteDiscoverySources,
   discoverRemoteNodes,
   extractBackendPeerNodes,
   extractClusterRuntimeNodes,
@@ -53,6 +56,8 @@ import {
   type ClusterDiscoveryNodeInput,
   type ClusterGroupRuntimeDiscoverySource,
   type ClusterPeerEndpointHint,
+  type CollectedDaemonDiscoverySources,
+  type DaemonPeerDiscoveryCaller,
   type DiscoveredRemoteNode,
   type DiscoverRemoteNodesOptions,
   type DistributedPeerDiscoverySource,
@@ -63,6 +68,7 @@ import {
 
 export {
   buildSshToolShimRemoteCommand,
+  collectDaemonRemoteDiscoverySources,
   createMultiplexedShimTransport,
   decodeShimFrame,
   decodeShimIncomingFrame,
@@ -80,6 +86,8 @@ export type {
   ClusterDiscoveryNodeInput,
   ClusterGroupRuntimeDiscoverySource,
   ClusterPeerEndpointHint,
+  CollectedDaemonDiscoverySources,
+  DaemonPeerDiscoveryCaller,
   DiscoveredRemoteNode,
   DiscoverRemoteNodesOptions,
   DistributedPeerDiscoverySource,
@@ -215,6 +223,35 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
         ...(tool === 'exec' && invokeOpts.maxOutputBytes !== undefined ? { max_output_bytes: invokeOpts.maxOutputBytes } : {}),
         ...(tool === 'exec' && invokeOpts.stream !== undefined ? { stream: invokeOpts.stream } : {}),
       };
+      if (tool === 'exec') {
+        if ('env' in enrichedParams) {
+          const cleanedEnv = sanitizeRemoteEnv(
+            enrichedParams['env'] as Readonly<Record<string, unknown>> | undefined,
+          );
+          if (cleanedEnv !== undefined) {
+            enrichedParams['env'] = cleanedEnv;
+          } else {
+            delete enrichedParams['env'];
+          }
+        }
+        if (Array.isArray(enrichedParams['commands'])) {
+          enrichedParams['commands'] = enrichedParams['commands'].map((item) => {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+            const rec = { ...(item as Record<string, unknown>) };
+            if ('env' in rec) {
+              const cleanedItemEnv = sanitizeRemoteEnv(
+                rec['env'] as Readonly<Record<string, unknown>> | undefined,
+              );
+              if (cleanedItemEnv !== undefined) {
+                rec['env'] = cleanedItemEnv;
+              } else {
+                delete rec['env'];
+              }
+            }
+            return rec;
+          });
+        }
+      }
 
       let reply: SshToolShimResponse;
       if (transport) {
@@ -269,11 +306,14 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
       if (!transport) {
         throw new Error('Remote PTY allocation requires a multiplexed SSH stdio transport.');
       }
+      validatePtyOpenOptions(ptyOptions);
       const remoteCwd = options.target.remoteCwd;
       const effectiveCwd = ptyOptions?.cwd ?? (typeof remoteCwd === 'string' && remoteCwd.startsWith('/') ? remoteCwd : undefined);
       const authParams: Record<string, unknown> = {
         command: ptyOptions?.command ?? (ptyOptions?.argv ? ptyOptions.argv.join(' ') : 'pty-shell'),
+        ...(ptyOptions?.argv !== undefined ? { argv: [...ptyOptions.argv] } : {}),
         ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
+        ...(ptyOptions?.env !== undefined ? { env: { ...ptyOptions.env } } : {}),
         pty: true,
       };
       const decision = await authorizeOrThrow('exec', authParams, signal);
@@ -281,10 +321,13 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
         throw new Error(decision.reason ?? `Remote PTY on ${options.target.host} was denied by the local permission gate.`);
       }
       signal?.throwIfAborted();
+      const cleanedEnv = sanitizeRemoteEnv(ptyOptions?.env);
+      const { env: _rawEnv, ...restPtyOptions } = ptyOptions ?? {};
       return transport.openPty(
         {
-          ...ptyOptions,
+          ...restPtyOptions,
           ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
+          ...(cleanedEnv !== undefined ? { env: cleanedEnv } : {}),
         },
         signal,
       );
@@ -298,6 +341,7 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
       const authParams: Record<string, unknown> = {
         command: [mcpOptions.command, ...(mcpOptions.args ?? [])].join(' '),
         ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
+        ...(mcpOptions.env !== undefined ? { env: { ...mcpOptions.env } } : {}),
         mcp: true,
       };
       const decision = await authorizeOrThrow('exec', authParams, signal);
@@ -305,10 +349,13 @@ export function createSshRemoteToolClient(options: SshRemoteToolClientOptions): 
         throw new Error(decision.reason ?? `Remote MCP spawn on ${options.target.host} was denied by the local permission gate.`);
       }
       signal?.throwIfAborted();
+      const cleanedEnv = sanitizeRemoteEnv(mcpOptions.env);
+      const { env: _rawEnv, ...restMcpOptions } = mcpOptions;
       return transport.spawnMcp(
         {
-          ...mcpOptions,
+          ...restMcpOptions,
           ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
+          ...(cleanedEnv !== undefined ? { env: cleanedEnv } : {}),
         },
         signal,
       );

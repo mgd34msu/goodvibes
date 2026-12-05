@@ -32,7 +32,7 @@ import { withHostedSessionModel } from './model-route.js';
 import { combinePreInputHookText, firePreInputHook } from '../hooks/dispatch-helpers.js';
 import { MediaProviderRegistry, ensureBuiltinMediaProviders } from '../media/index.js';
 import { createCodemodeImageGenerator } from '../tools/codemode/index.js';
-import { HostedSessionUnavailableError } from './errors.js';
+import { HostedSessionBusyError, HostedSessionUnavailableError } from './errors.js';
 import type { HostedWorkspaceFloor } from './workspace-floor.js';
 import { createContractIntake } from '../contract/intake-route.js';
 import { observeSessionContracts } from './session-contracts.js';
@@ -50,6 +50,8 @@ import { resolveSurfaceDirectory } from '../runtime/surface-root.js';
 import { getProcessUntrustedContentLedger, withUntrustedContentScope } from '../security/untrusted-content.js';
 import { currentTurn } from '../security/turn-boundary.js';
 import { TURN_EXEC_CONTAINMENT } from '../tools/exec/containment.js';
+import type { HostedHarnessManager, HostedHarnessSelectionId } from '../harnesses/index.js';
+import { HostedSessionHarnessBridge } from './harness-turn-bridge.js';
 
 /**
  * Where a hosted session's client-owned settings live, when the session belongs
@@ -169,6 +171,10 @@ export interface HostedSessionRuntimeOptions {
    * of polling.
    */
   readonly busyEnded?: (() => void) | undefined;
+  /** Optional hosted CLI harness selection for this session (`'native'` by default). */
+  readonly harness?: HostedHarnessSelectionId | undefined;
+  /** Unified hosted CLI harness manager for non-native session turns. */
+  readonly hostedHarnesses?: HostedHarnessManager | undefined;
 }
 
 /** The engine's side of a session's contracts. */
@@ -268,7 +274,11 @@ export interface HostedSessionRuntime {
   /** Interrupt the in-flight turn. Returns whether one was running. */
   cancel(): boolean;
   cancelNative(permit: NativeConversationTurnPermit): boolean;
-  dispose(): void;
+  /** Currently selected execution harness (`'native'` or a hosted CLI harness id). */
+  getHarness(): HostedHarnessSelectionId;
+  /** Switch the session's execution harness (`'native'` clears any active CLI harness subprocess). */
+  setHarness(harness: HostedHarnessSelectionId): Promise<void>;
+  dispose(): void | Promise<void>;
 }
 
 /** Compose one hosted session's loop over an already-acquired workspace floor. */
@@ -591,6 +601,18 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
 
   // After the turn's own settling steps in this tick, so the host's recheck reads the orchestrator at rest.
   const busyEnded = (): void => { if (options.busyEnded) queueMicrotask(options.busyEnded); };
+  const harnessBridge = new HostedSessionHarnessBridge({
+    sessionId,
+    workspaceRoot: options.workspaceRoot,
+    conversation,
+    runtimeBus: services.runtimeBus,
+    permissionManager: services.permissionManager,
+    requestApproval: services.requestApproval,
+    userRuleStore: services.userPermissionRuleStore,
+    getPermissionMode: () => services.permissionManager.modeInForce(permissionMode, permissionModeChosen),
+    ...(options.hostedHarnesses !== undefined ? { hostedHarnesses: options.hostedHarnesses } : {}),
+    ...(options.harness !== undefined ? { initialHarness: options.harness } : {}),
+  });
   const runtime: HostedSessionRuntime = {
     sessionId,
     conversation,
@@ -615,6 +637,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
           // An admission belongs to its captured mode. Retire the pending turn
           // before persistence can await, including a return to the prior mode.
           if (orchestrator.isTurnInFlight) orchestrator.abort();
+          if (harnessBridge.isRunning()) harnessBridge.cancel();
         }
         const revision = modeRevision;
         permissionModePersisted = false;
@@ -639,7 +662,9 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         orchestrator.lastInputTokens > 0 ? orchestrator.lastInputTokens : estimateConversationTokens(conversation.getMessagesForLLM()),
         providerRegistry,
       ),
-      cancelTurn: (expectedTurnId: string) => orchestrator.cancelTurn(expectedTurnId),
+      cancelTurn: (expectedTurnId: string) => harnessBridge.isRunning()
+        ? (harnessBridge.cancel(expectedTurnId) ? { status: 'cancellation-requested' as const, turnId: expectedTurnId } : { status: 'turn-not-found' as const })
+        : orchestrator.cancelTurn(expectedTurnId),
       cancelToolCall: (callId: string) => orchestrator.cancelToolCall(callId),
       listQueuedMessages: () => orchestrator.listQueuedMessages(),
       editQueuedMessage: async (id: string, text: string): Promise<boolean> => {
@@ -673,7 +698,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         if (disposed) {
           return { restored: false, reason: 'This hosted session is no longer running.' };
         }
-        if (orchestrator.isTurnInFlight || orchestrator.isCompacting || orchestrator.isBusy) {
+        if (orchestrator.isTurnInFlight || orchestrator.isCompacting || orchestrator.isBusy || harnessBridge.isRunning()) {
           return { restored: false, reason: 'A turn or compaction is still running, or queued messages are pending; wait for it to finish, then try again.' };
         }
         const ref = snapshotRef.trim() || 'latest';
@@ -690,7 +715,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         };
       },
     },
-    isRunning: () => orchestrator.isTurnInFlight,
+    isRunning: () => orchestrator.isTurnInFlight || harnessBridge.isRunning(),
     submit: async (text: string, correlationId?: string, submitOptions?: HostedSubmitOptions): Promise<void> => {
       if (disposed) throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
       // `ownerDirect` decides the gate's surface authority, so it is set only
@@ -709,7 +734,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
           text,
           surface: 'daemon',
-          delivery: orchestrator.isTurnInFlight || orchestrator.isThinking ? 'follow-up' : 'turn',
+          delivery: orchestrator.isTurnInFlight || orchestrator.isThinking || harnessBridge.isRunning() ? 'follow-up' : 'turn',
         });
         if (disposed) {
           busyEnded();
@@ -726,6 +751,13 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         }
       }
       try {
+        if (harnessBridge.getHarness() !== 'native') {
+          await withUntrustedContentScope(contentScope, async () => {
+            if (submitOptions?.operatorInput === true && !harnessBridge.isRunning()) ledger.startTurn();
+            await withExecutionModeOwner(modeOwner, () => harnessBridge.runTurn(finalText, correlationId));
+          });
+          return;
+        }
         await withUntrustedContentScope(contentScope, async () => {
           if (submitOptions?.operatorInput === true && !orchestrator.isTurnInFlight && !orchestrator.isThinking) ledger.startTurn();
           await withExecutionModeOwner(modeOwner, () => orchestrator.handleUserInput(finalText, undefined, {
@@ -736,31 +768,38 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       } finally { busyEnded(); }
     },
     steer: async (text: string, correlationId?: string, submitOptions?: HostedSubmitOptions): Promise<boolean> => {
-      if (disposed || !text.trim() || !orchestrator.isTurnInFlight) return false;
+      if (disposed || !text.trim()) return false;
+      if (!harnessBridge.isRunning() && !orchestrator.isTurnInFlight) return false;
+      // Run Pre:input:submit hook BEFORE delegating to either a hosted CLI
+      // harness or the native orchestrator so input hooks cannot be bypassed.
+      let finalText = text;
+      if (sessionHookDispatcher && submitOptions?.preInputChecked !== true) {
+        const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
+          text,
+          surface: 'daemon',
+          delivery: 'steer',
+        });
+        if (disposed) return false;
+        if (!inputHook.allowed) {
+          const error = new PreInputHookBlockedError(inputHook.reason ?? 'Steer blocked by Pre:input:submit hook.');
+          conversation.addInputNotice(error.message);
+          throw error;
+        }
+        finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
+        if (!finalText.trim()) {
+          const error = new PreInputHookBlockedError('Steer rewritten to empty text by Pre:input:submit hook.');
+          conversation.addInputNotice(error.message);
+          throw error;
+        }
+      }
+      if (harnessBridge.isRunning()) {
+        return harnessBridge.steer(finalText);
+      }
+      if (!orchestrator.isTurnInFlight) return false;
       // Into the turn running now; if that turn makes no further request it runs as the next turn, with the
       // options a submitted message would have had.
       const ownerTyped = submitOptions?.operatorInput === true && submitOptions.ownerTyped === true;
       const inputOpts = hostedInputOptions(ownerTyped, correlationId, submitOptions);
-      if (!sessionHookDispatcher || submitOptions?.preInputChecked === true) {
-        return orchestrator.steerRunningTurn(text, inputOpts);
-      }
-      const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
-        text,
-        surface: 'daemon',
-        delivery: 'steer',
-      });
-      if (disposed) return false;
-      if (!inputHook.allowed) {
-        const error = new PreInputHookBlockedError(inputHook.reason ?? 'Steer blocked by Pre:input:submit hook.');
-        conversation.addInputNotice(error.message);
-        throw error;
-      }
-      const finalText = combinePreInputHookText(inputHook.text, inputHook.additionalContext);
-      if (!finalText.trim()) {
-        const error = new PreInputHookBlockedError('Steer rewritten to empty text by Pre:input:submit hook.');
-        conversation.addInputNotice(error.message);
-        throw error;
-      }
       return orchestrator.steerRunningTurn(finalText, inputOpts);
     },
     submitNative: async (permit, inputId, correlationId, content): Promise<void> => {
@@ -847,13 +886,25 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     },
     cancelNative: permit => orchestrator.cancelNativeConversationTurn(permit),
     cancel: (): boolean => {
+      if (harnessBridge.isRunning()) {
+        return harnessBridge.cancel();
+      }
       if (!orchestrator.isTurnInFlight) return false;
       orchestrator.abort();
       return true;
     },
-    dispose: (): void => {
+    getHarness: (): HostedHarnessSelectionId => harnessBridge.getHarness(),
+    setHarness: async (harness: HostedHarnessSelectionId): Promise<void> => {
+      assertModeLive();
+      if (orchestrator.isTurnInFlight || harnessBridge.isRunning()) {
+        throw new HostedSessionBusyError(sessionId);
+      }
+      await harnessBridge.setHarness(harness);
+    },
+    dispose: (): Promise<void> => {
       disposed = true;
       modeRevision++;
+      const harnessDispose = harnessBridge.dispose();
       // An answer that arrives from here on waits in the store for the next time the session is opened.
       answers?.dispose();
       if (answers && hostedSessionWatches.get(sessionId) === answers) hostedSessionWatches.delete(sessionId);
@@ -876,6 +927,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       void Promise.resolve().then(() => surfaceTools?.dispose?.()).catch((error: unknown) => {
         logger.debug('[hosted-sessions] surface tool disposal raised', { sessionId, error: summarizeError(error) });
       });
+      return harnessDispose;
     },
   };
   return runtime;

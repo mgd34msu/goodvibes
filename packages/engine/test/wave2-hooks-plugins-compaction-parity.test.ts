@@ -25,7 +25,7 @@ import { getBundledTheme, reloadCustomThemes } from '../platform/src/platform/pr
 import { readComposerMarker } from '../terminal-shell/src/submission-router.js';
 import { ShellPassthrough } from '../terminal-shell/src/shell-passthrough.js';
 import { renderInlineImage } from '../terminal-shell/src/renderer/inline-images.js';
-import { formatTranscript } from '../terminal-shell/src/session-export-format.js';
+import { exportToHTML } from '../platform/src/platform/export/session-export.js';
 import { parseGitPluginSpec } from '../terminal-shell/src/plugin-git-install.js';
 import { createRedactedBugArchive } from '../terminal-shell/src/bug-command.js';
 import { syntheticChars } from '../platform/src/platform/utils/fixture-credentials.js';
@@ -179,15 +179,10 @@ describe('Wave 2.3: TUI & Agent daily-driver parity', () => {
       expect(renderInlineImage({ base64: 'AAAA', alt: 'chart' }, { protocol: 'none' }).output).toBe('[Image: chart]');
 
       // Standalone HTML session export
-      const html = formatTranscript(
+      const html = await exportToHTML(
         [{ role: 'user', content: 'Hello HTML' }],
-        'html',
-        {
-          markdown: (msgs) => msgs.map((m) => ({ role: 'user' as const, content: m.content })),
-          text: (m) => m.content,
-          role: (m) => m.role,
-        },
         { sessionId: 's1', title: 'HTML Test' },
+        { redact: true },
       );
       expect(html.toLowerCase()).toContain('<!doctype html>');
       expect(html).toContain('Hello HTML');

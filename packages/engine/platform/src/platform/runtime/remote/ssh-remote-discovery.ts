@@ -67,6 +67,12 @@ export interface ClusterGroupRuntimeDiscoverySource {
   surfaceHoldings?(): readonly { readonly role: string }[] | null;
   readonly listeningStartedAt?: number | null | undefined;
   readonly selfNodeId?: string | undefined;
+  readonly authorityOrigin?: string | undefined;
+  readonly keyMaterial?: {
+    readonly node: {
+      readonly nodeId: string;
+    };
+  } | null | undefined;
 }
 
 export type DistributedPeerDiscoverySource =
@@ -126,7 +132,16 @@ const DEFAULT_CLUSTER_SILENCE_MS = 90_000;
  * SSH targets suitable for node auto-discovery.
  */
 export function parseSshConfigHosts(configText: string): SshConfigHostEntry[] {
-  const entries: SshConfigHostEntry[] = [];
+  const byAlias = new Map<
+    string,
+    {
+      alias: string;
+      hostName?: string;
+      user?: string;
+      port?: number;
+      identityFile?: string;
+    }
+  >();
   let current: {
     aliases: string[];
     hostName?: string;
@@ -139,13 +154,17 @@ export function parseSshConfigHosts(configText: string): SshConfigHostEntry[] {
     if (!current) return;
     for (const alias of current.aliases) {
       if (!alias || alias.includes('*') || alias.includes('?') || alias.startsWith('!')) continue;
-      entries.push({
-        alias,
-        hostName: current.hostName ?? alias,
-        ...(current.user ? { user: current.user } : {}),
-        ...(current.port ? { port: current.port } : {}),
-        ...(current.identityFile ? { identityFile: current.identityFile } : {}),
-      });
+      const aliasKey = alias.toLowerCase();
+      let entry = byAlias.get(aliasKey);
+      if (!entry) {
+        entry = { alias };
+        byAlias.set(aliasKey, entry);
+      }
+      // OpenSSH ssh_config first-match-wins semantics: never overwrite an already-set directive.
+      if (entry.hostName === undefined && current.hostName !== undefined) entry.hostName = current.hostName;
+      if (entry.user === undefined && current.user !== undefined) entry.user = current.user;
+      if (entry.port === undefined && current.port !== undefined) entry.port = current.port;
+      if (entry.identityFile === undefined && current.identityFile !== undefined) entry.identityFile = current.identityFile;
     }
     current = null;
   };
@@ -153,6 +172,11 @@ export function parseSshConfigHosts(configText: string): SshConfigHostEntry[] {
   for (const rawLine of configText.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, '').trim();
     if (!line) continue;
+    if (/^match(?:\s|=|$)/i.test(line)) {
+      // Reset active Host targets so Match block directives never leak onto the preceding Host block.
+      flush();
+      continue;
+    }
     const match = /^([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s+)\s*(.+)$/.exec(line);
     if (!match) continue;
     const key = match[1]!.toLowerCase();
@@ -161,16 +185,22 @@ export function parseSshConfigHosts(configText: string): SshConfigHostEntry[] {
       flush();
       current = { aliases: val.split(/\s+/).filter(Boolean) };
     } else if (current) {
-      if (key === 'hostname') current.hostName = val;
-      else if (key === 'user') current.user = val;
-      else if (key === 'port') {
+      if (key === 'hostname' && current.hostName === undefined) current.hostName = val;
+      else if (key === 'user' && current.user === undefined) current.user = val;
+      else if (key === 'port' && current.port === undefined) {
         const parsed = Number(val);
         if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) current.port = parsed;
-      } else if (key === 'identityfile') current.identityFile = val;
+      } else if (key === 'identityfile' && current.identityFile === undefined) current.identityFile = val;
     }
   }
   flush();
-  return entries;
+  return [...byAlias.values()].map((entry): SshConfigHostEntry => ({
+    alias: entry.alias,
+    hostName: entry.hostName ?? entry.alias,
+    ...(entry.user !== undefined ? { user: entry.user } : {}),
+    ...(entry.port !== undefined ? { port: entry.port } : {}),
+    ...(entry.identityFile !== undefined ? { identityFile: entry.identityFile } : {}),
+  }));
 }
 
 /** Parse `tailscale status --json` output into normalized Tailscale peers. */
@@ -308,9 +338,10 @@ export function extractClusterRuntimeNodes(
       ? holdings[0]!.role
       : undefined;
 
+  const selfNodeId = runtime.selfNodeId ?? runtime.keyMaterial?.node.nodeId ?? runtime.authorityOrigin;
   const out: ClusterDiscoveryNodeInput[] = [];
   for (const member of state.members) {
-    const isSelf = runtime.selfNodeId !== undefined && member.nodeId === runtime.selfNodeId;
+    const isSelf = selfNodeId !== undefined && member.nodeId === selfNodeId;
     if (isSelf && !options?.includeSelf) continue;
     const hint = lookupEndpointHint(options?.peerEndpoints, member.nodeId);
     const lastHeard = runtime.lastHeardFrom(member.nodeId);
@@ -503,6 +534,14 @@ function findMatchingNode(
     const byShort = nodes.find((node) => {
       if (nodeIdsConflict(node, keys.nodeId)) return false;
       if (!hasSetOverlap(node.shortNames, keys.shortNames)) return false;
+      // Do not merge distinct nodes whose FQDNs both carry domains and conflict.
+      if (
+        node.fqdns.size > 0
+        && keys.fqdns.size > 0
+        && !hasSetOverlap(node.fqdns, keys.fqdns)
+      ) {
+        return false;
+      }
       // Avoid merging two distinct entries from the same source that advertise different concrete IPs.
       if (
         node.sources.includes(keys.source)
@@ -729,4 +768,122 @@ export function discoverRemoteNodes(options?: DiscoverRemoteNodesOptions): Disco
       ...(entry.lastSeenAt !== undefined ? { lastSeenAt: entry.lastSeenAt } : {}),
     };
   });
+}
+
+/** Structural subset of `DaemonVerbCaller` used for non-blocking peer & cluster discovery. */
+export interface DaemonPeerDiscoveryCaller {
+  probe(): { readonly available: boolean };
+  invoke<T = unknown>(methodId: string, input?: unknown): Promise<T>;
+}
+
+/** Peer and cluster discovery inputs collected best-effort from a reachable daemon. */
+export interface CollectedDaemonDiscoverySources {
+  readonly distributedPeers?: readonly DistributedPeerRecord[] | undefined;
+  readonly backendPeers?: readonly PeerRecord[] | undefined;
+  readonly clusterNodes?: readonly ClusterDiscoveryNodeInput[] | undefined;
+}
+
+const DEFAULT_DAEMON_DISCOVERY_TIMEOUT_MS = 1_500;
+
+interface ClusterNodesCapabilityMember {
+  readonly nodeId?: unknown;
+  readonly displayName?: unknown;
+  readonly isThisMachine?: unknown;
+  readonly heardSinceStart?: unknown;
+  readonly lastSeenAt?: unknown;
+}
+
+interface ClusterNodesCapabilityResponse {
+  readonly data?: {
+    readonly groupId?: unknown;
+    readonly groupName?: unknown;
+    readonly members?: readonly ClusterNodesCapabilityMember[];
+  } | undefined;
+}
+
+/**
+ * Best-effort, bounded non-blocking probe of the local/connected daemon's peer
+ * registries (`remote.peers.list`, `remote.backends.list`) and LAN cluster
+ * membership (`cluster.nodes`). Always resolves cleanly to `{}` when no daemon
+ * is running, unreachable, or unauthenticated so offline SSH/Tailscale
+ * discovery never hangs or fails.
+ */
+export async function collectDaemonRemoteDiscoverySources(
+  caller: DaemonPeerDiscoveryCaller | null | undefined,
+  options?: { readonly timeoutMs?: number | undefined },
+): Promise<CollectedDaemonDiscoverySources> {
+  if (!caller) return {};
+  try {
+    if (!caller.probe().available) return {};
+  } catch {
+    return {};
+  }
+
+  const timeoutMs = Math.max(100, options?.timeoutMs ?? DEFAULT_DAEMON_DISCOVERY_TIMEOUT_MS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+    timer.unref?.();
+  });
+
+  try {
+    const settled = await Promise.race([
+      Promise.allSettled([
+        caller.invoke<{ readonly peers?: readonly DistributedPeerRecord[] }>('remote.peers.list', {}),
+        caller.invoke<{ readonly backends?: readonly PeerRecord[] }>('remote.backends.list', {}),
+        caller.invoke<ClusterNodesCapabilityResponse>('capabilities.run', { id: 'cluster.nodes', inputs: {} }),
+      ]),
+      timeoutPromise,
+    ]);
+    if (!settled) return {};
+
+    const [peersResult, backendsResult, clusterResult] = settled;
+    const distributedPeers =
+      peersResult.status === 'fulfilled' && Array.isArray(peersResult.value?.peers)
+        ? peersResult.value.peers
+        : undefined;
+    const backendPeers =
+      backendsResult.status === 'fulfilled' && Array.isArray(backendsResult.value?.backends)
+        ? backendsResult.value.backends
+        : undefined;
+
+    let clusterNodes: ClusterDiscoveryNodeInput[] | undefined;
+    if (clusterResult.status === 'fulfilled' && Array.isArray(clusterResult.value?.data?.members)) {
+      const groupId = typeof clusterResult.value.data.groupId === 'string' && clusterResult.value.data.groupId.trim().length > 0
+        ? clusterResult.value.data.groupId.trim()
+        : undefined;
+      const groupName = typeof clusterResult.value.data.groupName === 'string' && clusterResult.value.data.groupName.trim().length > 0
+        ? clusterResult.value.data.groupName.trim()
+        : undefined;
+      const extracted: ClusterDiscoveryNodeInput[] = [];
+      for (const member of clusterResult.value.data.members) {
+        if (!member || member.isThisMachine === true) continue;
+        const nodeId = typeof member.nodeId === 'string' ? member.nodeId.trim() : '';
+        const displayName = typeof member.displayName === 'string' ? member.displayName.trim() : '';
+        if (!nodeId || !displayName) continue;
+        extracted.push({
+          id: nodeId,
+          nodeId,
+          name: displayName,
+          address: displayName,
+          online: member.heardSinceStart === true,
+          role: 'member',
+          ...(groupId ? { groupId } : {}),
+          ...(groupName ? { groupName } : {}),
+          ...(typeof member.lastSeenAt === 'number' && Number.isFinite(member.lastSeenAt) ? { lastSeenAt: member.lastSeenAt } : {}),
+        });
+      }
+      if (extracted.length > 0) clusterNodes = extracted;
+    }
+
+    return {
+      ...(distributedPeers && distributedPeers.length > 0 ? { distributedPeers } : {}),
+      ...(backendPeers && backendPeers.length > 0 ? { backendPeers } : {}),
+      ...(clusterNodes && clusterNodes.length > 0 ? { clusterNodes } : {}),
+    };
+  } catch {
+    return {};
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

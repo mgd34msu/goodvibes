@@ -63,6 +63,7 @@ import { registerUpdateGatewayMethods } from '../../platform/src/platform/contro
 import { registerCheckinGatewayMethods } from '../../platform/src/platform/control-plane/routes/checkin.js';
 import { registerCiGatewayMethods } from '../../platform/src/platform/control-plane/routes/ci.js';
 import { registerCostGatewayMethods } from '../../platform/src/platform/control-plane/routes/cost.js';
+import { registerHarnessGatewayMethods } from '../../platform/src/platform/control-plane/routes/harnesses.js';
 import { registerDevicesGatewayMethods } from '../../platform/src/platform/control-plane/routes/devices.js';
 import { registerDaemonEmailVerbs } from '../../platform/src/platform/control-plane/routes/email-composition.js';
 import { registerEmailGatewayMethods } from '../../platform/src/platform/control-plane/routes/email.js';
@@ -204,6 +205,7 @@ const ROUTE_REGISTRARS: ReadonlyArray<readonly [string, (catalog: GatewayMethodC
   ['rewind-conversation-hosts', (catalog) => registerRewindConversationHostGatewayMethods(catalog, createConversationRewindHostBroker())],
   ['runtime-metrics', (catalog) => registerRuntimeMetricsGatewayMethods(catalog)],
   ['hosted-sessions', (catalog) => registerHostedSessionGatewayMethods(catalog, stubDeps())],
+  ['harnesses', (catalog) => registerHarnessGatewayMethods(catalog, stubDeps())],
   ['session-runtime', (catalog) => registerSessionRuntimeGatewayMethods(catalog, stubDeps())],
   ['skills', (catalog) => registerSkillsGatewayMethods(catalog, stubDeps())],
   ['stepup', (catalog) => registerStepUpGatewayMethods(catalog, stubDeps())],
@@ -264,6 +266,7 @@ export const EXPECTED_ROUTE_REGISTRARS: readonly string[] = [
   'registerFleetCheckpointsSearchGatewayMethods',
   'registerFleetGatewayMethods',
   'registerGatewayVerbGroups',
+  'registerHarnessGatewayMethods',
   'registerHostedSessionGatewayMethods',
   'registerMemoryGatewayMethods',
   'registerMemoryProjectionsGatewayMethods',

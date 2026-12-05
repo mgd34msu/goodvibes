@@ -494,6 +494,7 @@ export function ModelPicker(props: ModelPickerProps) {
         ref={triggerRef}
         type="button"
         className="composer-model-btn"
+        data-model-picker-trigger="true"
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`Model: ${modelLabel}${effortLabel ? `, effort ${effortLabel}` : ''}`}

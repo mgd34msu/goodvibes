@@ -19,6 +19,8 @@ import { readTurnFailure, turnFailureText, type TurnRefusalReason } from './turn
 import { resolveDefaultModelReadiness } from '../providers/keyless-default.js';
 import { readFallbackOrder } from '../providers/failover.js';
 import { modelPriceTier } from '../providers/model-catalog-facts.js';
+import type { Outcome } from '@goodvibes/judgment';
+import { recordDecisionTruth } from '../runtime/judge.js';
 import { keepPaidModel, priceChangeState } from '../providers/batteries/price-change.js';
 import { TurnAttemptRecord, TurnChangeRecord } from './turn-changes.js';
 import {
@@ -148,6 +150,7 @@ export async function decideModelPriceChange(
     .filter((entry) => entry.registryKey !== question.registryKey && modelPriceTier(entry) === 'free')
     .slice(0, 5)
     .map((entry) => entry.displayName ?? entry.id);
+  let deferredReading: { readonly decisionId: string; readonly got: 'yes' | 'no'; readonly signal: number; readonly outcome: Outcome } | undefined;
   try {
     const site = 'core.orchestrator.price-change';
     const run = await keepPaidModel.run(
@@ -166,6 +169,16 @@ export async function decideModelPriceChange(
       run.recordAction(reading.verdict === 'yes' ? 'keep' : 'stop');
       return { kept: reading.verdict === 'yes', by: 'Jev, the decision model,' };
     }
+    if (run.result.decisionId) {
+      const p = reading.probability;
+      const got: 'yes' | 'no' = p >= 0.5 ? 'yes' : 'no';
+      deferredReading = {
+        decisionId: run.result.decisionId,
+        got,
+        signal: Number.isFinite(p) ? Math.max(0, Math.min(1, got === 'yes' ? p : 1 - p)) : 0.5,
+        outcome: reading.outcome,
+      };
+    }
   } catch (error) {
     if (signal?.aborted) throw error;
     logger.warn('Orchestrator: the decision model could not decide a price change; the mode\'s fallback decides it', {
@@ -173,7 +186,27 @@ export async function decideModelPriceChange(
     });
   }
   // The fallback: Jev decides asks the person, as without a decision model; Just vibes holds it (sends nothing, waits for no one).
-  return mode === 'jev-decides' ? ask() : { kept: false, by: 'Just vibes (it holds what it cannot decide)' };
+  if (mode === 'jev-decides') {
+    const ownerAnswer = await ask();
+    if (deferredReading) {
+      const expected = ownerAnswer.kept ? 'yes' : 'no';
+      recordDecisionTruth(deferredReading.decisionId, {
+        source: 'owner',
+        checks: [{
+          fixture: 'live:price-change',
+          aspect: 'keep',
+          expected,
+          got: deferredReading.got,
+          correct: deferredReading.got === expected,
+          signal: deferredReading.signal,
+          outcome: deferredReading.outcome,
+          answers: ['yes', 'no'],
+        }],
+      }, { site: 'core.orchestrator.price-change' });
+    }
+    return ownerAnswer;
+  }
+  return { kept: false, by: 'Just vibes (it holds what it cannot decide)' };
 }
 
 /**

@@ -32,6 +32,7 @@
  */
 import { format } from 'node:util';
 import { logger } from '@goodvibes/engine/platform/platform/utils';
+import { stripAllAnsi } from './ansi-sanitize.js';
 import { terminalOutputState } from './terminal-output-state.js';
 export { allowTerminalWrite } from './terminal-write.js';
 
@@ -93,7 +94,6 @@ export type FullScreenTerminalOutputGuardOptions = {
 
 const MAX_LOG_TEXT = 4_000;
 const MAX_PREVIEW_TEXT = 180;
-const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 
 function writeCallback(args: unknown[]): ((error?: Error | null) => void) | undefined {
   const maybeCallback = args[args.length - 1];
@@ -116,7 +116,7 @@ function isStandaloneBell(chunk: unknown): boolean {
 }
 
 function normalizeText(text: string): string {
-  return text.replace(ANSI_RE, '').replace(/\r/g, '').trim();
+  return stripAllAnsi(text).trim();
 }
 
 function previewText(text: string): string {

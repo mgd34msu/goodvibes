@@ -1,4 +1,5 @@
 import type { GatePresetName } from '../gate/presets.js';
+import type { HostedHarnessSelectionId } from '../harnesses/index.js';
 /**
  * types.ts, the vocabulary of a daemon-hosted session.
  *
@@ -88,6 +89,8 @@ export interface HostedSessionRecord {
   readonly modelId?: string | undefined;
   /** Session-owned execution policy, independent of the shared workspace floor. */
   readonly permissionMode?: GatePresetName | undefined;
+  /** Active execution harness for this session (`'native'` or a hosted CLI harness id). */
+  readonly harness?: HostedHarnessSelectionId | undefined;
   readonly createdAt: number;
   readonly updatedAt: number;
   /** Turns completed, errored or cancelled, every turn that ran. */
@@ -186,6 +189,8 @@ export interface CreateHostedSessionInput {
   readonly title?: string | undefined;
   readonly providerId?: string | undefined;
   readonly modelId?: string | undefined;
+  /** Optional initial hosted CLI harness selection (`'native'` by default). */
+  readonly harness?: HostedHarnessSelectionId | undefined;
   /** Sent as the first user message once the session is composed. */
   readonly initialPrompt?: string | undefined;
   /** Per-session override of the detach policy. Omitted ⇒ follow the setting. */

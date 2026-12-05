@@ -70,13 +70,21 @@ export class DaemonCalendarAccounts {
     this.connector = new CalendarConnector({
       secrets: sources.secrets,
       fetchImpl: fetchAdapter(),
-      listenerFactory: async ({ expectedState, host, port, timeoutMs }) => {
-        const listener = await createOAuthLocalListener({ expectedState, ...(host ? { host } : {}), ...(typeof port === 'number' ? { port } : {}), ...(typeof timeoutMs === 'number' ? { timeoutMs } : {}) });
+      listenerFactory: async ({ expectedState, host, port, timeoutMs, expectedIssuer, requireIssuer }) => {
+        const listener = await createOAuthLocalListener({
+          expectedState,
+          ...(host ? { host } : {}),
+          ...(typeof port === 'number' ? { port } : {}),
+          ...(typeof timeoutMs === 'number' ? { timeoutMs } : {}),
+          ...(expectedIssuer ? { expectedIssuer } : {}),
+          ...(requireIssuer !== undefined ? { requireIssuer } : {}),
+          deferResponse: true,
+        });
         return {
           redirectUri: listener.redirectUri,
           async waitForCode() {
-            const { code, iss } = await listener.waitForCode();
-            return { code, state: expectedState, ...(iss !== undefined ? { iss } : {}) };
+            const { code, iss, respond } = await listener.waitForCode();
+            return { code, state: expectedState, ...(iss !== undefined ? { iss } : {}), respond };
           },
           close() { listener.close(); },
         };
@@ -180,13 +188,22 @@ export class DaemonCalendarAccounts {
     const begun = await this.connector.beginConnectAuthCode(config);
     const opened = await openExternalUrl(begun.start.authorizationUrl).catch(() => false);
     this.finish(provider, begun.waiter.waitForCode().then(
-      ({ code, iss }) => this.connector.completeConnectAuthCode(config, {
-        code,
-        verifier: begun.start.verifier,
-        redirectUri: begun.start.redirectUri,
-        ...(iss !== undefined ? { iss } : {}),
-        ...(config.issuer ? { requireIssuer: true } : {}),
-      }),
+      async ({ code, iss, respond }) => {
+        try {
+          const account = await this.connector.completeConnectAuthCode(config, {
+            code,
+            verifier: begun.start.verifier,
+            redirectUri: begun.start.redirectUri,
+            ...(iss !== undefined ? { iss } : {}),
+            ...(config.issuer || config.requireIssuer ? { requireIssuer: true } : {}),
+          });
+          respond?.({ ok: true });
+          return account;
+        } catch (error) {
+          respond?.({ ok: false, status: 403, message: describe(error) });
+          throw error;
+        }
+      },
     ).finally(() => begun.waiter.close()), onEnd);
     return { kind: 'browser', link: begun.start.authorizationUrl, opened };
   }

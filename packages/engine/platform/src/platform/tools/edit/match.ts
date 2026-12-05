@@ -7,7 +7,8 @@ import { summarizeError } from '../../utils/error-display.js';
 import { assertSafeRegexInput, compileSafeRegExp, createSafeRegex, safeRegExpExec } from '../../utils/safe-regex.js';
 import type { JudgmentReadingOptions } from '@goodvibes/engine/errors';
 import { editTarget, editTargetView } from '../batteries/edit-target.js';
-import { judge } from '../../runtime/judge.js';
+import type { Outcome } from '@goodvibes/judgment';
+import { judge, recordDecisionTruth } from '../../runtime/judge.js';
 import { resolveEditText } from './edit-text.js';
 
 import { loadAstGrep, parserForFile, type AstGrepModule } from '../shared/ast-grep.js';
@@ -649,22 +650,42 @@ function notFoundAnswer(windows: readonly NearWindow[], hintsWarning: string | u
  * similarity cutoff decides. Two windows tied for best stay ambiguous. An
  * unsure, late or unavailable reading applies nothing.
  */
-async function confirmNearWindow(find: string, windows: readonly NearWindow[], options: JudgmentReadingOptions): Promise<NearWindow | null> {
+interface EditTargetTruthObservation {
+  readonly decisionId: string;
+  readonly signal: number;
+  readonly outcome: Outcome;
+}
+
+async function confirmNearWindow(
+  find: string,
+  windows: readonly NearWindow[],
+  options: JudgmentReadingOptions,
+): Promise<{ readonly window: NearWindow; readonly observation?: EditTargetTruthObservation | undefined } | null> {
   const [best, second] = windows;
   // A window not close enough to show is not close enough to ask about: the edit fails at once with the hint.
   if (!best || best.score < NEAR_WINDOW_SHOW_SCORE || (second !== undefined && second.score >= best.score)) return null;
   let state: ReturnType<typeof editTargetView>;
   try { state = editTargetView(find, best.lines); } catch { return null; }
-  const { value } = await judge({
+  let capturedSignal = 0.5;
+  let capturedOutcome: Outcome = 'act';
+  const judged = await judge({
     site: EDIT_TARGET_SITE,
     battery: editTarget,
     state,
-    settle: ({ same_target: reading }) => reading.outcome === 'act' && reading.verdict !== 'uncertain' ? reading.verdict === 'yes' : undefined,
+    settle: ({ same_target: reading }) => {
+      capturedSignal = Number.isFinite(reading.probability) ? Math.max(0, Math.min(1, reading.probability)) : 0.5;
+      capturedOutcome = reading.outcome;
+      return reading.outcome === 'act' && reading.verdict !== 'uncertain' ? reading.verdict === 'yes' : undefined;
+    },
     fallback: () => false,
     describe: (same) => same ? 'Apply the closest window.' : 'Hold the closest window.',
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
-  return value ? best : null;
+  if (!judged.value) return null;
+  const observation: EditTargetTruthObservation | undefined = judged.decisionId
+    ? { decisionId: judged.decisionId, signal: capturedSignal, outcome: capturedOutcome }
+    : undefined;
+  return { window: best, ...(observation ? { observation } : {}) };
 }
 
 export async function computeSingleEdit(
@@ -714,6 +735,7 @@ export async function computeSingleEdit(
   }
 
   let usedFallback: 'whitespace' | 'fuzzy-lines' | null = null;
+  let editTargetObs: EditTargetTruthObservation | undefined;
   if (positions.length === 0 && (mode === 'exact' || mode === 'fuzzy')) {
     let fallback: { start: number; end: number }[] = mode === 'exact' ? findAllPositions(fileContent, findStr, 'fuzzy', caseSensitive, true) : [];
     if (fallback.length > 0) usedFallback = 'whitespace';
@@ -723,9 +745,10 @@ export async function computeSingleEdit(
       const near = mode === 'fuzzy' ? await confirmNearWindow(findStr, windows, options) : null;
       current(); await assertCapturedToolAccessCurrent();
       if (near) {
-        fallback = [{ start: near.start, end: near.end }];
+        fallback = [{ start: near.window.start, end: near.window.end }];
         usedFallback = 'fuzzy-lines';
-        logger.warn('[edit] Fuzzy line match used', { score: near.score, file: item.path });
+        editTargetObs = near.observation;
+        logger.warn('[edit] Fuzzy line match used', { score: near.window.score, file: item.path });
       } else if (!item.hints) {
         return notFoundAnswer(windows, hintsWarning);
       }
@@ -737,6 +760,21 @@ export async function computeSingleEdit(
       hintsWarning = scoped.warning ?? hintsWarning;
     }
     if (fallback.length === 0) {
+      if (editTargetObs && item.hints) {
+        recordDecisionTruth(editTargetObs.decisionId, {
+          source: 'outcome',
+          checks: [{
+            fixture: 'live:edit-target',
+            aspect: 'same_target',
+            expected: 'no',
+            got: 'yes',
+            correct: false,
+            signal: editTargetObs.signal,
+            outcome: editTargetObs.outcome,
+            answers: ['yes', 'no'],
+          }],
+        }, { site: EDIT_TARGET_SITE });
+      }
       return item.hints && usedFallback
         ? { error: 'Find string not found within the requested hints', status: 'not_found', hint: hintsWarning ?? 'The closest match lies outside the hints; loosen them or read the file.' }
         : { error: 'Find string not found in file', status: 'not_found', hint: hintsWarning ?? 'Read the file and provide the exact replacement target.' };
@@ -761,6 +799,28 @@ export async function computeSingleEdit(
     warnings.push('Exact match failed; used whitespace-normalized match instead.');
   } else if (usedFallback === 'fuzzy-lines') {
     warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
+  }
+
+  if (editTargetObs && selResult.selected.length > 0 && item.path?.toLowerCase().endsWith('.json')) {
+    let originalValidJson = false;
+    try { JSON.parse(fileContent); originalValidJson = true; } catch { originalValidJson = false; }
+    if (originalValidJson) {
+      let syntaxPreserved = false;
+      try { JSON.parse(newContent); syntaxPreserved = true; } catch { syntaxPreserved = false; }
+      recordDecisionTruth(editTargetObs.decisionId, {
+        source: 'outcome',
+        checks: [{
+          fixture: 'live:edit-target',
+          aspect: 'same_target',
+          expected: syntaxPreserved ? 'yes' : 'no',
+          got: 'yes',
+          correct: syntaxPreserved,
+          signal: editTargetObs.signal,
+          outcome: editTargetObs.outcome,
+          answers: ['yes', 'no'],
+        }],
+      }, { site: EDIT_TARGET_SITE });
+    }
   }
 
   return { newContent, occurrencesReplaced: selResult.selected.length, warning: warnings.length > 0 ? warnings.join(' ') : undefined };

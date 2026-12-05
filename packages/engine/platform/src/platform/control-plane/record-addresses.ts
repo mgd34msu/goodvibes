@@ -266,6 +266,7 @@ const FAMILIES: readonly (readonly [string, string])[] = [
   // Work by id is `remote-work` (METHODS); peers, runners and pools are the daemon's.
   ['remote.', 'a remote peer, runner, pool or backend of the daemon\'s'],
   ['acp.', 'an outside agent program'],
+  ['harnesses.', 'a hosted CLI harness selection'],
   ['config.', 'a setting of the daemon\'s'],
   ['homeGraph.', 'the owner\'s home'],
   ['artifacts.', 'a file of the daemon\'s store'],

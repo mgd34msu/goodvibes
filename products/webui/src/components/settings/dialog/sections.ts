@@ -86,8 +86,8 @@ const SECTION_SEARCH: Readonly<Record<SettingsSectionId, { keywords: readonly st
     items: ['Theme', 'GoodVibes Neon', 'Density', 'Language', 'Reduce motion', 'Line numbers in code blocks'],
   },
   models: {
-    keywords: ['model', 'provider', 'llm', 'ai', 'route', 'routing', 'effort', 'thinking', 'context', 'price', 'openai', 'anthropic', 'failover', 'fallback', 'backup', 'cache', 'batch', 'web search'],
-    items: ['Current model', 'Providers', 'Models', 'Sign-in routes', 'Browse models'],
+    keywords: ['model', 'provider', 'harness', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp', 'llm', 'ai', 'route', 'routing', 'effort', 'thinking', 'context', 'price', 'openai', 'anthropic', 'failover', 'fallback', 'backup', 'cache', 'batch', 'web search'],
+    items: ['Current model', 'Session harness', 'Providers', 'Models', 'Sign-in routes', 'Browse models'],
   },
   'decision-models': {
     keywords: ['judgment', 'decision', 'jev', 'policy', 'hybrid', 'deadline', 'fallback', 'backup', 'volume', 'advanced', 'decision model'],

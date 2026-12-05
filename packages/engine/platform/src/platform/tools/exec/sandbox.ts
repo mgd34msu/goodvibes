@@ -29,6 +29,8 @@ import { mkdtempSync, readlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decideSandboxedExec, egressAllowed, readCommandNeeds } from '../../runtime/permissions/sandbox-policy.js';
+import { COMMAND_NEEDS_SITE, readCommandNeedsTruth, type CommandNeedsTruth } from '../../runtime/permissions/normalization/classifier.js';
+import { recordDecisionTruth } from '../../runtime/judge.js';
 import {
   parseEgressDomainPattern,
   parseSecretInjectionRule,
@@ -311,6 +313,8 @@ export async function resolveRuntimeSandboxPlan(
     if (startedProxy && !plan.egressProxy) {
       await startedProxy.close();
     }
+    const needsTruth = readCommandNeedsTruth(needs);
+    if (needsTruth) sandboxPlanNeedsTruth.set(plan, needsTruth);
     return plan;
   } catch (err) {
     if (privateTmpDir) {
@@ -321,6 +325,93 @@ export async function resolveRuntimeSandboxPlan(
     }
     throw err;
   }
+}
+
+const sandboxPlanNeedsTruth = new WeakMap<ExecSandboxPlan, CommandNeedsTruth>();
+
+const SANDBOX_NETWORK_ERROR_RE = /\b(?:ENETUNREACH|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ECONNREFUSED)\b|Network is unreachable|Temporary failure in name resolution|Could not resolve host/i;
+const SANDBOX_PRIVILEGE_ERROR_RE = /must be root|are you root|Operation not permitted|effective uid is not 0|sudo:\s+a password is required/i;
+
+/**
+ * Passively record deterministic runtime truth for a `engine.gate.sandbox-needs`
+ * reading after a sandboxed exec run completes. Strictly measurement-only.
+ */
+export function recordSandboxNeedsExecutionTruth(
+  plan: ExecSandboxPlan | null,
+  result: { readonly success: boolean; readonly stderr: string; readonly timed_out?: boolean | undefined; readonly cancelled?: boolean | undefined; readonly denied?: boolean | undefined },
+): void {
+  if (!plan?.sandboxed || result.timed_out || result.cancelled || result.denied) return;
+  const truth = sandboxPlanNeedsTruth.get(plan);
+  if (!truth) return;
+  sandboxPlanNeedsTruth.delete(plan);
+  const checks: Array<{
+    readonly fixture: string;
+    readonly aspect: string;
+    readonly expected: string;
+    readonly got: string;
+    readonly correct: boolean;
+    readonly signal: number;
+    readonly outcome: CommandNeedsTruth['networkOutcome'];
+    readonly answers: readonly string[];
+  }> = [];
+  if (plan.network === 'disabled' && !truth.needsNetwork) {
+    if (result.success) {
+      checks.push({
+        fixture: 'live:sandbox-needs',
+        aspect: 'needsNetwork',
+        expected: 'no',
+        got: 'no',
+        correct: true,
+        signal: truth.networkSignal,
+        outcome: truth.networkOutcome,
+        answers: ['yes', 'no'],
+      });
+    } else if (SANDBOX_NETWORK_ERROR_RE.test(result.stderr)) {
+      checks.push({
+        fixture: 'live:sandbox-needs',
+        aspect: 'needsNetwork',
+        expected: 'yes',
+        got: 'no',
+        correct: false,
+        signal: truth.networkSignal,
+        outcome: truth.networkOutcome,
+        answers: ['yes', 'no'],
+      });
+    }
+  }
+  if (!truth.needsPrivilege) {
+    if (result.success) {
+      checks.push({
+        fixture: 'live:sandbox-needs',
+        aspect: 'needsPrivilege',
+        expected: 'no',
+        got: 'no',
+        correct: true,
+        signal: truth.privilegeSignal,
+        outcome: truth.privilegeOutcome,
+        answers: ['yes', 'no'],
+      });
+    } else if (SANDBOX_PRIVILEGE_ERROR_RE.test(result.stderr)) {
+      checks.push({
+        fixture: 'live:sandbox-needs',
+        aspect: 'needsPrivilege',
+        expected: 'yes',
+        got: 'no',
+        correct: false,
+        signal: truth.privilegeSignal,
+        outcome: truth.privilegeOutcome,
+        answers: ['yes', 'no'],
+      });
+    }
+  }
+  if (checks.length > 0) {
+    recordDecisionTruth(truth.decisionId, { source: 'outcome', checks }, { site: COMMAND_NEEDS_SITE });
+  }
+}
+
+export function copySandboxNeedsTruth(from: ExecSandboxPlan, to: ExecSandboxPlan): void {
+  const truth = sandboxPlanNeedsTruth.get(from);
+  if (truth) sandboxPlanNeedsTruth.set(to, truth);
 }
 
 /**

@@ -73,13 +73,13 @@ export const SETTING_TOPICS: readonly SettingTopic[] = [
   {
     id: 'models',
     label: 'Models & Routing',
-    scope: 'providers, effort, Jev, cache',
-    description: 'Default models, providers, thinking effort, prompt caching, batching, and Jev decision models.',
+    scope: 'providers, harness, effort, Jev, cache',
+    description: 'Default models, session harness, providers, thinking effort, prompt caching, batching, and Jev decision models.',
     sections: [
       {
         id: 'models',
         label: 'Models & Routing',
-        description: 'Default model, providers, pricing, prompt caching, web search, and batching.',
+        description: 'Default model, session harness, providers, pricing, prompt caching, web search, and batching.',
         namespaces: ['provider', 'pricing', 'cache', 'webSearch', 'batch'],
       },
       {

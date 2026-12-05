@@ -414,9 +414,13 @@ export class OrchestratorRegistryPool {
     // every definition again on each run. Not when this run's authority is bound onto a tool: that instance is its own.
     const cacheKey = captureAuthority ? undefined : [...allowed].sort().join('\u0000');
     const cached = cacheKey === undefined ? undefined : this.scopedRegistries.get(fullRegistry)?.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      cached.setCodemodeEnabled(fullRegistry.isCodemodeEnabled());
+      return cached;
+    }
 
     const scopedRegistry = new ToolRegistry();
+    scopedRegistry.setCodemodeEnabled(fullRegistry.isCodemodeEnabled());
     for (const tool of fullRegistry.list()) {
       if (!allowed.has(tool.definition.name)) continue;
       // The profile tool writes under an authority the MODEL must not be able to

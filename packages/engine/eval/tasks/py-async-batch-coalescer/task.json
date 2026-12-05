@@ -1,0 +1,8 @@
+{
+  "id": "py-async-batch-coalescer",
+  "language": "python",
+  "category": "async-bugfix",
+  "instruction": "Fix the asyncio concurrency bugs in coalescer.py: (1) AsyncBatchCoalescer.get(key) must coalesce concurrent calls for the same key into a single backend fetch per batch, (2) after a batch finishes, a subsequent call for the same key must start a fresh batch (no stale completed future reuse), and (3) if the batch loader raises an exception or omits a key, only the affected callers fail cleanly without hanging other callers or poisoning future batches.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

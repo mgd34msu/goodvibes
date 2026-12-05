@@ -1,0 +1,8 @@
+{
+  "id": "ts-rate-limiter-sliding-window",
+  "language": "typescript",
+  "category": "refactor",
+  "instruction": "Fix the bugs in limiter.ts: (1) SlidingWindowLimiter.allow(key, nowMs) must evict expired timestamps strictly older than (nowMs - windowMs) without mutating or dropping valid recent events, (2) if nowMs moves backwards (clock skew), clamp effective nowMs to the last seen timestamp for that key rather than expiring or miscounting events, (3) return accurate remaining and retryAfterMs (0 when allowed; >= 1 ms until the oldest in-window event expires when rejected), and (4) isolate separate keys cleanly.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

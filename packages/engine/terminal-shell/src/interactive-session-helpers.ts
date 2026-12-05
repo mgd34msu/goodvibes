@@ -10,6 +10,8 @@ import {
   installSshToolOverrides,
   parseSshTarget,
   type SshRemoteTarget,
+  type SshRemoteToolClient,
+  type SshStdioTransport,
 } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { currentToolExecuteOptions, type ToolRegistry } from '@goodvibes/engine/platform/platform/tools';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils/native-error-summary';
@@ -29,14 +31,21 @@ export interface InteractiveSshAttachOptions {
   readonly pingTimeoutMs?: number | undefined;
 }
 
+export interface InteractiveSshAttachHandle {
+  readonly target: SshRemoteTarget;
+  readonly sshClient: SshRemoteToolClient;
+  readonly transport: SshStdioTransport;
+  readonly overridden: readonly string[];
+}
+
 /**
  * Fail-closed SSH remote tool shim attachment for interactive TUI and Agent sessions:
  * parses the target, opens the SSH stdio transport, verifies connectivity via a
  * bounded startup `ping`, installs remote tool overrides with local permission
  * gating, and closes the transport on any startup failure (refusing local fallback).
  */
-export async function attachInteractiveSshTools(options: InteractiveSshAttachOptions): Promise<void> {
-  let sshTransport: ReturnType<typeof createSshStdioTransport> | undefined;
+export async function attachInteractiveSshTools(options: InteractiveSshAttachOptions): Promise<InteractiveSshAttachHandle> {
+  let sshTransport: SshStdioTransport | undefined;
   try {
     const sshTarget = parseSshTarget(options.spec);
     sshTransport = createSshStdioTransport(sshTarget);
@@ -54,13 +63,19 @@ export async function attachInteractiveSshTools(options: InteractiveSshAttachOpt
           ? { allowed: true }
           : { allowed: false, reason: `Local permission gate denied remote ${tool} on ${sshTarget.host}.` };
       },
-      sendFrame: (frame, signal) => activeTransport.sendFrame(frame, signal),
+      transport: activeTransport,
     });
     const overridden = installSshToolOverrides(options.toolRegistry, sshClient);
     options.afterOverride?.(sshTarget, overridden);
     options.notify(
       `[SSH] Remote tool shim active for ${sshTarget.user ? `${sshTarget.user}@` : ''}${sshTarget.host} (${overridden.join(', ')}). Credentials and permission gate stay local.`,
     );
+    return {
+      target: sshTarget,
+      sshClient,
+      transport: activeTransport,
+      overridden,
+    };
   } catch (error) {
     try { sshTransport?.close(); } catch { /* best-effort cleanup */ }
     throw new Error(

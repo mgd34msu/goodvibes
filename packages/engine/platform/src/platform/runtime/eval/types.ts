@@ -48,7 +48,7 @@ export interface EvalRawResult {
   /** Elapsed wall-clock time in milliseconds. */
   durationMs: number;
   /** Token counts consumed during the run (if applicable). */
-  tokens?: { input: number; output: number };
+  tokens?: { input: number; output: number; cached?: number | undefined };
   /** Estimated cost in USD (if applicable). */
   costUsd?: number | undefined;
   /** PerfReport from a PerfMonitor.evaluate() call during the run. */

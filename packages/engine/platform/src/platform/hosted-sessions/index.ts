@@ -19,6 +19,7 @@
 export {
   HostedSessionManager,
   HostedSessionArgumentError,
+  HostedSessionBusyError,
   HostedSessionClientOwnerError,
   HostedSessionLimitError,
   HostedSessionNotFoundError,
@@ -36,6 +37,16 @@ export type {
 
 export { createHostedSessionRuntime, hostedAgentAsker, hostedWorkerSurface, newHostedSessionId } from './session-runtime.js';
 export type { HostedOwnerQuestions, HostedSessionContractSink, HostedSessionRuntime, HostedSessionRuntimeOptions } from './session-runtime.js';
+export {
+  HostedSessionHarnessBridge,
+  buildHostedHarnessApprovalPrompt,
+  createDaemonHostedHarnessApprovalHandler,
+  normalizeHarnessApprovalArgs,
+} from './harness-turn-bridge.js';
+export type {
+  HostedSessionHarnessApprovalDeps,
+  HostedSessionHarnessBridgeDeps,
+} from './harness-turn-bridge.js';
 export type {
   HostedDaemonRequestPath,
   HostedPlatformToolAdmission,

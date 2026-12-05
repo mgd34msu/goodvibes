@@ -52,6 +52,8 @@ import { killProcessTree } from './process-tree.js';
 import { EndMarkReader, leftRunningNote, newEndMark, readToEndMark, withEndMark } from './command-end.js';
 import { captureJudgmentPort } from '@goodvibes/engine/errors';
 import { prepareJudgmentResult } from '../../gate/judgment-result.js';
+import type { Outcome } from '@goodvibes/judgment';
+import { recordDecisionTruth } from '../../runtime/judge.js';
 import { execPrompt, pendingPromptView } from '../batteries/exec-prompt.js';
 import type { ExecCommandInput, ExecCommandResult } from './schema.js';
 
@@ -166,19 +168,37 @@ export function pendingPromptLine(transcript: string): string | null {
  * unterminated last line is a question waiting for an answer. Only an acting
  * yes surfaces it; the complete output remains available to the reading.
  */
-export async function readPendingPrompt(command: string, transcript: string, signal?: AbortSignal): Promise<string | null> {
-  return decisionOrClassic(() => readDecisionPendingPrompt(command, transcript, signal), () => {
+interface PendingPromptObservation {
+  readonly decisionId: string;
+  readonly signal: number;
+  readonly outcome: Outcome;
+}
+
+async function readPendingPromptDetailed(
+  command: string,
+  transcript: string,
+  signal?: AbortSignal,
+): Promise<{ readonly prompt: string | null; readonly observation?: PendingPromptObservation | undefined }> {
+  return decisionOrClassic(() => readDecisionPendingPromptDetailed(command, transcript, signal), () => {
     signal?.throwIfAborted();
     const line = pendingPromptLine(transcript);
     // Present a literal terminal question to the owner; never answer it automatically.
-    return line && /(?:[:?]|\[[yYnN/]+\])\s*$/u.test(line) ? line : null;
+    return { prompt: line && /(?:[:?]|\[[yYnN/]+\])\s*$/u.test(line) ? line : null };
   });
 }
 
-async function readDecisionPendingPrompt(command: string, transcript: string, signal?: AbortSignal): Promise<string | null> {
+export async function readPendingPrompt(command: string, transcript: string, signal?: AbortSignal): Promise<string | null> {
+  return (await readPendingPromptDetailed(command, transcript, signal)).prompt;
+}
+
+async function readDecisionPendingPromptDetailed(
+  command: string,
+  transcript: string,
+  signal?: AbortSignal,
+): Promise<{ readonly prompt: string | null; readonly observation?: PendingPromptObservation | undefined }> {
   snapshotJudgmentInput({ command, transcript });
   const line = pendingPromptLine(transcript);
-  if (line === null) return null;
+  if (line === null) return { prompt: null };
   const recentOutput = transcript.slice(0, transcript.lastIndexOf('\n') + 1);
   const owner = captureJudgmentPort(AWAITING_INPUT_SITE, { signal, prepareResultCapture: prepareJudgmentResult });
   const run = await executePolicyCheck(() => execPrompt.runSome(owner.port, pendingPromptView(command, line, recentOutput), ['awaiting_input'], {
@@ -188,11 +208,19 @@ async function readDecisionPendingPrompt(command: string, transcript: string, si
   owner.assertCurrent();
   // An absent reading surfaces nothing, like an unsettled one.
   const reading = run.readings.awaiting_input;
-  if (reading === undefined) return null;
+  if (reading === undefined) return { prompt: null };
   const awaiting = reading.outcome === 'act' && reading.verdict === 'yes';
   if (reading.outcome === 'act') run.recordAction(awaiting ? 'surfaced pending prompt' : 'not a prompt');
   owner.assertCurrent();
-  return awaiting ? line : null;
+  if (!awaiting) return { prompt: null };
+  const observation: PendingPromptObservation | undefined = run.result.decisionId
+    ? {
+        decisionId: run.result.decisionId,
+        signal: Number.isFinite(reading.probability) ? Math.max(0, Math.min(1, reading.probability)) : 0.5,
+        outcome: reading.outcome,
+      }
+    : undefined;
+  return { prompt: line, ...(observation ? { observation } : {}) };
 }
 
 // ── The interaction runtime (seam wired at the composition root) ─────────────
@@ -416,7 +444,7 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
     }
   };
 
-  const brokerPrompt = async (prompt: string): Promise<void> => {
+  const brokerPrompt = async (prompt: string, observation?: PendingPromptObservation): Promise<void> => {
     askInFlight = true;
     const expectedTranscript = transcript;
     let outputArrived = false;
@@ -435,12 +463,44 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
         ...(cwd !== undefined ? { workingDirectory: cwd } : {}),
       }, { signal: policySignal, assertCurrent }), policySignal);
       await executePolicyCheck(() => input.beforeOutput?.(), policySignal);
-      if (exited || timedOut || cancelled) return;
+      if (exited || timedOut || cancelled) {
+        if (exited && observation) {
+          recordDecisionTruth(observation.decisionId, {
+            source: 'outcome',
+            checks: [{
+              fixture: 'live:exec-prompt',
+              aspect: 'awaiting_input',
+              expected: 'no',
+              got: 'yes',
+              correct: false,
+              signal: observation.signal,
+              outcome: observation.outcome,
+              answers: ['yes', 'no'],
+            }],
+          }, { site: AWAITING_INPUT_SITE });
+        }
+        return;
+      }
       if (answer.answered && typeof answer.text === 'string') {
         commitExecPromptAnswer(answer, assertCurrent);
         pendingPrompt = undefined;
         promptsAnswered += 1;
         writeAnswer(answer.text);
+        if (observation) {
+          recordDecisionTruth(observation.decisionId, {
+            source: 'owner',
+            checks: [{
+              fixture: 'live:exec-prompt',
+              aspect: 'awaiting_input',
+              expected: 'yes',
+              got: 'yes',
+              correct: true,
+              signal: observation.signal,
+              outcome: observation.outcome,
+              answers: ['yes', 'no'],
+            }],
+          }, { site: AWAITING_INPUT_SITE });
+        }
       } else {
         // Declined: the honest move is to stop the run now, not burn the
         // remaining timeout on a child that will never get its answer.
@@ -452,7 +512,24 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
       if (policySignal.aborted) return;
       // The quiet-window watcher reads the new tail and asks again; the result
       // says an answer was lost so the caller is not left guessing.
-      if (outputArrived) promptsDropped += 1;
+      if (outputArrived) {
+        promptsDropped += 1;
+        if (observation) {
+          recordDecisionTruth(observation.decisionId, {
+            source: 'outcome',
+            checks: [{
+              fixture: 'live:exec-prompt',
+              aspect: 'awaiting_input',
+              expected: 'no',
+              got: 'yes',
+              correct: false,
+              signal: observation.signal,
+              outcome: observation.outcome,
+              answers: ['yes', 'no'],
+            }],
+          }, { site: AWAITING_INPUT_SITE });
+        }
+      }
       logger.warn('[ExecInteractive] prompt-answer broker failed; prompt left pending', { error: summarizeError(err) });
     } finally {
       if (answer) discardExecPromptAnswer(answer);
@@ -486,9 +563,12 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
       const readLength = transcript.length;
       readAtLength = readLength;
       let prompt: string | null;
+      let promptObservation: PendingPromptObservation | undefined;
       try {
         await executePolicyCheck(() => input.beforeOutput?.(), policySignal);
-        prompt = await readPendingPrompt(cmdStr, transcript.slice(-8000), policySignal);
+        const detailed = await readPendingPromptDetailed(cmdStr, transcript.slice(-8000), policySignal);
+        prompt = detailed.prompt;
+        promptObservation = detailed.observation;
         await executePolicyCheck(() => input.beforeOutput?.(), policySignal);
       } catch (err: unknown) {
         if (exited || timedOut || cancelled || promptDeclined) return;
@@ -501,7 +581,7 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
       pendingPromptAtLength = readLength;
       if (interaction.requestPromptAnswer && transcript.length !== askedAtLength) {
         askedAtLength = transcript.length;
-        void brokerPrompt(prompt);
+        void brokerPrompt(prompt, promptObservation);
       }
     }
   })();

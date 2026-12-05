@@ -113,6 +113,7 @@ export interface StartLoopbackListenerOptions {
 export interface LoopbackCodeResult {
   readonly code: string;
   readonly state: string;
+  readonly iss?: string | undefined;
   /**
    * Answers the browser tab that delivered the code, once the exchange and
    * save have an outcome: the success page only when the credential was
@@ -231,13 +232,22 @@ export function classifyLoopbackRedirect(
   requestUrl: string,
   expectedState: string,
 ): LoopbackRedirectOutcome {
+  if (expectedState.trim().length === 0) {
+    return {
+      kind: 'error',
+      error: new Error('No valid expected OAuth state was configured for this sign-in run.'),
+      body: renderLoopbackErrorPage('This sign-in request has no valid state to verify. Please try again.'),
+      status: 400,
+      settlesWait: false,
+    };
+  }
   const url = new URL(requestUrl);
   const errorParam = url.searchParams.get('error');
-  const stateParam = url.searchParams.get('state');
-  const codeParam = url.searchParams.get('code');
+  const stateValues = url.searchParams.getAll('state');
+  const codeValues = url.searchParams.getAll('code');
   const issValues = url.searchParams.getAll('iss');
 
-  const stateMatches = stateParam === expectedState;
+  const stateMatches = stateValues.length === 1 && stateValues[0] === expectedState;
   if (issValues.length > 1) {
     return {
       kind: 'error',
@@ -273,7 +283,16 @@ export function classifyLoopbackRedirect(
       settlesWait: stateMatches,
     };
   }
-  if (stateParam !== expectedState) {
+  if (stateValues.length > 1) {
+    return {
+      kind: 'error',
+      error: new Error('OAuth callback included multiple "state" parameters.'),
+      body: renderLoopbackErrorPage('The sign-in response included duplicate state parameters. Please try again.'),
+      status: 400,
+      settlesWait: false,
+    };
+  }
+  if (!stateMatches) {
     return {
       kind: 'error',
       error: new Error('The redirect state parameter did not match the value this run generated.'),
@@ -282,7 +301,17 @@ export function classifyLoopbackRedirect(
       settlesWait: false,
     };
   }
-  if (!codeParam) {
+  if (codeValues.length > 1) {
+    return {
+      kind: 'error',
+      error: new Error('OAuth callback included multiple "code" parameters.'),
+      body: renderLoopbackErrorPage('The sign-in response included duplicate authorization code parameters. Please try again.'),
+      status: 400,
+      settlesWait: true,
+    };
+  }
+  const codeParam = codeValues.length === 1 ? codeValues[0]! : '';
+  if (codeParam.trim().length === 0) {
     return {
       kind: 'error',
       error: new Error('Google redirected with no authorization code.'),
@@ -307,7 +336,7 @@ export function classifyLoopbackRedirect(
   }
   return {
     kind: 'code',
-    result: { code: codeParam, state: stateParam },
+    result: { code: codeParam, state: stateValues[0]!, ...(issParam !== null ? { iss: issParam } : {}) },
     body: renderLoopbackSuccessPage(),
     status: 200,
   };

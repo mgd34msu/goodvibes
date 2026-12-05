@@ -104,11 +104,17 @@ export interface ProjectToolServersOptions {
   readonly gate?: RepositoryFileGate | undefined;
   /** The host's own sandbox sessions when it has them (a program's); absent, new ones rooted in `folder`. */
   readonly sandboxSessions?: SandboxSessionRegistry | undefined;
+  /** Optional SecretStore enabling automatic MCP OAuth token loading and interactive sign-in. */
+  readonly secretsManager?: import('../mcp/registry.js').McpSecretsStore | null | undefined;
 }
 
 export function createProjectToolServers(options: ProjectToolServersOptions): ProjectToolServers {
   const sandboxSessions = options.sandboxSessions ?? new SandboxSessionRegistry(options.folder);
-  const registry = new McpRegistry({ hookDispatcher: options.hookDispatcher, sandboxSessions });
+  const registry = new McpRegistry({
+    hookDispatcher: options.hookDispatcher,
+    sandboxSessions,
+    ...(options.secretsManager !== undefined ? { secretsManager: options.secretsManager } : {}),
+  });
   registry.setRuntimeBus(options.runtimeBus);
   // The SAME sandbox registry the session registry owns, so a call confined by one is confined by the other.
   registry.setSandboxRuntime(options.configManager, sandboxSessions);
@@ -159,6 +165,7 @@ export interface ProjectEnvironmentOptions {
     readonly configManager: ConfigManager;
     readonly runtimeBus: RuntimeEventBus;
     readonly sandboxSessions?: SandboxSessionRegistry | undefined;
+    readonly secretsManager?: import('../mcp/registry.js').McpSecretsStore | null | undefined;
   } | undefined;
   /** `baseDir`: where long output is kept when not at the project (the daemon's records, never its own folder). */
   readonly overflow?: Pick<OverflowHandlerConfig, 'featureFlags' | 'spillBackend' | 'baseDir'> | undefined;
@@ -180,6 +187,7 @@ export function createProjectEnvironment(options: ProjectEnvironmentOptions): Pr
     folder: projectRoot, homeDirectory: options.homeDirectory, configManager: options.toolServers.configManager,
     runtimeBus: options.toolServers.runtimeBus, hookDispatcher: options.toolCallHooks ?? options.hookDispatcher, gate,
     sandboxSessions: options.toolServers.sandboxSessions,
+    ...(options.toolServers.secretsManager !== undefined ? { secretsManager: options.toolServers.secretsManager } : {}),
   }) : undefined;
   // Files changed outside the turns' tools: the project's own external-change hooks (the tools' own writes are told
   // apart by state, state/file-watcher.ts noteToolWrites).

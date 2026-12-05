@@ -390,13 +390,69 @@ export function parseSshTarget(raw: string): SshRemoteTarget {
  *  - Remote stdio MCP server forwarding (`mcp_spawn`, `mcp_send`, `mcp_close`)
  *  - Full security invariants (`ping`, `.goodvibes` protection, `O_NOFOLLOW`, atomic rollback)
  */
+const BLOCKED_REMOTE_ENV_KEYS = new Set<string>([
+  'BASH_ENV',
+  'ENV',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'NODE_OPTIONS',
+  'GCONV_PATH',
+  'LOCPATH',
+  'GETCONF_DIR',
+  'HOSTALIASES',
+  'RES_OPTIONS',
+  'NLSPATH',
+  'GLIBC_TUNABLES',
+  'RESOLV_HOST_CONF',
+  'LOCALDOMAIN',
+  'TZDIR',
+]);
+
+/**
+ * Strip dynamic-linker and runtime code-injection environment variables from
+ * caller-supplied env maps before forwarding over SSH.
+ */
+export function sanitizeRemoteEnv(
+  env: Readonly<Record<string, unknown>> | undefined,
+): Record<string, string> | undefined {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return undefined;
+  const cleaned: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (!key) continue;
+    const upper = key.toUpperCase();
+    if (upper.startsWith('LD_') || upper.startsWith('DYLD_') || BLOCKED_REMOTE_ENV_KEYS.has(upper)) {
+      continue;
+    }
+    if (value !== undefined && value !== null) {
+      cleaned[key] = String(value);
+    }
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
+/**
+ * Validate `openPty` launch options so `command` and `argv` cannot both be set
+ * (preventing authorization/execution divergence between local gate and remote shim).
+ */
+export function validatePtyOpenOptions(options?: SshPtyOpenOptions): void {
+  if (!options) return;
+  if (options.command !== undefined && options.argv !== undefined) {
+    throw new Error('openPty accepts either command or argv, not both.');
+  }
+  if (options.argv !== undefined && options.argv.length === 0) {
+    throw new Error('openPty argv must be a non-empty array.');
+  }
+}
+
 const REMOTE_SHIM_PYTHON = [
-  'import base64,codecs,fcntl,fnmatch,glob,json,os,pty,queue,re,shutil,signal,struct,subprocess,sys,termios,threading,time',
+  'import base64,codecs,concurrent.futures,fcntl,fnmatch,glob,json,os,pty,queue,re,select,shutil,signal,struct,subprocess,sys,termios,threading,time',
   'MAX_READ_BYTES=2*1024*1024',
   'MAX_EXEC_TIMEOUT=120.0',
   'DEFAULT_MAX_EXEC_OUTPUT=1024*1024',
   'MAX_EXEC_OUTPUT_LIMIT=16*1024*1024',
   'DEFAULT_MCP_MAX_LINE=4*1024*1024',
+  'MAX_SESSION_QUEUE=256',
+  'MAX_IN_LINE=32*1024*1024',
   'BASE_CWD=os.getcwd()',
   'STDOUT_LOCK=threading.Lock()',
   'ACTIVE_LOCK=threading.Lock()',
@@ -407,7 +463,19 @@ const REMOTE_SHIM_PYTHON = [
   'MCP_LOCK=threading.Lock()',
   'MCPS={}',
   'MCP_SEQ=0',
-  'TOOL_SEM=threading.Semaphore(64)',
+  'EXEC_POOL=concurrent.futures.ThreadPoolExecutor(max_workers=64)',
+  'CTRL_POOL=concurrent.futures.ThreadPoolExecutor(max_workers=16)',
+  'BLOCKED_ENV_KEYS=frozenset(("BASH_ENV","ENV","PYTHONSTARTUP","PYTHONPATH","NODE_OPTIONS","GCONV_PATH","LOCPATH","GETCONF_DIR","HOSTALIASES","RES_OPTIONS","NLSPATH","GLIBC_TUNABLES","RESOLV_HOST_CONF","LOCALDOMAIN","TZDIR"))',
+  'def is_blocked_env(k):',
+  ' ku=k.upper()',
+  ' return ku.startswith("LD_") or ku.startswith("DYLD_") or ku in BLOCKED_ENV_KEYS',
+  'def apply_extra_env(base_env,extra):',
+  ' if not isinstance(extra,dict): return base_env',
+  ' for k,v in extra.items():',
+  '  ks=str(k)',
+  '  if not ks or is_blocked_env(ks): continue',
+  '  base_env[ks]=str(v)',
+  ' return base_env',
   'def emit(obj):',
   ' line=json.dumps(obj,separators=(",",":"))+"\\n"',
   ' with STDOUT_LOCK:',
@@ -420,23 +488,69 @@ const REMOTE_SHIM_PYTHON = [
   ' emit({"jsonrpc":"2.0","id":req_id,"result":out})',
   'def emit_err(req_id,code,msg):',
   ' emit({"jsonrpc":"2.0","id":req_id,"error":{"code":code,"message":str(msg)}})',
-  'def kill_pg(proc,grace=0.25):',
-  ' if proc is None or proc.poll() is not None: return False',
-  ' pgid=proc.pid',
-  ' try: os.killpg(pgid,signal.SIGTERM)',
-  ' except ProcessLookupError: return True',
-  ' except OSError:',
-  '  try: proc.terminate()',
-  '  except OSError: pass',
-  ' deadline=time.monotonic()+grace',
-  ' while proc.poll() is None and time.monotonic()<deadline: time.sleep(0.01)',
-  ' if proc.poll() is None:',
-  '  try: os.killpg(pgid,signal.SIGKILL)',
-  '  except ProcessLookupError: pass',
+  'def make_proc_guard(proc):',
+  ' return {"proc":proc,"lock":threading.Lock(),"reaped":False,"rc":None,"wake":threading.Event()}',
+  'def poll_pg(pg):',
+  ' with pg["lock"]:',
+  '  if pg["reaped"]: return pg["rc"]',
+  '  rc=pg["proc"].poll()',
+  '  if rc is not None:',
+  '   pg["reaped"]=True; pg["rc"]=rc',
+  '  return rc',
+  'def signal_pg(pg,sig):',
+  ' if pg is None: return False',
+  ' with pg["lock"]:',
+  '  if pg["reaped"]: return False',
+  '  rc=pg["proc"].poll()',
+  '  if rc is not None:',
+  '   pg["reaped"]=True; pg["rc"]=rc',
+  '   return False',
+  '  try: os.killpg(pg["proc"].pid,sig)',
+  '  except ProcessLookupError:',
+  '   rc=pg["proc"].poll()',
+  '   if rc is not None: pg["reaped"]=True; pg["rc"]=rc',
+  '   return False',
   '  except OSError:',
-  '   try: proc.kill()',
-  '   except OSError: pass',
+  '   if sig in (signal.SIGTERM,signal.SIGKILL):',
+  '    try:',
+  '     if sig==signal.SIGTERM: pg["proc"].terminate()',
+  '     else: pg["proc"].kill()',
+  '    except OSError: pass',
+  '  return True',
+  'def wait_pg(pg,timeout=None):',
+  ' deadline=None if timeout is None else time.monotonic()+timeout',
+  ' step=0.001',
+  ' while True:',
+  '  pg["wake"].clear()',
+  '  rc=poll_pg(pg)',
+  '  if rc is not None: return rc',
+  '  if deadline is not None:',
+  '   rem=deadline-time.monotonic()',
+  '   if rem<=0: return None',
+  '   w=min(step,rem)',
+  '  else: w=step',
+  '  pg["wake"].wait(w)',
+  '  step=min(step*2,0.02)',
+  'def kill_pg(pg,grace=0.25):',
+  ' if pg is None: return False',
+  ' if not signal_pg(pg,signal.SIGTERM): return False',
+  ' pg["wake"].set()',
+  ' deadline=time.monotonic()+grace',
+  ' while time.monotonic()<deadline:',
+  '  if poll_pg(pg) is not None:',
+  '   pg["wake"].set(); return True',
+  '  time.sleep(0.01)',
+  ' if poll_pg(pg) is None:',
+  '  signal_pg(pg,signal.SIGKILL)',
+  ' pg["wake"].set()',
   ' return True',
+  'def close_session_queue(q,err_msg):',
+  ' while True:',
+  '  try: q.put_nowait(None); return',
+  '  except queue.Full:',
+  '   try: dropped=q.get_nowait()',
+  '   except queue.Empty: continue',
+  '   if dropped is not None: emit_err(dropped[0],-32000,err_msg)',
   'def rp(x,base):',
   ' if not isinstance(x,str) or not x.strip(): raise ValueError("Missing file path")',
   ' if "\\x00" in x: raise ValueError("Path must not contain NUL byte")',
@@ -533,7 +647,11 @@ const REMOTE_SHIM_PYTHON = [
   'def read_utf8_edit(full,pt):',
   ' if os.path.islink(full): raise PermissionError(f"Refusing to edit through symlink: {pt}")',
   ' if os.path.isdir(full): raise IsADirectoryError(f"Path is a directory: {pt}")',
-  ' with open(full,"rb") as f: raw_eb=f.read()',
+  ' with open(full,"rb") as f:',
+  '  st=os.fstat(f.fileno())',
+  '  if st.st_size>MAX_READ_BYTES: raise ValueError(f"File too large to edit ({st.st_size} bytes; limit {MAX_READ_BYTES} bytes): {pt}")',
+  '  raw_eb=f.read(MAX_READ_BYTES+1)',
+  ' if len(raw_eb)>MAX_READ_BYTES: raise ValueError(f"File too large to edit (exceeds {MAX_READ_BYTES} bytes): {pt}")',
   ' if b"\\x00" in raw_eb[:8192]: raise ValueError(f"Cannot edit binary file: {pt}")',
   ' try: return raw_eb.decode("utf-8",errors="strict")',
   ' except UnicodeDecodeError: raise ValueError(f"File is not valid UTF-8: {pt}")',
@@ -628,6 +746,7 @@ const REMOTE_SHIM_PYTHON = [
   ' return DEFAULT_MAX_EXEC_OUTPUT',
   'def run_one_cmd(cmd_str,cmd_cwd,timeout_ms,extra_env,expect_obj,req_id="",stream_chunks=True,budget=None,active_entry=None,cmd_index=None):',
   ' if not isinstance(cmd_str,str) or not cmd_str.strip(): raise ValueError("Empty command")',
+  ' check_gv_path(cmd_cwd,True,False)',
   ' if active_entry is not None and active_entry["cancel"].is_set():',
   '  return {"cmd":cmd_str,"exit_code":130,"stdout":"","stderr":"","cancelled":True,"success":False}',
   ' t_sec=MAX_EXEC_TIMEOUT',
@@ -635,15 +754,20 @@ const REMOTE_SHIM_PYTHON = [
   '  t_sec=min(max(float(timeout_ms)/1000.0,0.1),MAX_EXEC_TIMEOUT)',
   ' env_map=None',
   ' if isinstance(extra_env,dict) and extra_env:',
-  '  env_map=dict(os.environ)',
-  '  for k,v in extra_env.items(): env_map[str(k)]=str(v)',
+  '  filtered={str(k):str(v) for k,v in extra_env.items() if str(k) and not is_blocked_env(str(k))}',
+  '  if filtered:',
+  '   env_map=dict(os.environ)',
+  '   env_map.update(filtered)',
   ' if budget is None: budget={"cap":DEFAULT_MAX_EXEC_OUTPUT,"used":0,"truncated":False,"lock":threading.Lock()}',
+  ' if active_entry is not None and active_entry["cancel"].is_set():',
+  '  return {"cmd":cmd_str,"exit_code":130,"stdout":"","stderr":"","cancelled":True,"success":False}',
   ' proc=subprocess.Popen(cmd_str,shell=True,cwd=cmd_cwd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env_map,start_new_session=True)',
+  ' pg=make_proc_guard(proc)',
   ' if active_entry is not None:',
   '  with ACTIVE_LOCK:',
-  '   active_entry["proc"]=proc',
+  '   active_entry["proc"]=pg',
   '   already_cancelled=active_entry["cancel"].is_set()',
-  '  if already_cancelled: kill_pg(proc)',
+  '  if already_cancelled: kill_pg(pg)',
   ' out_parts=[]; err_parts=[]',
   ' def pump(pipe,stream_name,sink):',
   '  dec=codecs.getincrementaldecoder("utf-8")(errors="replace")',
@@ -679,21 +803,22 @@ const REMOTE_SHIM_PYTHON = [
   '  finally:',
   '   try: pipe.close()',
   '   except OSError: pass',
+  '   pg["wake"].set()',
   ' t_out=threading.Thread(target=pump,args=(proc.stdout,"stdout",out_parts),daemon=True)',
   ' t_err=threading.Thread(target=pump,args=(proc.stderr,"stderr",err_parts),daemon=True)',
   ' t_out.start(); t_err.start()',
   ' timed_out=False',
   ' try:',
-  '  rc=proc.wait(timeout=t_sec)',
-  ' except subprocess.TimeoutExpired:',
-  '  timed_out=True',
-  '  kill_pg(proc)',
-  '  try: rc=proc.wait(timeout=1.0)',
-  '  except subprocess.TimeoutExpired: rc=124',
+  '  rc=wait_pg(pg,t_sec)',
+  '  if rc is None:',
+  '   timed_out=True',
+  '   kill_pg(pg)',
+  '   rc=wait_pg(pg,1.0)',
+  '   if rc is None: rc=124',
   ' finally:',
   '  if active_entry is not None:',
   '   with ACTIVE_LOCK:',
-  '    if active_entry.get("proc") is proc: active_entry["proc"]=None',
+  '    if active_entry.get("proc") is pg: active_entry["proc"]=None',
   ' t_out.join(timeout=2.0); t_err.join(timeout=2.0)',
   ' cancelled=bool(active_entry is not None and active_entry["cancel"].is_set())',
   ' so="".join(out_parts); se="".join(err_parts)',
@@ -719,37 +844,41 @@ const REMOTE_SHIM_PYTHON = [
   ' r=max(1,min(int(rows),2000)); c=max(1,min(int(cols),2000))',
   ' fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack("HHHH",r,c,0,0))',
   ' return r,c',
-  'def pty_close_fd(sess):',
+  'def pty_release_fd(sess):',
   ' with sess["lock"]:',
-  '  if not sess["fd_closed"]:',
+  '  sess["refs"]-=1',
+  '  if sess["refs"]<=0 and not sess["fd_closed"]:',
   '   sess["fd_closed"]=True',
   '   try: os.close(sess["master_fd"])',
   '   except OSError: pass',
   'def pty_writer(sess):',
   ' q=sess["q"]',
-  ' while True:',
-  '  item=q.get()',
-  '  if item is None: break',
-  '  w_req_id,data_b=item',
-  '  try:',
-  '   with sess["lock"]:',
-  '    if sess["closed"] or sess["fd_closed"]: raise OSError("PTY session is closed")',
-  '    fd=sess["master_fd"]',
-  '   mv=memoryview(data_b); written=0',
-  '   while written<len(data_b):',
-  '    n=os.write(fd,mv[written:])',
-  '    if n<=0: raise OSError("Short write to PTY")',
-  '    written+=n',
-  '   emit_res(w_req_id,{"output":"ok","ptyId":sess["id"],"bytes":written})',
-  '  except Exception as we:',
-  '   emit_err(w_req_id,-32000,str(we))',
-  ' while True:',
-  '  try: rem=q.get_nowait()',
-  '  except queue.Empty: break',
-  '  if rem is not None: emit_err(rem[0],-32000,"PTY session closed")',
+  ' try:',
+  '  while True:',
+  '   item=q.get()',
+  '   if item is None: break',
+  '   w_req_id,data_b=item',
+  '   try:',
+  '    with sess["lock"]:',
+  '     if sess["closed"] or sess["fd_closed"]: raise OSError("PTY session is closed")',
+  '     fd=sess["master_fd"]',
+  '    mv=memoryview(data_b); written=0',
+  '    while written<len(data_b):',
+  '     n=os.write(fd,mv[written:])',
+  '     if n<=0: raise OSError("Short write to PTY")',
+  '     written+=n',
+  '    emit_res(w_req_id,{"output":"ok","ptyId":sess["id"],"bytes":written})',
+  '   except Exception as we:',
+  '    emit_err(w_req_id,-32000,str(we))',
+  '  while True:',
+  '   try: rem=q.get_nowait()',
+  '   except queue.Empty: break',
+  '   if rem is not None: emit_err(rem[0],-32000,"PTY session closed")',
+  ' finally:',
+  '  pty_release_fd(sess)',
   'def pty_reader(sess):',
   ' dec=codecs.getincrementaldecoder("utf-8")(errors="replace")',
-  ' fd=sess["master_fd"]; pid_id=sess["id"]',
+  ' fd=sess["master_fd"]; pid_id=sess["id"]; pg=sess["pg"]',
   ' try:',
   '  while True:',
   '   try: raw_b=os.read(fd,4096)',
@@ -760,14 +889,13 @@ const REMOTE_SHIM_PYTHON = [
   '  tail=dec.decode(b"",True)',
   '  if tail: emit_notif("pty/data",{"ptyId":pid_id,"data":tail,"encoding":"utf-8"})',
   ' finally:',
-  '  try: rc=sess["proc"].wait(timeout=2.0)',
-  '  except subprocess.TimeoutExpired:',
-  '   kill_pg(sess["proc"])',
-  '   try: rc=sess["proc"].wait(timeout=1.0)',
-  '   except subprocess.TimeoutExpired: rc=sess["proc"].poll()',
+  '  rc=wait_pg(pg,2.0)',
+  '  if rc is None:',
+  '   kill_pg(pg)',
+  '   rc=wait_pg(pg,1.0)',
   '  with sess["lock"]: sess["closed"]=True',
-  '  pty_close_fd(sess)',
-  '  sess["q"].put(None)',
+  '  close_session_queue(sess["q"],"PTY session closed")',
+  '  pty_release_fd(sess)',
   '  with PTY_LOCK: PTYS.pop(pid_id,None)',
   '  emit_notif("pty/exit",{"ptyId":pid_id,"exitCode":rc})',
   'def mcp_writer(sess):',
@@ -805,7 +933,7 @@ const REMOTE_SHIM_PYTHON = [
   '  except OSError: pass',
   '  sess["stderr_tail"]=bytes(buf).decode("utf-8",errors="replace")',
   'def mcp_stdout_reader(sess):',
-  ' proc=sess["proc"]; mid=sess["id"]; max_ln=sess["max_line"]',
+  ' proc=sess["proc"]; mid=sess["id"]; max_ln=sess["max_line"]; pg=sess["pg"]',
   ' try:',
   '  while True:',
   '   raw_ln=proc.stdout.readline(max_ln+1)',
@@ -831,19 +959,17 @@ const REMOTE_SHIM_PYTHON = [
   '  try: proc.stdout.close()',
   '  except OSError: pass',
   '  sess["closed"]=True',
-  '  sess["q"].put(None)',
-  '  try: rc=proc.wait(timeout=2.0)',
-  '  except subprocess.TimeoutExpired:',
-  '   kill_pg(proc)',
-  '   try: rc=proc.wait(timeout=1.0)',
-  '   except subprocess.TimeoutExpired: rc=proc.poll()',
+  '  close_session_queue(sess["q"],"MCP session closed")',
+  '  rc=wait_pg(pg,2.0)',
+  '  if rc is None:',
+  '   kill_pg(pg)',
+  '   rc=wait_pg(pg,1.0)',
   '  sess["err_thread"].join(timeout=1.0)',
   '  with MCP_LOCK: MCPS.pop(mid,None)',
   '  payload={"mcpId":mid,"exitCode":rc}',
   '  if sess.get("stderr_tail"): payload["stderr"]=sess["stderr_tail"]',
   '  emit_notif("mcp/exit",payload)',
   'def handle_tool(req_id,m,p,active_entry):',
-  ' with TOOL_SEM:',
   '  try:',
   '   raw_cwd=p.get("cwd")',
   '   if raw_cwd is None or raw_cwd=="": cwd=BASE_CWD',
@@ -878,24 +1004,25 @@ const REMOTE_SHIM_PYTHON = [
   '     if mode=="backup" and os.path.exists(full):',
   '      bak=full+".bak"; check_gv_path(bak,False,True)',
   '      if os.path.islink(bak): raise PermissionError("Refusing to write backup through symlink")',
-  '      fd_b=os.open(bak,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|getattr(os,"O_NOFOLLOW",0),0o600)',
-  '      try:',
-  '       with open(full,"rb") as sf, os.fdopen(fd_b,"wb") as df: shutil.copyfileobj(sf,df)',
-  '      except Exception:',
-  '       try: os.close(fd_b)',
-  '       except OSError: pass',
-  '       raise',
+  '      with open(full,"rb") as sf:',
+  '       fd_b=os.open(bak,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|getattr(os,"O_NOFOLLOW",0),0o600)',
+  '       try: df=os.fdopen(fd_b,"wb")',
+  '       except Exception:',
+  '        try: os.close(fd_b)',
+  '        except OSError: pass',
+  '        raise',
+  '       with df: shutil.copyfileobj(sf,df)',
   '     nfl=getattr(os,"O_NOFOLLOW",0)',
   '     if mode=="fail_if_exists": flags=os.O_WRONLY|os.O_CREAT|os.O_EXCL|nfl',
   '     elif mode=="append": flags=os.O_WRONLY|os.O_CREAT|os.O_APPEND|nfl',
   '     else: flags=os.O_WRONLY|os.O_CREAT|os.O_TRUNC|nfl',
   '     fd_w=os.open(full,flags,0o644)',
-  '     try:',
-  '      with os.fdopen(fd_w,"wb") as f: f.write(bts)',
+  '     try: f=os.fdopen(fd_w,"wb")',
   '     except Exception:',
   '      try: os.close(fd_w)',
   '      except OSError: pass',
   '      raise',
+  '     with f: f.write(bts)',
   '    if isinstance(p.get("files"),list):',
   '     tx=(p.get("transaction") or {}).get("mode","none") if isinstance(p.get("transaction"),dict) else "none"',
   '     planned=[]; results=[]; failed=0; planned_paths=set()',
@@ -960,12 +1087,12 @@ const REMOTE_SHIM_PYTHON = [
   '     check_gv_path(full,False,True)',
   '     if os.path.islink(full): raise PermissionError(f"Refusing to edit through symlink: {full}")',
   '     fd_e=os.open(full,os.O_WRONLY|os.O_TRUNC|getattr(os,"O_NOFOLLOW",0),0o644)',
-  '     try:',
-  '      with os.fdopen(fd_e,"wb") as f: f.write(text_val.encode("utf-8"))',
+  '     try: f=os.fdopen(fd_e,"wb")',
   '     except Exception:',
   '      try: os.close(fd_e)',
   '      except OSError: pass',
   '      raise',
+  '     with f: f.write(text_val.encode("utf-8"))',
   '    if isinstance(p.get("edits"),list):',
   '     tx=(p.get("transaction") or {}).get("mode","atomic") if isinstance(p.get("transaction"),dict) else "atomic"',
   '     staged={}; originals={}; dirty=[]; dirty_set=set(); results=[]; failed=0',
@@ -1080,6 +1207,7 @@ const REMOTE_SHIM_PYTHON = [
   '    budget={"cap":cap,"used":0,"truncated":False,"lock":threading.Lock()}',
   '    if isinstance(p.get("commands"),list):',
   '     top_cwd=rp(str(p["working_dir"]),cwd) if p.get("working_dir") else cwd',
+  '     check_gv_path(top_cwd,True,False)',
   '     top_to=p.get("timeout_ms")',
   '     stop_err=bool(p.get("stop_on_error") or p.get("fail_fast"))',
   '     results=[]; halted=False; overall_exit=0; was_cancelled=False',
@@ -1112,57 +1240,122 @@ const REMOTE_SHIM_PYTHON = [
   '     if r.get("cancelled"): out["cancelled"]=True',
   '   elif m=="pty_open":',
   '    global PTY_SEQ',
+  '    check_gv_path(cwd,True,False)',
   '    rows=int(p.get("rows") or 24); cols=int(p.get("cols") or 80)',
   '    raw_argv=p.get("argv")',
-  '    if isinstance(raw_argv,list) and raw_argv:',
+  '    raw_command=p.get("command")',
+  '    raw_cmd_alt=p.get("cmd")',
+  '    if raw_command is not None and raw_cmd_alt is not None:',
+  '     raise ValueError("pty_open accepts either command or cmd, not both")',
+  '    raw_cmd=raw_command if raw_command is not None else raw_cmd_alt',
+  '    if raw_argv is not None and raw_cmd is not None:',
+  '     raise ValueError("pty_open accepts either command or argv, not both")',
+  '    if raw_argv is not None:',
+  '     if not isinstance(raw_argv,list) or not raw_argv:',
+  '      raise ValueError("pty_open argv must be a non-empty list")',
   '     cmd_argv=[str(a) for a in raw_argv]',
-  '    elif p.get("command") or p.get("cmd"):',
-  '     cmd_argv=["/bin/sh","-c",str(p.get("command") or p.get("cmd"))]',
+  '    elif raw_cmd is not None and str(raw_cmd).strip():',
+  '     cmd_argv=["/bin/sh","-c",str(raw_cmd)]',
   '    else:',
   '     cmd_argv=[os.environ.get("SHELL") or "/bin/sh"]',
   '    env_map=dict(os.environ)',
   '    env_map.setdefault("TERM","xterm-256color")',
-  '    if isinstance(p.get("env"),dict):',
-  '     for k,v in p["env"].items(): env_map[str(k)]=str(v)',
+  '    apply_extra_env(env_map,p.get("env"))',
   '    with PTY_LOCK:',
   '     PTY_SEQ+=1',
   '     pty_id=str(p.get("ptyId") or f"pty_{PTY_SEQ}")',
   '     if pty_id in PTYS: raise ValueError(f"Duplicate ptyId: {pty_id}")',
-  '    master_fd,slave_fd=pty.openpty()',
+  '     PTYS[pty_id]=None',
+  '    master_fd=None; slave_fd=None; pg=None',
   '    try:',
+  '     if active_entry is not None and active_entry["cancel"].is_set():',
+  '      raise RuntimeError("PTY open cancelled")',
+  '     master_fd,slave_fd=pty.openpty()',
   '     rows,cols=set_winsize(slave_fd,rows,cols)',
+  '     if active_entry is not None and active_entry["cancel"].is_set():',
+  '      raise RuntimeError("PTY open cancelled")',
   '     proc=subprocess.Popen(cmd_argv,stdin=slave_fd,stdout=slave_fd,stderr=slave_fd,cwd=cwd,env=env_map,start_new_session=True,close_fds=True)',
-  '    except Exception:',
-  '     try: os.close(master_fd)',
-  '     except OSError: pass',
+  '     pg=make_proc_guard(proc)',
+  '     if active_entry is not None:',
+  '      with ACTIVE_LOCK:',
+  '       active_entry["proc"]=pg',
+  '       already_cancelled=active_entry["cancel"].is_set()',
+  '      if already_cancelled: raise RuntimeError("PTY open cancelled")',
   '     try: os.close(slave_fd)',
   '     except OSError: pass',
+  '     slave_fd=None',
+  '     if active_entry is not None:',
+  '      with ACTIVE_LOCK:',
+  '       already_cancelled=active_entry["cancel"].is_set()',
+  '       if active_entry.get("proc") is pg: active_entry["proc"]=None',
+  '      if already_cancelled: raise RuntimeError("PTY open cancelled")',
+  '     sess={"id":pty_id,"master_fd":master_fd,"proc":proc,"pg":pg,"q":queue.Queue(maxsize=MAX_SESSION_QUEUE),"closed":False,"fd_closed":False,"refs":2,"lock":threading.Lock()}',
+  '     with PTY_LOCK: PTYS[pty_id]=sess',
+  '    except Exception:',
+  '     if active_entry is not None:',
+  '      with ACTIVE_LOCK:',
+  '       if active_entry.get("proc") is pg: active_entry["proc"]=None',
+  '     if pg is not None:',
+  '      kill_pg(pg); wait_pg(pg,1.0)',
+  '     if slave_fd is not None:',
+  '      try: os.close(slave_fd)',
+  '      except OSError: pass',
+  '     if master_fd is not None:',
+  '      try: os.close(master_fd)',
+  '      except OSError: pass',
+  '     with PTY_LOCK:',
+  '      if PTYS.get(pty_id) is None: PTYS.pop(pty_id,None)',
   '     raise',
-  '    try: os.close(slave_fd)',
-  '    except OSError: pass',
-  '    sess={"id":pty_id,"master_fd":master_fd,"proc":proc,"q":queue.Queue(),"closed":False,"fd_closed":False,"lock":threading.Lock()}',
-  '    with PTY_LOCK: PTYS[pty_id]=sess',
   '    emit_res(req_id,{"output":json.dumps({"ptyId":pty_id,"pid":proc.pid,"rows":rows,"cols":cols}),"ptyId":pty_id,"pid":proc.pid,"rows":rows,"cols":cols})',
   '    threading.Thread(target=pty_writer,args=(sess,),daemon=True).start()',
   '    threading.Thread(target=pty_reader,args=(sess,),daemon=True).start()',
   '    return',
   '   elif m=="mcp_spawn":',
   '    global MCP_SEQ',
+  '    check_gv_path(cwd,True,False)',
   '    cmd=str(p.get("command") or "").strip()',
   '    if not cmd: raise ValueError("Missing MCP server command")',
   '    args=[str(a) for a in p.get("args")] if isinstance(p.get("args"),list) else []',
   '    env_map=dict(os.environ)',
-  '    if isinstance(p.get("env"),dict):',
-  '     for k,v in p["env"].items(): env_map[str(k)]=str(v)',
+  '    apply_extra_env(env_map,p.get("env"))',
   '    raw_max_ln=p.get("maxLineBytes")',
   '    max_ln=max(1024,min(int(raw_max_ln),16*1024*1024)) if isinstance(raw_max_ln,int) and raw_max_ln>0 else DEFAULT_MCP_MAX_LINE',
   '    with MCP_LOCK:',
   '     MCP_SEQ+=1',
   '     mid=str(p.get("mcpId") or f"mcp_{MCP_SEQ}")',
   '     if mid in MCPS: raise ValueError(f"Duplicate mcpId: {mid}")',
-  '    proc=subprocess.Popen([cmd,*args],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=cwd,env=env_map,start_new_session=True)',
-  '    sess={"id":mid,"proc":proc,"q":queue.Queue(),"closed":False,"max_line":max_ln,"stderr_tail":""}',
-  '    with MCP_LOCK: MCPS[mid]=sess',
+  '     MCPS[mid]=None',
+  '    proc=None; pg=None',
+  '    try:',
+  '     if active_entry is not None and active_entry["cancel"].is_set():',
+  '      raise RuntimeError("MCP spawn cancelled")',
+  '     proc=subprocess.Popen([cmd,*args],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=cwd,env=env_map,start_new_session=True)',
+  '     pg=make_proc_guard(proc)',
+  '     if active_entry is not None:',
+  '      with ACTIVE_LOCK:',
+  '       active_entry["proc"]=pg',
+  '       already_cancelled=active_entry["cancel"].is_set()',
+  '      if already_cancelled: raise RuntimeError("MCP spawn cancelled")',
+  '      with ACTIVE_LOCK:',
+  '       already_cancelled=active_entry["cancel"].is_set()',
+  '       if active_entry.get("proc") is pg: active_entry["proc"]=None',
+  '      if already_cancelled: raise RuntimeError("MCP spawn cancelled")',
+  '     sess={"id":mid,"proc":proc,"pg":pg,"q":queue.Queue(maxsize=MAX_SESSION_QUEUE),"closed":False,"max_line":max_ln,"stderr_tail":""}',
+  '     with MCP_LOCK: MCPS[mid]=sess',
+  '    except Exception:',
+  '     if active_entry is not None:',
+  '      with ACTIVE_LOCK:',
+  '       if active_entry.get("proc") is pg: active_entry["proc"]=None',
+  '     if pg is not None:',
+  '      kill_pg(pg); wait_pg(pg,1.0)',
+  '     if proc is not None:',
+  '      for _st in (proc.stdin,proc.stdout,proc.stderr):',
+  '       try:',
+  '        if _st is not None and not _st.closed: _st.close()',
+  '       except OSError: pass',
+  '     with MCP_LOCK:',
+  '      if MCPS.get(mid) is None: MCPS.pop(mid,None)',
+  '     raise',
   '    emit_res(req_id,{"output":json.dumps({"mcpId":mid,"pid":proc.pid}),"mcpId":mid,"pid":proc.pid})',
   '    err_t=threading.Thread(target=mcp_stderr_reader,args=(sess,),daemon=True)',
   '    sess["err_thread"]=err_t',
@@ -1183,12 +1376,12 @@ const REMOTE_SHIM_PYTHON = [
   '  if not target_id: raise ValueError("Missing targetId")',
   '  with ACTIVE_LOCK:',
   '   entry=ACTIVE_REQS.get(target_id)',
-  '   proc=entry.get("proc") if entry is not None else None',
+  '   pg=entry.get("proc") if entry is not None else None',
   '   if entry is not None: entry["cancel"].set()',
   '  if entry is None:',
   '   emit_res(req_id,{"output":"not_found","cancelled":False,"targetId":target_id})',
   '   return',
-  '  if proc is not None: kill_pg(proc)',
+  '  if pg is not None: kill_pg(pg)',
   '  emit_res(req_id,{"output":"cancelled","cancelled":True,"targetId":target_id})',
   ' except Exception as e:',
   '  emit_err(req_id,-32000,str(e))',
@@ -1200,8 +1393,7 @@ const REMOTE_SHIM_PYTHON = [
   '  with sess["lock"]:',
   '   if sess["closed"] or sess["fd_closed"]: raise ValueError(f"PTY is closed: {pty_id}")',
   '   rows,cols=set_winsize(sess["master_fd"],p.get("rows") or 24,p.get("cols") or 80)',
-  '  try: os.killpg(sess["proc"].pid,signal.SIGWINCH)',
-  '  except OSError: pass',
+  '  signal_pg(sess["pg"],signal.SIGWINCH)',
   '  emit_res(req_id,{"output":"ok","ptyId":pty_id,"rows":rows,"cols":cols})',
   ' except Exception as e:',
   '  emit_err(req_id,-32000,str(e))',
@@ -1213,10 +1405,9 @@ const REMOTE_SHIM_PYTHON = [
   '   emit_res(req_id,{"output":"closed","ptyId":pty_id})',
   '   return',
   '  with sess["lock"]: sess["closed"]=True',
-  '  sess["q"].put(None)',
-  '  kill_pg(sess["proc"])',
-  '  try: rc=sess["proc"].wait(timeout=1.0)',
-  '  except subprocess.TimeoutExpired: rc=sess["proc"].poll()',
+  '  close_session_queue(sess["q"],"PTY session closed")',
+  '  kill_pg(sess["pg"])',
+  '  rc=wait_pg(sess["pg"],1.0)',
   '  emit_res(req_id,{"output":"closed","ptyId":pty_id,**({"exitCode":rc} if rc is not None else {})})',
   ' except Exception as e:',
   '  emit_err(req_id,-32000,str(e))',
@@ -1228,10 +1419,9 @@ const REMOTE_SHIM_PYTHON = [
   '   emit_res(req_id,{"output":"closed","mcpId":mid})',
   '   return',
   '  sess["closed"]=True',
-  '  sess["q"].put(None)',
-  '  kill_pg(sess["proc"])',
-  '  try: rc=sess["proc"].wait(timeout=1.0)',
-  '  except subprocess.TimeoutExpired: rc=sess["proc"].poll()',
+  '  close_session_queue(sess["q"],"MCP session closed")',
+  '  kill_pg(sess["pg"])',
+  '  rc=wait_pg(sess["pg"],1.0)',
   '  emit_res(req_id,{"output":"closed","mcpId":mid,**({"exitCode":rc} if rc is not None else {})})',
   ' except Exception as e:',
   '  emit_err(req_id,-32000,str(e))',
@@ -1239,70 +1429,120 @@ const REMOTE_SHIM_PYTHON = [
   ' with ACTIVE_LOCK: active_list=list(ACTIVE_REQS.values())',
   ' for entry in active_list:',
   '  entry["cancel"].set()',
-  '  if entry.get("proc") is not None: kill_pg(entry["proc"],0.1)',
+  '  pg=entry.get("proc")',
+  '  if pg is not None: kill_pg(pg,0.1)',
   ' with PTY_LOCK: pty_list=list(PTYS.values())',
   ' for sess in pty_list:',
+  '  if sess is None: continue',
   '  with sess["lock"]: sess["closed"]=True',
-  '  sess["q"].put(None)',
-  '  kill_pg(sess["proc"],0.1)',
+  '  close_session_queue(sess["q"],"PTY session closed")',
+  '  kill_pg(sess["pg"],0.1)',
   ' with MCP_LOCK: mcp_list=list(MCPS.values())',
   ' for sess in mcp_list:',
+  '  if sess is None: continue',
   '  sess["closed"]=True',
-  '  sess["q"].put(None)',
-  '  kill_pg(sess["proc"],0.1)',
+  '  close_session_queue(sess["q"],"MCP session closed")',
+  '  kill_pg(sess["pg"],0.1)',
+  'WAKE_R,WAKE_W=os.pipe()',
+  'os.set_blocking(WAKE_R,False)',
+  'os.set_blocking(WAKE_W,False)',
+  'SHUTDOWN_FLAG=False',
   'def on_term(s,f):',
-  ' cleanup_all()',
-  ' os._exit(0)',
+  ' global SHUTDOWN_FLAG',
+  ' SHUTDOWN_FLAG=True',
+  ' try: os.write(WAKE_W,b"1")',
+  ' except OSError: pass',
   'signal.signal(signal.SIGTERM,on_term)',
   'if hasattr(signal,"SIGHUP"): signal.signal(signal.SIGHUP,on_term)',
-  'try:',
-  ' for raw in sys.stdin:',
-  '  raw=raw.strip()',
-  '  if not raw: continue',
-  '  req_id=""',
-  '  try:',
-  '   req=json.loads(raw); req_id=str(req.get("id","")); m=str(req.get("method","")); p=req.get("params") or {}',
-  '   if not isinstance(p,dict): raise ValueError("params must be an object")',
-  '   if m=="ping":',
-  '    emit_res(req_id,{"output":"pong"})',
-  '   elif m=="cancel":',
-  '    threading.Thread(target=handle_cancel,args=(req_id,p),daemon=True).start()',
-  '   elif m=="pty_write":',
-  '    pty_id=str(p.get("ptyId") or "")',
-  '    with PTY_LOCK: sess=PTYS.get(pty_id)',
-  '    if sess is None or sess["closed"]:',
+  'def dispatch_line(raw):',
+  ' raw=raw.strip()',
+  ' if not raw: return',
+  ' req_id=""',
+  ' try:',
+  '  req=json.loads(raw); req_id=str(req.get("id","")); m=str(req.get("method","")); p=req.get("params") or {}',
+  '  if not isinstance(p,dict): raise ValueError("params must be an object")',
+  '  if m=="ping":',
+  '   emit_res(req_id,{"output":"pong"})',
+  '  elif m=="cancel":',
+  '   CTRL_POOL.submit(handle_cancel,req_id,p)',
+  '  elif m=="pty_write":',
+  '   pty_id=str(p.get("ptyId") or "")',
+  '   with PTY_LOCK: sess=PTYS.get(pty_id)',
+  '   if sess is None:',
+  '    emit_err(req_id,-32000,f"Unknown or closed PTY: {pty_id}")',
+  '   else:',
+  '    with sess["lock"]: is_closed=sess["closed"]',
+  '    if is_closed:',
   '     emit_err(req_id,-32000,f"Unknown or closed PTY: {pty_id}")',
   '    else:',
   '     if "data_base64" in p and p["data_base64"] is not None: bts=base64.b64decode(str(p["data_base64"]))',
   '     elif "data" in p and p["data"] is not None: bts=str(p["data"]).encode("utf-8")',
   '     else: raise ValueError("Missing data or data_base64")',
-  '     sess["q"].put((req_id,bts))',
-  '   elif m=="pty_resize":',
-  '    threading.Thread(target=handle_pty_resize,args=(req_id,p),daemon=True).start()',
-  '   elif m=="pty_close":',
-  '    threading.Thread(target=handle_pty_close,args=(req_id,p),daemon=True).start()',
-  '   elif m=="mcp_send":',
-  '    mid=str(p.get("mcpId") or "")',
-  '    with MCP_LOCK: sess=MCPS.get(mid)',
-  '    if sess is None or sess["closed"]:',
-  '     emit_err(req_id,-32000,f"Unknown or closed MCP server: {mid}")',
-  '    else:',
-  '     if "message" not in p or p["message"] is None: raise ValueError("Missing MCP message")',
-  '     msg=p["message"]',
-  '     line=(msg if isinstance(msg,str) else json.dumps(msg,separators=(",",":"))).rstrip("\\r\\n")+"\\n"',
-  '     sess["q"].put((req_id,line.encode("utf-8")))',
-  '   elif m=="mcp_close":',
-  '    threading.Thread(target=handle_mcp_close,args=(req_id,p),daemon=True).start()',
+  '     try: sess["q"].put_nowait((req_id,bts))',
+  '     except queue.Full: emit_err(req_id,-32000,f"PTY write queue full: {pty_id}")',
+  '  elif m=="pty_resize":',
+  '   CTRL_POOL.submit(handle_pty_resize,req_id,p)',
+  '  elif m=="pty_close":',
+  '   CTRL_POOL.submit(handle_pty_close,req_id,p)',
+  '  elif m=="mcp_send":',
+  '   mid=str(p.get("mcpId") or "")',
+  '   with MCP_LOCK: sess=MCPS.get(mid)',
+  '   if sess is None or sess["closed"]:',
+  '    emit_err(req_id,-32000,f"Unknown or closed MCP server: {mid}")',
   '   else:',
-  '    entry=None',
-  '    if req_id:',
-  '     entry={"cancel":threading.Event(),"proc":None}',
-  '     with ACTIVE_LOCK: ACTIVE_REQS[req_id]=entry',
-  '    threading.Thread(target=handle_tool,args=(req_id,m,p,entry),daemon=True).start()',
-  '  except Exception as e:',
-  '   emit_err(req_id,-32000,str(e))',
+  '    if "message" not in p or p["message"] is None: raise ValueError("Missing MCP message")',
+  '    msg=p["message"]',
+  '    line=(msg if isinstance(msg,str) else json.dumps(msg,separators=(",",":"))).rstrip("\\r\\n")+"\\n"',
+  '    try: sess["q"].put_nowait((req_id,line.encode("utf-8")))',
+  '    except queue.Full: emit_err(req_id,-32000,f"MCP write queue full: {mid}")',
+  '  elif m=="mcp_close":',
+  '   CTRL_POOL.submit(handle_mcp_close,req_id,p)',
+  '  else:',
+  '   entry=None',
+  '   if req_id:',
+  '    entry={"cancel":threading.Event(),"proc":None}',
+  '    with ACTIVE_LOCK: ACTIVE_REQS[req_id]=entry',
+  '   EXEC_POOL.submit(handle_tool,req_id,m,p,entry)',
+  ' except Exception as e:',
+  '  emit_err(req_id,-32000,str(e))',
+  'try:',
+  ' stdin_fd=sys.stdin.fileno()',
+  ' in_buf=bytearray()',
+  ' while not SHUTDOWN_FLAG:',
+  '  try: rlist,_,_=select.select([stdin_fd,WAKE_R],[],[])',
+  '  except OSError:',
+  '   if SHUTDOWN_FLAG: break',
+  '   raise',
+  '  if SHUTDOWN_FLAG or WAKE_R in rlist: break',
+  '  if stdin_fd in rlist:',
+  '   try: chunk=os.read(stdin_fd,65536)',
+  '   except OSError: break',
+  '   if not chunk:',
+  '    if in_buf and not SHUTDOWN_FLAG:',
+  '     dispatch_line(bytes(in_buf).decode("utf-8",errors="replace"))',
+  '    break',
+  '   in_buf.extend(chunk)',
+  '   while not SHUTDOWN_FLAG:',
+  '    nl=in_buf.find(b"\\n")',
+  '    if nl==-1:',
+  '     if len(in_buf)>MAX_IN_LINE:',
+  '      in_buf.clear()',
+  '      emit_err("",-32000,"Incoming RPC frame exceeded maximum size")',
+  '     break',
+  '    raw_b=bytes(in_buf[:nl])',
+  '    del in_buf[:nl+1]',
+  '    dispatch_line(raw_b.decode("utf-8",errors="replace"))',
   'finally:',
   ' cleanup_all()',
+  ' EXEC_POOL.shutdown(wait=False,cancel_futures=True)',
+  ' CTRL_POOL.shutdown(wait=False,cancel_futures=True)',
+  ' for _fd in (WAKE_R,WAKE_W):',
+  '  try: os.close(_fd)',
+  '  except OSError: pass',
+  ' if SHUTDOWN_FLAG:',
+  '  try: sys.stdout.flush()',
+  '  except OSError: pass',
+  '  os._exit(0)',
 ].join('\n');
 
 /** Build the remote shell command string that launches the zero-install multiplexed stdio tool shim. */
@@ -1315,6 +1555,11 @@ export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
 }
 
 const MAX_SSH_STDERR_CHARS = 16 * 1024;
+const MAX_SHIM_READ_BUFFER_CHARS = 32 * 1024 * 1024;
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return value !== null && typeof value === 'object' && 'then' in value && typeof (value as PromiseLike<unknown>).then === 'function';
+}
 
 /**
  * Pure stream-based multiplexed JSON-RPC 2.0 transport over stdio pipes.
@@ -1361,6 +1606,7 @@ export function createMultiplexedShimTransport(adapter: SshStdioStreamAdapter): 
   };
 
   const failAll = (reason: string): void => {
+    if (closed) return;
     closed = true;
     const message = withStderrContext(reason);
     for (const waiter of pending.values()) {
@@ -1368,12 +1614,58 @@ export function createMultiplexedShimTransport(adapter: SshStdioStreamAdapter): 
     }
     pending.clear();
     chunkListeners.clear();
+
+    const ptyExits = [...ptyExitListeners.values()];
+    ptyDataListeners.clear();
+    ptyExitListeners.clear();
+    for (const listeners of ptyExits) {
+      for (const listener of [...listeners]) {
+        try { listener(-1); } catch { /* isolate callback errors */ }
+      }
+    }
+
+    const mcpExits = [...mcpExitListeners.values()];
+    mcpMessageListeners.clear();
+    mcpExitListeners.clear();
+    for (const listeners of mcpExits) {
+      for (const listener of [...listeners]) {
+        try { listener(-1, message); } catch { /* isolate callback errors */ }
+      }
+    }
+  };
+
+  const safeEndStdin = (): void => {
+    try {
+      const endResult = adapter.stdin.end?.();
+      if (isPromiseLike(endResult)) {
+        void Promise.resolve(endResult).catch(() => { /* ignore shutdown stdin errors */ });
+      }
+    } catch { /* ignore */ }
+  };
+
+  const teardown = (reason: string): void => {
+    if (closed) return;
+    failAll(reason);
+    safeEndStdin();
+    try { adapter.onClose?.(); } catch { /* ignore */ }
+  };
+
+  const handleStdinError = (error: unknown): void => {
+    teardown(
+      `SSH remote tool shim on ${adapter.label} stdin write failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
   };
 
   const writeRaw = (frame: string): void => {
-    adapter.stdin.write(frame);
+    const writeResult = adapter.stdin.write(frame);
+    if (isPromiseLike(writeResult)) {
+      void Promise.resolve(writeResult).catch(handleStdinError);
+    }
     if (adapter.stdin.flush) {
-      void adapter.stdin.flush();
+      const flushResult = adapter.stdin.flush();
+      if (isPromiseLike(flushResult)) {
+        void Promise.resolve(flushResult).catch(handleStdinError);
+      }
     }
   };
 
@@ -1465,6 +1757,14 @@ export function createMultiplexedShimTransport(adapter: SshStdioStreamAdapter): 
         const { done, value } = await reader.read();
         if (done) break;
         readBuffer += decoder.decode(value, { stream: true });
+        if (readBuffer.length > MAX_SHIM_READ_BUFFER_CHARS) {
+          readBuffer = '';
+          teardown(
+            `SSH remote tool shim on ${adapter.label} exceeded maximum read buffer size (${MAX_SHIM_READ_BUFFER_CHARS} chars).`,
+          );
+          try { await reader.cancel(); } catch { /* ignore */ }
+          break;
+        }
         let nl = readBuffer.indexOf('\n');
         while (nl !== -1) {
           const line = readBuffer.slice(0, nl).trim();
@@ -1596,6 +1896,7 @@ export function createMultiplexedShimTransport(adapter: SshStdioStreamAdapter): 
   };
 
   const openPty = async (options?: SshPtyOpenOptions, signal?: AbortSignal): Promise<SshRemotePtyHandle> => {
+    validatePtyOpenOptions(options);
     const ptyId = `pty_${++ptySeq}`;
     const dataSet = new Set<(chunk: string) => void>();
     const exitSet = new Set<(exitCode: number | null) => void>();
@@ -1604,6 +1905,7 @@ export function createMultiplexedShimTransport(adapter: SshStdioStreamAdapter): 
     ptyDataListeners.set(ptyId, dataSet);
     ptyExitListeners.set(ptyId, exitSet);
 
+    const cleanedEnv = sanitizeRemoteEnv(options?.env);
     const params: Record<string, unknown> = {
       ptyId,
       ...(options?.command !== undefined ? { command: options.command } : {}),
@@ -1611,7 +1913,7 @@ export function createMultiplexedShimTransport(adapter: SshStdioStreamAdapter): 
       ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
       ...(options?.rows !== undefined ? { rows: options.rows } : {}),
       ...(options?.cols !== undefined ? { cols: options.cols } : {}),
-      ...(options?.env !== undefined ? { env: { ...options.env } } : {}),
+      ...(cleanedEnv !== undefined ? { env: cleanedEnv } : {}),
     };
 
     let reply: SshToolShimResponse;
@@ -1678,12 +1980,13 @@ export function createMultiplexedShimTransport(adapter: SshStdioStreamAdapter): 
     mcpMessageListeners.set(mcpId, msgSet);
     mcpExitListeners.set(mcpId, exitSet);
 
+    const cleanedEnv = sanitizeRemoteEnv(options.env);
     const params: Record<string, unknown> = {
       mcpId,
       command: options.command,
       ...(options.args !== undefined ? { args: [...options.args] } : {}),
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      ...(options.env !== undefined ? { env: { ...options.env } } : {}),
+      ...(cleanedEnv !== undefined ? { env: cleanedEnv } : {}),
       ...(options.maxLineBytes !== undefined ? { maxLineBytes: options.maxLineBytes } : {}),
     };
 
@@ -1752,10 +2055,7 @@ export function createMultiplexedShimTransport(adapter: SshStdioStreamAdapter): 
       }
     },
     close(): void {
-      if (closed) return;
-      failAll('SSH remote tool shim closed by host.');
-      try { adapter.stdin.end?.(); } catch { /* ignore */ }
-      try { adapter.onClose?.(); } catch { /* ignore */ }
+      teardown('SSH remote tool shim closed by host.');
     },
   };
 }

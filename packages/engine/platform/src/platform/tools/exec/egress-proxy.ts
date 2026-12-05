@@ -35,6 +35,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { sandboxEgressTotal } from '../../runtime/metrics.js';
+import { getActiveTraceContext, injectTraceContextHeaders } from '../../runtime/telemetry/trace-context.js';
 
 export const SANDBOX_EGRESS_MOUNT_DIR = '/run/gv-egress';
 export const SANDBOX_EGRESS_SOCKET_PATH = `${SANDBOX_EGRESS_MOUNT_DIR}/egress.sock`;
@@ -668,6 +669,7 @@ export async function startSandboxEgressProxy(
   const tcpAuthToken = options.listenMode === 'tcp' ? randomBytes(16).toString('hex') : undefined;
   const lookup: HostDnsLookup = options.dnsLookup
     ?? ((hostname) => dnsLookup(hostname, { all: true, verbatim: true }));
+  const capturedTraceContext = getActiveTraceContext();
 
   let closed = false;
   const activeSockets = new Set<net.Socket>();
@@ -766,6 +768,20 @@ export async function startSandboxEgressProxy(
         parsed.scheme,
         injected.headers,
       );
+      const activeTrace = getActiveTraceContext() ?? capturedTraceContext;
+      if (activeTrace && !Object.keys(outHeaders).some((k) => k.toLowerCase() === 'traceparent')) {
+        const traceHeaders: Record<string, string> = {};
+        injectTraceContextHeaders(traceHeaders, activeTrace);
+        if (traceHeaders['traceparent']) {
+          outHeaders['traceparent'] = traceHeaders['traceparent'];
+          if (
+            traceHeaders['tracestate']
+            && !Object.keys(outHeaders).some((k) => k.toLowerCase() === 'tracestate')
+          ) {
+            outHeaders['tracestate'] = traceHeaders['tracestate'];
+          }
+        }
+      }
 
       const onUpstreamResponse = (upRes: http.IncomingMessage): void => {
         if (closed || res.destroyed) {

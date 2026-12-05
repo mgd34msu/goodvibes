@@ -371,6 +371,7 @@ export {
 export {
   attachInteractiveSshTools,
   createInlineImageEmitter,
+  type InteractiveSshAttachHandle,
   type InteractiveSshAttachOptions,
   type InlineImageConversationSource,
   type InlineImageEmitterOptions,
@@ -379,7 +380,3 @@ export {
   createLoginCommand,
   type LoginCommandContext,
 } from './login-command.js';
-export {
-  createHarnessCommand,
-  type HarnessCommandContext,
-} from './harness-command.js';

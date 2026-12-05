@@ -169,6 +169,8 @@ export function listServerSecurity(state: McpRegistryState): Array<{
   phase: McpClientPhase;
   lastError?: string | undefined;
   reconnect?: McpReconnectStatus | undefined;
+  driftedToolCount?: number | undefined;
+  driftedTools?: readonly string[] | undefined;
 }> {
   return listServers(state).map((server) => {
     const permissions = state.permissions.getServerPermissions(server.name);
@@ -176,6 +178,8 @@ export function listServerSecurity(state: McpRegistryState): Array<{
     const config = state.serverConfigs.get(server.name);
     const session = state.sessionPolicy.get(server.name);
     const toolRules = toolRuleRecords(state, server.name);
+    const driftedMap = state.driftedToolsByServer.get(server.name);
+    const driftedTools = driftedMap && driftedMap.size > 0 ? [...driftedMap.keys()].sort() : undefined;
     return {
       ...(session?.trustMode !== undefined ? { sessionTrustMode: session.trustMode } : {}),
       ...(session?.role !== undefined ? { sessionRole: session.role } : {}),
@@ -187,6 +191,7 @@ export function listServerSecurity(state: McpRegistryState): Array<{
       phase: server.phase,
       ...(server.lastError !== undefined ? { lastError: server.lastError } : {}),
       ...(server.reconnect ? { reconnect: server.reconnect } : {}),
+      ...(driftedTools ? { driftedToolCount: driftedTools.length, driftedTools } : {}),
       transport: server.transport,
       protocolVersion: server.protocolVersion,
       protocolEra: server.protocolEra,

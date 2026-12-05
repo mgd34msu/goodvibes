@@ -83,6 +83,10 @@ export async function executeOrchestratorTurnLoop(context: OrchestratorTurnLoopC
   assertActiveTurn();
   // Core tools in full, the rest as one-line entries loadable through tool_schema
   // (or lean codemode-first subset when tools.profile === 'codemode-first' and codemode is enabled).
+  const initialCodemodeEnabled = context.configManager.get('tools.codemode.enabled') !== false;
+  if (typeof context.toolRegistry.setCodemodeEnabled === 'function') {
+    context.toolRegistry.setCodemodeEnabled(initialCodemodeEnabled);
+  }
   const initialToolProfile = resolveEffectiveToolProfile(context.configManager);
   if (typeof context.toolRegistry.setToolProfile === 'function') {
     context.toolRegistry.setToolProfile(initialToolProfile);

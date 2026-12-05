@@ -42,6 +42,27 @@ import {
 } from './goodvibes/fleet';
 import { sessionsClient, type SessionCompactionRestoreResult } from './goodvibes/sessions';
 export type { SessionCompactionRestoreResult };
+import {
+  DEFAULT_HARNESS_OPTIONS,
+  harnessesClient,
+  listHarnesses,
+  selectHarness,
+  type HarnessOptionRecord,
+  type HarnessesListResult,
+  type HarnessesSelectResult,
+  type HostedHarnessSelectionId,
+  type HostedHarnessTransport,
+} from './goodvibes/harnesses';
+export {
+  DEFAULT_HARNESS_OPTIONS,
+  listHarnesses,
+  selectHarness,
+  type HarnessOptionRecord,
+  type HarnessesListResult,
+  type HarnessesSelectResult,
+  type HostedHarnessSelectionId,
+  type HostedHarnessTransport,
+};
 import { chatClient } from './goodvibes/chat';
 import {
   pairingClient,
@@ -349,6 +370,7 @@ export const client = {
     checkpoints: checkpointsClient,
     rewind: rewindClient,
     sessions: sessionsClient,
+    harnesses: harnessesClient,
     watchers: watchersClient,
     push: pushClient,
     pairing: pairingClient,

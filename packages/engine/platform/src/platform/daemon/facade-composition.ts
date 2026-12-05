@@ -74,6 +74,7 @@ import { findModelDefinition, findModelDefinitionForProvider } from '../provider
 import { CATALOG_PROVIDER_NAME_ALIASES } from '../providers/builtin-registry.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import { createRuntimeServices, type RuntimeServices } from '../runtime/services.js';
+import type { HostedHarnessManager } from '../harnesses/index.js';
 import { createAsyncDisposalScope, type AsyncDisposalScope } from '../runtime/async-disposal.js';
 import type { DaemonConfig, PendingSurfaceReply } from './types.js';
 import { PlatformServiceManager } from './service-manager.js';
@@ -535,6 +536,14 @@ export function resolveDaemonFacadeRuntime(
     },
     runtimeBus,
     artifactStore: runtimeServices.artifactStore,
+    ...((runtimeServices as RuntimeServices & { readonly hostedHarnesses?: HostedHarnessManager | undefined }).hostedHarnesses !== undefined
+      ? { hostedHarnesses: (runtimeServices as RuntimeServices & { readonly hostedHarnesses?: HostedHarnessManager | undefined }).hostedHarnesses }
+      : {}),
+    requestApproval: (input) => projectOfDecision() !== undefined && runtimeServices.requestApproval
+      ? runtimeServices.requestApproval(input)
+      : runtimeServices.approvalBroker.requestApproval(input),
+    userRuleStore: runtimeServices.userPermissionRuleStore,
+    workingDirectory: runtimeServices.workingDirectory,
   });
   // A companion chat's title and message count are the chat manager's; the broker's session list reads them from it.
   runtimeServices.sessionBroker.setExternalFacts('companion-chat', (session) => {
@@ -566,7 +575,7 @@ export function resolveDaemonFacadeRuntime(
   });
 
   // Hosted sessions: composed here because the engine publishes its lifecycle channel through the gateway built here.
-  const hostedSessions = composeHostedSessionsForFacade(config.hostedSessions, runtimeServices, resolvedConfigManager, runtimeBus, controlPlaneGateway, authToken);
+  const hostedSessions = composeHostedSessionsForFacade(config.hostedSessions, runtimeServices, resolvedConfigManager, runtimeBus, controlPlaneGateway, authToken, companionChatManager);
 
   // Host and port precedence: constructor-injected config.host/config.port win,
   // then fall back to the hostMode-aware binding resolution from configManager.

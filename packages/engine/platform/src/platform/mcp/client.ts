@@ -665,14 +665,15 @@ export class McpClient {
     const cwd = processSpec?.cwd ?? process.cwd();
     const preWrapped = wrapper.length > 0;
     const sandboxCfg = typeof this.config.sandbox === 'object' && this.config.sandbox !== null ? this.config.sandbox : undefined;
-    const explicitContainment = !preWrapped && (this.config.sandbox === true || sandboxCfg !== undefined);
+    const sandboxOptedOut = this.config.sandbox === false || sandboxCfg?.enabled === false;
+    const explicitContainment = !preWrapped && !sandboxOptedOut && (this.config.sandbox === true || sandboxCfg !== undefined);
     const sandboxPolicy = preWrapped ? 'pre-wrapped' : explicitContainment ? 'contain' : 'host';
     const network: 'off' | 'on' = preWrapped
       ? (sandboxCfg?.network === 'off' ? 'off' : 'on')
       : explicitContainment
         ? (sandboxCfg?.network ?? 'off')
         : 'on';
-    const writable = sandboxCfg?.writable ? [cwd, ...sandboxCfg.writable] : [cwd];
+    const writable = !sandboxOptedOut && sandboxCfg?.writable ? [cwd, ...sandboxCfg.writable] : [cwd];
 
     try {
       this.options?.beforeProcessStart?.();
@@ -689,7 +690,7 @@ export class McpClient {
           boundary: explicitContainment ? 'required' : 'host-allowed',
           network,
           writable,
-          ...(sandboxCfg?.readOnly ? { readOnly: sandboxCfg.readOnly } : {}),
+          ...(!sandboxOptedOut && sandboxCfg?.readOnly ? { readOnly: sandboxCfg.readOnly } : {}),
           reason: `configured MCP server '${this.config.name}'`,
         },
       }).child;

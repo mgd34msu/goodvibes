@@ -36,6 +36,7 @@ import { basename, dirname, join, extname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { captureJudgmentPort, JudgmentPortMissingError, type JudgmentPortCapture } from '@goodvibes/engine/errors';
 import { isClassicOperation } from '../../runtime/decision-policy.js';
+import { recordDecisionTruth } from '../../runtime/judge.js';
 import { JudgmentError } from '@goodvibes/judgment';
 import type { ConfigManager } from '../../config/manager.js';
 import type { ToolLLM } from '../../config/tool-llm.js';
@@ -431,6 +432,25 @@ export class AutoHealer {
     });
     capture.assertCurrent();
     run.recordAction(`${stage} ${accepted ? 'accepted' : 'not accepted'}`);
+    if (accepted && ext === '.json' && run.result.decisionId && run.readings.fixes_errors) {
+      // Independent post-heal syntax check: JSON is not pre-validated before Jev runs.
+      let validStructure = false;
+      try { JSON.parse(after); validStructure = true; } catch { validStructure = false; }
+      const r = run.readings.fixes_errors;
+      recordDecisionTruth(run.result.decisionId, {
+        source: 'outcome',
+        checks: [{
+          fixture: 'live:heal-acceptance',
+          aspect: 'fixes_errors',
+          expected: validStructure ? 'yes' : 'no',
+          got: 'yes',
+          correct: validStructure,
+          signal: Number.isFinite(r.probability) ? Math.max(0, Math.min(1, r.probability)) : 0.5,
+          outcome: r.outcome,
+          answers: ['yes', 'no'],
+        }],
+      }, { port: capture.port, site: HEAL_ACCEPTANCE_SITE });
+    }
     return accepted;
   }
 }

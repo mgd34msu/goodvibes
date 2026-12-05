@@ -94,6 +94,12 @@ export interface PluginManifestV2 extends PluginManifest {
    */
   minRuntimeVersion?: string | undefined;
   /**
+   * Canonical SHA-256 digests (`sha256:<hex>`) for every JS/TS/MJS/CJS code
+   * file under the plugin root, keyed by sorted relative POSIX path and signed
+   * inside the Ed25519 manifest payload.
+   */
+  codeDigests?: Record<string, string> | undefined;
+  /**
    * Base64-encoded Ed25519 signature of the complete canonical manifest payload.
    * Required for plugins that want to operate at the `trusted` tier.
    */

@@ -1,0 +1,8 @@
+{
+  "id": "ts-strict-event-emitter",
+  "language": "typescript",
+  "category": "bugfix",
+  "instruction": "Fix the bugs in emitter.ts: (1) once() listeners must fire at most once even if emitted re-entrantly from inside the listener, (2) removing a listener during emit() must not skip the next listener or fire the removed listener later in the same emit cycle, and (3) listenerCount(event) must accurately reflect active listeners after once() and off(). Preserve strict TypeScript types without using any.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

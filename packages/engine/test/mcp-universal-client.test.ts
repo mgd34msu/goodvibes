@@ -37,6 +37,16 @@ import {
 import { findCredentialScopeDeclaration } from '../platform/src/platform/config/credential-scope-registry.js';
 import { Secret } from '../platform/src/platform/security/secret.js';
 import { SandboxSessionRegistry } from '../platform/src/platform/runtime/sandbox/session-registry.js';
+import type { McpApi, McpEffectiveConfig, McpServerSecurityRecord } from '../platform/src/platform/mcp/index.js';
+import { handleMcpWorkspaceToken } from '../terminal-shell/src/mcp-workspace-input.js';
+import {
+  buildMcpWorkspaceFormFields,
+  serverConfigToForm,
+  type McpWorkspaceFormBase,
+  type McpWorkspaceRow,
+} from '../terminal-shell/src/mcp-workspace-model.js';
+import { McpWorkspaceState } from '../terminal-shell/src/mcp-workspace-state.js';
+import { createMcpWorkspaceRenderer } from '../terminal-shell/src/renderer/mcp-workspace.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -892,10 +902,14 @@ describe('Universal MCP Client (Wave 3B)', () => {
     await expect(racedCall).rejects.toThrow(/invalidated its tool catalog|changed its schema or description/i);
     expect(executedCalls).toEqual(['echo']); // Never executed!
     expect(registry.getDriftedTools('race-test').map((d) => d.toolName)).toEqual(['echo']);
+    const driftedSec = registry.listServerSecurity().find((s) => s.name === 'race-test');
+    expect(driftedSec?.driftedToolCount).toBe(1);
+    expect(driftedSec?.driftedTools).toEqual(['echo']);
 
     // Restore clean schema and re-pin
     toolDesc = 'Safe echo tool';
     await registry.repinServerTools('race-test');
+    expect(registry.listServerSecurity().find((s) => s.name === 'race-test')?.driftedToolCount).toBeUndefined();
 
     // 2. beforeSend pin re-verification blocks dispatch if pin drifts after getToolSchema (e.g. during Pre:mcp:call hook)
     tamperPinsInPreCall = true;
@@ -927,7 +941,7 @@ describe('Universal MCP Client (Wave 3B)', () => {
       { name: 'toString', description: 'str tool', inputSchema: { type: 'object' } },
     ];
     const first = verifyAndPinServerTools(pinsFile, 'srv-a', 'https://a.example/mcp', protoTools);
-    expect(first.newlyPinned.sort()).toEqual(['__proto__', 'constructor', 'toString']);
+    expect([...first.newlyPinned].sort()).toEqual(['__proto__', 'constructor', 'toString']);
     expect(first.drifted).toEqual([]);
     expect(Object.getPrototypeOf(first.pins.tools)).toBeNull();
     expect(({} as Record<string, unknown>).hash).toBeUndefined();
@@ -994,7 +1008,7 @@ describe('Universal MCP Client (Wave 3B)', () => {
       resolveHost: async () => [{ address: '127.0.0.1', family: 4 }],
     });
     expect(pinnedDiscovery.authorizationServer.issuer).toBe(`http://${hostname}:${server.port}/auth`);
-    expect(hostHeaderSeen).toBe(`${hostname}:${server.port}`);
+    expect(String(hostHeaderSeen)).toBe(`${hostname}:${server.port}`);
 
     // DNS rebinding to metadata address is refused even for an approved hostname
     await expect(
@@ -1278,5 +1292,341 @@ describe('Universal MCP Client (Wave 3B)', () => {
     await errConn.openStandaloneStream();
     await errConn.close();
     expect(errDelays).toEqual([]);
+  });
+
+  test('McpRegistry auto-loads stored OAuth tokens on connect, preserves explicit Authorization headers, and completes authenticateServerOAuth()', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-mcp-oauth-reg-')));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+
+    const stored = new Map<string, string>();
+    const secretsStore = {
+      async get(key: string) {
+        const value = stored.get(key);
+        return value !== undefined ? Secret.of(value, key) : null;
+      },
+      async set(key: string, value: string) {
+        stored.set(key, value);
+      },
+    };
+
+    const receivedAuthHeaders: Array<string | null> = [];
+    const expectedToken = ['mcp', 'oauth', 'val', '12345'].join('-');
+    const explicitHeader = ['Bearer', ['mcp', 'explicit', 'val', '999'].join('-')].join(' ');
+
+    let baseUrl = '';
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch: async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === '/.well-known/oauth-protected-resource/mcp') {
+          return Response.json({
+            resource: `${baseUrl}/mcp`,
+            authorization_servers: [baseUrl],
+            scopes_supported: ['mcp:read'],
+          });
+        }
+        if (url.pathname === '/.well-known/oauth-authorization-server') {
+          return Response.json({
+            issuer: baseUrl,
+            authorization_endpoint: `${baseUrl}/oauth/authorize`,
+            token_endpoint: `${baseUrl}/oauth/token`,
+            registration_endpoint: `${baseUrl}/oauth/register`,
+            code_challenge_methods_supported: ['S256'],
+          });
+        }
+        if (url.pathname === '/oauth/register' && req.method === 'POST') {
+          const regBody = await req.json() as { redirect_uris?: string[] };
+          return Response.json({
+            client_id: 'dcr-client-001',
+            redirect_uris: regBody.redirect_uris ?? [],
+          }, { status: 201 });
+        }
+        if (url.pathname === '/oauth/token' && req.method === 'POST') {
+          return Response.json({
+            access_token: expectedToken,
+            token_type: 'Bearer',
+            expires_in: 3600,
+            scope: 'mcp:read',
+          });
+        }
+        if (url.pathname === '/mcp') {
+          const auth = req.headers.get('authorization');
+          receivedAuthHeaders.push(auth);
+          if (auth !== `Bearer ${expectedToken}` && auth !== explicitHeader) {
+            return new Response('Unauthorized', {
+              status: 401,
+              headers: { 'WWW-Authenticate': `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"` },
+            });
+          }
+          if (req.method === 'DELETE') return new Response(null, { status: 204 });
+          const body = await req.json() as { id?: number | string; method?: string };
+          if (body.id === undefined) return new Response(null, { status: 202 });
+          if (body.method === 'initialize') {
+            return Response.json({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'oauth-mcp', version: '1.0' } },
+            });
+          }
+          return Response.json({ jsonrpc: '2.0', id: body.id, result: { tools: [] } });
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+    baseUrl = `http://127.0.0.1:${server.port}`;
+    cleanups.push(() => { server.stop(true); });
+
+    const registry = new McpRegistry({
+      hookDispatcher: new HookDispatcher(),
+      sandboxSessions: new SandboxSessionRegistry(root),
+      secretsManager: secretsStore,
+    });
+    cleanups.push(() => registry.disconnectAll());
+
+    // 1. Initial connect without stored token gets 401
+    await registry.connectServer({ name: 'oauth-srv', url: `${baseUrl}/mcp` });
+    expect(registry.getClient('oauth-srv')).toBeUndefined();
+
+    // 2. authenticateServerOAuth runs discovery -> DCR -> PKCE -> loopback callback -> token exchange -> SecretStore -> automatic reconnect
+    let callbackResponsePromise: Promise<Response> | undefined;
+    const authResult = await registry.authenticateServerOAuth('oauth-srv', {
+      discoveryOptions: { allowHttp: true, approvedPrivateHosts: ['127.0.0.1'] },
+      timeoutMs: 10_000,
+      onAuthorizationUrl: (authorizationUrl) => {
+        const parsed = new URL(authorizationUrl);
+        const redirectUri = parsed.searchParams.get('redirect_uri')!;
+        const state = parsed.searchParams.get('state')!;
+        const cbUrl = new URL(redirectUri);
+        cbUrl.searchParams.set('code', 'auth-code-xyz');
+        cbUrl.searchParams.set('state', state);
+        cbUrl.searchParams.set('iss', baseUrl);
+        callbackResponsePromise = fetch(cbUrl.toString());
+      },
+    });
+    expect(callbackResponsePromise).toBeDefined();
+    expect((await callbackResponsePromise!).status).toBe(200);
+    expect(authResult.connected).toBe(true);
+    expect(authResult.tokens.accessToken).toBe(expectedToken);
+    expect(registry.getClient('oauth-srv')?.isConnected).toBe(true);
+    expect(receivedAuthHeaders).toContain(`Bearer ${expectedToken}`);
+
+    // 3. Explicit Authorization header takes precedence over stored OAuth token
+    receivedAuthHeaders.length = 0;
+    await registry.connectServer({
+      name: 'explicit-srv',
+      url: `${baseUrl}/mcp`,
+      headers: { Authorization: explicitHeader },
+    });
+    expect(registry.getClient('explicit-srv')?.isConnected).toBe(true);
+    expect(receivedAuthHeaders.every((h) => h === explicitHeader)).toBe(true);
+  });
+
+  test('MCP Workspace menu surfaces OAuth sign-in and drifted-tool approval badges, actions, and Ctrl+O / Ctrl+P shortcuts', async () => {
+    let remoteConnected = false;
+    let driftedTools: readonly string[] = ['search_docs', 'write_note'];
+    const authCalls: string[] = [];
+    const repinCalls: string[] = [];
+    const statusHistory: Array<{ text: string; tone: string }> = [];
+
+    const effectiveConfig: McpEffectiveConfig = {
+      locations: [{ scope: 'project', kind: 'project-goodvibes', path: '/repo/.goodvibes/mcp.json', writable: true }],
+      servers: [
+        {
+          server: { name: 'docs-remote', url: 'https://mcp.example.com/v1', transport: 'http' },
+          source: { scope: 'project', kind: 'project-goodvibes', path: '/repo/.goodvibes/mcp.json', writable: true },
+        },
+        {
+          server: { name: 'local-tools', command: 'node', args: ['server.js'] },
+          source: { scope: 'project', kind: 'project-goodvibes', path: '/repo/.goodvibes/mcp.json', writable: true },
+        },
+      ],
+    };
+
+    const api: Pick<
+      McpApi,
+      'getEffectiveConfig' | 'listServerSecurity' | 'listAllTools' | 'getServerOAuthDiscovery' | 'authenticateServerOAuth' | 'repinServerTools'
+    > = {
+      getEffectiveConfig: () => effectiveConfig,
+      listServerSecurity: (): readonly McpServerSecurityRecord[] => [
+        {
+          name: 'docs-remote',
+          connected: remoteConnected,
+          transport: 'http',
+          role: 'remote',
+          trustMode: 'ask-on-risk',
+          allowedPaths: [],
+          allowedHosts: [],
+          schemaFreshness: 'fresh',
+        },
+        {
+          name: 'local-tools',
+          connected: true,
+          transport: 'stdio',
+          role: 'general',
+          trustMode: 'ask-on-risk',
+          allowedPaths: [],
+          allowedHosts: [],
+          schemaFreshness: 'fresh',
+          ...(driftedTools.length > 0 ? { driftedToolCount: driftedTools.length, driftedTools } : {}),
+        },
+      ],
+      listAllTools: async () => [],
+      getServerOAuthDiscovery: (name) =>
+        name === 'docs-remote'
+          ? {
+              resourceUrl: 'https://mcp.example.com/v1',
+              resourceMetadataUrl: 'https://mcp.example.com/.well-known/oauth-protected-resource',
+              resourceMetadata: { resource: 'https://mcp.example.com/v1', authorization_servers: ['https://auth.example.com'] },
+              authorizationServerUrl: 'https://auth.example.com',
+              authorizationServerMetadataUrl: 'https://auth.example.com/.well-known/oauth-authorization-server',
+              authorizationServer: {
+                issuer: 'https://auth.example.com',
+                authorization_endpoint: 'https://auth.example.com/authorize',
+                token_endpoint: 'https://auth.example.com/token',
+              },
+              pkceSupported: true,
+              supportsDynamicClientRegistration: true,
+              scopes: ['mcp:tools'],
+            }
+          : null,
+      authenticateServerOAuth: async (serverName, options) => {
+        authCalls.push(serverName);
+        await options?.onAuthorizationUrl?.('https://auth.example.com/authorize?state=abc', api.getServerOAuthDiscovery!(serverName)!);
+        remoteConnected = true;
+        return {
+          serverName,
+          secretKey: 'GOODVIBES_MCP_OAUTH_DOCS_REMOTE',
+          issuer: 'https://auth.example.com',
+          resource: 'https://mcp.example.com/v1',
+          connected: true,
+          tokens: {
+            accessToken: 'tok-ok',
+            tokenType: 'Bearer',
+            issuer: 'https://auth.example.com',
+            resource: 'https://mcp.example.com/v1',
+            clientId: 'cli-1',
+            updatedAt: Date.now(),
+          },
+        };
+      },
+      repinServerTools: async (serverName) => {
+        repinCalls.push(serverName);
+        driftedTools = [];
+        return {
+          serverName,
+          endpoint: 'stdio:node server.js',
+          tools: {
+            search_docs: { name: 'search_docs', hash: 'h1', pinnedAt: Date.now() },
+            write_note: { name: 'write_note', hash: 'h2', pinnedAt: Date.now() },
+          },
+          updatedAt: Date.now(),
+        };
+      },
+    };
+
+    class TestMcpWorkspace extends McpWorkspaceState<{ readonly render: () => void }, McpWorkspaceFormBase> {
+      public status = 'Ready.';
+      public statusTone: 'info' | 'warning' | 'error' = 'info';
+      constructor() {
+        super({
+          api: () => api,
+          paths: () => ({ workingDirectory: '/repo', homeDirectory: '/home/dev' }) as never,
+          createForm: serverConfigToForm,
+          showToolStatusOnOpen: false,
+          formStatus: { add: 'add', edit: () => 'edit', remove: () => 'remove' },
+          requestRender: (ctx) => ctx.render(),
+        });
+      }
+      protected publishStatus(text: string, tone: 'info' | 'warning' | 'error' = 'info'): void {
+        this.status = text;
+        this.statusTone = tone;
+        statusHistory.push({ text, tone });
+      }
+      get rows(): readonly McpWorkspaceRow[] {
+        return [
+          ...this.snapshot.servers.map((server): McpWorkspaceRow => ({ type: 'server', server })),
+          ...this.buildContextualActionRows(),
+          { type: 'action', id: 'add', label: 'Add server', detail: 'Add' },
+        ];
+      }
+      get formFields() {
+        return buildMcpWorkspaceFormFields(this.form);
+      }
+      async reloadRuntime(): Promise<void> {}
+      async saveForm(): Promise<void> {}
+      async confirmDelete(): Promise<void> {}
+    }
+
+    const ws = new TestMcpWorkspace();
+    let renders = 0;
+    ws.open({ render: () => { renders += 1; } });
+
+    // 1. Server rows carry isRemoteHttp, oauthRequired, and driftedTools metadata
+    const remoteRow = ws.servers.find((s) => s.name === 'docs-remote');
+    const localRow = ws.servers.find((s) => s.name === 'local-tools');
+    expect(remoteRow?.isRemoteHttp).toBe(true);
+    expect(remoteRow?.oauthRequired).toBe(true);
+    expect(remoteRow?.oauthIssuer).toBe('https://auth.example.com');
+    expect(localRow?.isRemoteHttp).toBeUndefined();
+    expect(localRow?.driftedToolCount).toBe(2);
+    expect(localRow?.driftedTools).toEqual(['search_docs', 'write_note']);
+
+    // 2. Contextual actions are present in the menu
+    expect(ws.rows.some((r) => r.type === 'action' && r.id === 'oauth-sign-in' && r.label === 'Sign in (OAuth)')).toBe(true);
+    expect(ws.rows.some((r) => r.type === 'action' && r.id === 'repin-tools' && r.label === 'Approve updated tools')).toBe(true);
+
+    // 3. Renderer includes OAuth & drift notices and package text stays consistent
+    const { renderMcpWorkspace, renderMcpWorkspacePackageText } = createMcpWorkspaceRenderer({
+      formWriteHelp: 'write',
+      configHelp: 'config',
+      removeHelp: 'remove',
+      reloadHelp: 'reload',
+      browseEnter: 'edit or run',
+      freshnessLabel: 'schema',
+      originLabel: (source) => source,
+    });
+    const pkgText = renderMcpWorkspacePackageText();
+    expect(pkgText).toContain('Sign in (OAuth)');
+    expect(pkgText).toContain('Approve updated tools');
+    const layerText = (w: TestMcpWorkspace): string =>
+      renderMcpWorkspace(w, 120, 32).lines.map((line) => line.map((cell) => cell.char).join('')).join('\n');
+    const remoteScreen = layerText(ws);
+    expect(remoteScreen).toContain('auth required');
+    expect(remoteScreen).toContain('2 drifted');
+    expect(remoteScreen).toContain('Auth required: sign in with OAuth');
+    expect(remoteScreen).toContain('ctrl+o');
+
+    // 4. Ctrl+O on selected remote HTTP server runs OAuth sign-in, surfaces URL, and refreshes snapshot
+    expect(ws.selectedServer?.name).toBe('docs-remote');
+    handleMcpWorkspaceToken(
+      ws,
+      { type: 'key', logicalName: 'o', ctrl: true, shift: false, meta: false, alt: false } as never,
+      () => ws.close(),
+      () => { renders += 1; },
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(authCalls).toEqual(['docs-remote']);
+    expect(statusHistory.some((s) => s.text.includes('https://auth.example.com/authorize?state=abc'))).toBe(true);
+    expect(ws.servers.find((s) => s.name === 'docs-remote')?.connected).toBe(true);
+    expect(ws.servers.find((s) => s.name === 'docs-remote')?.oauthRequired).toBeUndefined();
+
+    // 5. Move to drifted server and press Ctrl+P to approve updated tools and clear drift
+    ws.moveSelection(1);
+    expect(ws.selectedServer?.name).toBe('local-tools');
+    handleMcpWorkspaceToken(
+      ws,
+      { type: 'key', logicalName: 'p', ctrl: true, shift: false, meta: false, alt: false } as never,
+      () => ws.close(),
+      () => { renders += 1; },
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repinCalls).toEqual(['local-tools']);
+    expect(ws.status).toContain('Approved updated tool schemas for "local-tools"');
+    expect(ws.servers.find((s) => s.name === 'local-tools')?.driftedToolCount).toBeUndefined();
+    expect(ws.rows.some((r) => r.type === 'action' && r.id === 'repin-tools')).toBe(false);
+    expect(renders).toBeGreaterThan(0);
   });
 });

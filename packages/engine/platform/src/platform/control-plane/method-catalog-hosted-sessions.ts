@@ -33,6 +33,7 @@
 import type { GatewayMethodDescriptor } from './method-catalog-shared.js';
 import { IDEMPOTENCY_KEY_REPLAY } from './idempotent-replay.js';
 import { SESSION_GATE_PRESET_NAMES } from '../gate/presets.js';
+import { HOSTED_HARNESS_SELECTION_IDS } from '../harnesses/types.js';
 import {
   BOOLEAN_SCHEMA,
   NUMBER_SCHEMA,
@@ -70,6 +71,7 @@ export const HOSTED_SESSION_RECORD_SCHEMA = objectSchema({
   originSurface: STRING_SCHEMA,
   owners: arraySchema(STRING_SCHEMA),
   permissionMode: { type: 'string', enum: SESSION_GATE_PRESET_NAMES },
+  harness: { type: 'string', enum: [...HOSTED_HARNESS_SELECTION_IDS] },
   contractIds: arraySchema(STRING_SCHEMA),
   saveError: STRING_SCHEMA,
 }, [

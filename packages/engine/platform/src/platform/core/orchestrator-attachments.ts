@@ -158,6 +158,9 @@ export function createOrchestratorPromptCacheWarmer(
       const sysPrompt = await deps.getSystemPrompt(signal);
       if (signal.aborted) return false;
       const codemodeEnabled = services.configManager?.get('tools.codemode.enabled') !== false;
+      if (typeof deps.toolRegistry.setCodemodeEnabled === 'function') {
+        deps.toolRegistry.setCodemodeEnabled(codemodeEnabled);
+      }
       const configuredProfile = services.configManager?.get('tools.profile') === 'codemode-first' && codemodeEnabled
         ? 'codemode-first'
         : 'full';

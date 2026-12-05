@@ -356,7 +356,7 @@ export async function buildAgentRunContext(options: BuildAgentRunContextOptions)
       buildScopedRegistry: (allowedNames, fullRegistry, captureAuthority) =>
         registryPool.buildScopedRegistry(allowedNames, fullRegistry, captureAuthority),
       resolveProviderForRecord: (providerRegistry, record, currentModel) =>
-        resolveProviderForAgentRecord(providerRegistry, record, currentModel, toolDeps?.providerOptimizer),
+        resolveProviderForAgentRecord(providerRegistry, record, currentModel, toolDeps?.providerOptimizer, toolDeps?.configManager),
       resolveFallbackOrder: (providerRegistry, record, currentModel) =>
         resolveAgentFallbackOrder(providerRegistry, record, currentModel, toolDeps?.configManager),
     };

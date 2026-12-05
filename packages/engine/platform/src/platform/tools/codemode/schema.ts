@@ -1,6 +1,67 @@
 import type { ToolDefinition } from '../../types/tools.js';
 
 export const CODEMODE_TOOL_NAME = 'codemode';
+export const CODEMODE_CLASSIFY_TOOL_NAME = 'codemode_classify';
+export const CODEMODE_GENERATE_IMAGES_TOOL_NAME = 'codemode_generate_images';
+
+export const CODEMODE_CLASSIFY_DEFINITION: ToolDefinition = {
+  name: CODEMODE_CLASSIFY_TOOL_NAME,
+  nestedOnly: true,
+  category: 'delegate',
+  sideEffects: ['network'],
+  description: 'Classify a prompt against candidate labels via Jev on behalf of a codemode script.',
+  parameters: {
+    type: 'object',
+    properties: {
+      prompt: {
+        type: 'string',
+        description: 'Prompt or text snippet to classify.',
+      },
+      labels: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Candidate classification labels.',
+      },
+    },
+    required: ['prompt', 'labels'],
+    additionalProperties: false,
+  },
+};
+
+export const CODEMODE_GENERATE_IMAGES_DEFINITION: ToolDefinition = {
+  name: CODEMODE_GENERATE_IMAGES_TOOL_NAME,
+  nestedOnly: true,
+  category: 'delegate',
+  sideEffects: ['network'],
+  description: 'Generate images via a configured media provider on behalf of a codemode script.',
+  parameters: {
+    type: 'object',
+    properties: {
+      prompt: {
+        type: 'string',
+        description: 'Image generation prompt.',
+      },
+      providerId: {
+        type: 'string',
+        description: 'Optional media provider identifier.',
+      },
+      modelId: {
+        type: 'string',
+        description: 'Optional media model identifier.',
+      },
+      size: {
+        type: 'string',
+        description: 'Optional requested image size.',
+      },
+      aspectRatio: {
+        type: 'string',
+        description: 'Optional requested image aspect ratio.',
+      },
+    },
+    required: ['prompt'],
+    additionalProperties: false,
+  },
+};
 
 export const CODEMODE_DEFINITION: ToolDefinition = {
   name: CODEMODE_TOOL_NAME,

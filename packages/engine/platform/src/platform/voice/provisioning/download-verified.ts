@@ -28,9 +28,9 @@ export interface VerifiedDownloadSpec {
    * improve availability but never change what is installed.
    */
   readonly fallbackUrls?: readonly string[] | undefined;
-  /** Expected byte count (pinned). */
+  /** Expected byte count (statically pinned; must be a positive integer). */
   readonly bytes: number;
-  /** Expected lowercase hex sha256 (pinned). */
+  /** Expected lowercase 64-hex sha256 (statically pinned; empty or malformed pins fail closed). */
   readonly sha256: string;
 }
 
@@ -64,6 +64,10 @@ function checksumPin(value: string): string | undefined {
   return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value) ? value.toLowerCase() : undefined;
 }
 
+function pinnedByteSize(value: number): number | undefined {
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
 /** Hash an existing file in bounded chunks (memory stays at one chunk). */
 function hashFileSync(path: string, hash: Hash = createHash('sha256')): Hash {
   const fd = openSync(path, 'r');
@@ -88,18 +92,19 @@ async function hashFile(path: string, hash: Hash = createHash('sha256')): Promis
 export function fileMatches(path: string, spec: VerifiedDownloadSpec): boolean {
   try {
     const expected = checksumPin(spec.sha256);
-    if (expected === undefined) return false;
+    const expectedBytes = pinnedByteSize(spec.bytes);
+    if (expected === undefined || expectedBytes === undefined) return false;
     if (!existsSync(path)) return false;
-    if (statSync(path).size !== spec.bytes) return false;
+    if (statSync(path).size !== expectedBytes) return false;
     return hashFileSync(path).digest('hex') === expected;
   } catch {
     return false;
   }
 }
 
-async function fileMatchesAsync(path: string, spec: VerifiedDownloadSpec, expected: string): Promise<boolean> {
+async function fileMatchesAsync(path: string, expectedBytes: number, expected: string): Promise<boolean> {
   try {
-    if (!existsSync(path) || statSync(path).size !== spec.bytes) return false;
+    if (!existsSync(path) || statSync(path).size !== expectedBytes) return false;
     return (await hashFile(path)).digest('hex') === expected;
   } catch {
     return false;
@@ -122,8 +127,8 @@ function verificationFileRevision(path: string): string {
  */
 export function fileMatchesCached(path: string, spec: VerifiedDownloadSpec): boolean {
   const expectedSha256 = checksumPin(spec.sha256);
-  if (expectedSha256 === undefined) return false;
-  const expectedBytes = spec.bytes;
+  const expectedBytes = pinnedByteSize(spec.bytes);
+  if (expectedSha256 === undefined || expectedBytes === undefined) return false;
   let revision: string;
   try {
     revision = verificationFileRevision(path);
@@ -169,19 +174,26 @@ type TransferFailure = Failure & { readonly progressed: boolean };
  */
 export async function downloadVerifiedFile(options: VerifiedDownloadOptions): Promise<VerifiedDownloadResult> {
   const { spec: declared, destPath } = options;
-  const spec = { url: declared.url, bytes: declared.bytes, sha256: declared.sha256 };
-  const expected = checksumPin(spec.sha256);
-  if (expected === undefined) return { ok: false, reason: 'checksum-mismatch', error: 'missing or malformed SHA-256 pin' };
-  if (await fileMatchesAsync(destPath, spec, expected)) {
-    options.onProgress?.('skip', `${destPath} already present and verified`, spec.bytes);
-    return { ok: true, path: destPath, bytes: spec.bytes, skipped: true };
+  const declaredSha = checksumPin(declared.sha256);
+  if (declaredSha === undefined) {
+    return { ok: false, reason: 'checksum-mismatch', error: 'missing or malformed SHA-256 pin' };
+  }
+  const declaredBytes = pinnedByteSize(declared.bytes);
+  if (declaredBytes === undefined) {
+    return { ok: false, reason: 'size-mismatch', error: 'missing or invalid pinned byte size' };
+  }
+  const expected: string = declaredSha;
+  const expectedBytes: number = declaredBytes;
+  if (await fileMatchesAsync(destPath, expectedBytes, expected)) {
+    options.onProgress?.('skip', `${destPath} already present and verified`, expectedBytes);
+    return { ok: true, path: destPath, bytes: expectedBytes, skipped: true };
   }
   const doFetch = options.fetchImpl ?? fetch;
   const idleTimeoutMs = options.timeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const partPath = partialDownloadPath(destPath);
   mkdirSync(dirname(destPath), { recursive: true });
   // A partial larger than the pin cannot be the start of this file.
-  if (partialSize(partPath) > spec.bytes) removeQuietly(partPath);
+  if (partialSize(partPath) > expectedBytes) removeQuietly(partPath);
 
   const origins = [declared.url, ...(declared.fallbackUrls ?? [])];
   const failures: Failure[] = [];
@@ -238,9 +250,9 @@ export async function downloadVerifiedFile(options: VerifiedDownloadOptions): Pr
       }
       if (!response.body) return { ok: false, reason: 'download-failed', error: `no response body from ${url}`, progressed: false };
       const announced = Number(response.headers.get('content-length') ?? Number.NaN);
-      if (Number.isFinite(announced) && offset + announced !== spec.bytes) {
+      if (Number.isFinite(announced) && offset + announced !== expectedBytes) {
         if (offset > 0) removeQuietly(partPath);
-        return { ok: false, reason: 'size-mismatch', error: `expected ${spec.bytes} bytes, the server announced ${offset + announced} (wrong asset)`, progressed: false };
+        return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, the server announced ${offset + announced} (wrong asset)`, progressed: false };
       }
       // A resumed transfer hashes what is already on disk first, so the
       // running hash covers the whole file.
@@ -250,10 +262,10 @@ export async function downloadVerifiedFile(options: VerifiedDownloadOptions): Pr
       let reported = done;
       for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
         touch();
-        if (done + chunk.byteLength > spec.bytes) {
+        if (done + chunk.byteLength > expectedBytes) {
           closeSync(fd); fd = undefined;
           removeQuietly(partPath);
-          return { ok: false, reason: 'size-mismatch', error: `expected ${spec.bytes} bytes, got more (wrong asset)`, progressed: false };
+          return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, got more (wrong asset)`, progressed: false };
         }
         writeSync(fd, chunk);
         hash.update(chunk);
@@ -266,18 +278,18 @@ export async function downloadVerifiedFile(options: VerifiedDownloadOptions): Pr
       }
       closeSync(fd); fd = undefined;
       clearTimeout(idleTimer);
-      if (done !== spec.bytes) {
+      if (done !== expectedBytes) {
         // The server ended the body cleanly short of the pin: a different file.
         // A dropped connection throws instead and keeps its bytes for a resume.
         removeQuietly(partPath);
-        return { ok: false, reason: 'size-mismatch', error: `expected ${spec.bytes} bytes, got ${done} (truncated or wrong asset)`, progressed: false };
+        return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, got ${done} (truncated or wrong asset)`, progressed: false };
       }
       options.onProgress?.('verify', 'verifying checksum', done);
       const actual = hash.digest('hex');
       if (actual !== expected) {
         // Checksum mismatch: refuse and keep NOTHING.
         removeQuietly(partPath);
-        return { ok: false, reason: 'checksum-mismatch', error: `sha256 mismatch: expected ${spec.sha256}, got ${actual}`, progressed: false };
+        return { ok: false, reason: 'checksum-mismatch', error: `sha256 mismatch: expected ${expected}, got ${actual}`, progressed: false };
       }
       renameSync(partPath, destPath);
       options.onProgress?.('done', `installed ${destPath}`, done);

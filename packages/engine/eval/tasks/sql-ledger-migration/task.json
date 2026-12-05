@@ -1,0 +1,9 @@
+{
+  "id": "sql-ledger-migration",
+  "language": "sql",
+  "category": "migration",
+  "instruction": "Fix migrate.sql (SQLite) so it cleanly migrates the legacy transactions table (which stores floating-point dollars) into an integer-cents ledger_entries table and account_balances view: (1) convert amount_dollars to exact integer amount_cents using ROUND(amount_dollars * 100), (2) create a view account_balances(account_id, balance_cents) that includes every account from accounts (with 0 for accounts with no entries) and sums credits minus debits, (3) add a unique index on ledger_entries(tx_id, account_id, direction), and (4) make migrate.sql safe to run twice idempotently without duplicating rows or failing.",
+  "verify": "verify.sh",
+  "verifyFiles": ["seed.sql"],
+  "timeoutMs": 180000
+}

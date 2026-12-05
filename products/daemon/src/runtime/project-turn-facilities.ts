@@ -298,10 +298,11 @@ export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOption
     // The project's environment from the ONE builder every host uses (runtime/project-environment.ts): its hooks file
     // (waiting on the owner's trust of this folder), its tool servers (its MCP files and the owner's own, started in the
     // project in sandbox sessions rooted there), its long-output folder and changed-files record.
+    const projectSecrets = options.secretsFor ? options.secretsFor(key) : undefined;
     const environment = createProjectEnvironment({
       folder: key, homeDirectory: options.homeDirectory, trust, hookDispatcher: dispatcher, toolCallHooks,
       hooksFile: options.hooksFile,
-      ...(options.tools ? { toolServers: { configManager: options.tools.configManager, runtimeBus: options.tools.runtimeBus } } : {}),
+      ...(options.tools ? { toolServers: { configManager: options.tools.configManager, runtimeBus: options.tools.runtimeBus, ...(projectSecrets ? { secretsManager: projectSecrets } : {}) } } : {}),
       ...(options.featureFlags ? { overflow: { featureFlags: options.featureFlags } } : {}),
       // Files changed outside the daemon's turns here fire the project's external-change hooks, as in a program there.
       watchExternalChanges: true,
@@ -399,7 +400,7 @@ export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOption
     return {
       toolCallHooks,
       hookDispatcher: dispatcher,
-      ...(options.secretsFor ? { secretsManager: options.secretsFor(key) } : {}),
+      ...(projectSecrets ? { secretsManager: projectSecrets } : {}),
       ...(options.serviceRegistryFor ? { serviceRegistry: options.serviceRegistryFor(key) } : {}),
       ...(codeIndexOf ? { codeIndex: codeIndexOf } : {}),
       // The daemon's settings with this project as the folder a turn engine works in (made once, reused).
@@ -428,7 +429,7 @@ export function createProjectTurnFacilities(options: ProjectTurnFacilitiesOption
           return projectGate.holds(inCopy.startsWith('..') || isAbsolute(inCopy) ? path : join(key, inCopy));
         } };
         const servers = createProjectToolServers({ folder: copyRoot, homeDirectory: options.homeDirectory, configManager: tools.configManager,
-          runtimeBus: tools.runtimeBus, hookDispatcher: toolCallHooks, gate });
+          runtimeBus: tools.runtimeBus, hookDispatcher: toolCallHooks, gate, ...(projectSecrets ? { secretsManager: projectSecrets } : {}) });
         servers.bindPermissions({ ...tools.permissionHost, workspaceTrust: trust, workspaceRoot: key }, { project: key });
         // Started by the step's first `mcp` call (tools/mcp createMcpTool `connect`), not here at the step's start.
         return { mcpRegistry: servers.mcpRegistry, connect: () => servers.connect(), release: () => servers.release() };

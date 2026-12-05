@@ -1,0 +1,8 @@
+{
+  "id": "json-schema-config-migrate",
+  "language": "typescript",
+  "category": "config-migration",
+  "instruction": "Fix migrateConfig(input) in migrate.ts to upgrade configuration objects deterministically from version 1 or 2 to version 3: (1) v1 -> v2 renames host/port into server: { host, port } (default port 8080) and converts timeoutSec to timeoutMs (timeoutSec * 1000), (2) v2 -> v3 moves retries (number) into retry: { maxAttempts, backoffMs: 250 } and normalizes logLevel to lowercase, (3) preserve any unknown top-level extension keys (e.g. x_custom), (4) do not mutate the input object, and (5) throw an Error for unsupported versions or invalid port/timeout values.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { LocalhostFetchApproval } from '../runtime/permissions/localhost-fetch-approval.js';
 import { createCapturedAutoHealBackend } from './shared/captured-auto-heal.js';
 import { createCapturedValidatorRunner } from './shared/captured-validators.js';
@@ -781,7 +782,11 @@ export function registerAllTools(
   const kvState = kvBinding.state;
   // A local trigger supervisor's platform-tool probes may call this registry's reading tools.
   let detachProbeTools: (() => void) | undefined;
+  const toolCleanups: Array<() => void> = [];
   const dispose = async (): Promise<void> => {
+    for (const cleanup of toolCleanups.splice(0)) {
+      try { cleanup(); } catch { /* best-effort tool cleanup */ }
+    }
     detachProbeTools?.();
     await (intelligenceHold ? intelligenceHold.release() : codeIntelligence.dispose());
     await kvBinding.dispose();
@@ -879,10 +884,16 @@ export function registerAllTools(
     registerTool(createReplTool(validatorRunner, { workingDirectory }));
   }
   if (deps.configManager?.get('tools.codemode.enabled') !== false) {
+    const initialSessionId = sessionOfCall?.();
+    const spillSessionKey = initialSessionId && initialSessionId.trim().length > 0
+      ? `codemode-${initialSessionId.trim()}-${randomUUID().slice(0, 8)}`
+      : `codemode-${randomUUID()}`;
     registerTool(
       createCodemodeTool({
         registry,
         configManager: deps.configManager,
+        spillSessionKey,
+        onRegisterCleanup: (cleanup) => { toolCleanups.push(cleanup); },
         ...(deps.resolveConversation ? { resolveConversation: deps.resolveConversation } : {}),
         ...(deps.generateImage ? { generateImage: deps.generateImage } : {}),
       }),

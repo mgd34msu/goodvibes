@@ -30,6 +30,7 @@ import {
   assertSessionUsable,
   assertUsable,
   attachmentLeaseMs,
+  defaultHarness,
   defaultTitle,
   effectivePolicy,
   hasAttachedClient,
@@ -110,6 +111,8 @@ async function createSession(
       ? resolveHostedModelDefinition(lease.floor.services.providerRegistry, input.modelId)
       : undefined;
     const at = state.now();
+    const configuredDefaultHarness = defaultHarness(state);
+    const resolvedHarness = input.harness ?? (configuredDefaultHarness !== 'native' ? configuredDefaultHarness : undefined);
     const runtime = createHostedSessionRuntime({
       sessionId, workspaceRoot, floor: lease.floor,
       ...(ownership?.permissionMode === undefined ? {} : { permissionMode: ownership.permissionMode }),
@@ -124,6 +127,8 @@ async function createSession(
       ...(state.options.ownerQuestions ? { ownerQuestions: state.options.ownerQuestions } : {}),
       ...(state.options.triggers ? { triggers: state.options.triggers } : {}),
       ...(state.options.workPlan ? { workPlan: state.options.workPlan } : {}),
+      ...(state.options.hostedHarnesses ? { hostedHarnesses: state.options.hostedHarnesses } : {}),
+      ...(resolvedHarness !== undefined ? { harness: resolvedHarness } : {}),
       attended: () => hasAttachedClient(state, sessionId),
       busyEnded: () => wakeTurnWaiters(state, sessionId),
     });
@@ -143,6 +148,7 @@ async function createSession(
       ...(input.madeByOwner === true ? { madeByOwner: true as const } : {}),
       contractIds: [],
       permissionMode: runtime.liveTurnControls.getPermissionMode(),
+      ...(resolvedHarness !== undefined ? { harness: resolvedHarness } : {}),
     };
     live = {
       record,
@@ -289,6 +295,8 @@ async function composeSession(state: HostedSessionManagerState, live: LiveSessio
       ...(state.options.ownerQuestions ? { ownerQuestions: state.options.ownerQuestions } : {}),
       ...(state.options.triggers ? { triggers: state.options.triggers } : {}),
       ...(state.options.workPlan ? { workPlan: state.options.workPlan } : {}),
+      ...(state.options.hostedHarnesses ? { hostedHarnesses: state.options.hostedHarnesses } : {}),
+      ...(live.record.harness !== undefined ? { harness: live.record.harness } : {}),
       attended: () => hasAttachedClient(state, live.record.id),
       busyEnded: () => wakeTurnWaiters(state, live.record.id),
     });
@@ -339,7 +347,7 @@ function replayConversation(live: LiveSession, runtime: HostedSessionRuntime): v
  * empty transcript over a real one, a session that came back from a restart
  * with nothing in it, which is the silent loss this engine exists to avoid.
  */
-function teardownRuntime(state: HostedSessionManagerState, live: LiveSession): unknown {
+async function teardownRuntime(state: HostedSessionManagerState, live: LiveSession): Promise<unknown> {
   // Every step runs even when an earlier one throws, so the floor lease is
   // always released and the record can still be persisted. The first
   // failure is returned for the caller to report.
@@ -353,7 +361,11 @@ function teardownRuntime(state: HostedSessionManagerState, live: LiveSession): u
     step(() => runtime.cancel());
     step(() => state.options.liveTurns?.unbindSession(live.record.id, runtime.liveTurnControls));
     step(() => state.options.conversations?.closed(live.record.id, live.record.status === 'terminated'));
-    step(() => runtime.dispose());
+    try {
+      await runtime.dispose();
+    } catch (error) {
+      firstError ??= error;
+    }
     live.runtime = null;
   }
   step(() => live.lease?.release());
@@ -389,7 +401,7 @@ export function terminateSession(
     hostedLifecycleCallbacks.run(live, async () => {
       await Promise.allSettled([live.initialization, live.composition, live.parking]);
       await state.spine.drainRegistrations(live.record.id);
-      const teardownError = teardownRuntime(state, live);
+      const teardownError = await teardownRuntime(state, live);
       if (teardownError !== undefined) {
         logger.warn('[hosted-sessions] taking a session apart reported an error; it is terminated regardless', {
           sessionId: live.record.id,
@@ -519,7 +531,7 @@ function parkForShutdown(state: HostedSessionManagerState, live: LiveSession): P
   // immediately, then waits for this admitted write before its final record.
   const parking = Promise.resolve().then(() => hostedLifecycleCallbacks.run(live, async () => {
     if (live.termination) return;
-    const teardownError = teardownRuntime(state, live);
+    const teardownError = await teardownRuntime(state, live);
     if (teardownError !== undefined) {
       logger.warn('[hosted-sessions] taking a session apart for shutdown reported an error', { sessionId: live.record.id, error: summarizeError(teardownError) });
     }

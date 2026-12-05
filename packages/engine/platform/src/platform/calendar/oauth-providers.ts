@@ -54,6 +54,7 @@ export const GOOGLE_PROFILE: OAuthProviderProfile = {
   provider: 'google',
   displayName: 'Google Calendar',
   issuer: 'https://accounts.google.com',
+  requireIssuer: true,
   authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
   tokenEndpoint: 'https://oauth2.googleapis.com/token',
   deviceAuthorizationEndpoint: 'https://oauth2.googleapis.com/device/code',
@@ -117,6 +118,7 @@ export function resolveClientConfig(
   return {
     provider: profile.provider,
     ...(profile.issuer ? { issuer: profile.issuer } : {}),
+    ...(profile.requireIssuer !== undefined ? { requireIssuer: profile.requireIssuer } : {}),
     clientId,
     ...(overrides?.clientSecret && overrides.clientSecret.length > 0
       ? { clientSecret: overrides.clientSecret }

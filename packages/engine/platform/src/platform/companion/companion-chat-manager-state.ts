@@ -20,6 +20,12 @@ import type { RuntimeEventBus } from '../runtime/events/index.js';
 import type { HookEvent, HookResult } from '../hooks/types.js';
 import type { ConfigManager } from '../config/manager.js';
 import type {
+  HostedHarnessId,
+  HostedHarnessManager,
+  HostedHarnessSession,
+} from '../harnesses/index.js';
+import type { ApprovalRaiser, UserPermissionRuleAccess } from '../runtime/permissions/permission-composition.js';
+import type {
   CompanionChatMessage,
   CompanionChatMessageAttachmentInput,
   CompanionChatSession,
@@ -141,6 +147,10 @@ export interface InternalSession {
   abortController: AbortController;
   /** The in-flight turn, when one is running (see ActiveCompanionTurn). */
   activeTurn?: ActiveCompanionTurn | null;
+  /** Live hosted CLI harness session bound to this chat when a non-native harness is selected. */
+  harnessSession?: HostedHarnessSession | null;
+  /** The harness id that `harnessSession` was started for. */
+  harnessSessionId?: HostedHarnessId | null;
   /** The client whose message the running turn answers, when a client sent it (counted as waiting, waitingFor). */
   activeTurnClient?: string | undefined;
   /** Memory records already given to this chat's turns (not given again), and how many turns asked (environment.knowledge). */
@@ -230,6 +240,14 @@ export interface CompanionChatManagerConfig {
    * Tool calls are denied when a registry is present without this manager.
    */
   readonly permissionManager?: PermissionManager | null | undefined;
+  /** Unified manager for ToS-safe hosted CLI harnesses (`claude-code`, `codex`, `antigravity`, `opencode`, `acp`). */
+  readonly hostedHarnesses?: HostedHarnessManager | undefined;
+  /** Daemon approval broker callback used when hosted CLI harnesses request interactive confirmation. */
+  readonly requestApproval?: ApprovalRaiser | undefined;
+  /** Durable user-origin permission rules (enforces never-run rules across every mode for hosted harnesses). */
+  readonly userRuleStore?: Pick<UserPermissionRuleAccess, 'rules'> | null | undefined;
+  /** Fallback working directory for hosted CLI harnesses when a chat has no explicit project yet. */
+  readonly workingDirectory?: string | undefined;
   /** Optional hook dispatcher for Pre/Post/Fail tool hooks. */
   readonly hookDispatcher?: HookDispatcherLike | null | undefined;
   /** Optional runtime event bus for typed tool telemetry. */

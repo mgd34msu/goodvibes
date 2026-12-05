@@ -1,0 +1,8 @@
+{
+  "id": "py-timeseries-rollup",
+  "language": "python",
+  "category": "data-algorithm",
+  "instruction": "Fix rollup_hourly(events) in rollup.py so it parses ISO-8601 timestamps with either 'Z' or numeric UTC offsets (e.g. +02:00, -05:00), normalizes all timestamps to UTC hour buckets ('YYYY-MM-DDTHH:00:00Z'), sums numeric values per bucket, ignores invalid/NaN values, and returns buckets sorted chronologically with empty intermediate hours filled with 0.0 when fill_gaps=True.",
+  "verify": "verify.sh",
+  "timeoutMs": 180000
+}

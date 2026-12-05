@@ -333,6 +333,12 @@ export class CompanionChatSessionStore {
     forgetFileWriter(chatFileWriter(sessionId));
     // And the identities of its tool calls (core/orchestrator-tool-runtime.ts): two Maps per chat otherwise kept for ever.
     forgetAutonomousInvocationSession(sessionId);
+    if (session?.harnessSession) {
+      const harness = session.harnessSession;
+      session.harnessSession = null;
+      session.harnessSessionId = null;
+      await harness.stop().catch(() => {});
+    }
   }
 
   /**

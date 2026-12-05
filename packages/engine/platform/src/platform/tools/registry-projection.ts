@@ -7,7 +7,8 @@ import { captureOwnedJson } from '../gate/judgment-input.js';
 import { endDecisionPhaseWithoutModel, isClassicOperation } from '../runtime/decision-policy.js';
 import { ToolError } from '../types/errors.js';
 import type { ToolDefinition } from '../types/tools.js';
-import { repairToolCall } from './auto-repair.js';
+import { consumeRepairTruthObservations, repairToolCall } from './auto-repair.js';
+import { recordDecisionTruth } from '../runtime/judge.js';
 import {
   ToolInputProjectionError,
   assertProjectionCurrent,
@@ -465,6 +466,28 @@ async function prepareProjection(
       signal,
       isolatedTester: schemaPatternTester(state),
     });
+    const repairObservations = consumeRepairTruthObservations(repair);
+    if (repairObservations.length > 0) {
+      for (const obs of repairObservations) {
+        const failedThisKey = schemaFailure !== undefined
+          && (schemaFailure.path === `$.${obs.key}` || schemaFailure.path.startsWith(`$.${obs.key}.`) || schemaFailure.path.startsWith(`$.${obs.key}[`));
+        if (schemaFailure === undefined || failedThisKey) {
+          recordDecisionTruth(obs.decisionId, {
+            source: 'outcome',
+            checks: [{
+              fixture: obs.fixture,
+              aspect: obs.aspect,
+              expected: failedThisKey ? 'invalid' : obs.got,
+              got: obs.got,
+              correct: !failedThisKey,
+              signal: obs.signal,
+              outcome: obs.outcome,
+              answers: obs.answers,
+            }],
+          }, { ...(port ? { port } : {}), site: obs.site });
+        }
+      }
+    }
     // The model is told the field, what it sent and what is accepted; the value itself only
     // for a word outside a fixed list, where the type alone does not say what was wrong.
     if (schemaFailure) {

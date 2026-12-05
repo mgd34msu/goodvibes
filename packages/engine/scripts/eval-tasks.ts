@@ -23,7 +23,7 @@ import {
 } from '../platform/src/platform/runtime/eval/task-suite.ts';
 
 const args = process.argv.slice(2);
-const USAGE = 'Usage: eval-tasks.ts [suiteDir] [--command "<program and args>"] [--trials <k>] [--variant-a <label>=<prefix>] [--variant-b <label>=<prefix>]';
+const USAGE = 'Usage: eval-tasks.ts [suiteDir] [--command "<program and args>"] [--trials <k>] [--variant-a <label>=<prefix>] [--variant-b <label>=<prefix>] [--allow-unsafe-host-verifier]';
 function failUsage(message: string): never {
   console.error(message);
   console.error(USAGE);
@@ -32,6 +32,7 @@ function failUsage(message: string): never {
 
 const KNOWN_VALUE_FLAGS = new Set(['--command', '--trials', '--variant-a', '--variant-b']);
 const flagValues = new Map<string, string>();
+let allowUnsafeHostVerifier = false;
 const positional: string[] = [];
 let endOfOptions = false;
 for (let i = 0; i < args.length; i++) {
@@ -47,6 +48,10 @@ for (let i = 0; i < args.length; i++) {
   if (token === '-h' || token === '--help') {
     console.log(USAGE);
     process.exit(0);
+  }
+  if (token === '--allow-unsafe-host-verifier') {
+    allowUnsafeHostVerifier = true;
+    continue;
   }
   if (token.startsWith('-')) {
     const eq = token.indexOf('=');
@@ -131,7 +136,11 @@ async function runVariantTrials(label: string | undefined, prefix: string | unde
       const executor = prefix
         ? (ctx: Parameters<typeof baseExecutor>[0]) => baseExecutor({ ...ctx, instruction: `${prefix}\n\n${ctx.instruction}` })
         : baseExecutor;
-      runs.push(await runTaskSuite(copy, { executor, sourceDir: suiteDir }));
+      runs.push(await runTaskSuite(copy, {
+        executor,
+        sourceDir: suiteDir,
+        ...(allowUnsafeHostVerifier ? { allowUnsafeHostVerifier: true } : {}),
+      }));
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

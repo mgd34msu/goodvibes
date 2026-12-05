@@ -165,9 +165,12 @@ export async function tryResolveApprovalReplyFromChannel(
     selection.recordAction(`selected approval ${target.id}; awaiting reply reading`);
   }
 
+  const inboundReading = deps.reading?.approvalId === target.id
+    ? undefined
+    : await readInboundMessage({ message: text, approval: target.content });
   const answer = deps.reading?.approvalId === target.id
     ? deps.reading.answer
-    : (await readInboundMessage({ message: text, approval: target.content })).approval;
+    : inboundReading?.approval;
   if (answer === undefined || answer === 'unsure' || answer === 'unclear') {
     selection?.recordAction(`no resolution: reply ${answer ?? 'unread'}`);
     return false;

@@ -1,4 +1,12 @@
 import { logger } from './logger.js';
+import { getActiveTraceContext, injectTraceContextHeaders } from '../runtime/telemetry/trace-context.js';
+
+function withTraceContextInit(url: string | URL | Request, init?: RequestInit): RequestInit | undefined {
+  if (!getActiveTraceContext()) return init;
+  const headers = new Headers(init?.headers ?? (url instanceof Request ? url.headers : undefined));
+  injectTraceContextHeaders(headers);
+  return { ...init, headers };
+}
 
 const HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT']);
 
@@ -68,7 +76,7 @@ export async function instrumentedFetch(
   const safeUrl = diagnosticMode === 'default' ? sanitizeUrlForLog(url) : '[redacted-url]';
   let status = -1;
   try {
-    const res = await fetch(url, init);
+    const res = await fetch(url, withTraceContextInit(url, init));
     status = res.status;
     return res;
   } finally {
@@ -146,7 +154,8 @@ export async function fetchWithTimeout(
   const callerSignal = init?.signal as AbortSignal | undefined;
   const { signal, dispose } = createTimeoutController(timeoutMs, callerSignal);
   try {
-    return await fetchImpl(url, { ...init, signal });
+    const tracedInit = withTraceContextInit(url, init);
+    return await fetchImpl(url, { ...tracedInit, signal });
   } finally {
     dispose();
   }

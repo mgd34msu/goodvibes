@@ -1,0 +1,24 @@
+defaults:
+  env:
+    CI: "true"
+    LOG_LEVEL: info
+stages:
+  lint:
+    needs: []
+    env:
+      LOG_LEVEL: warn
+  test:
+    needs:
+      - lint
+    matrix:
+      os:
+        - linux
+        - macos
+      py:
+        - "3.11"
+        - "3.12"
+  deploy:
+    needs:
+      - test
+    env:
+      ENV: prod

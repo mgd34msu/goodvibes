@@ -13,6 +13,7 @@ import { createAgentProfileTool } from '../terminal-shell/src/agent-turn/profile
 import { createShellPathService } from '../platform/src/platform/runtime/shell.js';
 import { MemoryEmbeddingProviderRegistry, MemoryRegistry, MemoryStore, memoryProjectOf, type MemoryRecord } from '../platform/src/platform/state/index.js';
 import { buildAnthropicChatRequestBody } from '../platform/src/platform/providers/anthropic.js';
+import { AnthropicCompatProvider } from '../platform/src/platform/providers/anthropic-compat.js';
 import { buildCompatChatRequest } from '../platform/src/platform/providers/openai-compat.js';
 import { computeStablePromptCacheKey } from '../platform/src/platform/providers/prompt-cache-warming.js';
 import { getCacheCapability, getStableTtl } from '../platform/src/platform/providers/cache-capability.js';
@@ -42,18 +43,26 @@ function makeReviewedMemory(id: string, summary: string, detail: string, project
 }
 
 describe('Wave 4A: Prompt-cache stability, agent policy diet, and token economy', () => {
-  test('GOODVIBES_AGENT_OPERATOR_POLICY stays slim (<= 3,200 bytes) while choreography lives in owning tools', () => {
+  test('GOODVIBES_AGENT_OPERATOR_POLICY stays slim (<= 3,500 bytes) while keeping non-derivable capture invariants and leaving choreography in owning tools', () => {
     const policyBytes = Buffer.byteLength(GOODVIBES_AGENT_OPERATOR_POLICY, 'utf8');
+    const captureBytes = Buffer.byteLength(AGENT_CONVERSATIONAL_CAPTURE_POLICY, 'utf8');
     expect(GOODVIBES_AGENT_OPERATOR_POLICY.length).toBeLessThanOrEqual(3_500);
-    expect(policyBytes).toBeLessThanOrEqual(3_200);
-    expect(AGENT_CONVERSATIONAL_CAPTURE_POLICY.length).toBeLessThanOrEqual(1_200);
+    expect(policyBytes).toBeLessThanOrEqual(3_500);
+    expect(captureBytes).toBeLessThanOrEqual(1_400);
 
-    // Core behavioral invariants stay in the every-turn policy
+    // Core behavioral invariants stay in the every-turn policy (cannot be lost to tool-description compaction)
     expect(GOODVIBES_AGENT_OPERATOR_POLICY).toContain('owner-direct');
     expect(GOODVIBES_AGENT_OPERATOR_POLICY).toContain('persistedTo');
     expect(GOODVIBES_AGENT_OPERATOR_POLICY).toContain('/api/goodvibes-agent/knowledge/*');
     expect(GOODVIBES_AGENT_OPERATOR_POLICY).toContain('accounts action:"record"');
     expect(GOODVIBES_AGENT_OPERATOR_POLICY).toContain('noted');
+    expect(AGENT_CONVERSATIONAL_CAPTURE_POLICY).toContain('unverified');
+    expect(AGENT_CONVERSATIONAL_CAPTURE_POLICY).toContain('propose');
+    expect(AGENT_CONVERSATIONAL_CAPTURE_POLICY).toContain('kind');
+    expect(AGENT_CONVERSATIONAL_CAPTURE_POLICY).toContain('fabricate');
+    expect(AGENT_CONVERSATIONAL_CAPTURE_POLICY).toContain('plan_confirm');
+    expect(AGENT_CONVERSATIONAL_CAPTURE_POLICY).toContain('plan_propose');
+    expect(AGENT_CONVERSATIONAL_CAPTURE_POLICY).toContain('acknowledged');
 
     // Detailed gift-interview choreography is NOT paid on every coding/math turn
     expect(GOODVIBES_AGENT_OPERATOR_POLICY).not.toContain('interview_answer');
@@ -169,7 +178,7 @@ describe('Wave 4A: Prompt-cache stability, agent policy diet, and token economy'
     }
   });
 
-  test('Anthropic caches only the static system block (5m default), OpenAI/Copilot pin prompt_cache_key to staticSystemPrompt, and mid-conversation effort markers preserve prefix stability', () => {
+  test('Anthropic and AnthropicCompat cache only the static system block (5m default), OpenAI/Copilot pin prompt_cache_key to staticSystemPrompt, and mid-conversation effort markers preserve prefix stability', async () => {
     // Large enough (> 4,100 chars -> > 1,024 tokens) to trigger Anthropic BP1
     const staticSystemPrompt = `Static agent instructions.\n${'Stable architecture context line.\n'.repeat(140)}`;
     const dynamicTurn1 = '## Relevant Memory\n- PostgreSQL lock_timeout=2s';
@@ -327,6 +336,101 @@ describe('Wave 4A: Prompt-cache stability, agent policy diet, and token economy'
     expect(oaiMessages2[oaiMessages2.length - 2]?.content).toContain(dynamicTurn2);
     expect(oaiMessages2[oaiMessages2.length - 2]?.content).toContain('low -> high');
     expect(oaiMessages2[oaiMessages2.length - 1]).toEqual({ role: 'user', content: 'Turn 2' });
+
+    // 4. AnthropicCompatProvider mirrors Anthropic baseline-effort anchoring for budget_tokens models when caching is active
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const ssePayload = [
+      'event: message_start',
+      'data: {"type":"message_start","message":{"id":"msg_compat","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}',
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":0}',
+      '',
+      'event: message_delta',
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}',
+      '',
+      'event: message_stop',
+      'data: {"type":"message_stop"}',
+      '',
+    ].join('\n');
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        capturedBodies.push((await req.json()) as Record<string, unknown>);
+        return new Response(ssePayload, { headers: { 'Content-Type': 'text/event-stream' } });
+      },
+    });
+    try {
+      const baseURL = `http://127.0.0.1:${server.port}/v1`;
+      const cachedCompat = new AnthropicCompatProvider({
+        name: 'compat-cached',
+        baseURL,
+        apiKey: 'test-key-placeholder',
+        models: ['claude-sonnet-4-5'],
+        modelListing: 'none',
+        enablePromptCaching: true,
+      });
+      await cachedCompat.chat({
+        model: 'claude-sonnet-4-5',
+        systemPrompt: staticSystemPrompt,
+        dynamicSystemPrompt: dynamicTurn1,
+        reasoningEffort: 'medium',
+        reasoningEffortSpec: budgetSpec,
+        messages: [{ role: 'user', content: 'Turn 1' }],
+      });
+      await cachedCompat.chat({
+        model: 'claude-sonnet-4-5',
+        systemPrompt: staticSystemPrompt,
+        dynamicSystemPrompt: dynamicTurn2,
+        reasoningEffort: 'high',
+        previousReasoningEffort: 'medium',
+        reasoningEffortSpec: budgetSpec,
+        messages: [
+          { role: 'user', content: 'Turn 1' },
+          { role: 'assistant', content: 'Answer 1' },
+          { role: 'user', content: 'Turn 2' },
+        ],
+      });
+      expect(capturedBodies).toHaveLength(2);
+      expect(capturedBodies[1]!['thinking']).toEqual(capturedBodies[0]!['thinking']);
+      const compatSys = capturedBodies[1]!['system'] as Array<Record<string, unknown>>;
+      expect(compatSys[0]!['cache_control']).toEqual({ type: 'ephemeral' });
+      expect(String(compatSys[1]!['text'])).toContain('medium -> high');
+      expect(compatSys[1]!['cache_control']).toBeUndefined();
+
+      // Control: when prompt caching is disabled, effort updates top-level thinking directly
+      const uncachedCompat = new AnthropicCompatProvider({
+        name: 'compat-uncached',
+        baseURL,
+        apiKey: 'test-key-placeholder',
+        models: ['claude-sonnet-4-5'],
+        modelListing: 'none',
+        enablePromptCaching: false,
+      });
+      await uncachedCompat.chat({
+        model: 'claude-sonnet-4-5',
+        systemPrompt: staticSystemPrompt,
+        dynamicSystemPrompt: dynamicTurn2,
+        reasoningEffort: 'high',
+        previousReasoningEffort: 'medium',
+        reasoningEffortSpec: budgetSpec,
+        messages: [
+          { role: 'user', content: 'Turn 1' },
+          { role: 'assistant', content: 'Answer 1' },
+          { role: 'user', content: 'Turn 2' },
+        ],
+      });
+      expect(capturedBodies[2]!['thinking']).not.toEqual(capturedBodies[0]!['thinking']);
+    } finally {
+      server.stop(true);
+    }
   });
 
   test('default cache.stableTtl is 5m (1h selectable) and codemode is directly exposed in full and codemode-first profiles', () => {
@@ -399,5 +503,15 @@ describe('Wave 4A: Prompt-cache stability, agent policy diet, and token economy'
     expect(leanNames).toContain('read');
     expect(leanNames).toContain('tool_schema');
     expect(leanNames).not.toContain('secondary_tool');
+
+    // Disabling tools.codemode.enabled at runtime removes codemode from offered definitions, tool_schema, and deferredCallRefusal
+    registry.setCodemodeEnabled(false);
+    expect(registry.getModelToolDefinitions('full').some((d) => d.name === 'codemode')).toBe(false);
+    expect(registry.deferredCallRefusal('call-1', 'codemode', {})).toBeUndefined();
+    const disabledCodemodeFirst = registry.getModelToolDefinitions('codemode-first').map((d) => d.name);
+    expect(disabledCodemodeFirst).not.toContain('codemode');
+    expect(disabledCodemodeFirst).toContain('secondary_tool');
+    registry.setCodemodeEnabled(true);
+    expect(registry.getModelToolDefinitions('full').some((d) => d.name === 'codemode')).toBe(true);
   });
 });

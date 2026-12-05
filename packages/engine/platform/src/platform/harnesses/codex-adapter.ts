@@ -184,6 +184,8 @@ export class CodexAppServerSession implements HostedHarnessSession {
   private nextRequestId = 1;
   private readonly pendingRequests = new Map<number, PendingRpcRequest>();
   private activeTurn: ActiveTurnState | null = null;
+  private turnAbort: AbortController | null = null;
+  private turnAbortCleanup: (() => void) | null = null;
   private readonly lifetime = new AbortController();
   private readonly listeners = new Set<(event: HostedHarnessEvent) => void>();
   private readonly now: () => number;
@@ -263,6 +265,23 @@ export class CodexAppServerSession implements HostedHarnessSession {
 
       stage = 'session';
       const mcpServerNames = this.options.mcpServers ? Object.keys(this.options.mcpServers) : undefined;
+      const mcpServerConfigs = this.options.mcpServers && Object.keys(this.options.mcpServers).length > 0
+        ? Object.fromEntries(
+            Object.entries(this.options.mcpServers).map(([name, spec]) => [
+              name,
+              spec.type === 'stdio'
+                ? {
+                    command: spec.command,
+                    ...(spec.args !== undefined ? { args: [...spec.args] } : {}),
+                    ...(spec.env !== undefined ? { env: { ...spec.env } } : {}),
+                  }
+                : {
+                    url: spec.url,
+                    ...(spec.headers !== undefined ? { http_headers: { ...spec.headers } } : {}),
+                  },
+            ]),
+          )
+        : undefined;
       const developerInstructions = buildConciseHarnessAppendPrompt({
         cwd: this.options.cwd,
         ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
@@ -274,6 +293,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
           ...(this.options.model !== undefined ? { model: this.options.model } : {}),
           approvalPolicy: 'on-request',
           ...(developerInstructions ? { developerInstructions } : {}),
+          ...(mcpServerConfigs ? { config: { mcp_servers: mcpServerConfigs } } : {}),
         }),
         timeoutMs,
         'codex app-server thread/start',
@@ -342,12 +362,39 @@ export class CodexAppServerSession implements HostedHarnessSession {
     }
   }
 
+  private beginTurnAbort(): void {
+    this.clearTurnAbort(false);
+    const controller = new AbortController();
+    if (this.lifetime.signal.aborted) {
+      controller.abort();
+      this.turnAbort = controller;
+      this.turnAbortCleanup = null;
+      return;
+    }
+    const onLifetimeAbort = (): void => controller.abort();
+    this.lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true });
+    this.turnAbort = controller;
+    this.turnAbortCleanup = () => {
+      this.lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+    };
+  }
+
+  private clearTurnAbort(abort: boolean): void {
+    if (abort) {
+      this.turnAbort?.abort();
+    }
+    this.turnAbortCleanup?.();
+    this.turnAbortCleanup = null;
+    this.turnAbort = null;
+  }
+
   private failSession(stage: HostedHarnessErrorStage, message: string): void {
     if (this.state === 'stopped' || this.state === 'failed') return;
     this.state = 'failed';
     this.completedAt = this.now();
     this.error = { stage, message };
     this.pendingApproval = undefined;
+    this.clearTurnAbort(true);
     this.lifetime.abort();
     const err = new Error(message);
     for (const pending of this.pendingRequests.values()) {
@@ -509,9 +556,10 @@ export class CodexAppServerSession implements HostedHarnessSession {
       request,
     });
 
+    const approvalSignal = this.turnAbort?.signal ?? this.lifetime.signal;
     let decision: HostedHarnessApprovalDecision;
     try {
-      decision = await this.approvalHandler(request, this.lifetime.signal);
+      decision = await this.approvalHandler(request, approvalSignal);
     } catch (error) {
       decision = { approved: false, reason: summarizeError(error) };
     } finally {
@@ -637,6 +685,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
       const active = this.activeTurn;
       this.activeTurn = null;
       this.activeTurnId = undefined;
+      this.clearTurnAbort(false);
       if (this.state !== 'stopped' && this.state !== 'failed') {
         this.state = 'idle';
       }
@@ -698,6 +747,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
 
     this.turnCount += 1;
     this.state = 'running';
+    this.beginTurnAbort();
 
     let resolveTurn!: (result: HostedHarnessTurnResult) => void;
     let rejectTurn!: (error: Error) => void;
@@ -737,6 +787,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
         this.activeTurn = null;
         this.activeTurnId = undefined;
       }
+      this.clearTurnAbort(false);
       if (this.isLive()) {
         this.state = 'idle';
       }
@@ -762,6 +813,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
 
   async interrupt(): Promise<boolean> {
     if (!this.threadId || !this.activeTurnId || !this.child) return false;
+    this.turnAbort?.abort();
     try {
       await this.sendRequest('turn/interrupt', {
         threadId: this.threadId,
@@ -787,6 +839,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
     this.state = 'stopped';
     this.completedAt = this.now();
     this.pendingApproval = undefined;
+    this.clearTurnAbort(true);
     this.lifetime.abort();
     if (this.threadId && this.activeTurnId && this.stdinSink) {
       const interruptTimeoutMs = Math.min(

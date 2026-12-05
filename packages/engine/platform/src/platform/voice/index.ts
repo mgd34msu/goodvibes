@@ -21,8 +21,8 @@ export { VoiceService, captureVoiceListReadSource } from './service.js';
 export type { VoiceServiceStatus } from './service.js';
 export { ensureBuiltinVoiceProviders } from './builtin-providers.js';
 export type { BuiltinVoiceProviderOptions } from './builtin-providers.js';
-export { createLocalVoiceProvider } from './providers/local.js';
-export type { LocalVoiceProviderOptions, LocalEngineRunner, LocalVoiceConfigReader, ManagedEngineResolver } from './providers/local.js';
+export { buildLocalEngineEnv, createLocalVoiceProvider } from './providers/local.js';
+export type { LocalEngineEnvOptions, LocalVoiceProviderOptions, LocalEngineRunner, LocalVoiceConfigReader, ManagedEngineResolver } from './providers/local.js';
 
 // Where captured audio becomes words: the connected host first, this process's
 // own provider as a stated fallback. See ./stt-routing.ts.

@@ -5,9 +5,11 @@
  */
 
 import type { GatePresetName } from '../gate/presets.js';
+import type { HostedHarnessSelectionId } from '../harnesses/index.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
 import { HostedSessionAttachments } from './attachments.js';
+import { HostedSessionBusyError } from './errors.js';
 import type { HostedSessionContractSink } from './session-runtime.js';
 import type { HostedSessionLoadReport } from './store.js';
 import type {
@@ -172,6 +174,41 @@ export async function savePermissionMode(
   assertSessionUsable(state, live);
 }
 
+export async function saveHarnessSelection(
+  state: HostedSessionManagerState,
+  sessionId: string,
+  harness: HostedHarnessSelectionId,
+): Promise<HostedSessionRecord> {
+  const previous = state.harnessSelectionWrites.get(sessionId) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(async () => {
+    const live = requireLive(state, sessionId);
+    assertSessionUsable(state, live);
+    if (live.runtime?.isRunning() || live.record.status === 'running') {
+      throw new HostedSessionBusyError(sessionId);
+    }
+    if (live.runtime) {
+      await live.runtime.setHarness(harness);
+    }
+    const current = requireLive(state, sessionId);
+    assertSessionUsable(state, current);
+    if (current.runtime?.isRunning() || current.record.status === 'running') {
+      throw new HostedSessionBusyError(sessionId);
+    }
+    current.record = { ...current.record, harness, updatedAt: state.now() };
+    await saveDurably(state, current, current.runtime?.conversation.toJSON() ?? current.restoredConversation);
+    assertSessionUsable(state, current);
+    return current.record;
+  });
+  state.harnessSelectionWrites.set(sessionId, run);
+  try {
+    return await run;
+  } finally {
+    if (state.harnessSelectionWrites.get(sessionId) === run) {
+      state.harnessSelectionWrites.delete(sessionId);
+    }
+  }
+}
+
 /** A terminated session's transcript is on disk; stop holding it, and stop anything rewriting the file. */
 export function releaseTranscript(state: HostedSessionManagerState, live: LiveSession): void {
   live.restoredConversation = null;
@@ -179,6 +216,7 @@ export function releaseTranscript(state: HostedSessionManagerState, live: LiveSe
   state.nativeCheckpoints.delete(live.record.id);
   state.nativeCheckpointWrites.delete(live.record.id);
   state.nativeDurable.delete(live.record.id);
+  state.harnessSelectionWrites.delete(live.record.id);
 }
 
 export function publish(

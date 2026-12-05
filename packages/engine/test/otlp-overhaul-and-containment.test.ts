@@ -45,7 +45,7 @@ import { syntheticCredential } from '../platform/src/platform/utils/fixture-cred
 import { classifyLoopbackRedirect } from '../platform/src/platform/google/oauth-loopback.js';
 import { completeAuthCodeFlow, readPastedAuthorization } from '../platform/src/platform/calendar/oauth-flow.js';
 import { GOOGLE_PROFILE, resolveClientConfig } from '../platform/src/platform/calendar/oauth-providers.js';
-import { formatTranscript } from '../terminal-shell/src/session-export-format.js';
+import { exportToHTML } from '../platform/src/platform/export/session-export.js';
 import { inspectPluginCapabilityDisclosure } from '../platform/src/platform/runtime/plugins/manifest.js';
 import { pluginTrustConfirmation } from '../terminal-shell/src/plugin-trust-command.js';
 import { getSandboxConfigSnapshot } from '../platform/src/platform/runtime/sandbox/manager.js';
@@ -290,15 +290,10 @@ describe('1.2, 2B.2, 2B.4, and 2D security and rendering contracts', () => {
     ).rejects.toThrow(/issuer|iss/i);
 
     const secret = syntheticCredential('ghp_', 'html-export-secret', 36);
-    const html = formatTranscript(
+    const html = await exportToHTML(
       [{ role: 'user', content: `Leaked token: ${secret}` }],
-      'html',
-      {
-        markdown: (msgs) => msgs.map((m) => ({ role: 'user' as const, content: m.content })),
-        text: (m) => m.content,
-        role: (m) => m.role,
-      },
       { sessionId: 's-redact', title: `Title ${secret}` },
+      { redact: true },
     );
     expect(html).not.toContain(secret);
   });

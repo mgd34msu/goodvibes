@@ -10,6 +10,8 @@ import { findModelDefinition, findModelDefinitionForProvider } from '../provider
 import { CATALOG_PROVIDER_NAME_ALIASES, sameProviderCatalog } from '../providers/provider-aliases.js';
 import { resolveModelReference } from '../providers/model-id-resolution.js';
 import { readFallbackOrder } from '../providers/failover.js';
+import { captureAgentModelPoolSettings } from '../config/agent-model-pool-settings.js';
+import { validateModelPoolSelection } from '../providers/model-pool.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 
@@ -128,21 +130,80 @@ export function resolveAgentProviderRouting(
 }
 
 export function resolveProviderForAgentRecord(
-  providerRegistry: Pick<ProviderRegistry, 'getCurrentModel' | 'getForModel' | 'listModels'>,
+  providerRegistry: Pick<ProviderRegistry, 'getCurrentModel' | 'getForModel' | 'listModels'> & Partial<Pick<ProviderRegistry, 'resolveModelPricing'>>,
   record: AgentRecord,
   currentModel: ActiveModelRef,
   providerOptimizer: ProviderOptimizer | undefined,
+  configManager?: Pick<ConfigManager, 'get'> | undefined,
 ): { provider: LLMProvider; modelId: string; requestedModelId: string } {
-  const optimizedRoute = resolveOptimizedProviderRoute(providerRegistry, record, providerOptimizer);
-  if (optimizedRoute) return optimizedRoute;
+  const modelPool = captureAgentModelPoolSettings(configManager?.get('agents.modelPool'));
+  const hasPool = modelPool.enabled && modelPool.entries.length > 0;
+  const models = providerRegistry.listModels();
+  const poolCostDeps = {
+    ...(providerRegistry.resolveModelPricing
+      ? { resolveModelPricing: (modelRef: string, providerId?: string) => providerRegistry.resolveModelPricing!(modelRef, providerId) }
+      : {}),
+    models,
+  };
 
-  const routing = resolveAgentProviderRouting(record, currentModel, providerRegistry.listModels());
-  const scopedModelId = normalizeRequestedModelId(routing.requestedModelId);
+  const optimizedRoute = resolveOptimizedProviderRoute(providerRegistry, record, providerOptimizer);
+  if (optimizedRoute) {
+    if (!hasPool) return optimizedRoute;
+    const optCheck = validateModelPoolSelection(
+      modelPool,
+      { model: optimizedRoute.requestedModelId, reasoningEffort: record.reasoningEffort },
+      poolCostDeps,
+    );
+    if (optCheck.allowed) return optimizedRoute;
+    logger.warn('[AgentOrchestrator] provider optimizer route excluded by agents.modelPool', {
+      agentId: record.id,
+      requestedModelId: optimizedRoute.requestedModelId,
+      reason: optCheck.reason,
+    });
+  }
+
+  const routing = resolveAgentProviderRouting(record, currentModel, models);
+  let scopedModelId = normalizeRequestedModelId(routing.requestedModelId);
+  let providerOverride = routing.providerOverride;
+
+  if (hasPool) {
+    if (record.model) {
+      const check = validateModelPoolSelection(
+        modelPool,
+        { provider: providerOverride, model: scopedModelId, reasoningEffort: record.reasoningEffort },
+        poolCostDeps,
+      );
+      if (!check.allowed) {
+        throw new Error(check.reason ?? `Model '${scopedModelId}' is not permitted by agents.modelPool.`);
+      }
+    } else {
+      // No explicit model override: enforce agents.modelPool membership and cost caps on the inherited model.
+      const currentCheck = validateModelPoolSelection(
+        modelPool,
+        { provider: providerOverride, model: scopedModelId, reasoningEffort: record.reasoningEffort },
+        poolCostDeps,
+      );
+      if (!currentCheck.allowed) {
+        // Reroute an out-of-pool or over-budget inherited model to an allowed pool candidate,
+        // or surface a clear diagnostic when none qualify.
+        const fallbackCheck = validateModelPoolSelection(
+          modelPool,
+          { reasoningEffort: record.reasoningEffort },
+          poolCostDeps,
+        );
+        if (!fallbackCheck.allowed || !fallbackCheck.provider || !fallbackCheck.model) {
+          throw new Error(fallbackCheck.reason ?? currentCheck.reason ?? 'No candidate model in agents.modelPool qualifies.');
+        }
+        scopedModelId = `${fallbackCheck.provider}:${fallbackCheck.model}`;
+        providerOverride = fallbackCheck.provider;
+      }
+    }
+  }
 
   try {
     return {
-      provider: providerRegistry.getForModel(scopedModelId, routing.providerOverride),
-      modelId: resolveChatModelId(providerRegistry, scopedModelId, routing.providerOverride),
+      provider: providerRegistry.getForModel(scopedModelId, providerOverride),
+      modelId: resolveChatModelId(providerRegistry, scopedModelId, providerOverride),
       requestedModelId: scopedModelId,
     };
   } catch (err) {
@@ -151,14 +212,29 @@ export function resolveProviderForAgentRecord(
 }
 
 export function resolveAgentFallbackOrder(
-  providerRegistry: Pick<ProviderRegistry, 'listModels'>,
+  providerRegistry: Pick<ProviderRegistry, 'listModels'> & Partial<Pick<ProviderRegistry, 'resolveModelPricing'>>,
   record: AgentRecord,
   currentModel: ActiveModelRef,
   configManager: ConfigManager | undefined,
 ): readonly string[] {
-  const routing = resolveAgentProviderRouting(record, currentModel, providerRegistry.listModels());
-  if (routing.providerFailurePolicy === 'ordered-fallbacks') return routing.fallbackModels;
-  // `fail` set on purpose stops at the first provider failure; left unset, the person's order applies.
-  if (record.routing?.providerFailurePolicy === 'fail') return [];
-  return readFallbackOrder(configManager?.get('provider.fallbackModels'));
+  const models = providerRegistry.listModels();
+  const routing = resolveAgentProviderRouting(record, currentModel, models);
+  const rawFallbacks = routing.providerFailurePolicy === 'ordered-fallbacks'
+    ? routing.fallbackModels
+    : record.routing?.providerFailurePolicy === 'fail'
+      ? []
+      : readFallbackOrder(configManager?.get('provider.fallbackModels'));
+  const modelPool = captureAgentModelPoolSettings(configManager?.get('agents.modelPool'));
+  if (!modelPool.enabled || modelPool.entries.length === 0 || rawFallbacks.length === 0) {
+    return rawFallbacks;
+  }
+  const poolCostDeps = {
+    ...(providerRegistry.resolveModelPricing
+      ? { resolveModelPricing: (modelRef: string, providerId?: string) => providerRegistry.resolveModelPricing!(modelRef, providerId) }
+      : {}),
+    models,
+  };
+  return rawFallbacks.filter((fallbackModel) =>
+    validateModelPoolSelection(modelPool, { model: fallbackModel }, poolCostDeps).allowed,
+  );
 }

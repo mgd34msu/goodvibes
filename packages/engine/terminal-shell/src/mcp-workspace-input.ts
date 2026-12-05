@@ -5,6 +5,8 @@ export interface McpWorkspaceControls {
   readonly query: string;
   readonly selectedServer: {
     readonly name: string;
+    readonly isRemoteHttp?: boolean | undefined;
+    readonly driftedToolCount?: number | undefined;
   } | null;
   moveSelection(delta: number): void;
   openAddForm(): void;
@@ -12,6 +14,8 @@ export interface McpWorkspaceControls {
   requestDelete(name: string): void;
   requestReload(): void;
   refreshTools(): Promise<void>;
+  signInServerOAuth?(name?: string): Promise<void>;
+  approveDriftedTools?(name?: string): Promise<void>;
   appendFormText(text: string): void;
   backspaceFormText(): void;
   /** Empty the focused text field, so a saved value that stays masked is replaced by typing a new one. */
@@ -50,6 +54,10 @@ export function handleMcpWorkspaceToken(
     else if (key === 'e' && workspace.selectedServer) workspace.openEditForm(workspace.selectedServer.name);
     else if (key === 'r') workspace.requestReload();
     else if (key === 't') void workspace.refreshTools();
+    else if (key === 'o' && workspace.selectedServer?.isRemoteHttp) void workspace.signInServerOAuth?.(workspace.selectedServer.name);
+    else if (key === 'p' && workspace.selectedServer && (workspace.selectedServer.driftedToolCount ?? 0) > 0) {
+      void workspace.approveDriftedTools?.(workspace.selectedServer.name);
+    }
   };
   if (token.type === 'text') {
     if (workspace.mode === 'form') {

@@ -3,24 +3,32 @@ import type { ExternalOperationSource } from '../permissions/external-request.js
 import { commitMcpElicitation, discardMcpElicitation } from './elicitation-autonomous.js';
 import { snapshotJudgmentInput } from '../gate/judgment-input.js';
 /**
- * Streamable HTTP connection for the MCP client.
+ * Streamable HTTP + legacy HTTP+SSE connection for the MCP client.
  *
- * Speaks both eras of the transport:
- * - modern (2026-07-28+): stateless POST per request; MCP-Protocol-Version,
- *   Mcp-Method and Mcp-Name headers; per-request `_meta`; no sessions.
- * - legacy (2025-03-26..2025-11-25): initialize handshake, Mcp-Session-Id
- *   header, MCP-Protocol-Version header from 2025-06-18 onward.
- *
- * Era detection follows the specification: attempt a modern request first;
- * a recognized modern JSON-RPC error identifies a modern server (negotiate,
- * don't fall back); anything else falls back to the initialize handshake.
- * The era is cached for the lifetime of this connection (one origin).
+ * Speaks all three transport flavors:
+ * - modern Streamable HTTP (2026-07-28+): stateless POST per request;
+ *   MCP-Protocol-Version, Mcp-Method and Mcp-Name headers; per-request `_meta`.
+ * - legacy Streamable HTTP (2025-03-26..2025-11-25): initialize handshake,
+ *   Mcp-Session-Id header, MCP-Protocol-Version header from 2025-06-18 onward,
+ *   plus optional standalone `GET` SSE stream with `Last-Event-ID` resumption.
+ * - legacy HTTP+SSE (2024-11-05): persistent `GET` SSE stream delivering
+ *   `event: endpoint` + JSON-RPC replies while client POSTs to the endpoint
+ *   (explicitly configured with `transport: 'sse'` or auto-detected on 404/405).
  */
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { buildStandardRequestHeaders } from './http-headers.js';
 import { injectTraceContextHeaders } from '../runtime/telemetry/trace-context.js';
+import {
+  McpHttpAuthError,
+  McpHttpSseClient,
+  McpRpcError,
+  SseEventParser,
+  validateSseEndpointUrl,
+  type McpHttpServerMessageHandlers,
+  type SseEvent,
+} from './http-sse-client.js';
 import {
   buildModernMeta,
   isModernVersion,
@@ -37,31 +45,17 @@ import {
   type McpNegotiatedProtocol,
 } from './protocol.js';
 
-/**
- * The server refused the request for its credentials (HTTP 401 or 403). `authType`
- * is the scheme its WWW-Authenticate header names (Bearer, Basic, ...), or
- * 'unknown' when it names none, so the owner is told what the server wants.
- */
-export class McpHttpAuthError extends Error {
-  readonly authType: string;
-  constructor(serverName: string, method: string, readonly status: 401 | 403, challenge: string | null) {
-    const scheme = challenge?.trim().split(/[\s,]/, 1)[0] ?? '';
-    super(`MCP server '${serverName}': HTTP ${status} for '${method}': the server ${status === 401 ? 'wants credentials' : 'refused these credentials'}${scheme ? ` (${scheme})` : ''}. Set the server's credentials, then reconnect it.`);
-    this.name = 'McpHttpAuthError';
-    this.authType = scheme || 'unknown';
-  }
-}
+export {
+  McpHttpAuthError,
+  McpHttpSseClient,
+  McpRpcError,
+  SseEventParser,
+  validateSseEndpointUrl,
+  type McpHttpServerMessageHandlers,
+  type SseEvent,
+};
 
-export interface McpHttpServerMessageHandlers {
-  /** Server-to-client notification observed on a response stream. */
-  onNotification?: ((method: string, params?: unknown) => void) | undefined;
-  /**
-   * Server-to-client JSON-RPC request observed on a legacy SSE stream.
-   * Return a result to answer it; throw (or return undefined) to have the
-   * connection answer method-not-found.
-   */
-  onServerRequest?: ((id: number | string, method: string, params?: unknown, operation?: ExternalOperationSource) => Promise<unknown> | unknown) | undefined;
-}
+export type McpStandaloneStreamStatus = 'idle' | 'open' | 'unsupported' | 'closed';
 
 export interface McpHttpConnectionOptions {
   readonly serverName: string;
@@ -75,13 +69,35 @@ export interface McpHttpConnectionOptions {
   /** Headers sent on every request, typically `Authorization`; a protocol header of the same name wins. */
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly handlers?: McpHttpServerMessageHandlers | undefined;
+  /** Explicit HTTP transport flavor (`'sse'` forces legacy 2024-11-05 HTTP+SSE; `'http'`/omitted auto-detects). */
+  readonly transport?: 'http' | 'sse' | undefined;
+  /** Open the standalone Streamable HTTP `GET` SSE stream after establishing a stateful session. Defaults to `true`. */
+  readonly enableStandaloneSse?: boolean | undefined;
+  /** Invoked when a persistent SSE transport ends unexpectedly while not closed. */
+  readonly onUnexpectedClose?: ((reason: string) => void) | undefined;
 }
 
 /** Thrown inside one attempt when an expired legacy session was renewed and the request must be sent again. */
 const RESEND_ON_NEW_SESSION: unique symbol = Symbol('resend on the renewed MCP session');
 
-type PostOptions = { era: 'modern' | 'legacy'; version: string; initialize?: boolean; extraHeaders?: Record<string, string>; operation?: ExternalOperationSource;
-  beforeSend?: () => void; signal?: AbortSignal; timeoutMs?: number | undefined; resent?: boolean };
+class McpHttpStatusError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'McpHttpStatusError';
+  }
+}
+
+type PostOptions = {
+  era: 'modern' | 'legacy';
+  version: string;
+  initialize?: boolean;
+  extraHeaders?: Record<string, string>;
+  operation?: ExternalOperationSource;
+  beforeSend?: () => void;
+  signal?: AbortSignal;
+  timeoutMs?: number | undefined;
+  resent?: boolean;
+};
 
 const SESSION_CLOSE_TIMEOUT_MS = 5_000;
 /** A JSON-RPC answer larger than this is refused rather than buffered without limit. */
@@ -121,43 +137,11 @@ interface JsonRpcErrorShape {
   data?: unknown;
 }
 
-export class McpRpcError extends Error {
-  constructor(
-    readonly code: number,
-    message: string,
-    readonly data?: unknown,
-  ) {
-    super(message);
-    this.name = 'McpRpcError';
-  }
-}
-
 function parseJsonRpcError(body: unknown): JsonRpcErrorShape | null {
   if (!isRecord(body) || !isRecord(body.error)) return null;
   const { code, message } = body.error;
   if (typeof code !== 'number' || typeof message !== 'string') return null;
   return { code, message, data: body.error.data };
-}
-
-/** Parse `data:` payloads out of an SSE stream incrementally. */
-class SseEventParser {
-  private buffer = '';
-
-  push(chunk: string): string[] {
-    this.buffer += chunk;
-    const events: string[] = [];
-    let boundary: number;
-    while ((boundary = this.buffer.search(/\r?\n\r?\n/)) !== -1) {
-      const rawEvent = this.buffer.slice(0, boundary);
-      this.buffer = this.buffer.slice(boundary).replace(/^\r?\n\r?\n/, '');
-      const dataLines = rawEvent
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).replace(/^ /, ''));
-      if (dataLines.length > 0) events.push(dataLines.join('\n'));
-    }
-    return events;
-  }
 }
 
 export class McpHttpConnection {
@@ -172,17 +156,49 @@ export class McpHttpConnection {
   /** The in-flight replacement of an expired legacy session, shared by every request that finds it expired. */
   #renewing: Promise<void> | undefined;
 
+  /** Active legacy `2024-11-05` HTTP+SSE client when configured or auto-detected. */
+  private sseClient: McpHttpSseClient | null = null;
+  /** Last SSE `id:` seen on any Streamable HTTP response or standalone GET stream. */
+  private lastEventId: string | null = null;
+  /** Standalone Streamable HTTP GET SSE state. */
+  private standaloneState: McpStandaloneStreamStatus = 'idle';
+  private standaloneController: AbortController | null = null;
+  private standaloneOpenInFlight: Promise<McpStandaloneStreamStatus> | null = null;
+  private standaloneLoopDone: Promise<void> | null = null;
+
   constructor(private readonly options: McpHttpConnectionOptions) {}
 
   /** Monotonic session identity; a pending input response cannot cross a session replacement. */
   get sessionGeneration(): number { return this.sessionEpoch; }
 
   get isOpen(): boolean {
+    if (this.sseClient) return !this.closed && this.sseClient.isOpen;
     return !this.closed && this.negotiatedProtocol !== null;
   }
 
   get negotiated(): McpNegotiatedProtocol | null {
     return this.negotiatedProtocol;
+  }
+
+  /** Which HTTP transport flavor was negotiated (`'streamable'` or `'sse'`), or null before connect. */
+  get transportMode(): 'streamable' | 'sse' | null {
+    if (!this.negotiatedProtocol) return null;
+    return this.sseClient ? 'sse' : 'streamable';
+  }
+
+  /** Current stateful Streamable HTTP `Mcp-Session-Id`, if any. */
+  get sessionIdentifier(): string | null {
+    return this.sessionId;
+  }
+
+  /** Most recent SSE `id:` observed for `Last-Event-ID` resumption. */
+  get lastSseEventId(): string | null {
+    return this.sseClient ? this.sseClient.lastSseEventId : this.lastEventId;
+  }
+
+  /** Current state of the standalone Streamable HTTP `GET` SSE stream. */
+  get standaloneStreamStatus(): McpStandaloneStreamStatus {
+    return this.standaloneState;
   }
 
   private get fetchImpl(): typeof fetch {
@@ -191,12 +207,17 @@ export class McpHttpConnection {
 
   /**
    * Detect the server's era and negotiate a protocol version.
-   * Modern attempt first; recognized modern errors negotiate; anything else
-   * falls back to the legacy initialize handshake.
+   * Explicit `transport: 'sse'` goes directly to legacy 2024-11-05 HTTP+SSE.
+   * Otherwise modern Streamable HTTP is tried first, then legacy Streamable HTTP,
+   * falling back automatically to legacy 2024-11-05 HTTP+SSE on HTTP 404/405.
    */
   async negotiate(): Promise<McpNegotiatedProtocol> {
     if (this.negotiatedProtocol) return this.negotiatedProtocol;
-    let modernOutcome: { supported: string[] } | 'legacy';
+    if (this.options.transport === 'sse') {
+      return this.negotiateLegacySse();
+    }
+
+    let modernOutcome: { supported: string[] } | 'legacy' | 'sse-fallback';
     try {
       const result = await this.postAndParse('server/discover', withModernMeta({}, this.modernMeta(MCP_STATELESS_REVISION)), {
         era: 'modern',
@@ -206,6 +227,7 @@ export class McpHttpConnection {
       const supported = parseDiscoverSupportedVersions(result) ?? [MCP_STATELESS_REVISION];
       modernOutcome = { supported };
     } catch (err) {
+      if (err instanceof McpHttpAuthError) throw err;
       if (err instanceof McpRpcError && isRecognizedModernErrorCode(err.code)) {
         // A modern server that rejected our preferred version: negotiate.
         const supported = parseSupportedVersionsFromError(err.data);
@@ -213,9 +235,16 @@ export class McpHttpConnection {
           throw new Error(`MCP server '${this.options.serverName}' rejected protocol version ${MCP_STATELESS_REVISION} without advertising supported versions: ${err.message}`);
         }
         modernOutcome = { supported };
+      } else if (err instanceof McpHttpStatusError && err.status === 405) {
+        // POST is not allowed at this URL: fall back directly to legacy 2024-11-05 GET SSE.
+        modernOutcome = 'sse-fallback';
       } else {
         modernOutcome = 'legacy';
       }
+    }
+
+    if (modernOutcome === 'sse-fallback') {
+      return this.negotiateLegacySse();
     }
 
     if (modernOutcome !== 'legacy') {
@@ -233,13 +262,48 @@ export class McpHttpConnection {
       // Dual-era server whose newest mutual version is handshake-based.
     }
 
-    return this.negotiateLegacy();
+    try {
+      return await this.negotiateLegacy();
+    } catch (err) {
+      if (err instanceof McpHttpStatusError && (err.status === 404 || err.status === 405)) {
+        logger.debug('McpHttpConnection: Streamable HTTP POST returned 404/405; falling back to legacy 2024-11-05 HTTP+SSE', {
+          server: this.options.serverName,
+          status: err.status,
+        });
+        return this.negotiateLegacySse();
+      }
+      throw err;
+    }
+  }
+
+  private async negotiateLegacySse(): Promise<McpNegotiatedProtocol> {
+    const client = new McpHttpSseClient({
+      serverName: this.options.serverName,
+      url: this.options.url,
+      clientInfo: this.options.clientInfo,
+      clientCapabilities: this.options.clientCapabilities,
+      timeoutMs: this.options.timeoutMs,
+      handshakeTimeoutMs: this.options.handshakeTimeoutMs,
+      fetchImpl: this.options.fetchImpl,
+      headers: this.options.headers,
+      handlers: this.options.handlers,
+      onStreamClosed: (reason) => {
+        if (!this.closed) this.options.onUnexpectedClose?.(reason);
+      },
+    });
+    const negotiated = await client.connect();
+    this.sseClient = client;
+    this.negotiatedProtocol = negotiated;
+    return negotiated;
   }
 
   private renewSession(expired: string): Promise<void> {
     if (this.sessionId !== expired) return this.#renewing ?? Promise.resolve();
     this.#renewing ??= (async () => {
-      this.sessionId = null; this.sessionEpoch++;
+      this.stopStandaloneStream();
+      this.sessionId = null;
+      this.standaloneState = 'idle';
+      this.sessionEpoch++;
       try { await this.negotiateLegacy(); }
       finally { this.#renewing = undefined; }
     })();
@@ -261,11 +325,178 @@ export class McpHttpConnection {
     }
     this.negotiatedProtocol = { era: 'legacy', version: serverVersion, transport: 'http' };
     await this.notify('notifications/initialized', {});
+    if (this.sessionId && !this.closed && this.options.enableStandaloneSse !== false) {
+      void this.openStandaloneStream();
+    }
     return this.negotiatedProtocol;
+  }
+
+  /**
+   * Open (or resume) the Streamable HTTP standalone `GET` SSE stream for a
+   * stateful session (`Mcp-Session-Id`), sending `Last-Event-ID` when resuming.
+   * Gracefully records `'unsupported'` on HTTP 405 Method Not Allowed.
+   */
+  async openStandaloneStream(): Promise<McpStandaloneStreamStatus> {
+    if (this.closed || this.sseClient || !this.sessionId || !this.negotiatedProtocol) {
+      return this.standaloneState;
+    }
+    if (this.standaloneState === 'unsupported' || this.standaloneState === 'open') {
+      return this.standaloneState;
+    }
+    if (this.standaloneOpenInFlight) {
+      return this.standaloneOpenInFlight;
+    }
+
+    const epoch = this.sessionEpoch;
+    const sessionId = this.sessionId;
+    const version = this.negotiatedProtocol.version;
+
+    const opening = (async (): Promise<McpStandaloneStreamStatus> => {
+      const controller = new AbortController();
+      this.standaloneController = controller;
+      const signal = AbortSignal.any([this.lifetime.signal, controller.signal]);
+      const headers: Record<string, string> = {
+        Accept: 'text/event-stream',
+        'Mcp-Session-Id': sessionId,
+      };
+      if (version >= MCP_HTTP_VERSION_HEADER_SINCE) {
+        headers['MCP-Protocol-Version'] = version;
+      }
+      if (this.lastEventId !== null) {
+        headers['Last-Event-ID'] = this.lastEventId;
+      }
+      const merged = this.withConfiguredHeaders(headers);
+      injectTraceContextHeaders(merged);
+
+      let response: Response;
+      try {
+        response = await executePolicyCheck(() => this.fetchImpl(this.options.url, {
+          method: 'GET',
+          headers: merged,
+          signal,
+        }), signal);
+      } catch (error) {
+        if (this.standaloneController === controller) this.standaloneController = null;
+        if (!this.closed && !signal.aborted) {
+          this.standaloneState = 'closed';
+          logger.debug('McpHttpConnection: standalone GET SSE stream could not be opened', {
+            server: this.options.serverName,
+            err: summarizeError(error),
+          });
+        }
+        return this.standaloneState;
+      }
+
+      if (response.status === 405) {
+        await response.body?.cancel().catch(() => undefined);
+        if (this.standaloneController === controller) this.standaloneController = null;
+        this.standaloneState = 'unsupported';
+        logger.debug('McpHttpConnection: server does not offer standalone GET SSE (405)', {
+          server: this.options.serverName,
+        });
+        return 'unsupported';
+      }
+
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
+        await response.body?.cancel().catch(() => undefined);
+        if (this.standaloneController === controller) this.standaloneController = null;
+        this.standaloneState = 'closed';
+        logger.debug('McpHttpConnection: standalone GET did not yield an SSE stream', {
+          server: this.options.serverName,
+          status: response.status,
+          contentType,
+        });
+        return 'closed';
+      }
+
+      if (this.closed || this.sessionEpoch !== epoch || signal.aborted) {
+        await response.body.cancel().catch(() => undefined);
+        if (this.standaloneController === controller) this.standaloneController = null;
+        return this.standaloneState;
+      }
+
+      this.standaloneState = 'open';
+      this.standaloneLoopDone = this.runStandaloneSseLoop(response.body, controller, epoch);
+      return 'open';
+    })();
+
+    this.standaloneOpenInFlight = opening;
+    const clear = () => {
+      if (this.standaloneOpenInFlight === opening) this.standaloneOpenInFlight = null;
+    };
+    opening.then(clear, clear);
+    return opening;
+  }
+
+  private stopStandaloneStream(): void {
+    const controller = this.standaloneController;
+    this.standaloneController = null;
+    controller?.abort();
+  }
+
+  private async runStandaloneSseLoop(
+    bodyStream: ReadableStream<Uint8Array>,
+    controller: AbortController,
+    epoch: number,
+  ): Promise<void> {
+    const reader = bodyStream.getReader();
+    const decoder = new TextDecoder();
+    const parser = new SseEventParser();
+    const signal = AbortSignal.any([this.lifetime.signal, controller.signal]);
+    const release = () => void reader.cancel().catch(() => undefined);
+    signal.addEventListener('abort', release, { once: true });
+    const idAtOpen = this.lastEventId;
+    let eventsReceived = 0;
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const sseEvent of parser.push(decoder.decode(value, { stream: true }))) {
+          if (sseEvent.id !== undefined && sseEvent.id !== '') {
+            this.lastEventId = sseEvent.id;
+          }
+          if (!sseEvent.data) continue;
+          eventsReceived += 1;
+          let message: unknown;
+          try {
+            message = JSON.parse(sseEvent.data);
+          } catch {
+            logger.warn('McpHttpConnection: unparseable standalone SSE event', { server: this.options.serverName });
+            continue;
+          }
+          if (!isRecord(message)) continue;
+          this.dispatchStreamMessage(message);
+        }
+      }
+    } catch (error) {
+      if (!this.closed && !signal.aborted) {
+        logger.debug('McpHttpConnection: standalone GET SSE stream ended with error', {
+          server: this.options.serverName,
+          err: summarizeError(error),
+        });
+      }
+    } finally {
+      signal.removeEventListener('abort', release);
+      void reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+      if (this.standaloneController === controller) this.standaloneController = null;
+      if (this.standaloneState === 'open') this.standaloneState = 'closed';
+    }
+
+    // Reconnect immediately with Last-Event-ID only when the stream made forward progress
+    // before ending cleanly, preventing tight spin-loops against servers that close with 0 events.
+    if ((eventsReceived > 0 || this.lastEventId !== idAtOpen) && !this.closed && this.sessionEpoch === epoch && this.sessionId && !signal.aborted) {
+      void this.openStandaloneStream();
+    }
   }
 
   /** Send a request and return its JSON-RPC result. */
   async request(method: string, params: unknown, extraHeaders?: Record<string, string>, operation?: ExternalOperationSource, beforeSend?: () => void, signal?: AbortSignal, timeoutMs?: number): Promise<unknown> {
+    if (this.sseClient) {
+      return this.sseClient.request(method, params, extraHeaders, operation, beforeSend, signal, timeoutMs);
+    }
     if (this.#renewing) await this.#renewing.catch(() => {});
     const negotiated = this.negotiatedProtocol;
     if (!negotiated) throw new Error(`MCP server '${this.options.serverName}': not connected`);
@@ -283,12 +514,17 @@ export class McpHttpConnection {
 
   /** Send a notification (expects 202, no body). */
   async notify(method: string, params: unknown): Promise<void> {
+    if (this.sseClient) {
+      await this.sseClient.notify(method, params);
+      return;
+    }
     const negotiated = this.negotiatedProtocol;
     const era = negotiated?.era ?? 'legacy';
     const version = negotiated?.version ?? MCP_LEGACY_REVISIONS[0];
     const body = { jsonrpc: '2.0', method, params };
     try {
-      await this.post(body, { era, version, method, params });
+      const response = await this.post(body, { era, version, method, params });
+      await response.body?.cancel().catch(() => undefined);
     } catch (err) {
       logger.warn('McpHttpConnection: failed to send notification', {
         server: this.options.serverName,
@@ -307,8 +543,16 @@ export class McpHttpConnection {
    */
   async close(): Promise<void> {
     this.closed = true;
+    this.stopStandaloneStream();
     this.lifetime.abort();
     this.sessionEpoch++;
+    if (this.sseClient) {
+      const sse = this.sseClient;
+      this.sseClient = null;
+      await sse.close();
+      return;
+    }
+    await this.standaloneLoopDone?.catch(() => undefined);
     const sessionId = this.sessionId;
     if (!sessionId) return;
     this.sessionId = null;
@@ -413,12 +657,14 @@ export class McpHttpConnection {
           throw new Error(`MCP server '${this.options.serverName}': its session expired again (HTTP 404 for '${method}') right after it was renewed; the request was not run. Check the server, then call again.`);
         }
         if (response.status === 401 || response.status === 403) {
-          throw new McpHttpAuthError(this.options.serverName, method, response.status, response.headers.get('www-authenticate'));
+          throw new McpHttpAuthError(this.options.serverName, method, response.status, response.headers.get('www-authenticate'), {
+            resourceUrl: this.options.url,
+          });
         }
         const errorBody = await executePolicyCheck(() => readBoundedJson(response!, signal), signal).catch(() => { signal.throwIfAborted(); return null; });
         const rpcError = parseJsonRpcError(errorBody);
         if (rpcError) throw new McpRpcError(rpcError.code, rpcError.message, rpcError.data);
-        throw new Error(`MCP server '${this.options.serverName}': HTTP ${response.status} for '${method}'`);
+        throw new McpHttpStatusError(response.status, `MCP server '${this.options.serverName}': HTTP ${response.status} for '${method}'`);
       }
 
       this.lifetime.signal.throwIfAborted();
@@ -494,10 +740,14 @@ export class McpHttpConnection {
       while (true) {
         const { done, value } = await executePolicyCheck(() => reader.read(), signal);
         if (done) break;
-        for (const payload of parser.push(decoder.decode(value, { stream: true }))) {
+        for (const sseEvent of parser.push(decoder.decode(value, { stream: true }))) {
+          if (sseEvent.id !== undefined && sseEvent.id !== '') {
+            this.lastEventId = sseEvent.id;
+          }
+          if (!sseEvent.data) continue;
           let message: unknown;
           try {
-            message = JSON.parse(payload);
+            message = JSON.parse(sseEvent.data);
           } catch {
             logger.warn('McpHttpConnection: unparseable SSE event', { server: this.options.serverName });
             continue;
@@ -541,8 +791,11 @@ export class McpHttpConnection {
     const era = negotiated?.era ?? 'legacy';
     const version = negotiated?.version ?? MCP_LEGACY_REVISIONS[0];
     const epoch = this.sessionEpoch, destination = this.options.url;
-    const assertCurrent = () => { this.lifetime.signal.throwIfAborted(); operation?.assertCurrent();
-      if (this.closed || this.sessionEpoch !== epoch || this.options.url !== destination) throw new Error('MCP HTTP request owner changed'); };
+    const assertCurrent = () => {
+      this.lifetime.signal.throwIfAborted();
+      operation?.assertCurrent();
+      if (this.closed || this.sessionEpoch !== epoch || this.options.url !== destination) throw new Error('MCP HTTP request owner changed');
+    };
     let outcome: unknown;
     let body: Record<string, unknown>;
     let readable = false;
@@ -557,7 +810,7 @@ export class McpHttpConnection {
       body = result === undefined
         ? { jsonrpc: '2.0', id, error: { code: -32601, message: `Client method '${method}' is not supported` } }
         : { jsonrpc: '2.0', id, result };
-    } catch (err) {
+    } catch {
       body = readable
         ? { jsonrpc: '2.0', id, error: { code: -32603, message: 'MCP input request could not be resolved' } }
         : { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid request: the client could not read its parameters' } };
@@ -574,4 +827,3 @@ export class McpHttpConnection {
     } finally { discardMcpElicitation(outcome); }
   }
 }
-

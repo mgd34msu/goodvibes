@@ -4,7 +4,7 @@ import type { SlashCommand } from './command-registry.ts';
 import { forkCommand, resumeCommand, treeCommand } from './commands/session.ts';
 import { createReloadCommand } from '@goodvibes/engine/terminal-shell/reload-command';
 import { createBugCommand } from '@goodvibes/engine/terminal-shell/bug-command';
-import { createLoginCommand } from '@goodvibes/engine/terminal-shell';
+import { createHarnessCommand, createLoginCommand } from '@goodvibes/engine/terminal-shell';
 import { createPluginPanelCommand } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { VERSION as TUI_VERSION } from '@goodvibes/engine/platform/platform/version';
 import { memoryCommand } from './commands/memory.ts';
@@ -119,6 +119,7 @@ export const BUILTIN_COMMAND_GROUPS: readonly BuiltinCommandGroup[] = [
   { category: TASK.tools, register: (registry) => registry.register(createPluginPanelCommand<CommandContext>()) },
   { category: TASK.check, register: (registry) => registry.register(createBugCommand<CommandContext>('goodvibes', TUI_VERSION)) },
   { category: TASK.settings, register: (registry) => registry.register(createLoginCommand<CommandContext>()) },
+  { category: TASK.agents, register: (registry) => registry.register(createHarnessCommand<CommandContext>()) },
   { category: TASK.knowledge, register: (registry) => registry.register(memoryCommand) },
   // Memory and knowledge is the daemon's (capabilities/builtin/knowledge.ts, profile.ts, templates.ts): no slash command but /memory; its lists reach the daemon with this binding.
   { category: TASK.knowledge, register: () => registerKnowledgeLists<CommandContext>(capabilityBinding) },

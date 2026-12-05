@@ -35,6 +35,7 @@ function launchDigest(server: McpServerConfig): string {
     server.args ?? [],
     server.env ?? {},
     server.url ?? null,
+    server.transport ?? null,
     server.headers ?? {},
     server.sandbox ?? null,
   ])).digest('hex');

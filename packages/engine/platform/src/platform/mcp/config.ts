@@ -30,6 +30,8 @@ export interface McpServerConfig {
   command?: string | undefined;
   /** Streamable HTTP endpoint of a remote MCP server. Exactly one of command/url. */
   url?: string | undefined;
+  /** Optional HTTP transport flavor (`'http'` auto-detects with legacy SSE fallback; `'sse'` forces legacy 2024-11-05 HTTP+SSE). */
+  transport?: 'http' | 'sse' | undefined;
   /** Arguments to pass to the command */
   args?: string[] | undefined;
   /** Optional environment variables to merge with process.env */
@@ -153,6 +155,9 @@ const MCP_SERVER_ROLES = new Set(Object.keys({
 const MCP_TRUST_MODES = new Set(Object.keys({
   constrained: true, 'ask-on-risk': true, 'allow-all': true, blocked: true,
 } satisfies Record<NonNullable<McpServerConfig['trustMode']>, true>));
+const MCP_HTTP_TRANSPORTS = new Set(Object.keys({
+  http: true, sse: true,
+} satisfies Record<NonNullable<McpServerConfig['transport']>, true>));
 
 /** The trust mode a server runs with when its configuration names none; every surface shows and edits this same value. */
 export const MCP_DEFAULT_TRUST_MODE = 'ask-on-risk' as const satisfies NonNullable<McpServerConfig['trustMode']>;
@@ -205,10 +210,12 @@ function normalizeServerConfig(name: string, raw: Record<string, unknown>): McpS
   const url = typeof raw.url === 'string' && raw.url.trim() ? raw.url : undefined;
   if (!command && !url) return null;
   const sandbox = optionalSandboxConfig(raw.sandbox);
+  const transport = knownValue<NonNullable<McpServerConfig['transport']>>(name, 'transport', raw.transport, MCP_HTTP_TRANSPORTS);
   return {
     name,
     command,
     url,
+    ...(transport !== undefined ? { transport } : {}),
     args: optionalStringArray(raw.args) ?? [],
     env: optionalStringRecord(raw.env),
     headers: optionalStringRecord(raw.headers),
@@ -300,15 +307,17 @@ function describeEntry(entry: unknown): string {
 /** One goodvibes-format entry, or null when it lacks a name, or a command or url, or has a field of the wrong type. */
 function readServerEntry(entry: unknown): McpServerConfig | null {
   if (!isServerEntry(entry)) return null;
-  const { role, trustMode, headers, deniedTools, allowedTools, sandbox, ...rest } = entry;
+  const { role, trustMode, transport, headers, deniedTools, allowedTools, sandbox, ...rest } = entry;
   const knownHeaders = optionalStringRecord(headers);
   const knownDenied = toolNameList(deniedTools);
   const knownAllowed = toolNameList(allowedTools);
   const knownRole = knownValue<NonNullable<McpServerConfig['role']>>(entry.name, 'role', role, MCP_SERVER_ROLES);
   const knownTrust = knownValue<NonNullable<McpServerConfig['trustMode']>>(entry.name, 'trustMode', trustMode, MCP_TRUST_MODES);
+  const knownTransport = knownValue<NonNullable<McpServerConfig['transport']>>(entry.name, 'transport', transport, MCP_HTTP_TRANSPORTS);
   const knownSandbox = optionalSandboxConfig(sandbox);
   return {
     ...rest,
+    ...(knownTransport !== undefined ? { transport: knownTransport } : {}),
     ...(knownHeaders !== undefined ? { headers: knownHeaders } : {}),
     ...(knownRole !== undefined ? { role: knownRole } : {}),
     ...(knownTrust !== undefined ? { trustMode: knownTrust } : {}),
@@ -319,7 +328,7 @@ function readServerEntry(entry: unknown): McpServerConfig | null {
 }
 
 /** Fields this module models; anything else in a file is the user's and is carried through a rewrite. */
-const MODELLED_SERVER_FIELDS = new Set(['name', 'command', 'url', 'args', 'env', 'headers', 'role', 'trustMode', 'allowedPaths', 'allowedHosts', 'toolTimeoutMs', 'deniedTools', 'allowedTools', 'sandbox', 'disabled']);
+const MODELLED_SERVER_FIELDS = new Set(['name', 'command', 'url', 'transport', 'args', 'env', 'headers', 'role', 'trustMode', 'allowedPaths', 'allowedHosts', 'toolTimeoutMs', 'deniedTools', 'allowedTools', 'sandbox', 'disabled']);
 
 function readUnmodelledFields(path: string): Map<string, Record<string, unknown>> {
   const found = new Map<string, Record<string, unknown>>();
@@ -427,6 +436,9 @@ function assertServerConfig(server: McpServerConfig): void {
   if (server.trustMode !== undefined && !MCP_TRUST_MODES.has(server.trustMode)) {
     throw new Error(`MCP server trustMode '${server.trustMode}' is not one of: ${[...MCP_TRUST_MODES].join(', ')}.`);
   }
+  if (server.transport !== undefined && !MCP_HTTP_TRANSPORTS.has(server.transport)) {
+    throw new Error(`MCP server transport '${server.transport}' is not one of: ${[...MCP_HTTP_TRANSPORTS].join(', ')}.`);
+  }
   if (server.toolTimeoutMs !== undefined && !isToolTimeout(server.toolTimeoutMs)) {
     throw new Error('MCP server toolTimeoutMs must be a whole number of milliseconds, 0 for no deadline.');
   }
@@ -460,6 +472,7 @@ function writeMcpConfigFile(path: string, config: McpConfig, removedName?: strin
         name: server.name,
         ...(server.command !== undefined ? { command: server.command } : {}),
         ...(server.url !== undefined ? { url: server.url } : {}),
+        ...(server.transport !== undefined ? { transport: server.transport } : {}),
         ...(server.args !== undefined ? { args: [...server.args] } : {}),
         ...(server.env !== undefined ? { env: { ...server.env } } : {}),
         ...(server.headers !== undefined ? { headers: { ...server.headers } } : {}),
@@ -847,6 +860,7 @@ function isServerEntry(s: unknown): s is McpServerConfig {
   if (!hasCommand && !hasUrl) return false;
   if (srv['command'] !== undefined && typeof srv['command'] !== 'string') return false;
   if (srv['url'] !== undefined && typeof srv['url'] !== 'string') return false;
+  if (srv['transport'] !== undefined && typeof srv['transport'] !== 'string') return false;
   if (srv['args'] !== undefined) {
     if (!Array.isArray(srv['args'])) return false;
     if (!srv['args'].every((a: unknown) => typeof a === 'string')) return false;

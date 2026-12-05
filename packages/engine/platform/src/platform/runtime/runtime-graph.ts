@@ -107,6 +107,7 @@ import { bindPairingRotationLimit, createConfiguredTokenAuditor, startPairingTok
 import { UserAuthManager } from '../security/user-auth.js';
 import { PairingTokenManager } from '../pairing/pairing-token-store.js';
 import { AcpHostService } from '../acp/host.js';
+import { HostedHarnessManager } from '../harnesses/index.js';
 import { WebhookNotifier } from '../integrations/webhooks.js';
 import { resolveNotificationWebhook } from '../integrations/notification-webhooks.js';
 import { createMcpPersonElicitation } from '../mcp/elicitation.js';
@@ -371,7 +372,11 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
   // The agent graph in its one working order. ACP sessions this graph hosts and
   // whatever the product owns beyond its agent runs count against the same ceiling.
   let acpHostRef: AcpHostService | undefined;
-  const acpFleetOwnership = (): readonly { readonly id: string; readonly active: boolean }[] => acpHostRef?.fleetOwnership() ?? [];
+  let hostedHarnessesRef: HostedHarnessManager | undefined;
+  const acpFleetOwnership = (): readonly { readonly id: string; readonly active: boolean }[] => [
+    ...(acpHostRef?.fleetOwnership() ?? []),
+    ...(hostedHarnessesRef?.fleetOwnership() ?? []),
+  ];
   const { agentMessageBus, archetypeLoader, agentOrchestrator, agentManager, contextAccountingHolder } = createAgentExecutionGraph({
     capturedBunRuntimeExecutable: seams.capturedBunRuntimeExecutable,
     runtimeBus,
@@ -940,8 +945,29 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     onSlotReleased: () => agentManager.notifyFleetSlotReleased(),
   });
   acpHostRef = acpHost;
+  const hostedHarnesses = new HostedHarnessManager({
+    admitSession: () => fleetCeilingRefusal((key) => configManager.get(key as never), agentManager),
+    onSlotReleased: () => agentManager.notifyFleetSlotReleased(),
+    defaultApprovalRouter: {
+      getPermissionMode: () => permissionManager.getMode(),
+      evaluateAutonomous: async (request) => {
+        const result = await permissionManager.checkDetailed(
+          request.toolName,
+          { ...request.input, harnessId: request.harnessId, summary: request.summary },
+        );
+        const detail = result.detail ?? result.userReason ?? result.analysis.summary;
+        return result.approved
+          ? { action: 'allow', ...(detail !== undefined ? { reason: detail } : {}) }
+          : { action: 'deny', reason: detail ?? 'Refused by GoodVibes permission policy.' };
+      },
+    },
+  });
+  hostedHarnessesRef = hostedHarnesses;
   let acpClosing: Promise<void> | undefined;
-  const closeAcpAgents = (): Promise<void> => acpClosing ??= Promise.allSettled(acpHost.list().map(agent => acpHost.stop(agent.id))).then(results => {
+  const closeAcpAgents = (): Promise<void> => acpClosing ??= Promise.allSettled([
+    ...acpHost.list().map(agent => acpHost.stop(agent.id)),
+    hostedHarnesses.stopAll(),
+  ]).then(results => {
     const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
     if (failures.length) throw new AggregateError(failures, 'Hosted ACP shutdown failed');
   });
@@ -1020,6 +1046,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     priceProvenance,
     codeIndexService: codeIndexAtStart?.codeIndexStore,
     acpHost,
+    hostedHarnesses,
     observedAgents: seams.observeExternalAgents ? new ObservedAgentSource() : undefined,
   });
   const processRegistry = withFleetArchive(baseProcessRegistry);
@@ -1330,6 +1357,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     channelPolicy,
     mcpRegistry,
     acpHost,
+    hostedHarnesses,
     tokenAuditor,
     healthAggregator: healthSystem.aggregator,
     worktreeRegistry,

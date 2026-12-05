@@ -74,6 +74,11 @@
           "format": "uri",
           "description": "Endpoint URL for a Streamable HTTP / SSE MCP server (mutually exclusive with command)."
         },
+        "transport": {
+          "type": "string",
+          "enum": ["http", "sse"],
+          "description": "Explicit HTTP transport flavor: 'http' (Streamable HTTP with automatic fallback to legacy 2024-11-05 HTTP+SSE) or 'sse' (force legacy 2024-11-05 HTTP+SSE)."
+        },
         "headers": {
           "type": "object",
           "additionalProperties": { "type": "string" },

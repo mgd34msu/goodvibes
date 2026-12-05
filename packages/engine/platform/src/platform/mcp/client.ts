@@ -360,7 +360,15 @@ export class McpClient {
         timeoutMs: this.options?.timeout ?? DEFAULT_TIMEOUT_MS,
         handshakeTimeoutMs: this.#handshakeTimeoutMs(),
         fetchImpl: this.options?.fetchImpl,
+        ...(this.config.transport ? { transport: this.config.transport } : {}),
         ...(this.config.headers ? { headers: this.config.headers } : {}),
+        onUnexpectedClose: (reason) => {
+          if (this.intentionalClose) return;
+          this.retireConnection(reason);
+          this.#lastError = reason;
+          this.#phase = 'gave-up';
+          this.#reportUnexpectedExit();
+        },
         handlers: {
           onNotification: (method, params) => {
             this._handleNotification({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) });
@@ -470,6 +478,21 @@ export class McpClient {
   /** The schema from the loaded catalog without any request; undefined before the first listing. */
   getCachedToolSchema(toolName: string): McpToolSchema | undefined {
     return this.#catalog?.tools.get(toolName);
+  }
+
+  /** All full schemas from the loaded catalog without any request; empty before the first listing. */
+  getCachedToolSchemas(): readonly McpToolSchema[] {
+    return this.#catalog ? [...this.#catalog.tools.values()] : [];
+  }
+
+  /** Which HTTP transport flavor was negotiated (`'streamable'` or `'sse'`), or null for stdio / disconnected. */
+  get httpTransportMode(): 'streamable' | 'sse' | null {
+    return this.http?.transportMode ?? null;
+  }
+
+  /** Underlying HTTP connection for diagnostics and standalone SSE inspection; null for stdio / disconnected. */
+  get httpConnection(): McpHttpConnection | null {
+    return this.http;
   }
 
   /** Why a tool name cannot be called on this server: not listed, or listed but excluded and why. */

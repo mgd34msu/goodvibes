@@ -63,12 +63,23 @@ export const DAEMON_ROUTE_MANIFEST: readonly DaemonRouteDeclaration[] = [
   // effect, on an upload its caller may reach (a file is its maker's: caller-reach.ts `artifact`).
   { method: 'DELETE', path: /^\/api\/artifacts\/(?<artifactId>[^/]+)$/, id: 'route DELETE /api/artifacts/:id', kind: 'effects', effects: ['artifacts.administer'],
     addresses: { inputs: { artifactId: 'artifact' }, decided: 'none' } },
-  // Authenticated Streamable HTTP MCP server endpoint (2026-07-28 server/discover + JSON-RPC tools/prompts/resources):
-  // every invoked tool still runs through invokeGatewayMethodCall with the caller's own authToken, principal, and scopes.
-  // GET /mcp is routed to the handler solely so authenticated MCP Streamable HTTP clients probing SSE receive spec-mandated 405 Allow: POST, DELETE.
+  // Authenticated Universal MCP server endpoints:
+  // - Streamable HTTP (`/mcp`, `/api/mcp`): speaks 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25, and stateless 2026-07-28
+  //   (stateful Mcp-Session-Id + GET standalone SSE with Last-Event-ID replay + POST JSON/SSE + DELETE teardown).
+  // - Legacy 2024-11-05 HTTP+SSE (`/mcp/sse`, `/mcp/messages`, `/api/mcp/sse`, `/api/mcp/messages`).
+  // Every invoked tool still runs through invokeGatewayMethodCall with the caller's own authToken, principal, and scopes.
   { method: 'POST', path: /^\/mcp$/, id: 'route POST /mcp', kind: 'effects', effects: ['mcp.administer'], addresses: NOTHING },
   { method: 'DELETE', path: /^\/mcp$/, id: 'route DELETE /mcp', kind: 'effects', effects: ['mcp.administer'], addresses: NOTHING },
   { method: 'GET', path: /^\/mcp$/, id: 'route GET /mcp', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
+  { method: 'POST', path: /^\/api\/mcp$/, id: 'route POST /api/mcp', kind: 'effects', effects: ['mcp.administer'], addresses: NOTHING },
+  { method: 'DELETE', path: /^\/api\/mcp$/, id: 'route DELETE /api/mcp', kind: 'effects', effects: ['mcp.administer'], addresses: NOTHING },
+  { method: 'GET', path: /^\/api\/mcp$/, id: 'route GET /api/mcp', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
+  { method: 'GET', path: /^\/mcp\/sse$/, id: 'route GET /mcp/sse', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
+  { method: 'POST', path: /^\/mcp\/messages$/, id: 'route POST /mcp/messages', kind: 'effects', effects: ['mcp.administer'],
+    addresses: { inputs: { sessionId: { not: 'ephemeral MCP HTTP+SSE transport session id, not a daemon session record' } }, decided: 'none' } },
+  { method: 'GET', path: /^\/api\/mcp\/sse$/, id: 'route GET /api/mcp/sse', kind: 'effects', effects: ['mcp.inspect'], addresses: NOTHING },
+  { method: 'POST', path: /^\/api\/mcp\/messages$/, id: 'route POST /api/mcp/messages', kind: 'effects', effects: ['mcp.administer'],
+    addresses: { inputs: { sessionId: { not: 'ephemeral MCP HTTP+SSE transport session id, not a daemon session record' } }, decided: 'none' } },
   // Aliases of a cataloged path.
   { method: 'GET', path: /^\/api\/events$/, id: 'route GET /api/events', kind: 'alias', aliasOf: { method: 'GET', path: '/api/control-plane/events' } },
   { method: 'PATCH', path: /^\/api\/channels\/policies\/[^/]+$/, id: 'route PATCH /api/channels/policies/:surface', kind: 'alias', aliasOf: { method: 'POST', path: '/api/channels/policies/x' } },

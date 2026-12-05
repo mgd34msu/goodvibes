@@ -19,15 +19,31 @@ import type { McpToolDefinition, OperatorMcpToolSet } from './tool-definitions.j
 /** The default MCP protocol version this server advertises when the client sends none. */
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-06-18';
 
-/** Handshake-era revisions (including stateless 2026-07-28) whose tools, prompts and resources shapes this server implements. */
+/** Handshake-era revisions (2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25) and stateless 2026-07-28 whose tools, prompts and resources shapes this server implements. */
 export const SERVED_MCP_PROTOCOL_VERSIONS: readonly string[] = [
   '2024-11-05',
   '2025-03-26',
   '2025-06-18',
+  '2025-11-25',
   '2026-07-28',
 ];
 
 const SERVED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set(SERVED_MCP_PROTOCOL_VERSIONS);
+
+/** Emits a server-initiated JSON-RPC notification during a request (e.g. `notifications/progress`). */
+export type OperatorMcpNotificationEmitter = (
+  method: string,
+  params?: Record<string, unknown>,
+) => void;
+
+export interface OperatorMcpInvokeOptions {
+  readonly signal: AbortSignal;
+  readonly notify?: OperatorMcpNotificationEmitter | undefined;
+}
+
+export interface OperatorMcpRequestContext {
+  readonly notify?: OperatorMcpNotificationEmitter | undefined;
+}
 
 /**
  * Invokes an operator method by id with a params object, returning its result.
@@ -36,7 +52,7 @@ const SERVED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set(SERVED_MCP_PROTOCO
 export type OperatorMcpInvoker = (
   methodId: string,
   input: Record<string, unknown>,
-  options: { readonly signal: AbortSignal },
+  options: OperatorMcpInvokeOptions,
 ) => unknown | Promise<unknown>;
 
 export interface OperatorMcpServerInfo {
@@ -101,6 +117,12 @@ export interface OperatorMcpServerOptions {
 export interface JsonRpcRequest {
   readonly jsonrpc: '2.0';
   readonly id?: string | number | null | undefined;
+  readonly method: string;
+  readonly params?: Record<string, unknown> | undefined;
+}
+
+export interface JsonRpcNotification {
+  readonly jsonrpc: '2.0';
   readonly method: string;
   readonly params?: Record<string, unknown> | undefined;
 }
@@ -171,7 +193,12 @@ export class OperatorMcpServer {
   }
 
   /** Dispatch a tools/call: resolve the tool to its operator method and invoke it. */
-  async callTool(name: unknown, args: unknown, signal: AbortSignal = new AbortController().signal): Promise<Record<string, unknown>> {
+  async callTool(
+    name: unknown,
+    args: unknown,
+    signal: AbortSignal = new AbortController().signal,
+    notify?: OperatorMcpNotificationEmitter,
+  ): Promise<Record<string, unknown>> {
     if (typeof name !== 'string') {
       return this.toolError('tool name must be a string');
     }
@@ -183,7 +210,7 @@ export class OperatorMcpServer {
       ? (args as Record<string, unknown>)
       : {};
     try {
-      const result = await this.invoke(methodId, input, { signal });
+      const result = await this.invoke(methodId, input, notify ? { signal, notify } : { signal });
       return {
         content: [{ type: 'text', text: JSON.stringify(result ?? null) }],
       };
@@ -215,7 +242,10 @@ export class OperatorMcpServer {
   }
 
   /** Handle a decoded JSON-RPC request. Returns null for a notification (no id). */
-  async handleRequest(request: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  async handleRequest(
+    request: JsonRpcRequest,
+    context?: OperatorMcpRequestContext,
+  ): Promise<JsonRpcResponse | null> {
     const isNotification = request.id === undefined || request.id === null;
     const id = request.id ?? null;
     switch (request.method) {
@@ -310,7 +340,7 @@ export class OperatorMcpServer {
         const call = new AbortController();
         this.running.set(id, call);
         try {
-          const result = await this.callTool(params.name, params.arguments, call.signal);
+          const result = await this.callTool(params.name, params.arguments, call.signal, context?.notify);
           // A cancelled request gets no response; the client has stopped waiting for one.
           return call.signal.aborted ? null : { jsonrpc: '2.0', id, result };
         } finally {

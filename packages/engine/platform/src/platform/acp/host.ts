@@ -70,6 +70,7 @@ export interface KnownAcpAgent {
 export const KNOWN_ACP_AGENTS: readonly KnownAcpAgent[] = [
   { id: 'claude-code', title: 'Claude Code', candidates: [{ binary: 'claude-code-acp', args: [] }] },
   { id: 'codex', title: 'Codex CLI', candidates: [{ binary: 'codex', args: ['acp'] }] },
+  { id: 'antigravity', title: 'Antigravity', candidates: [{ binary: 'agy', args: ['acp'] }] },
   { id: 'opencode', title: 'opencode', candidates: [{ binary: 'opencode', args: ['acp'] }] },
 ];
 

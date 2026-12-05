@@ -10,6 +10,7 @@ import { summarizeError } from '../utils/error-display.js';
 import { McpClient } from './client.js';
 import type { McpProcessSpec } from './client.js';
 import { parseElicitationParams } from './elicitation.js';
+import { discoverMcpOAuth } from './oauth-discovery.js';
 import type { McpServerConfig } from './config.js';
 import type { HookEvent } from '../hooks/types.js';
 import { emitMcpConfigured, emitMcpDisconnected } from '../runtime/emitters/mcp.js';
@@ -137,6 +138,8 @@ export function forgetServer(state: McpRegistryState, name: string): void {
   state.connectFailures.delete(name);
   state.policyLifetimes.delete(name);
   state.failedForIsolation.delete(name);
+  state.oauthDiscoveryByServer.delete(name);
+  state.driftedToolsByServer.delete(name);
 }
 
 export async function disconnectClient(state: McpRegistryState, serverName: string, client: McpClient, reason: string): Promise<void> {
@@ -404,6 +407,7 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
       if (serverConfig.command) state.startedIsolated.set(client, processSpec?.sandboxSessionId !== undefined);
       state.failedForIsolation.delete(name);
       state.connectFailures.delete(name);
+      state.oauthDiscoveryByServer.delete(name);
       established = true;
       releaseConfiguration();
       releaseConfiguration = () => {};
@@ -469,8 +473,30 @@ async function connectAttempt(state: McpRegistryState, serverConfig: McpServerCo
         if (stillWanted()) {
           // A credential refusal is not retried: the same connect would be refused again.
           const auth = mcpAuthRefusal(err);
-          if (auth) state.lifecycle.authRequired(name, summarizeError(err), auth.authType);
-          else state.lifecycle.failed(name, summarizeError(err));
+          if (auth) {
+            if (auth.status === 401 && serverConfig.url) {
+              try {
+                const discovery = await discoverMcpOAuth(serverConfig.url, auth.challenge, { timeoutMs: 5_000 });
+                if (state.serverConfigs.get(name) === serverConfig) {
+                  state.oauthDiscoveryByServer.set(name, discovery);
+                  logger.info('McpRegistry: discovered OAuth metadata for 401 MCP server', {
+                    server: name,
+                    issuer: discovery.authorizationServer.issuer,
+                    authorizationEndpoint: discovery.authorizationServer.authorization_endpoint,
+                    supportsDcr: discovery.supportsDynamicClientRegistration,
+                  });
+                }
+              } catch (discoveryErr) {
+                logger.debug('McpRegistry: OAuth metadata discovery unavailable for 401 MCP server', {
+                  server: name,
+                  err: summarizeError(discoveryErr),
+                });
+              }
+            }
+            state.lifecycle.authRequired(name, summarizeError(err), auth.authType);
+          } else {
+            state.lifecycle.failed(name, summarizeError(err));
+          }
         }
       }
       logger.error('McpRegistry: failed to connect server', { name, err: summarizeError(err) });

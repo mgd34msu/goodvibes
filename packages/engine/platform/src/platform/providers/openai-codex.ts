@@ -31,6 +31,8 @@ import { VERSION as PLATFORM_VERSION } from '../version.js';
 const OPENAI_CODEX_BASE_URL = 'https://chatgpt.com/backend-api';
 /** Errors name the provider the user chose; the route is said in the message. */
 const OPENAI_CODEX_PROVIDER_NAME = 'openai';
+/** Default honest client originator sent on Codex subscription requests (overrideable per call if ever required). */
+export const DEFAULT_OPENAI_CODEX_ORIGINATOR = 'goodvibes';
 const MODEL_LIST_TIMEOUT_MS = 15_000;
 
 /**
@@ -41,14 +43,17 @@ const MODEL_LIST_TIMEOUT_MS = 15_000;
  * backend rejects requests without a SemVer `client_version` (HTTP 400) and
  * filters newer models out for old versions.
  */
-export async function fetchOpenAISubscriptionModelIds(accessToken: string): Promise<string[]> {
+export async function fetchOpenAISubscriptionModelIds(
+  accessToken: string,
+  originator: string = DEFAULT_OPENAI_CODEX_ORIGINATOR,
+): Promise<string[]> {
   const accountId = extractAccountId(accessToken);
   const url = `${OPENAI_CODEX_BASE_URL}/codex/models?client_version=${encodeURIComponent(PLATFORM_VERSION)}`;
   const res = await fetchWithTimeout(url, {
     headers: {
       authorization: `Bearer ${accessToken}`,
       'chatgpt-account-id': accountId,
-      originator: 'pi',
+      originator,
       'OpenAI-Beta': 'responses=experimental',
       accept: 'application/json',
       'User-Agent': getOpenAICodexUserAgent(),
@@ -74,8 +79,8 @@ export function subscriptionAccountKey(accessToken: string): string | null {
   try { return extractAccountId(accessToken); } catch { return null; }
 }
 
-function getOpenAICodexUserAgent(): string {
-  return `pi (${platform()} ${release()}; ${arch()})`;
+export function getOpenAICodexUserAgent(): string {
+  return `goodvibes/${PLATFORM_VERSION} (${platform()} ${release()}; ${arch()})`;
 }
 
 /**
@@ -233,6 +238,7 @@ export async function chatWithOpenAICodex(
   accessToken: string,
   params: ChatRequest,
   sessionId: string = crypto.randomUUID(),
+  originator: string = DEFAULT_OPENAI_CODEX_ORIGINATOR,
 ): Promise<ChatResponse> {
   const { onDelta, canRetry } = trackDeliveredOutput(params.onDelta);
   return withRetry(async () => {
@@ -264,7 +270,7 @@ export async function chatWithOpenAICodex(
           headers: {
             authorization: `Bearer ${accessToken}`,
             'chatgpt-account-id': accountId,
-            originator: 'pi',
+            originator,
             'OpenAI-Beta': 'responses=experimental',
             accept: 'text/event-stream',
             'content-type': 'application/json',

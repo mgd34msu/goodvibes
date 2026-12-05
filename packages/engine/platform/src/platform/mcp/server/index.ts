@@ -53,6 +53,9 @@ export {
   SERVED_MCP_PROTOCOL_VERSIONS,
   type ChunkSink,
   type ChunkSource,
+  type JsonRpcNotification,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
   type McpLineTransport,
   type McpPromptArgument,
   type McpPromptDefinition,
@@ -60,8 +63,11 @@ export {
   type McpPromptMessage,
   type McpResourceContent,
   type McpResourceDefinition,
+  type OperatorMcpInvokeOptions,
   type OperatorMcpInvoker,
+  type OperatorMcpNotificationEmitter,
   type OperatorMcpPromptProvider,
+  type OperatorMcpRequestContext,
   type OperatorMcpResourceProvider,
   type OperatorMcpServerInfo,
   type OperatorMcpServerOptions,
@@ -73,8 +79,28 @@ export {
 } from './workspace-providers.js';
 export {
   createStreamableHttpMcpHandler,
+  createUniversalHttpMcpHandler,
+  StreamableHttpMcpSessionManager,
+  type StreamableHttpMcpHandler,
   type StreamableHttpMcpHandlerOptions,
+  type StreamableHttpMcpSession,
+  type StreamableHttpMcpSessionManagerOptions,
+  type UniversalHttpMcpHandler,
+  type UniversalHttpMcpHandlerOptions,
 } from './http-server.js';
+export {
+  createLegacyHttpSseMcpHandler,
+  LegacyHttpSseSessionManager,
+  type LegacyHttpSseMcpHandler,
+  type LegacyHttpSseMcpHandlerOptions,
+  type LegacyHttpSseSession,
+  type LegacyHttpSseSessionManagerOptions,
+} from './http-sse-server.js';
+export type {
+  AllowedOriginsOption,
+  OperatorMcpServerResolver,
+  OwnerKeyResolver,
+} from './http-common.js';
 
 /** Options for the one-call server factory. */
 export interface CreateOperatorMcpServerOptions {

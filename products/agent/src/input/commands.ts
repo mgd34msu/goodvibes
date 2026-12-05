@@ -4,7 +4,7 @@ import type { CommandContext } from './command-registry.ts';
 import { forkCommand, resumeCommand, treeCommand } from './commands/session.ts';
 import { createReloadCommand } from '@goodvibes/engine/terminal-shell/reload-command';
 import { createBugCommand } from '@goodvibes/engine/terminal-shell/bug-command';
-import { createLoginCommand } from '@goodvibes/engine/terminal-shell';
+import { createHarnessCommand, createLoginCommand } from '@goodvibes/engine/terminal-shell';
 import { createPluginPanelCommand } from '@goodvibes/engine/terminal-shell/plugin-ui-host';
 import { VERSION as AGENT_VERSION } from '@goodvibes/engine/platform/platform/version';
 import { memoryCommand } from './commands/memory.ts';
@@ -114,6 +114,7 @@ export function registerBuiltinCommands(
   registry.register(createPluginPanelCommand<CommandContext>());
   registry.register(createBugCommand<CommandContext>('goodvibes-agent', AGENT_VERSION));
   registry.register(createLoginCommand<CommandContext>());
+  registry.register(createHarnessCommand<CommandContext>());
 
   // Shared commands state which of their verbs only read; the model's command runner reads it.
   for (const [name, verbs] of Object.entries(SHARED_COMMAND_VERBS)) {

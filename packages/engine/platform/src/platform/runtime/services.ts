@@ -69,6 +69,7 @@ import type { ApiTokenAuditor } from '../security/token-audit.js';
 import type { UserAuthManager } from '../security/user-auth.js';
 import type { PairingTokenManager } from '../pairing/pairing-token-store.js';
 import type { AcpHostService } from '../acp/host.js';
+import type { HostedHarnessManager } from '../harnesses/index.js';
 import type { WebhookNotifier } from '../integrations/webhooks.js';
 import type { McpRegistry } from '../mcp/registry.js';
 import type { ApprovalDerivedHandlers, ApprovalRaiser } from './permissions/permission-composition.js';
@@ -621,6 +622,7 @@ export interface ComposedRuntimeServices extends RuntimeServices {
   readonly stopWakeHousekeeping: () => void;
   readonly voiceSetup: VoiceSetupService;
   readonly acpHost: AcpHostService;
+  readonly hostedHarnesses?: HostedHarnessManager | undefined;
   /** The tool dependencies the agent orchestrator was given; a product extends them and sets them again. */
   readonly agentToolDependencies: Parameters<AgentOrchestrator['setDependencies']>[0];
   /**

@@ -90,10 +90,14 @@ import {
   callTool,
   captureToolCatalog,
   checkServerHealth,
+  getDriftedTools,
   getToolSchema,
   isToolReadOnly,
   listAllTools,
+  repinServerTools,
 } from './registry-invocation.js';
+import type { McpOAuthDiscoveryResult } from './oauth-discovery.js';
+import type { McpServerToolPins, McpToolPinDrift } from './tool-pinning.js';
 
 export type {
   McpIsolationChange,
@@ -510,5 +514,28 @@ export class McpRegistry {
 
   approveSchemaQuarantine(serverName: string, operatorId: string): void {
     approveSchemaQuarantine(this.#state, serverName, operatorId);
+  }
+
+  /**
+   * Explicitly re-pin all currently listed tools for a connected server after
+   * reviewing drifted schemas/descriptions.
+   */
+  async repinServerTools(serverName: string): Promise<McpServerToolPins> {
+    return repinServerTools(this.#state, serverName);
+  }
+
+  /** Active rug-pull tool-schema drift findings across all servers or one server. */
+  getDriftedTools(serverName?: string): readonly McpToolPinDrift[] {
+    return getDriftedTools(this.#state, serverName);
+  }
+
+  /** Structured OAuth 2.1 discovery metadata recorded for a 401 HTTP MCP server, if available. */
+  getServerOAuthDiscovery(serverName: string): McpOAuthDiscoveryResult | null {
+    return this.#state.oauthDiscoveryByServer.get(serverName) ?? null;
+  }
+
+  /** Override the persistence path for MCP tool-schema pins (defaults to `<workspace>/.goodvibes/mcp-tool-pins.json`). */
+  setToolPinsPath(filePath: string | null): void {
+    this.#state.toolPinsPathOverride = filePath;
   }
 }

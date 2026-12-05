@@ -778,6 +778,11 @@
       "types": "./platform/dist/platform/google/node.d.ts",
       "import": "./platform/dist/platform/google/node.js"
     },
+    "./platform/platform/harnesses": {
+      "bun": "./platform/src/platform/harnesses/index.ts",
+      "types": "./platform/dist/platform/harnesses/index.d.ts",
+      "import": "./platform/dist/platform/harnesses/index.js"
+    },
     "./platform/platform/hooks": {
       "bun": "./platform/src/platform/hooks/index.ts",
       "types": "./platform/dist/platform/hooks/index.d.ts",

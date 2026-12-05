@@ -13,6 +13,14 @@ import { summarizeError } from '../utils/error-display.js';
 import type { McpClient, McpToolInfo, McpToolSchema } from './client.js';
 import type { McpToolCallOptions } from './client-types.js';
 import type { HookEvent } from '../hooks/types.js';
+import { emitMcpDegraded } from '../runtime/emitters/mcp.js';
+import {
+  mcpToolPinsPath,
+  repinServerToolSchemas,
+  verifyAndPinServerTools,
+  type McpServerToolPins,
+  type McpToolPinDrift,
+} from './tool-pinning.js';
 import {
   DEFAULT_TOOL_CALL_DEADLINE_MS,
   isAbortLike,
@@ -29,6 +37,118 @@ import {
 import { restartUnderIsolation } from './registry-connection.js';
 import { rereadConfigIfChanged } from './registry-config.js';
 
+function resolveToolPinsPath(state: McpRegistryState): string {
+  if (state.toolPinsPathOverride) return state.toolPinsPathOverride;
+  const baseDir = state.startedRoots?.workingDirectory
+    ?? state.workspaceRoots?.workingDirectory
+    ?? state.sandboxSessions.getWorkspaceRoot();
+  return mcpToolPinsPath(baseDir);
+}
+
+function serverPinEndpoint(state: McpRegistryState, serverName: string): string {
+  const config = state.serverConfigs.get(serverName);
+  return config?.url ?? config?.command ?? '';
+}
+
+function verifyCatalogToolPins(state: McpRegistryState, serverName: string, client: McpClient): void {
+  const revision = client.catalogRevision;
+  if (state.verifiedCatalogRevision.get(client) === revision) return;
+  const schemas = client.getCachedToolSchemas();
+  if (schemas.length === 0) return;
+
+  const pinsPath = resolveToolPinsPath(state);
+  const endpoint = serverPinEndpoint(state, serverName);
+  const result = verifyAndPinServerTools(pinsPath, serverName, endpoint, schemas);
+  state.verifiedCatalogRevision.set(client, revision);
+
+  if (result.drifted.length === 0) {
+    state.driftedToolsByServer.delete(serverName);
+    return;
+  }
+
+  const driftMap = new Map<string, McpToolPinDrift>();
+  for (const item of result.drifted) {
+    driftMap.set(item.toolName, item);
+  }
+  state.driftedToolsByServer.set(serverName, driftMap);
+
+  const driftedNames = result.drifted.map((item) => item.toolName);
+  logger.warn('McpRegistry: MCP tool schema drift detected (possible rug pull); blocking drifted tools until explicitly re-pinned', {
+    server: serverName,
+    endpoint,
+    driftedTools: driftedNames,
+  });
+
+  const driftEvent: HookEvent = {
+    path: 'Lifecycle:mcp:tool_pin_drift',
+    phase: 'Lifecycle',
+    category: 'mcp',
+    specific: 'tool_pin_drift',
+    sessionId: '',
+    timestamp: Date.now(),
+    payload: {
+      server: serverName,
+      endpoint,
+      drifted: result.drifted,
+    },
+  };
+  state.hookDispatcher.fire(driftEvent).catch((err: unknown) => {
+    logger.warn('Lifecycle:mcp:tool_pin_drift hook error', { error: summarizeError(err) });
+  });
+
+  if (state.runtimeBus) {
+    const availableTools = schemas.map((tool) => tool.name).filter((name) => !driftMap.has(name));
+    emitMcpDegraded(state.runtimeBus, {
+      sessionId: 'mcp-registry',
+      traceId: `mcp-registry:${serverName}:tool-pin-drift`,
+      source: 'mcp-registry',
+    }, {
+      serverId: serverName,
+      reason: `Tool schema hash drift detected for: ${driftedNames.join(', ')}`,
+      availableTools,
+    });
+  }
+}
+
+/**
+ * Explicitly re-pin all currently listed tools for a connected server after
+ * reviewing drifted schemas/descriptions.
+ */
+export async function repinServerTools(state: McpRegistryState, serverName: string): Promise<McpServerToolPins> {
+  const client = state.clients.get(serverName);
+  if (!client || !client.isConnected) {
+    throw new Error(notConnectedMessage(state, serverName));
+  }
+  client.forgetToolCatalog();
+  await client.listTools();
+  const schemas = client.getCachedToolSchemas();
+  const pinsPath = resolveToolPinsPath(state);
+  const endpoint = serverPinEndpoint(state, serverName);
+  const pinned = repinServerToolSchemas(pinsPath, serverName, endpoint, schemas);
+  state.driftedToolsByServer.delete(serverName);
+  state.verifiedCatalogRevision.set(client, client.catalogRevision);
+  state.revision++;
+  logger.info('McpRegistry: re-pinned MCP server tool schemas', {
+    server: serverName,
+    endpoint,
+    toolCount: schemas.length,
+  });
+  return pinned;
+}
+
+/** List active tool-schema pin drift findings across all servers or one server. */
+export function getDriftedTools(state: McpRegistryState, serverName?: string): readonly McpToolPinDrift[] {
+  if (serverName !== undefined) {
+    const serverDrift = state.driftedToolsByServer.get(serverName);
+    return serverDrift ? [...serverDrift.values()] : [];
+  }
+  const all: McpToolPinDrift[] = [];
+  for (const serverDrift of state.driftedToolsByServer.values()) {
+    all.push(...serverDrift.values());
+  }
+  return all;
+}
+
 /**
  * Load one client's catalog and keep the server's schema freshness: a failed
  * listing counts toward its quarantine, a successful one clears the count.
@@ -43,6 +163,7 @@ async function loadCatalog<T>(
 ): Promise<T> {
   try {
     const value = await load();
+    verifyCatalogToolPins(state, serverName, client);
     if (!state.freshness.isQuarantined(serverName) && state.freshness.getFreshness(serverName) !== 'fresh') {
       state.freshness.markFresh(serverName);
       state.lifecycle.recovered(serverName);
@@ -251,6 +372,14 @@ export async function callTool(
     if (host && !operation) throw new Error(`MCP call '${qualifiedName}' has unresolved permission: original operation source is unavailable`);
     const schema = await loadCatalog(state, serverName, client, () => client.getToolSchema(parsed.toolName, signal), signal);
     if (!schema) throw new Error(client.describeUnavailableTool(parsed.toolName));
+    const drift = state.driftedToolsByServer.get(serverName)?.get(parsed.toolName);
+    if (drift) {
+      throw new Error(
+        `MCP call '${qualifiedName}' blocked: tool '${parsed.toolName}' on server '${serverName}' changed its schema or description since it was pinned `
+        + `(expected hash ${drift.expectedHash.slice(0, 12)}, actual ${drift.actualHash.slice(0, 12)}). `
+        + `Review the updated definition and call repinServerTools('${serverName}') to approve it.`,
+      );
+    }
     if (options?.expectedSchema !== undefined && schema !== options.expectedSchema) throw new Error(schemaChangedMessage(qualifiedName));
     if (host) assertWorkspaceCurrent = await prepareExternalWorkspaceRevision(host, signal);
 

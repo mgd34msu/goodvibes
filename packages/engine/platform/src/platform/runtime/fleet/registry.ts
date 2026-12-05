@@ -63,9 +63,18 @@ import { adaptAutomationJob, automationJobNodeId, isAutomationJobRaw } from './a
 import type { CodeIndexProcessSource } from './adapters/code-index.js';
 import { adaptCodeIndex, codeIndexNodeId } from './adapters/code-index.js';
 import { acpHostNodeId, adaptHostedAcpAgent, killHostedAcpNode, steerHostedAcpNode } from './adapters/acp-host.js';
+import {
+  adaptHostedHarness,
+  hostedHarnessNodeId,
+  interruptHostedHarnessNode,
+  isHostedHarnessRaw,
+  killHostedHarnessNode,
+  steerHostedHarnessNode,
+} from './adapters/hosted-harness.js';
 import { adaptObservedAgent, observedNodeId, steerObservedNode } from './adapters/observed.js';
 import type { ObservedAgentSource } from './observed/source.js';
 import type { AcpHostService } from '../../acp/host.js';
+import type { HostedHarnessManager } from '../../harnesses/index.js';
 import { DEFAULT_STALL_TELL_MS, HeadlineTable, deriveStallTell } from './headlines.js';
 import { logger } from '../../utils/logger.js';
 import { outsideEveryCall } from '../../utils/outside-every-call.js';
@@ -168,6 +177,8 @@ export interface ProcessRegistryDeps {
   readonly codeIndexService?: CodeIndexProcessSource | undefined;
   /** Optional: hosted third-party ACP agents fold in as 'acp-agent' nodes (steer = next prompt, kill = stop, permission ask = awaiting-approval). Absent ⇒ exactly today's behavior. */
   readonly acpHost?: Pick<AcpHostService, 'list' | 'prompt' | 'stop'> | undefined;
+  /** Optional: ToS-safe native CLI hosted harnesses (Claude Code SDK, Codex app-server, Antigravity agy, OpenCode) fold in as steerable, interruptible, stoppable fleet rows. */
+  readonly hostedHarnesses?: Pick<HostedHarnessManager, 'list' | 'steer' | 'interrupt' | 'stop'> | undefined;
   /** Optional: externally-launched agents observed read-only on the host fold in as 'observed-external' rows (steer = the foreign session's own channel, e.g. tmux; stop never offered; NOT counted against fleet.maxSize). Absent ⇒ exactly today's behavior. */
   readonly observedAgents?: (Pick<ObservedAgentSource, 'list' | 'steer'> & Partial<Pick<ObservedAgentSource, 'onRefresh'>>) | undefined;
   /**
@@ -552,6 +563,9 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     if (deps.acpHost) {
       for (const hosted of deps.acpHost.list()) nodes.push(adaptHostedAcpAgent(hosted, capturedAt));
     }
+    if (deps.hostedHarnesses) {
+      for (const harness of deps.hostedHarnesses.list()) nodes.push(adaptHostedHarness(harness, capturedAt));
+    }
     if (deps.observedAgents) {
       for (const row of deps.observedAgents.list()) nodes.push(adaptObservedAgent(row, capturedAt));
     }
@@ -661,6 +675,8 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     if (processRecord) return finish(adaptBackgroundProcess(processRecord, capturedAt));
     const hosted = deps.acpHost?.list().find((candidate) => acpHostNodeId(candidate.id) === id);
     if (hosted) return finish(adaptHostedAcpAgent(hosted, capturedAt));
+    const harness = deps.hostedHarnesses?.list().find((candidate) => hostedHarnessNodeId(candidate.id) === id);
+    if (harness) return finish(adaptHostedHarness(harness, capturedAt));
     const observed = deps.observedAgents?.list().find((row) => observedNodeId(row.pid) === id);
     if (observed) return finish(adaptObservedAgent(observed, capturedAt));
     if (deps.codeIndexService && codeIndexNodeId() === id) return finish(adaptCodeIndex(deps.codeIndexService, capturedAt));
@@ -841,6 +857,9 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
         return agentId !== undefined && deps.agentManager.cancel(agentId, 'kill') ? [node.id, agentId] : [];
       }
       case 'acp-agent':
+        if (isHostedHarnessRaw(node.raw)) {
+          return killHostedHarnessNode(deps.hostedHarnesses, node, (harnessId, error) => logger.warn('[fleet] hosted CLI harness stop failed', { id: harnessId, error: summarizeError(error) }));
+        }
         return killHostedAcpNode(deps.acpHost, node, (hostedId, error) => logger.warn('[fleet] hosted ACP agent stop failed', { id: hostedId, error: summarizeError(error) }));
       default:
         return [];
@@ -921,6 +940,11 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
         const agentId = activeUnitAgentId(target);
         return agentId !== undefined ? deps.agentManager.cancel(agentId, 'interrupt') : false;
       }
+      case 'acp-agent':
+        if (isHostedHarnessRaw(target.raw)) {
+          return interruptHostedHarnessNode(deps.hostedHarnesses, target, (harnessId, error) => logger.warn('[fleet] hosted CLI harness interrupt failed', { id: harnessId, error: summarizeError(error) }));
+        }
+        return false;
       default:
         return false;
     }
@@ -974,8 +998,13 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
   function steer(id: string, text: string, options?: SteerOptions): SteerResult {
     const target = resolveNode(id, false);
     if (!target) return { queued: false, reason: 'no such process' };
-    // A hosted ACP agent's steer travels over its own stdio connection (no message bus needed).
-    if (target.kind === 'acp-agent') return steerHostedAcpNode(deps.acpHost, target, text);
+    // A hosted ACP or CLI harness agent's steer travels over its own stdio/SDK connection (no message bus needed).
+    if (target.kind === 'acp-agent') {
+      if (isHostedHarnessRaw(target.raw)) {
+        return steerHostedHarnessNode(deps.hostedHarnesses, target, text);
+      }
+      return steerHostedAcpNode(deps.acpHost, target, text);
+    }
     // An observed foreign agent's steer travels over its own control channel (tmux send-keys); stop is never offered.
     if (target.kind === 'observed-external') return steerObservedNode(deps.observedAgents, target, text, options);
     if (!deps.messageBus) {

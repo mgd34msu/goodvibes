@@ -1,0 +1,247 @@
+/**
+ * Unified lifecycle manager for ToS-safe hosted CLI harnesses.
+ *
+ * Bridges read-only discovery, session start/prompt/steer/interrupt/stop,
+ * interactive vs. autonomous approval routing, and live event streaming for
+ * TUI, Agent, WebUI, and Fleet rows.
+ */
+import { summarizeError } from '../utils/error-display.js';
+import { logger } from '../utils/logger.js';
+import { AcpBridgeHarnessSession, type AcpBridgeAdapterDeps } from './acp-bridge-adapter.js';
+import { createHostedHarnessApprovalHandler, type HostedHarnessApprovalRouterOptions } from './approval-router.js';
+import { ClaudeHarnessSession, type ClaudeAdapterDeps } from './claude-adapter.js';
+import { CodexAppServerSession, type CodexAdapterDeps } from './codex-adapter.js';
+import { discoverHostedHarnesses, resolveHostedHarness } from './discovery.js';
+import type {
+  DiscoveredHostedHarness,
+  HostedDiscoveryIo,
+  HostedHarnessEvent,
+  HostedHarnessSession,
+  HostedHarnessSessionSnapshot,
+  HostedHarnessStartOptions,
+  HostedHarnessTurnResult,
+} from './types.js';
+
+export interface HostedHarnessManagerDeps {
+  readonly discoveryIo?: HostedDiscoveryIo | undefined;
+  readonly claude?: ClaudeAdapterDeps | undefined;
+  readonly codex?: CodexAdapterDeps | undefined;
+  readonly acp?: AcpBridgeAdapterDeps | undefined;
+  readonly defaultApprovalRouter?: Omit<HostedHarnessApprovalRouterOptions, 'mode'> | undefined;
+  readonly admitSession?: (() => string | undefined) | undefined;
+  readonly onSlotReleased?: (() => void) | undefined;
+  readonly now?: (() => number) | undefined;
+}
+
+export class HostedHarnessNotFoundError extends Error {
+  override readonly name = 'HostedHarnessNotFoundError';
+}
+
+export class HostedHarnessCapacityError extends Error {
+  override readonly name = 'HostedHarnessCapacityError';
+}
+
+interface ManagedSessionEntry {
+  readonly session: HostedHarnessSession;
+  readonly unsubscribe: () => void;
+}
+
+export class HostedHarnessManager {
+  private readonly sessions = new Map<string, ManagedSessionEntry>();
+  private readonly listeners = new Set<(event: HostedHarnessEvent) => void>();
+
+  constructor(private readonly deps: HostedHarnessManagerDeps = {}) {}
+
+  /** Read-only discovery of installed CLI harnesses (`claude`, `codex`, `agy`, `opencode`, etc.). */
+  discover(io: HostedDiscoveryIo | undefined = this.deps.discoveryIo): DiscoveredHostedHarness[] {
+    return discoverHostedHarnesses(io);
+  }
+
+  /** Subscribe to normalized events from every hosted harness session managed here. */
+  subscribe(listener: (event: HostedHarnessEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: HostedHarnessEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
+
+  /** Start and initialize a hosted CLI harness session. */
+  async start(options: HostedHarnessStartOptions): Promise<HostedHarnessSession> {
+    const capacityRefusal = this.deps.admitSession?.();
+    if (capacityRefusal !== undefined) {
+      throw new HostedHarnessCapacityError(capacityRefusal);
+    }
+
+    const discovered = resolveHostedHarness(
+      options.harness,
+      options.binaryPath,
+      this.deps.discoveryIo,
+    );
+    if (!discovered) {
+      const requested = typeof options.harness === 'string' ? options.harness : options.harness.id;
+      throw new HostedHarnessNotFoundError(
+        `Hosted CLI harness "${requested}" was not found in PATH or known install directories.`,
+      );
+    }
+
+    const approvalMode = options.approvalMode ?? 'interactive';
+    const approvalHandler = options.approvalHandler ?? createHostedHarnessApprovalHandler({
+      mode: approvalMode,
+      ...(options.permissionMode !== undefined
+        ? { getPermissionMode: () => options.permissionMode! }
+        : this.deps.defaultApprovalRouter?.getPermissionMode !== undefined
+          ? { getPermissionMode: this.deps.defaultApprovalRouter.getPermissionMode }
+          : {}),
+      ...(this.deps.defaultApprovalRouter?.askUser !== undefined
+        ? { askUser: this.deps.defaultApprovalRouter.askUser }
+        : {}),
+      ...(this.deps.defaultApprovalRouter?.evaluateAutonomous !== undefined
+        ? { evaluateAutonomous: this.deps.defaultApprovalRouter.evaluateAutonomous }
+        : {}),
+      ...(this.deps.defaultApprovalRouter?.checkPolicyDeny !== undefined
+        ? { checkPolicyDeny: this.deps.defaultApprovalRouter.checkPolicyDeny }
+        : {}),
+    });
+
+    const effectiveOptions: HostedHarnessStartOptions = {
+      ...options,
+      approvalMode,
+      approvalHandler,
+    };
+
+    const session = this.createSession(discovered, effectiveOptions);
+    const unsubscribe = session.subscribe((event) => {
+      this.emit(event);
+      if (event.type === 'session.stopped' || event.type === 'session.error') {
+        const snap = session.snapshot();
+        if (snap.state === 'stopped' || snap.state === 'failed') {
+          try {
+            this.deps.onSlotReleased?.();
+          } catch (error) {
+            logger.warn('HostedHarnessManager: slot release listener failed', {
+              id: session.id,
+              error: summarizeError(error),
+            });
+          }
+        }
+      }
+    });
+
+    this.sessions.set(session.id, { session, unsubscribe });
+    try {
+      await session.initialize();
+    } catch (error) {
+      logger.warn('HostedHarnessManager: harness initialization failed', {
+        id: session.id,
+        harnessId: discovered.id,
+        error: summarizeError(error),
+      });
+      throw error;
+    }
+
+    if (options.prompt && options.prompt.trim().length > 0) {
+      const queued = session.steer(options.prompt);
+      if (!queued.queued) {
+        logger.warn('HostedHarnessManager: initial prompt was not queued', {
+          id: session.id,
+          reason: queued.reason,
+        });
+      }
+    }
+
+    return session;
+  }
+
+  private createSession(
+    discovered: DiscoveredHostedHarness,
+    options: HostedHarnessStartOptions,
+  ): ClaudeHarnessSession | CodexAppServerSession | AcpBridgeHarnessSession {
+    const now = this.deps.now;
+    switch (discovered.transport) {
+      case 'claude-agent-sdk':
+        return new ClaudeHarnessSession(discovered, options, {
+          ...(this.deps.claude ?? {}),
+          ...(now !== undefined && this.deps.claude?.now === undefined ? { now } : {}),
+        });
+      case 'codex-app-server':
+        return new CodexAppServerSession(discovered, options, {
+          ...(this.deps.codex ?? {}),
+          ...(now !== undefined && this.deps.codex?.now === undefined ? { now } : {}),
+        });
+      case 'acp':
+        return new AcpBridgeHarnessSession(discovered, options, {
+          ...(this.deps.acp ?? {}),
+          ...(now !== undefined && this.deps.acp?.now === undefined ? { now } : {}),
+        });
+    }
+  }
+
+  list(): HostedHarnessSessionSnapshot[] {
+    return [...this.sessions.values()].map((entry) => entry.session.snapshot());
+  }
+
+  get(id: string): HostedHarnessSession | null {
+    return this.sessions.get(id)?.session ?? null;
+  }
+
+  getSnapshot(id: string): HostedHarnessSessionSnapshot | null {
+    const entry = this.sessions.get(id);
+    return entry ? entry.session.snapshot() : null;
+  }
+
+  fleetOwnership(): { readonly id: string; readonly active: boolean }[] {
+    return [...this.sessions.values()].map((entry) => {
+      const snap = entry.session.snapshot();
+      const active = snap.state !== 'stopped' && snap.state !== 'failed';
+      return { id: `harness:${snap.id}`, active };
+    });
+  }
+
+  async prompt(id: string, text: string): Promise<HostedHarnessTurnResult> {
+    const entry = this.sessions.get(id);
+    if (!entry) {
+      throw new HostedHarnessNotFoundError(`No hosted harness session with id "${id}".`);
+    }
+    return entry.session.prompt(text);
+  }
+
+  steer(id: string, text: string): { readonly queued: true } | { readonly queued: false; readonly reason: string } {
+    const entry = this.sessions.get(id);
+    if (!entry) {
+      return { queued: false, reason: `No hosted harness session with id "${id}".` };
+    }
+    return entry.session.steer(text);
+  }
+
+  async interrupt(id: string): Promise<boolean> {
+    const entry = this.sessions.get(id);
+    if (!entry) return false;
+    return entry.session.interrupt();
+  }
+
+  async stop(id: string): Promise<boolean> {
+    const entry = this.sessions.get(id);
+    if (!entry) return false;
+    const before = entry.session.snapshot().state;
+    await entry.session.stop();
+    return before !== 'stopped' && before !== 'failed';
+  }
+
+  async stopAll(): Promise<void> {
+    const entries = [...this.sessions.values()];
+    await Promise.allSettled(entries.map((entry) => entry.session.stop()));
+    for (const entry of entries) {
+      entry.unsubscribe();
+    }
+  }
+}

@@ -41,7 +41,7 @@ const OPENAI_SUBSCRIPTION_PROVIDER: BuiltinSubscriptionProvider = {
     authParams: {
       id_token_add_organizations: 'true',
       codex_cli_simplified_flow: 'true',
-      originator: 'pi',
+      originator: 'goodvibes',
     },
     localCallback: {
       host: 'localhost',

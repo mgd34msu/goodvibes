@@ -15,6 +15,8 @@ import type {
 } from './client.js';
 import type { McpElicitationHandler } from './elicitation.js';
 import { McpHttpAuthError } from './http-connection.js';
+import type { McpOAuthDiscoveryResult } from './oauth-discovery.js';
+import type { McpToolPinDrift } from './tool-pinning.js';
 import type { HookDispatcher } from '../hooks/dispatcher.js';
 import type { HookEvent } from '../hooks/types.js';
 import type { RepositoryFileGate } from '../runtime/workspace-trust.js';
@@ -167,6 +169,14 @@ export interface McpRegistryState {
   configRereading: Promise<unknown> | null;
   /** The workspace the servers start from on first use, for a product that starts none at launch. */
   workspaceRoots: McpConfigRoots | null;
+  /** Structured RFC 9728 / RFC 8414 OAuth discovery metadata captured after a 401 from an HTTP MCP server. */
+  readonly oauthDiscoveryByServer: Map<string, McpOAuthDiscoveryResult>;
+  /** Drifted tool schemas detected by rug-pull hash pinning, keyed by serverName -> toolName. */
+  readonly driftedToolsByServer: Map<string, Map<string, McpToolPinDrift>>;
+  /** Most recent client catalogRevision verified against persisted tool pins. */
+  readonly verifiedCatalogRevision: WeakMap<McpClient, number>;
+  /** Optional explicit file path for persisted tool pins (defaults to `<workspace>/.goodvibes/mcp-tool-pins.json`). */
+  toolPinsPathOverride: string | null;
 }
 
 /** The reason a refused call names for each kind of per-tool rule. */
@@ -234,6 +244,10 @@ export function createMcpRegistryState(options: {
     configStamp: null,
     configRereading: null,
     workspaceRoots: null,
+    oauthDiscoveryByServer: new Map(),
+    driftedToolsByServer: new Map(),
+    verifiedCatalogRevision: new WeakMap(),
+    toolPinsPathOverride: null,
   };
   currentState = state;
   return state;
@@ -280,6 +294,7 @@ export function launchIdentity(config: McpServerConfig, source: string | undefin
     config.args ?? [],
     config.env ?? {},
     config.url ?? null,
+    config.transport ?? null,
     config.headers ?? {},
     config.sandbox ?? null,
   ]);

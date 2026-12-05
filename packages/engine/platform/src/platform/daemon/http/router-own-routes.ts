@@ -6,7 +6,7 @@ import { projectIdentityOfFolder } from '../../knowledge/index.js';
 import {
   CAPABILITY_MCP_INSTRUCTIONS,
   CAPABILITY_MCP_TOOL_SET,
-  createStreamableHttpMcpHandler,
+  createUniversalHttpMcpHandler,
   createWorkspaceMcpPromptProvider,
   createWorkspaceMcpResourceProvider,
   OperatorMcpServer,
@@ -179,38 +179,12 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): DaemonRo
     },
   } : null;
 
-  return async (req) => {
-    const url = new URL(req.url);
-    if (getConfigValue('controlPlane.openaiCompatible.enabled') !== false) {
-      const pathPrefix = getConfigValue('controlPlane.openaiCompatible.pathPrefix');
-      const response = await dispatchOpenAICompatibleRoutes(req, openAICompatible, typeof pathPrefix === 'string' && pathPrefix.trim() ? pathPrefix : '/v1');
-      if (response) return response;
-    }
-
-    // Creating, ticking or cancelling a batch spends provider money: those
-    // methods are admin-only in the catalog, which gateGatewayBinding enforced
-    // before this point. Listing stays open to any authenticated caller.
-    if (url.pathname.startsWith('/api/batch')) {
-      if (!batch) {
-        return Response.json({ error: 'Batch manager is not available', code: 'BATCH_MANAGER_UNAVAILABLE' }, { status: 503 });
-      }
-      const batchResponse = await dispatchBatchRoutes(req, batch);
-      if (batchResponse) return batchResponse;
-    }
-
-    if (url.pathname.startsWith('/api/cloudflare')) {
-      const adminError = context.requireAdmin(req);
-      if (adminError) return adminError;
-      const cloudflareResponse = await dispatchCloudflareRoutes(req, cloudflare);
-      if (cloudflareResponse) return cloudflareResponse;
-    }
-
-    if (url.pathname === '/mcp' && (req.method === 'POST' || req.method === 'DELETE' || req.method === 'GET')) {
+  const universalMcp = createUniversalHttpMcpHandler(
+    (req) => {
       const authToken = context.extractAuthToken(req);
       const principal = admission.principalOf(req);
       const { workingDirectory, homeDirectory } = context.mcpConfigRoots;
-      const allowedOrigins = new Set(ownBrowserOrigins(context.configManager, context.listenerBinding));
-      const server = new OperatorMcpServer({
+      return new OperatorMcpServer({
         toolSet: CAPABILITY_MCP_TOOL_SET,
         instructions: CAPABILITY_MCP_INSTRUCTIONS,
         prompts: createWorkspaceMcpPromptProvider({ workingDirectory, homeDirectory }),
@@ -244,6 +218,48 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): DaemonRo
           return res.body;
         },
       });
+    },
+    {
+      allowedOrigins: () => new Set(ownBrowserOrigins(context.configManager, context.listenerBinding)),
+      resolveOwnerKey: (req) => admission.principalOf(req)?.principalId,
+    },
+  );
+
+  return async (req) => {
+    const url = new URL(req.url);
+    if (getConfigValue('controlPlane.openaiCompatible.enabled') !== false) {
+      const pathPrefix = getConfigValue('controlPlane.openaiCompatible.pathPrefix');
+      const response = await dispatchOpenAICompatibleRoutes(req, openAICompatible, typeof pathPrefix === 'string' && pathPrefix.trim() ? pathPrefix : '/v1');
+      if (response) return response;
+    }
+
+    // Creating, ticking or cancelling a batch spends provider money: those
+    // methods are admin-only in the catalog, which gateGatewayBinding enforced
+    // before this point. Listing stays open to any authenticated caller.
+    if (url.pathname.startsWith('/api/batch')) {
+      if (!batch) {
+        return Response.json({ error: 'Batch manager is not available', code: 'BATCH_MANAGER_UNAVAILABLE' }, { status: 503 });
+      }
+      const batchResponse = await dispatchBatchRoutes(req, batch);
+      if (batchResponse) return batchResponse;
+    }
+
+    if (url.pathname.startsWith('/api/cloudflare')) {
+      const adminError = context.requireAdmin(req);
+      if (adminError) return adminError;
+      const cloudflareResponse = await dispatchCloudflareRoutes(req, cloudflare);
+      if (cloudflareResponse) return cloudflareResponse;
+    }
+
+    const isMcpUniversalServerRoute =
+      (url.pathname === '/mcp' && (req.method === 'POST' || req.method === 'DELETE' || req.method === 'GET'))
+      || (url.pathname === '/api/mcp' && (req.method === 'POST' || req.method === 'DELETE' || req.method === 'GET'))
+      || (url.pathname === '/mcp/sse' && req.method === 'GET')
+      || (url.pathname === '/api/mcp/sse' && req.method === 'GET')
+      || (url.pathname === '/mcp/messages' && req.method === 'POST')
+      || (url.pathname === '/api/mcp/messages' && req.method === 'POST');
+
+    if (isMcpUniversalServerRoute) {
       const activeTrace = getActiveTraceContext();
       const mcpSpan = platformTracer().enabled && activeTrace?.sampled !== false
         ? platformTracer().startSpan('mcp.http.server', {
@@ -252,7 +268,7 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): DaemonRo
           })
         : null;
       try {
-        const runMcp = () => createStreamableHttpMcpHandler(server, { allowedOrigins })(req);
+        const runMcp = () => universalMcp.handle(req);
         const mcpResponse = await (mcpSpan ? withActiveSpan(mcpSpan, runMcp) : runMcp());
         const statusClass = `${Math.floor(mcpResponse.status / 100)}xx`;
         mcpHttpRequestsTotal.add(1, { mcp_method: httpMethodLabel(req.method), status_class: statusClass });

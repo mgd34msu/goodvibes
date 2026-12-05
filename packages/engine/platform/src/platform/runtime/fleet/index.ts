@@ -51,6 +51,15 @@ export { contractNodeId, contractGroupNodeId, contractUnitNodeId } from './adapt
 export { scheduleNodeId } from './adapters/schedule.js';
 export { codeIndexNodeId } from './adapters/code-index.js';
 export type { CodeIndexProcessSource } from './adapters/code-index.js';
+export {
+  adaptHostedHarness,
+  hostedHarnessNodeId,
+  interruptHostedHarnessNode,
+  isHostedHarnessRaw,
+  killHostedHarnessNode,
+  steerHostedHarnessNode,
+  type HostedHarnessFleetRaw,
+} from './adapters/hosted-harness.js';
 // Observed foreign-agent rows: the render-facing TYPES ship through the type
 // block above (ProcessObserved etc.); the detector/source/adapter VALUES stay
 // daemon-internal (imported directly from ./observed/* and ./adapters/observed.js

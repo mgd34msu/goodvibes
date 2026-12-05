@@ -1,0 +1,257 @@
+/**
+ * Unified types for ToS-safe native CLI harness hosting (T3 Code model).
+ *
+ * GoodVibes hosts official vendor CLI harnesses (Claude Code via the official
+ * `@anthropic-ai/claude-agent-sdk`, Codex CLI via `codex app-server` NDJSON
+ * JSON-RPC, and ACP-native harnesses such as Antigravity `agy acp` and
+ * OpenCode `opencode acp`) while letting each vendor CLI own its own
+ * authentication, storage, and upstream API traffic directly.
+ */
+
+export type HostedHarnessId = 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp';
+
+export type HostedHarnessTransport = 'claude-agent-sdk' | 'codex-app-server' | 'acp';
+
+export type HostedHarnessSessionState =
+  | 'starting'
+  | 'idle'
+  | 'running'
+  | 'awaiting-approval'
+  | 'stopped'
+  | 'failed';
+
+export type HostedHarnessApprovalMode = 'interactive' | 'autonomous';
+
+export type HostedHarnessPermissionMode =
+  | 'ask-me'
+  | 'jev-decides'
+  | 'yolo'
+  | 'plan'
+  | 'just-vibes';
+
+export interface DiscoveredHostedHarness {
+  readonly id: HostedHarnessId;
+  readonly agentId: string;
+  readonly title: string;
+  readonly transport: HostedHarnessTransport;
+  readonly binaryPath: string;
+  readonly args: readonly string[];
+  readonly available: boolean;
+  readonly setupNote?: string | undefined;
+}
+
+export type HostedHarnessApprovalKind = 'command' | 'file-change' | 'tool' | 'permissions';
+
+export interface HostedHarnessApprovalRequest {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly harnessId: HostedHarnessId;
+  readonly kind: HostedHarnessApprovalKind;
+  readonly toolName: string;
+  readonly summary: string;
+  readonly input: Readonly<Record<string, unknown>>;
+  readonly cwd: string;
+  readonly reason?: string | undefined;
+}
+
+export interface HostedHarnessApprovalDecision {
+  readonly approved: boolean;
+  readonly scope?: 'once' | 'session' | undefined;
+  readonly reason?: string | undefined;
+  readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export type HostedHarnessApprovalHandler = (
+  request: HostedHarnessApprovalRequest,
+  signal: AbortSignal,
+) => Promise<HostedHarnessApprovalDecision>;
+
+export type HostedHarnessMcpServerSpec =
+  | {
+      readonly type: 'stdio';
+      readonly command: string;
+      readonly args?: readonly string[] | undefined;
+      readonly env?: Readonly<Record<string, string>> | undefined;
+    }
+  | {
+      readonly type: 'http' | 'sse';
+      readonly url: string;
+      readonly headers?: Readonly<Record<string, string>> | undefined;
+    };
+
+export type HostedHarnessErrorStage = 'setup' | 'spawn' | 'initialize' | 'session' | 'turn';
+
+export type HostedHarnessEvent =
+  | {
+      readonly type: 'session.started';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly threadId?: string | undefined;
+    }
+  | {
+      readonly type: 'turn.started';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly turnId?: string | undefined;
+      readonly prompt: string;
+    }
+  | {
+      readonly type: 'text.delta';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly text: string;
+    }
+  | {
+      readonly type: 'tool.started';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly toolName: string;
+      readonly toolCallId?: string | undefined;
+      readonly summary?: string | undefined;
+    }
+  | {
+      readonly type: 'tool.completed';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly toolName: string;
+      readonly toolCallId?: string | undefined;
+      readonly ok: boolean;
+      readonly summary?: string | undefined;
+    }
+  | {
+      readonly type: 'approval.requested';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly request: HostedHarnessApprovalRequest;
+    }
+  | {
+      readonly type: 'approval.resolved';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly requestId: string;
+      readonly decision: HostedHarnessApprovalDecision;
+    }
+  | {
+      readonly type: 'usage.updated';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly inputTokens?: number | undefined;
+      readonly outputTokens?: number | undefined;
+      readonly cacheReadTokens?: number | undefined;
+      readonly costUsd?: number | undefined;
+    }
+  | {
+      readonly type: 'turn.completed';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly turnId?: string | undefined;
+      readonly output: string;
+      readonly stopReason?: string | undefined;
+    }
+  | {
+      readonly type: 'rate.limited';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly message: string;
+      readonly retryAfterMs?: number | undefined;
+    }
+  | {
+      readonly type: 'session.error';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly stage: HostedHarnessErrorStage;
+      readonly message: string;
+    }
+  | {
+      readonly type: 'session.stopped';
+      readonly sessionId: string;
+      readonly harnessId: HostedHarnessId;
+      readonly at: number;
+      readonly reason?: string | undefined;
+    };
+
+export interface HostedHarnessStartOptions {
+  readonly harness: HostedHarnessId | DiscoveredHostedHarness;
+  readonly cwd: string;
+  readonly title?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly model?: string | undefined;
+  /** Bounded turn cap enforced on delegated and interactive runs. */
+  readonly maxTurns?: number | undefined;
+  /** 'interactive' uses active GoodVibes permission mode; 'autonomous' is for Fleet workers. */
+  readonly approvalMode?: HostedHarnessApprovalMode | undefined;
+  readonly permissionMode?: HostedHarnessPermissionMode | undefined;
+  readonly approvalHandler?: HostedHarnessApprovalHandler | undefined;
+  /** Concise workspace + GoodVibes MCP append context; never replaces vendor system prompt. */
+  readonly systemPromptAppend?: string | undefined;
+  /** Optional GoodVibes local MCP servers to attach to the hosted harness. */
+  readonly mcpServers?: Readonly<Record<string, HostedHarnessMcpServerSpec>> | undefined;
+  /** Optional explicit CLAUDE_CONFIG_DIR (never mutates HOME). */
+  readonly claudeConfigDir?: string | undefined;
+  /** Optional explicit binary path override. */
+  readonly binaryPath?: string | undefined;
+  /** Optional extra environment variables (anti-ban guardrails still apply). */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly onEvent?: ((event: HostedHarnessEvent) => void) | undefined;
+}
+
+export interface HostedHarnessTurnResult {
+  readonly output: string;
+  readonly stopReason?: string | undefined;
+  readonly turnId?: string | undefined;
+}
+
+export interface HostedHarnessSessionSnapshot {
+  readonly id: string;
+  readonly harnessId: HostedHarnessId;
+  readonly transport: HostedHarnessTransport;
+  readonly title: string;
+  readonly binaryPath: string;
+  readonly cwd: string;
+  readonly state: HostedHarnessSessionState;
+  readonly approvalMode: HostedHarnessApprovalMode;
+  readonly startedAt: number;
+  readonly completedAt?: number | undefined;
+  readonly progress?: string | undefined;
+  readonly progressAt?: number | undefined;
+  readonly turnCount: number;
+  readonly maxTurns?: number | undefined;
+  readonly model?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly pendingApproval?: HostedHarnessApprovalRequest | undefined;
+  readonly error?: { readonly stage: HostedHarnessErrorStage; readonly message: string } | undefined;
+}
+
+export interface HostedHarnessSession {
+  readonly id: string;
+  readonly harnessId: HostedHarnessId;
+  readonly transport: HostedHarnessTransport;
+  snapshot(): HostedHarnessSessionSnapshot;
+  prompt(text: string): Promise<HostedHarnessTurnResult>;
+  steer(text: string): { readonly queued: true } | { readonly queued: false; readonly reason: string };
+  interrupt(): Promise<boolean>;
+  stop(): Promise<void>;
+  subscribe(listener: (event: HostedHarnessEvent) => void): () => void;
+}
+
+export interface HostedDiscoveryIo {
+  readonly fileExists: (path: string) => boolean;
+  readonly envPath: () => string;
+  readonly home: () => string;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+}
+
+export const DEFAULT_AUTONOMOUS_MAX_TURNS = 25;
+export const DEFAULT_INTERACTIVE_MAX_TURNS = 100;
+export const MAX_HARNESS_APPEND_PROMPT_CHARS = 1200;

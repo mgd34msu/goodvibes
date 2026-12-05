@@ -27,21 +27,29 @@ afterEach(() => {
   }
 });
 
-async function withSilentCloseWorker<T>(fn: () => Promise<T>): Promise<T> {
+async function withWorkerScript<T>(script: string, fn: () => Promise<T>): Promise<T> {
   const RealWorker = globalThis.Worker;
-  const exitingUrl = URL.createObjectURL(new Blob(['onmessage = () => process.exit(0);'], { type: 'text/javascript' }));
-  class SilentCloseWorker extends RealWorker {
+  const workerUrl = URL.createObjectURL(new Blob([script], { type: 'text/javascript' }));
+  class CustomWorker extends RealWorker {
     constructor(_scriptURL: string | URL, options?: WorkerOptions) {
-      super(exitingUrl, options);
+      super(workerUrl, options);
     }
   }
-  globalThis.Worker = SilentCloseWorker as typeof Worker;
+  globalThis.Worker = CustomWorker as typeof Worker;
   try {
     return await fn();
   } finally {
     globalThis.Worker = RealWorker;
-    URL.revokeObjectURL(exitingUrl);
+    URL.revokeObjectURL(workerUrl);
   }
+}
+
+async function withSilentCloseWorker<T>(fn: () => Promise<T>): Promise<T> {
+  return withWorkerScript('onmessage = () => process.exit(0);', fn);
+}
+
+async function withWedgedWorker<T>(fn: () => Promise<T>): Promise<T> {
+  return withWorkerScript('onmessage = () => {};', fn);
 }
 
 describe('find bounded regex timeouts and worker resilience', () => {
@@ -54,31 +62,36 @@ describe('find bounded regex timeouts and worker resilience', () => {
     expect(resolveFindRegexTimeoutMs({ regexTimeoutMs: 400, remainingBudgetMs: () => 150 })).toBe(150);
   });
 
-  test('find content enforces a bounded regex deadline on pathological patterns with or without timeout_ms', async () => {
+  test('find content enforces a bounded regex deadline on wedged workers with or without timeout_ms', async () => {
     const root = makeTempProject();
-    writeFileSync(join(root, 'trap.txt'), `${'a'.repeat(35)}!\n`, 'utf8');
+    writeFileSync(join(root, 'trap.txt'), 'wedged-pattern line\n', 'utf8');
 
     // Direct content query with explicit regexTimeoutMs (and no timeout_ms) fails cleanly instead of hanging.
     const runtime = new FindRuntimeService({ ripgrep: null });
-    await expect(
-      executeContentQuery(
-        { id: 'q1', mode: 'content', pattern: '^(a+)+$' },
-        {},
-        runtime,
-        root,
-        undefined,
-        { regexTimeoutMs: 120 },
-      ),
-    ).rejects.toBeInstanceOf(RegexAdmissionError);
-
-    // Through createFindTool with low timeout_ms, pathological regex fails cleanly instead of hanging.
-    const findTool = createFindTool(root, null, runtime);
-    const timedOut = await findTool.execute({
-      queries: [{ id: 'q1', mode: 'content', pattern: '^(a+)+$' }],
-      timeout_ms: 150,
+    await withWedgedWorker(async () => {
+      await expect(
+        executeContentQuery(
+          { id: 'q1', mode: 'content', pattern: 'wedged-pattern' },
+          {},
+          runtime,
+          root,
+          undefined,
+          { regexTimeoutMs: 120 },
+        ),
+      ).rejects.toBeInstanceOf(RegexAdmissionError);
     });
+
+    // Through createFindTool with low timeout_ms, a wedged regex worker fails cleanly instead of hanging.
+    const findTool = createFindTool(root, null, runtime);
+    const timedOut = await withWedgedWorker(() =>
+      findTool.execute({
+        queries: [{ id: 'q1', mode: 'content', pattern: 'wedged-pattern' }],
+        timeout_ms: 250,
+      }),
+    );
     expect(timedOut.success).toBe(false);
     expect(timedOut.error ?? '').toContain('find content regex held');
+    expect(timedOut.error ?? '').toContain('exceeded its deadline');
 
     // Through createFindTool with NO timeout_ms, a silently closing Worker fails cleanly instead of hanging.
     writeFileSync(join(root, 'ok.txt'), 'needle line\n', 'utf8');
@@ -101,30 +114,41 @@ describe('find bounded regex timeouts and worker resilience', () => {
 
   test('find files has_content and symbols query enforce bounded regex deadlines under timeout_ms', async () => {
     const root = makeTempProject();
-    writeFileSync(join(root, 'trap.txt'), `${'a'.repeat(35)}!`, 'utf8');
-    writeFileSync(join(root, 'sample.ts'), `export function ${'a'.repeat(35)}x() { return 1; }\n`, 'utf8');
+    writeFileSync(join(root, 'trap.txt'), 'needle line\n', 'utf8');
+    writeFileSync(join(root, 'sample.ts'), 'export function sampleNeedle() { return 1; }\n', 'utf8');
 
     const findTool = createFindTool(root, null, new FindRuntimeService({ ripgrep: null }));
 
-    const filesRes = await findTool.execute({
-      queries: [{ id: 'f1', mode: 'files', patterns: ['trap.txt'], has_content: '^(a+)+$' }],
-      timeout_ms: 150,
+    // Warm code intelligence once so cold tree-sitter WASM init on CI cannot exhaust timeout_ms before queryRegex.test().
+    const warmRes = await findTool.execute({
+      queries: [{ id: 'warm', mode: 'symbols' }],
     });
+    expect(warmRes.success).toBe(true);
+
+    const filesRes = await withWedgedWorker(() =>
+      findTool.execute({
+        queries: [{ id: 'f1', mode: 'files', patterns: ['trap.txt'], has_content: 'needle' }],
+        timeout_ms: 250,
+      }),
+    );
     expect(filesRes.success).toBe(false);
     expect(filesRes.error ?? '').toContain('find files has_content regex held');
     expect(filesRes.error ?? '').toContain('exceeded its deadline');
 
-    const symbolsRes = await findTool.execute({
-      queries: [{ id: 's1', mode: 'symbols', query: '^(a+)+$' }],
-      timeout_ms: 150,
-    });
+    const symbolsRes = await withWedgedWorker(() =>
+      findTool.execute({
+        queries: [{ id: 's1', mode: 'symbols', query: 'sampleNeedle' }],
+        timeout_ms: 250,
+      }),
+    );
     expect(symbolsRes.success).toBe(false);
     expect(symbolsRes.error ?? '').toContain('find symbols query regex held');
+    expect(symbolsRes.error ?? '').toContain('exceeded its deadline');
   });
 
   test('find content checks shouldContinue before scan.finish without falsely reporting unchecked negate files', async () => {
     const root = makeTempProject();
-    writeFileSync(join(root, 'trap.txt'), `${'a'.repeat(35)}!\n`, 'utf8');
+    writeFileSync(join(root, 'trap.txt'), `${'a'.repeat(42)}!\n`, 'utf8');
     const runtime = new FindRuntimeService({ ripgrep: null });
 
     // Budget expires right before scan.finish(): the pathological pattern is never dispatched to the worker.

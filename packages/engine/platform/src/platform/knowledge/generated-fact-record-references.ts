@@ -5,7 +5,8 @@ import { captureNativeGeneratedFactPlanReferences } from './semantic/fact-suppor
 import { createSemanticFactIdentityPlanner, prepareSemanticFactIdentity, type PlannedSemanticFactIdentity, type SemanticFactIdentityPlanner } from './semantic/identity-plan.js';
 import { semanticFactIdentityMetadata, type semanticFactSelector } from './store-semantic-fact-selector.js';
 import { KnowledgeGeneratedFactSupportHeldError as Held, type GeneratedFactSupportPlan, type GeneratedFactSupportReceipt } from './semantic/verification/types.js';
-import { hasKnowledgeNodePublication, knowledgeNodePublicationGeneration, type KnowledgeStore } from './store.js';
+import { getNativeNodePublicationGeneration, hasNativeNodePublication } from './store-native-lifecycle.js';
+import type { KnowledgeStore } from './store.js';
 import type { KnowledgeNodeRecord } from './types.js';
 
 const nativeApply = Reflect.apply, nativeFreeze = Object.freeze;
@@ -48,7 +49,7 @@ export function prepareGeneratedFactIdentity(store: KnowledgeStore, input: Param
 export function retainGeneratedFactRecordReferences(store: KnowledgeStore, record: KnowledgeNodeRecord,
   plans: readonly GeneratedFactSupportPlan[], previous?: KnowledgeNodeRecord, identity?: GeneratedFactIdentity): void {
   if (plans.length === 0 || store.getNode(record.id) !== record || record.kind !== 'fact'
-    || !hasKnowledgeNodePublication(store, record, previous)) throw new Held('stale');
+    || !hasNativeNodePublication(store, record, previous)) throw new Held('stale');
   const native = plans.map(plan => captureNativeGeneratedFactPlanReferences(store, plan));
   if (native.some(plan => plan.claimId !== record.id)) throw new Held('stale');
   const prior = previous ? privateMapGet(records, previous) : undefined;
@@ -58,7 +59,7 @@ export function retainGeneratedFactRecordReferences(store: KnowledgeStore, recor
   generated?.assertCurrent();
   if (!generated && !prior) throw new Held('stale');
   for (const plan of native) plan.assertCurrent();
-  const generation = knowledgeNodePublicationGeneration(store, record, previous);
+  const generation = getNativeNodePublicationGeneration(store, record, previous);
   if (generation === null) throw new Held('stale');
   const original = captureStrictJudgmentJson(record);
   const support = Object.getOwnPropertyDescriptor(original.metadata, 'generatedFactSupport')?.value as unknown;

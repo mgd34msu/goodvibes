@@ -6,8 +6,12 @@ import type { SettingsScreenProgram } from '@goodvibes/engine/terminal-shell/pla
 import { openTtsProviderPicker, openTtsVoicePicker } from '../input/tts-settings-actions.ts';
 import { openThemePicker } from '../input/theme-settings-actions.ts';
 import { modelPickerCatalogServices } from '@goodvibes/engine/terminal-shell/model-picker-targets';
-import { createCommonShellUiOpeners } from '@goodvibes/engine/terminal-shell/shell-ui-openers';
-import { runPickedCommand } from '@goodvibes/engine/terminal-shell/command-registry';
+import {
+  buildPaletteShortcuts,
+  createCommandPaletteOpener,
+  createCommonShellUiOpeners,
+  createWiredSettingsScreenProgram,
+} from '@goodvibes/engine/terminal-shell/shell-ui-openers';
 import {
   buildConversationModelPickerTargets,
   modelPickerTargetLabel,
@@ -34,16 +38,11 @@ import type { SecretsManager } from '@goodvibes/engine/platform/platform/config'
 import type { MemoryEmbeddingProviderRegistry } from '@goodvibes/engine/platform/platform/state';
 import type { ServiceInspectionQuery } from '@/runtime/index.ts';
 import type { EmbeddingProviderPickerEntry, ModelPickerTargetInfo } from '../input/model-picker.ts';
-import { openCommandPaletteOn, type PaletteShortcut } from '@goodvibes/engine/terminal-shell/command-palette';
-import type { KeybindingsManager } from '../input/keybindings.ts';
 import { AGENT_VIEW_NAMES, CHANGES_VIEW_NAMES } from '../input/views.ts';
 import { confirmThrough } from '../input/confirm-dialog.ts';
 import { categorizeBuiltinCommands } from '../input/commands.ts';
 import { syncServiceSettingToPlatform } from './service-settings-sync.ts';
 import { takeAppliedThemeMessage } from '../renderer/theme-mode-config.ts';
-import { routeSettingWrites } from '@goodvibes/engine/terminal-shell/settings-writes';
-import { runDaemonCapability } from '@goodvibes/engine/terminal-shell/command-actions';
-import { isSecretConfigKey } from '@goodvibes/engine/platform/platform/config';
 import { capabilityBinding } from '../input/commands/capability-binding.ts';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { buildFirstOpenItems, decodeFirstOpenChoice, readFolderTrustFacts, selfRecordWorkspaceRegistration } from '../cli/tui-startup.ts';
@@ -285,38 +284,27 @@ export function wireShellUiOpeners(options: WireShellUiOpenersOptions): WiredShe
     render();
   };
 
-  // A setting this app's own pickers and switches change goes through the daemon's settings.set (settings-writes.ts).
-  routeSettingWrites(async (ctx, key, value) => {
-    await runDaemonCapability('settings.set', { key, value: isSecretConfigKey(key) ? String(value ?? '') : JSON.stringify(value ?? '') }, ctx as CommandContext, capabilityBinding);
-  });
-  // The settings screen both programs show (terminal-shell settings-screen), opened through the places
-  // (interactive.ts sets openSettingsModal once they are wired): what this app keeps and the pickers it draws.
-  const settings: SettingsScreenProgram = {
+  const settings = createWiredSettingsScreenProgram({
     program: 'tui',
     configManager,
     featureFlags,
     mcpRegistry,
-    subscriptions: { manager: subscriptionManager, services: serviceRegistry },
-    // Only the providers this runtime registered, as the model picker lists them.
-    models: () => providerRegistry.getSelectableModels().filter((model) => providerRegistry.has(model.provider))
-      .map((model) => ({ id: model.id, provider: model.provider, displayName: model.displayName })),
+    subscriptionManager,
+    serviceRegistry,
+    providerRegistry,
+    capabilityBinding,
     pickers: {
       theme: (context) => openThemePicker(context as CommandContext),
       ttsProvider: (context) => openTtsProviderPicker(context as CommandContext),
       ttsVoice: (context) => openTtsVoicePicker(context as CommandContext),
     },
-    afterChange: (change) => {
-      // A theme change was applied by the start-up theme subscription
-      // (renderer/terminal-bg-probe.ts); this only reports what it did.
-      const themeMessage = takeAppliedThemeMessage(String(change.key));
-      if (themeMessage !== undefined) return { message: themeMessage };
+    takeAppliedThemeMessage,
+    onAfterNonThemeChange: (change) => {
       const builtinSetting = configManager.getSchema().find((setting) => setting.key === change.key);
       if (!builtinSetting) return;
-      // This machine's service follows a change of the service settings (installed, started, stopped, removed):
-      // the daemon keeps the setting, and this app does the service manager's part, after the daemon took it.
       return syncServiceSettingToPlatform({ configManager, workingDirectory, homeDirectory }, { ...change, key: builtinSetting.key });
     },
-  };
+  });
 
   // Open a config-modal surface by name (or by an old name that redirects to
   // one, e.g. 'accounts' opens 'providers-modal'). Surfaces are registered in
@@ -365,43 +353,18 @@ export function wireShellUiOpeners(options: WireShellUiOpenersOptions): WiredShe
   // A described command's guided panel (command-actions/panel.ts) is a kit modal on the same stack.
   commandContext.pushSurfaceModal = (modal) => input.surfaceModals.push(modal);
 
-  commandContext.openCommandPalette = () => {
-    // Built live from the command registry when it opens; category labels come
-    // from the same source the generated docs use (getCommandCategoryMap).
-    openCommandPaletteOn({
-      modals: input.surfaceModals,
-      // The listed commands only: an unlisted one (it opens its place) is typed, never offered.
-      commands: () => input.commandRegistry?.getVisible(),
-      categories: getCommandCategoryMap,
-      extraKeywords: PALETTE_VIEW_KEYWORDS,
-      // The keyboard shortcuts, the list's last group, from the live key table.
-      shortcuts: () => paletteShortcuts(commandContext.workspace?.keybindingsManager),
-      describe: (id) => (id === 'model' ? commandContext.session.runtime.model || undefined : undefined),
-      // Suggested's counts, kept beside input history, and only where history is kept.
-      usageFile: configManager.get('behavior.saveHistory') === false ? undefined : commandContext.workspace?.shellPaths?.resolveUserPath(GOODVIBES_TUI_SURFACE_ROOT, 'palette-usage.json'),
-      // A command gone since the palette opened, or one that refuses, says so like a typed one.
-      run: (name, args) => runPickedCommand(commandContext.executeCommand, name, [...args], (message) => commandContext.print(message)),
-      fill: (name) => {
-        // The command and a trailing space so the inline args hint shows what it wants.
-        input.prompt = `/${name} `;
-        input.cursorPos = input.prompt.length;
-        input.commandMode = true;
-        input.autocomplete?.reset();
-        commandContext.focusPrompt?.();
-      },
-      render,
-    });
-  };
+  commandContext.openCommandPalette = createCommandPaletteOpener({
+    input,
+    commandContext,
+    configManager,
+    surfaceRoot: GOODVIBES_TUI_SURFACE_ROOT,
+    categories: getCommandCategoryMap,
+    extraKeywords: PALETTE_VIEW_KEYWORDS,
+    shortcuts: () => buildPaletteShortcuts(commandContext.workspace?.keybindingsManager, shortcutGroups),
+    describe: (id) => (id === 'model' ? commandContext.session.runtime.model || undefined : undefined),
+    render,
+  });
 
   wireViewOpeners({ commandContext, input, views, viewPanelAdapter, render });
   return { settings };
-}
-
-/** Every row of the shortcut groups, as the help palette lists them. */
-function paletteShortcuts(keybindingsManager: KeybindingsManager | undefined): readonly PaletteShortcut[] {
-  if (!keybindingsManager) return [];
-  return [
-    ...shortcutGroups(keybindingsManager).flatMap((group) => group.items.map(([key, description]) => ({ key, description }))),
-    { key: 'keybindings.json', description: 'Change any key in its file', detail: `Edit ${keybindingsManager.getConfigPath()}: { "action": { "key": "x", "ctrl": true } }.` },
-  ];
 }

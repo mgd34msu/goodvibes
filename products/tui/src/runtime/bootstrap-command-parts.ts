@@ -1,12 +1,15 @@
 import {
+  createDaemonContextWindowSetter,
+  projectCommandClientsSection,
+  projectCommandExtensionsBase,
+  projectCommandPlatformBase,
+  projectCommandProviderServices,
   projectCommandSessionSection,
   projectCommandWorkspaceSection,
-  projectCommandClientsSection,
 } from '@goodvibes/engine/terminal-shell/bootstrap-command-context';
 import { createBootstrapActionBase } from '@goodvibes/engine/terminal-shell/bootstrap-command-actions';
 import { createModelSelectionAction } from '@goodvibes/engine/terminal-shell/model-selection-action';
 import { createDaemonVerbCaller } from './client/operator-endpoint.ts';
-import { projectCommandProviderServices } from '@goodvibes/engine/terminal-shell/bootstrap-command-context';
 import { EvalRegistry } from '@goodvibes/engine/platform/platform/observe';
 import { activeTokens } from '../renderer/theme.ts';
 import { getConfigSnapshot } from '@goodvibes/engine/platform/platform/config';
@@ -206,15 +209,21 @@ export function createBootstrapCommandActions(
     ...createBootstrapActionBase(options, {
       unwiredMessage: (name) => `commandContext.${name} was called before the shell bridge was attached in main.ts`,
       completeModelSelection: createModelSelectionAction(
-        { providerRegistry, configManager, conversation, runtime, requestRender, completeModelSelectionSideEffect,
+        {
+          providerRegistry,
+          configManager,
+          conversation,
+          runtime,
+          requestRender,
+          completeModelSelectionSideEffect,
           // A context window size chosen in the picker is the daemon's, for every program (capabilities/builtin/context-windows.ts).
-          setContextWindow: async (registryKey, tokens) => {
-            const homeDirectory = configManager.getHomeDirectory();
-            if (!homeDirectory) throw new Error('this app has no home folder to find its daemon from');
-            const answer = await createDaemonVerbCaller({ configManager, homeDirectory }).invoke<{ readonly text?: string }>('capabilities.run',
-              { id: 'context.set-window', inputs: { size: String(tokens), model: registryKey }, program: 'tui', model: registryKey }, { explicitUserRequest: true });
-            return answer.text ?? '';
-          } },
+          setContextWindow: createDaemonContextWindowSetter({
+            program: 'tui',
+            missingHomeMessage: 'this app has no home folder to find its daemon from',
+            getHomeDirectory: () => configManager.getHomeDirectory(),
+            createVerbCaller: (homeDirectory) => createDaemonVerbCaller({ configManager, homeDirectory }),
+          }),
+        },
         {
           setToolEnabled: () => configManager.setDynamic('tools.llmEnabled' as never, true),
           effortModel: (model) => toEffortModel(model),
@@ -319,19 +328,11 @@ export function createBootstrapCommandPlatformSection(
   shellServices: BootstrapCommandShellServices,
 ): BootstrapCommandPlatformSection {
   return {
-    config: getConfigSnapshot(options.configManager),
-    configManager: options.configManager,
+    ...projectCommandPlatformBase(options, getConfigSnapshot(options.configManager), shellServices.platform),
     ...(options.pairingTokens ? { pairingTokens: options.pairingTokens } : {}),
-    ...(options.devices ? { devices: options.devices } : {}),
     featureFlagManager: options.featureFlagManager,
-    voiceProviderRegistry: options.voiceProviderRegistry,
-    voiceService: options.voiceService,
-    voiceSetup: options.voiceSetup,
-    runtimeStore: options.runtimeStore,
     webSearchService: options.webSearchService,
     mediaProviders: options.mediaProviders,
-    artifactStore: options.artifactStore,
-    ...shellServices.platform,
   };
 }
 
@@ -344,10 +345,7 @@ export function createBootstrapCommandExtensionsSection(
   shellServices: BootstrapCommandShellServices,
 ): BootstrapCommandExtensionSection {
   return {
-    toolRegistry: options.toolRegistry,
-    mcpRegistry: options.mcpRegistry,
-    hookDispatcher: options.hookDispatcher ?? shellServices.hookDispatcher,
-    ...shellServices.extensions,
+    ...projectCommandExtensionsBase(options, shellServices),
     // One read model per command context, shared by /eval run, gate and compare.
     evalRegistry: new EvalRegistry(),
   };

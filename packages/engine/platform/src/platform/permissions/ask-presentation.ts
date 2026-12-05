@@ -14,7 +14,7 @@
  */
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 import { toolActivityFallback, toolCallActivity } from '@goodvibes/engine/contracts';
-import { toolActivityOf, toolDescriptionOf } from '../tools/registry.js';
+import { toolActivityOf, toolDescriptionOf } from '../tools/tool-words.js';
 import { extractHostname } from '../tools/fetch/trust-tiers.js';
 import { extractPathArgs } from '../runtime/permissions/rules/path-scope.js';
 import { changesMcpTrust, ownerOnlyWords, type OwnerOnlyKind } from '../gate/classify.js';

@@ -11,7 +11,7 @@ import { resolveGoodVibesDaemonHome } from '../config/goodvibes-home.js';
 import { recordInstalledProgramHashes } from '../daemon/program-hashes.js';
 import { logger } from '../utils/logger.js';
 import { applyVerifiedUpdate, CHECKSUM_MANIFEST_NAME, parseChecksumFile, rollbackKeptPrevious, sha256, UpdateTransactionError,
-  verifyChecksum, withUpdateCancellation, type DaemonCurrentReader, type UpdateFetchLike, type UpdateRequestOptions } from './self-update.js';
+  verifyChecksum, withUpdateCancellation, type DaemonCurrentReader, type UpdateFetchLike, type UpdateRequestOptions } from './self-update-core.js';
 import { assertStagedClientReaderCompatible } from './client-reader-update.js';
 import { captureUpdateFileIo, observesUpdateFiles, realUpdateFileIo, retainNativeUpdateDirectory, type UpdateFileIo } from './update-file-io.js';
 import { NativeDirectoryUpdateError, prepareNativeDirectoryRollback, prepareNativeUpdateDirectory, retainNativeUpdateTree, type NativeUpdateDirectory } from './update-directories.js';

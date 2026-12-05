@@ -11,7 +11,7 @@ import {
 import {
   HOME_ASSISTANT_DEFAULT_EVENT_TYPE,
   HOME_ASSISTANT_WEBHOOK_PATH,
-} from './homeassistant.js';
+} from './homeassistant-constants.js';
 import { daemonSecretKeyFor } from '../../config/daemon-secret-keys.js';
 
 /** On a public ntfy server the topic name is the only secret, so an empty topic gets an unguessable one. */

@@ -5,7 +5,7 @@ import { KnowledgeGeneratedFactSupportHeldError } from './semantic/verification/
 import { captureOwnedJson } from '../gate/judgment-input.js';
 import { captureStrictJudgmentJson } from '../gate/judgment-result.js';
 import { knowledgeJudgmentRepresentation, sameKnowledgeRecord } from './store-record-representation.js';
-import { hasKnowledgeNodePublication, knowledgeNodePublicationGeneration } from './store.js';
+import { getNativeNodePublicationGeneration, hasNativeNodePublication } from './store-native-lifecycle.js';
 import { createSemanticNodeIdentityPlanner, prepareSemanticNodeIdentity, type SemanticNodeIdentityPlanner } from './semantic/node-identity-plan.js';
 import { semanticNodeScopeMatches, type SemanticNodeSelector } from './store-semantic-node-selector.js';
 
@@ -37,8 +37,8 @@ export function prepareGeneratedKnowledgeNodeIdentity(store: KnowledgeStore,
     retain(record: KnowledgeNodeRecord): void {
     identity.assertCurrent();
     if (record.id !== id || !semanticNodeScopeMatches(record, identity.selector) || store.getNode(id) !== record
-      || !hasKnowledgeNodePublication(store, record, previous)) throw new KnowledgeGeneratedFactSupportHeldError('stale');
-    const generation = knowledgeNodePublicationGeneration(store, record, previous);
+      || !hasNativeNodePublication(store, record, previous)) throw new KnowledgeGeneratedFactSupportHeldError('stale');
+    const generation = getNativeNodePublicationGeneration(store, record, previous);
     if (generation === null) throw new KnowledgeGeneratedFactSupportHeldError('stale');
     writeNativeReference(nodeIdentities, record, Object.freeze({ store, snapshot: captureReferenceRecord(record), generation }));
   } });

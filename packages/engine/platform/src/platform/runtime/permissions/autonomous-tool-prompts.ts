@@ -16,25 +16,14 @@ export interface AutonomousToolPromptHost extends ExternalPermissionHost {
 }
 export { admitLocalhostFetch } from './autonomous-localhost-fetch.js';
 
-interface OwnedAnswer { claim(): void; close(): void }
-const answers = new WeakMap<ExecPromptAnswer, OwnedAnswer>();
-/** Exact object identity prevents copied/decorated responses becoming legacy answers. */
-export function commitExecPromptAnswer(answer: ExecPromptAnswer, assertCurrent: () => void = () => {}): void {
-  const owner = answers.get(answer);
-  if (!owner && currentExternalOperationSource()) throw new Error('Autonomous terminal response has no owned admission');
-  assertCurrent(); owner?.claim(); assertCurrent();
-}
-export function discardExecPromptAnswer(answer: ExecPromptAnswer): void { answers.get(answer)?.close(); }
-/**
- * An answer the person typed into the `exec:prompt` ask. The person's own answer
- * is its authority, so it is owned with nothing further to claim, and is accepted
- * inside a model's run as well as outside one.
- */
-export function personExecPromptAnswer(text: string): ExecPromptAnswer {
-  const answer = Object.freeze({ answered: true, text });
-  answers.set(answer, { claim() {}, close() {} });
-  return answer;
-}
+import {
+  commitExecPromptAnswer,
+  discardExecPromptAnswer,
+  personExecPromptAnswer,
+  registerExecPromptAnswer,
+} from './exec-prompt-answers.js';
+
+export { commitExecPromptAnswer, discardExecPromptAnswer, personExecPromptAnswer };
 
 export async function answerExecPrompt(host: AutonomousToolPromptHost, ask: ExecPromptAsk,
   execution?: ExecPromptExecution): Promise<ExecPromptAnswer> {
@@ -81,7 +70,7 @@ export async function answerExecPrompt(host: AutonomousToolPromptHost, ask: Exec
     if (!admission.result.approved) return { answered: false };
     const owned = admission;
     const answer = Object.freeze({ answered: true, text });
-    answers.set(answer, { claim() { assertCurrent(); owned.claim(); }, close() { owned.close(); opened.close(); } });
+    registerExecPromptAnswer(answer, { claim() { assertCurrent(); owned.claim(); }, close() { owned.close(); opened.close(); } });
     transferred = true;
     return answer;
   } catch (error) { logAdmissionFailure('terminal prompt', error); return { answered: false }; }

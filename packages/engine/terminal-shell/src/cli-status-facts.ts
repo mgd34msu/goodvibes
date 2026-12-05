@@ -6,8 +6,10 @@ import { SubscriptionManager, decisionModelSet, decisionModelSettings, getBuilti
 import { getBuiltinProviderEnvVars } from '@goodvibes/engine/platform/platform/config/provider-credential-catalog';
 import { describePermissionModeInForce, type PermissionModeInForce } from '@goodvibes/engine/platform/platform/permissions';
 import { gatePresetLabel } from '@goodvibes/engine/platform/platform/gate/presets';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { resolveGoodVibesDaemonHome } from '@goodvibes/engine/platform/platform/config';
+import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/daemon/lifecycle-marker';
 import { builtinProviderNames, resolveSavedModelInUse } from '@goodvibes/engine/platform/platform/providers/provider-names';
 import { readCustomProviderNames } from '@goodvibes/engine/platform/platform/providers/custom-provider-files';
 import { loadPersistedProviders } from '@goodvibes/engine/platform/platform/discovery/persisted-providers';
@@ -247,4 +249,153 @@ export function describeCliSignIns(facts: CliProviderSignInFacts): string {
   return variable
     ? `no subscription and no ${variable} in the environment. If you stored a key as a secret, the app uses it (this report does not read stored keys); otherwise sign in with: export ${variable}=<key>, or store it with "Store a secret" in the app (Permissions and safety, Secrets)`
     : `no subscription found for ${provider}. If you stored a key as a secret, the app uses it (this report does not read stored keys); otherwise store it with "Store a secret" in the app (Permissions and safety, Secrets)`;
+}
+
+export interface CliAuthStatus {
+  readonly userStorePath: string;
+  readonly userStorePresent: boolean;
+  readonly bootstrapCredentialPath: string;
+  readonly bootstrapCredentialPresent: boolean;
+  readonly operatorTokenPath: string;
+  readonly operatorTokenPresent: boolean;
+}
+
+export interface CliJudgmentDriftStatus {
+  readonly state: 'active' | 'clear' | 'none';
+  readonly fingerprint: string | null;
+  readonly updatedAt: number | null;
+  readonly path: string | null;
+}
+
+function parseDriftUpdatedAt(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/** Read the daemon's persisted Jev statistical drift alert state without modifying disk. */
+export function readPersistedJudgmentDriftStatus(
+  configManager: Partial<Pick<ConfigManager, 'getControlPlaneConfigDir'>>,
+  homeDirectory: string,
+): CliJudgmentDriftStatus {
+  const candidates = new Set<string>();
+  const daemonHome = resolveGoodVibesDaemonHome(homeDirectory);
+  const isolatedDaemonHome = Boolean(process.env['GOODVIBES_DAEMON_HOME']?.trim())
+    && !process.env['GOODVIBES_HOME']?.trim();
+  if (isolatedDaemonHome) {
+    // When GOODVIBES_DAEMON_HOME is set without GOODVIBES_HOME, the daemon writes exclusively
+    // under daemonHome; never fall back to the unrelated login homeDirectory.
+    candidates.add(join(daemonHome, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(daemonHome, 'control-plane', 'judgment-drift-state.json'));
+  } else {
+    // When GOODVIBES_HOME is set (even alongside GOODVIBES_DAEMON_HOME), the daemon writes
+    // exclusively under GOODVIBES_HOME (homeDirectory/configDir); never read stale files
+    // from an unrelated GOODVIBES_DAEMON_HOME.
+    const configDir = configManager.getControlPlaneConfigDir?.();
+    if (configDir) candidates.add(join(configDir, 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(homeDirectory, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(homeDirectory, '.goodvibes', 'daemon', 'control-plane', 'judgment-drift-state.json'));
+    candidates.add(join(homeDirectory, '.goodvibes', 'control-plane', 'judgment-drift-state.json'));
+  }
+
+  let authoritative: CliJudgmentDriftStatus | null = null;
+  for (const path of candidates) {
+    try {
+      if (!existsSync(path)) continue;
+      const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+      if (typeof parsed !== 'object' || parsed === null || !('lastAlertedFingerprint' in parsed)) continue;
+      const record = parsed as { lastAlertedFingerprint?: unknown; updatedAt?: unknown };
+      const fingerprint = typeof record.lastAlertedFingerprint === 'string' && record.lastAlertedFingerprint.trim().length > 0
+        ? record.lastAlertedFingerprint.trim()
+        : null;
+      const updatedAt = parseDriftUpdatedAt(record.updatedAt);
+      const current: CliJudgmentDriftStatus = fingerprint !== null
+        ? { state: 'active', fingerprint, updatedAt, path }
+        : { state: 'clear', fingerprint: null, updatedAt, path };
+      if (authoritative === null) {
+        authoritative = current;
+      } else if (
+        current.updatedAt !== null
+        && (authoritative.updatedAt === null || current.updatedAt > authoritative.updatedAt)
+      ) {
+        authoritative = current;
+      }
+    } catch {
+      // Unreadable or malformed file; try remaining candidates without failing status/doctor.
+    }
+  }
+  return authoritative ?? { state: 'none', fingerprint: null, updatedAt: null, path: null };
+}
+
+/** Human-readable line describing the persisted Jev statistical drift state. */
+export function describeJudgmentDriftStatus(drift: CliJudgmentDriftStatus): string {
+  const at = drift.updatedAt !== null ? new Date(drift.updatedAt).toISOString() : 'unknown time';
+  if (drift.state === 'active') {
+    return `active alert recorded (${at}; fingerprint: ${drift.fingerprint}) — run "bun run observe:report" to inspect full calibration metrics`;
+  }
+  if (drift.state === 'clear') {
+    return `clear (last updated ${at})`;
+  }
+  return 'none recorded (run "bun run observe:report" for calibration metrics)';
+}
+
+export interface SharedDoctorFinding {
+  readonly id: string;
+  readonly area: 'judgment' | 'secrets';
+  readonly severity: 'warning' | 'risk';
+  readonly summary: string;
+  readonly cause: string;
+  readonly impact: string;
+  readonly action: string;
+}
+
+/** Doctor finding emitted when a persisted Jev statistical drift alert is active. */
+export function buildJudgmentDriftFinding(drift: CliJudgmentDriftStatus): (SharedDoctorFinding & { readonly area: 'judgment'; readonly severity: 'warning' }) | null {
+  if (drift.state !== 'active') return null;
+  const recordedAt = drift.updatedAt !== null ? new Date(drift.updatedAt).toISOString() : 'unknown time';
+  return {
+    id: 'judgment-statistical-drift',
+    area: 'judgment',
+    severity: 'warning',
+    summary: 'Active decision-model statistical calibration drift alert recorded.',
+    cause: `Persisted drift alert (${recordedAt}) in ${drift.path ?? 'control-plane/judgment-drift-state.json'}: ${drift.fingerprint ?? 'unknown fingerprint'}.`,
+    impact: 'Jev decision-model calibration (ECE, Brier score, rolling accuracy floor, or model-alias stability) has degraded from expected baselines.',
+    action: 'Run "bun run observe:report" to inspect per-battery drift metrics and verify the configured decision model and fallbacks.',
+  };
+}
+
+/** Doctor finding emitted when `storage.secretPolicy === 'plaintext_allowed'`. */
+export function buildPlaintextSecretsFinding(
+  impact: string,
+): SharedDoctorFinding & { readonly area: 'secrets'; readonly severity: 'risk' } {
+  return {
+    id: 'plaintext-secrets-allowed',
+    area: 'secrets',
+    severity: 'risk',
+    summary: 'Plaintext secret storage is allowed.',
+    cause: 'storage.secretPolicy is plaintext_allowed.',
+    impact,
+    action: 'Use Require secure storage or Use secure storage when available for normal operation.',
+  };
+}
+
+/** Format a doctor finding into the standard 4-line bullet block. */
+export function formatCliDoctorFindingLines(finding: {
+  readonly severity: string;
+  readonly area: string;
+  readonly id: string;
+  readonly summary: string;
+  readonly cause: string;
+  readonly impact: string;
+  readonly action: string;
+}): readonly string[] {
+  return [
+    `  - [${finding.severity}:${finding.area}:${finding.id}] ${finding.summary}`,
+    `    cause: ${finding.cause}`,
+    `    impact: ${finding.impact}`,
+    `    action: ${finding.action}`,
+  ];
 }

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { normalizePermissionMode, type GatePresetName } from './presets.js';
 
 const executionMode = new AsyncLocalStorage<{ readonly mode: GatePresetName; readonly assertCurrent: (() => void) | undefined; readonly retainedCurrent: (() => void) | undefined; active: boolean; checking: boolean }>();
-export { isInvocationAdmitted } from '../tools/registry.js';
+export { isInvocationAdmitted } from '../tools/registry-execution-proof.js';
 
 export interface ExecutionModeOwner {
   getMode(): GatePresetName;

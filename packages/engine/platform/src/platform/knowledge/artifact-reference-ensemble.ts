@@ -8,7 +8,8 @@ import type { ArtifactOriginalObservation } from '../artifacts/types.js';
 import { artifactOriginalId, artifactOriginalOwner, removeOriginalArtifact, tryAcquireArtifactPublication, inspectGeneratedArtifactCleanupCandidates, type ArtifactStore, type ArtifactPublicationLease } from '../artifacts/store.js';
 import { captureExistingDirectory } from '../utils/atomic-json-store.js';
 import { KNOWLEDGE_FAMILY_DB_FILE } from './store-config.js';
-import { captureKnowledgeArtifactReferenceOwner, type KnowledgeStore } from './store.js';
+import { captureNativeArtifactReferenceOwner } from './store-native-lifecycle.js';
+import type { KnowledgeStore } from './store.js';
 import { createInactiveArtifactReferenceOwner } from './inactive-artifact-reference-owner.js';
 import type { KnowledgeArtifactReferenceOwner } from './artifact-reference-owner.js';
 
@@ -39,7 +40,7 @@ export function configureKnowledgeArtifactReferences(options: {
 }): void {
   const artifactStore = options.artifactStore, controlPlaneDirectory = options.controlPlaneDirectory, stores = [...options.stores];
   const directory = captureExistingDirectory(controlPlaneDirectory);
-  const active = stores.map(store => ({ store, owner: captureKnowledgeArtifactReferenceOwner(store) }));
+  const active = stores.map(store => ({ store, owner: captureNativeArtifactReferenceOwner(store) }));
   if (!active.length || apply(weakGet, artifactEnsembles, [artifactStore])) throw new Error('Knowledge artifact reference ensemble is already bound or unavailable.');
   const files = Object.values(KNOWLEDGE_FAMILY_DB_FILE).map(file => join(resolve(controlPlaneDirectory), file));
   const selected = new Set<KnowledgeStore>(), owners: KnowledgeArtifactReferenceOwner[] = [];

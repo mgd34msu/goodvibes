@@ -1,4 +1,4 @@
-import { markCapturedInputPath } from './input-authority.js';
+import { markCapturedInputPath } from './captured-input-roots.js';
 /**
  * Local, content-addressed contract input. Membership grants no read or
  * transmission permission.

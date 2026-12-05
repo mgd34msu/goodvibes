@@ -1,4 +1,4 @@
-import { DEFAULT_MEMORY_EMBEDDING_DIMS } from './memory-embeddings.js';
+import { MEMORY_VECTOR_DIMS as DEFAULT_MEMORY_EMBEDDING_DIMS } from './embedding-dims.js';
 import { WELL_KNOWN_LOCAL_ENDPOINTS } from '../providers/well-known-endpoints.js';
 import { summarizeError } from '../utils/error-display.js';
 import type {

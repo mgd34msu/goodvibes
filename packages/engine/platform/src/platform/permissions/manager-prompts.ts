@@ -18,26 +18,11 @@ import { buildCallFacts, directoryHere, getCategory, ownerDeniesTool } from './m
 import { neverRunMatch, neverRunResult, rememberedRulesHere, rememberReply, ruleFactOf } from './manager-rules.js';
 import { queuedForOwner } from './manager-safety.js';
 import { sessionOfCheck, TOOL_CONFIG_KEYS, type ManagerDependencies, type ManagerSharedState } from './manager-types.js';
+import { clearPreToolHookNote, rememberNestedPreToolNote, takePreToolHookNote } from './pre-tool-hook-notes.js';
 import type { PermissionExecutionOptions } from './prompt.js';
 import type { PermissionCategory, PermissionCheckResult } from './types.js';
 
-const MAX_NESTED_PRE_TOOL_NOTES = 512;
-const nestedPreToolNotes = new Map<string, string>();
-
-function rememberNestedPreToolNote(callId: string, note: string): void {
-  if (nestedPreToolNotes.has(callId)) nestedPreToolNotes.delete(callId);
-  nestedPreToolNotes.set(callId, note);
-  while (nestedPreToolNotes.size > MAX_NESTED_PRE_TOOL_NOTES) {
-    const oldest = nestedPreToolNotes.keys().next().value;
-    if (oldest === undefined) break;
-    nestedPreToolNotes.delete(oldest);
-  }
-}
-
-/** Drop any stored Pre:tool additionalContext note when a nested call is denied, aborted, or exits early. */
-export function clearPreToolHookNote(callId: string): void {
-  nestedPreToolNotes.delete(callId);
-}
+export { clearPreToolHookNote };
 
 async function decideHookChange(
   deps: ManagerDependencies,
@@ -341,7 +326,7 @@ export async function preToolHooks(
   readonly ask?: string;
   readonly additionalContext?: string | undefined;
 }> {
-  nestedPreToolNotes.delete(callId);
+  clearPreToolHookNote(callId);
   const dispatcher = deps.hookDispatcher;
   if (!dispatcher) return { args };
   let result: Awaited<ReturnType<HookDispatcher['fire']>>;
@@ -391,8 +376,7 @@ export async function postToolHooks(
   readonly output?: string | undefined;
   readonly error?: string | undefined;
 }> {
-  const preNote = nestedPreToolNotes.get(callId);
-  if (preNote !== undefined) nestedPreToolNotes.delete(callId);
+  const preNote = takePreToolHookNote(callId);
   const dispatcher = deps.hookDispatcher;
   const phase = result.success ? 'Post' : 'Fail';
   const effects = [getCategory(toolName, args)];

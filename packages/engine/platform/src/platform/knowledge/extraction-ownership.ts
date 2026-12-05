@@ -3,11 +3,14 @@ import { isClassicOperation } from '../runtime/decision-policy.js';
 import { captureJudgmentPort, type JudgmentPortCapture } from '@goodvibes/engine/errors';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { KnowledgeIngestOwnership } from './ingest-context.js';
-import { KnowledgeExtractionJudgmentHoldError } from './extraction-policy.js';
 import { prepareRepairJudgmentResult } from './semantic/web-gap-repair/admission.js';
 import { KnowledgeEntityAliasHoldError } from './entity-aliases.js';
-import { KnowledgeIngestStoppedError, type KnowledgeIngestStopReason } from './ingest-stopped.js';
-import { KnowledgeSourceQualityHeldError } from './source-quality.js';
+import {
+  KnowledgeExtractionJudgmentHoldError,
+  KnowledgeIngestStoppedError,
+  type KnowledgeIngestStopReason,
+} from './ingest-stopped.js';
+import { KnowledgeSourceQualityHeldError } from './source-quality-types.js';
 import { HomeGraphPagePriorityHeldError } from './home-graph/page-priority.js';
 import { HomeGraphQualityHeldError } from './home-graph/quality/types.js';
 import { KnowledgeUriCanonicalizationHeldError } from './uri-canonicalization/types.js';

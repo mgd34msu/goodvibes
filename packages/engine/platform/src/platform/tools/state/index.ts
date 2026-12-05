@@ -1,7 +1,8 @@
 import { KVState } from '../../state/kv-state.js';
 import { ProjectIndex } from '../../state/project-index.js';
 import { ModeManager, type HITLMode } from '../../state/mode-manager.js';
-import { HookDispatcher, hookDefinitionProblem } from '../../hooks/dispatcher.js';
+import type { HookDispatcher } from '../../hooks/dispatcher.js';
+import { hookDefinitionProblem } from '../../hooks/validation.js';
 import { TelemetryDB } from '../../state/telemetry.js';
 import type { TelemetryFilter } from '../../state/telemetry.js';
 import { logger } from '../../utils/logger.js';

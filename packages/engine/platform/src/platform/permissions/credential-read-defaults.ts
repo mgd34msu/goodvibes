@@ -26,7 +26,7 @@ import { executePolicyCheck } from '../gate/execute-policy-check.js';
 import { judgmentPort } from '@goodvibes/engine/errors';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { sideEffect } from '../gate/batteries/side-effect.js';
-import { readingState } from '../gate/reading.js';
+import { readingState } from '../gate/reading-state.js';
 
 /**
  * Readings are kept per installed judgment port and per model it reports: a

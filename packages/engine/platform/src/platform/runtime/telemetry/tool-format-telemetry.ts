@@ -12,7 +12,7 @@
 // GET /api/runtime/metrics, or directly by platform consumers importing
 // `snapshotMetrics`/`RuntimeMetricsSnapshot` from
 // `@goodvibes/engine/platform/platform/runtime/observability`.
-import { classifyEditFallbackWarning } from '../../tools/edit/match.js';
+import { classifyEditFallbackWarning } from '../../tools/edit/fallback-warning.js';
 
 /** The failure classes tracked, keyed per model. */
 export type ToolFormatFailureClass =

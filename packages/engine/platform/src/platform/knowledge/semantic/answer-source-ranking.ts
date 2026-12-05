@@ -5,7 +5,7 @@ import { judgmentPort } from '@goodvibes/engine/errors';
 import { assertJudgmentInput } from '../../gate/judgment-input.js';
 import { answerSourceRerank } from './ranking/source-rerank.js';
 import type { KnowledgeNodeRecord, KnowledgeSourceRecord } from '../types.js';
-import { isGeneratedKnowledgeSource } from '../generated-projections.js';
+import { isGeneratedKnowledgeSource } from '../generated-source.js';
 import { readRecord, readString, readStringArray, uniqueStrings } from './utils.js';
 
 export interface AnswerSourceRankingEvidence {

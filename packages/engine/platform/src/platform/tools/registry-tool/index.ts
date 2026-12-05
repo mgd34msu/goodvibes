@@ -30,10 +30,9 @@ import { capturedRegistryAdmission, type CapturedRegistryContext } from './captu
 import { decisionOrClassic, isClassicOperation, withConfiguredDecisionModelPolicy } from '../../runtime/decision-policy.js';
 import { rankClassicCatalog, type ClassicCatalogMatch } from '../../runtime/classic-catalog.js';
 
-const capturedTools = new WeakMap<Tool, ContractInputAuthority>();
-export function isCapturedRegistryTool(tool: Tool, authority: ContractInputAuthority): boolean {
-  return capturedTools.get(tool) === authority;
-}
+import { isCapturedRegistryTool, registerCapturedRegistryTool } from '../shared/captured-tool-bindings.js';
+
+export { isCapturedRegistryTool };
 
 // ---------------------------------------------------------------------------
 // Directory scanning helpers
@@ -315,7 +314,7 @@ export function createRegistryTool(toolRegistry: ToolRegistry, roots: RegistryTo
   }
 
   const tool = { definition, execute };
-  if (captured) capturedTools.set(tool, captured.authority);
+  if (captured) registerCapturedRegistryTool(tool, captured.authority);
   return tool;
 }
 

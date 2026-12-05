@@ -1,15 +1,13 @@
-import { assertCurrentToolExecution } from '../registry.js';
-import { withCapturedAnalyzeInput } from '../analyze/captured-git.js';
+import { assertCurrentToolExecution } from '../registry-execution-proof.js';
+import { withCapturedAnalyzeInput } from '../analyze/captured-git-scope.js';
 import { assertCapturedWriteRevision, captureCapturedWriteRevision, type CapturedWriteRevision } from './captured-write-revision.js';
 import { prepareCapturedWriteBackup } from './captured-write-backup.js';
 import { withCapturedPublication, type CapturedPublicationLease } from './captured-publication.js';
-import { isCapturedRegistryTool } from '../registry-tool/index.js';
+import { isCapturedExecTool, isCapturedRegistryTool, isCapturedReplTool } from './captured-tool-bindings.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 /** Defense-in-depth around the actual captured-view tool implementations. */
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { lstatSync, realpathSync } from 'node:fs';
-import { isCapturedExecTool } from '../exec/runtime.js';
-import { isCapturedReplTool } from '../repl/captured.js';
 import type { Tool } from '../../types/tools.js';
 import type { ReadAccessFilter } from './read-access.js';
 import { ToolInputProjectionError } from '../input-projection.js';

@@ -1,12 +1,15 @@
 import {
+  createDaemonContextWindowSetter,
+  projectCommandClientsSection,
+  projectCommandExtensionsBase,
+  projectCommandPlatformBase,
+  projectCommandProviderServices,
   projectCommandSessionSection,
   projectCommandWorkspaceSection,
-  projectCommandClientsSection,
 } from '@goodvibes/engine/terminal-shell/bootstrap-command-context';
 import { createBootstrapActionBase } from '@goodvibes/engine/terminal-shell/bootstrap-command-actions';
 import { createModelSelectionAction } from '@goodvibes/engine/terminal-shell/model-selection-action';
 import { createAgentDaemonVerbCaller } from './client/daemon-verbs.ts';
-import { projectCommandProviderServices } from '@goodvibes/engine/terminal-shell/bootstrap-command-context';
 import { getConfigSnapshot } from '../config/index.ts';
 import { toEffortModel } from '../providers/reasoning-effort-surface.ts';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
@@ -192,15 +195,21 @@ export function createBootstrapCommandActions(
     ...createBootstrapActionBase(options, {
       unwiredMessage: (name) => `Agent runtime action "${name}" was called before the operator route was attached.`,
       completeModelSelection: createModelSelectionAction(
-        { providerRegistry, configManager, conversation, runtime, requestRender, completeModelSelectionSideEffect,
+        {
+          providerRegistry,
+          configManager,
+          conversation,
+          runtime,
+          requestRender,
+          completeModelSelectionSideEffect,
           // A context window size chosen in the picker is the daemon's, for every program (capabilities/builtin/context-windows.ts).
-          setContextWindow: async (registryKey, tokens) => {
-            const homeDirectory = configManager.getHomeDirectory();
-            if (!homeDirectory) throw new Error('the Agent has no home folder to find its daemon from');
-            const answer = await createAgentDaemonVerbCaller({ configManager, homeDirectory }).invoke<{ readonly text?: string }>('capabilities.run',
-              { id: 'context.set-window', inputs: { size: String(tokens), model: registryKey }, program: 'agent', model: registryKey }, { explicitUserRequest: true });
-            return answer.text ?? '';
-          } },
+          setContextWindow: createDaemonContextWindowSetter({
+            program: 'agent',
+            missingHomeMessage: 'the Agent has no home folder to find its daemon from',
+            getHomeDirectory: () => configManager.getHomeDirectory(),
+            createVerbCaller: (homeDirectory) => createAgentDaemonVerbCaller({ configManager, homeDirectory }),
+          }),
+        },
         {
           setToolEnabled: () => configManager.setDynamic('tools.llmEnabled', true),
           effortModel: () => toEffortModel(providerRegistry.getCurrentModel()),
@@ -286,18 +295,10 @@ export function createBootstrapCommandPlatformSection(
   shellServices: BootstrapCommandShellServices,
 ): BootstrapCommandPlatformSection {
   return {
-    config: getConfigSnapshot(options.configManager),
-    configManager: options.configManager,
-    voiceProviderRegistry: options.voiceProviderRegistry,
-    voiceService: options.voiceService,
-    voiceSetup: options.voiceSetup,
-    runtimeStore: options.runtimeStore,
+    ...projectCommandPlatformBase(options, getConfigSnapshot(options.configManager), shellServices.platform),
     memoryGovernor: options.memoryGovernor,
     mediaProviderRegistry: options.mediaProviderRegistry,
-    artifactStore: options.artifactStore,
     channelDeliveryRouter: options.channelDeliveryRouter,
-    ...(options.devices ? { devices: options.devices } : {}),
-    ...shellServices.platform,
   };
 }
 
@@ -316,13 +317,9 @@ export function createBootstrapCommandExtensionsSection(
   options: Pick<BootstrapCommandSectionOptions, 'toolRegistry' | 'mcpRegistry' | 'hookDispatcher'>,
   shellServices: BootstrapCommandShellServices,
 ): BootstrapCommandExtensionSection {
-  const shellExtensionServices = shellServices.extensions;
   return {
-    toolRegistry: options.toolRegistry,
-    mcpRegistry: options.mcpRegistry,
-    hookDispatcher: options.hookDispatcher ?? shellServices.hookDispatcher,
-    ...shellExtensionServices,
-    agentKnowledgeService: shellExtensionServices.knowledgeService,
+    ...projectCommandExtensionsBase(options, shellServices),
+    agentKnowledgeService: shellServices.extensions.knowledgeService,
   };
 }
 

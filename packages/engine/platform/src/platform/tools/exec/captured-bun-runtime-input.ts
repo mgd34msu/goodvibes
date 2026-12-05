@@ -5,23 +5,27 @@
  * read-only at /captured-runtime/bin/bun; nothing is copied. Every command
  * compares the pinned identity again (one `realpath`, one `lstat`).
  */
-import { accessSync, constants, existsSync, lstatSync, realpathSync } from 'node:fs';
-import { chmod, lstat, realpath, writeFile } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep, join } from 'node:path';
+import { accessSync, constants, lstatSync, realpathSync } from 'node:fs';
+import { lstat, realpath } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
 import { assertContractInputAuthority, contractInputAuthorityRoot, registerContractInputReadAssertion } from '../../contract/input-authority.js';
 import { executePolicyCheck } from '../../gate/execute-policy-check.js';
-import { resolveProcessCapturedBunRuntimeExecutable } from '../../runtime/captured-bun-runtime.js';
-import { probeCapturedBunRuntime, type CapturedExecAuthority } from './captured-exec.js';
+import { probeCapturedBunRuntime } from './captured-exec.js';
+import {
+  projectCapturedExecBunRuntime,
+  registerCapturedExecBunRuntimeState,
+  type CapturedExecBunRuntimeBinding,
+  type CapturedExecBunRuntimeDeclaration,
+  type CapturedExecBunRuntimeInput,
+} from './captured-bun-runtime-projection.js';
 
-type Binding = Pick<CapturedExecAuthority, 'authority' | 'root' | 'readAccessFilter' | 'signal' | 'retainInputResource'>;
-export interface CapturedExecBunRuntimeDeclaration { readonly bunExecutable: string }
-export interface CapturedExecBunRuntimeInput { readonly kind: 'captured-exec-bun-runtime' }
-const TARGET = '/captured-runtime/bin/bun';
-const states = new WeakMap<CapturedExecBunRuntimeInput, {
-  readonly binding: Binding;
-  readonly canonical: string;
-  readonly check: (signal?: AbortSignal) => Promise<void>;
-}>();
+export {
+  projectCapturedExecBunRuntime,
+  type CapturedExecBunRuntimeDeclaration,
+  type CapturedExecBunRuntimeInput,
+};
+
+type Binding = CapturedExecBunRuntimeBinding;
 const identity = (s: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; mode: bigint }): string =>
   `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.mode}`;
 
@@ -76,46 +80,10 @@ export function createCapturedExecBunRuntimeAdmission(
       if (!await probeCapturedBunRuntime(original.canonical, binding.signal)) throw new Error('Declared Bun runtime is not an available ordinary interpreter');
       await check();
       const token = Object.freeze({ kind: 'captured-exec-bun-runtime' as const });
-      states.set(token, { binding, canonical: original.canonical, check });
+      registerCapturedExecBunRuntimeState(token, { binding, canonical: original.canonical, check });
       registerContractInputReadAssertion(binding.authority, check);
       return token;
     })();
     return executePolicyCheck(() => admission!, signal);
   };
-}
-
-export async function projectCapturedExecBunRuntime(binding: CapturedExecAuthority, temporary: string, signal?: AbortSignal): Promise<{
-  argv: string[]; check: (signal?: AbortSignal) => Promise<void>;
-}> {
-  if (!binding.bunRuntimeInput && !binding.bunRuntimeAdmission && resolveProcessCapturedBunRuntimeExecutable() === process.execPath)
-    return { argv: [], check: async () => {} };
-  signal = binding.signal && signal ? AbortSignal.any([binding.signal, signal]) : binding.signal ?? signal;
-  signal?.throwIfAborted();
-  const state = binding.bunRuntimeInput ? states.get(binding.bunRuntimeInput) : undefined;
-  if (binding.bunRuntimeInput && (!state || state.binding.authority !== binding.authority || state.binding.root !== binding.root || state.binding.readAccessFilter !== binding.readAccessFilter))
-    throw new Error('Bun runtime has no matching construction-owned admission');
-  await state?.check(signal);
-  signal?.throwIfAborted();
-  // Only the pinned /captured-runtime alias carries Bun authority. An absent
-  // or denied runtime leaves shell/Node usable, without invoking the compiled
-  // product or another interpreter supplied by the OS substrate.
-  const refusal = join(temporary, 'bun-runtime-unavailable');
-  await writeFile(refusal, '#!/bin/sh\nprintf "%s\\n" "Captured Bun runtime is unavailable or access-restricted." >&2\nexit 126\n', { mode: 0o755 });
-  await chmod(refusal, 0o755);
-  signal?.throwIfAborted();
-  const aliases: string[] = [];
-  const targets = new Set<string>();
-  for (const name of ['bun', 'bunx']) {
-    const alias = `/usr/bin/${name}`;
-    if (!existsSync(alias)) continue;
-    const target = realpathSync(alias);
-    if (!['/usr/bin', '/usr/lib', '/usr/lib64'].some((root) => {
-      const path = relative(root, target);
-      return !isAbsolute(path) && path !== '..' && !path.startsWith(`..${sep}`);
-    }) || targets.has(target)) continue;
-    targets.add(target);
-    aliases.push('--ro-bind', refusal, target);
-  }
-  if (!state) return { argv: ['--ro-bind', refusal, TARGET, ...aliases], check: async () => {} };
-  return { check: () => state.check(signal), argv: ['--ro-bind', state.canonical, TARGET, ...aliases] };
 }

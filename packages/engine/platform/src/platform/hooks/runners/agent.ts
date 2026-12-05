@@ -1,7 +1,7 @@
 import { retainHookWork } from '../live-work.js';
 import type { HookDefinition, HookResult, HookEvent } from '../types.js';
 import type { AgentManager } from '../../tools/agent/index.js';
-import { OwnedAgentExecutionUnavailableError } from '../../tools/agent/manager.js';
+import { OwnedAgentExecutionUnavailableError } from '../../tools/agent/owned-execution-error.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { createHookExecution, hookTimeoutSeconds, type HookExecutionOptions } from '../execution.js';
 

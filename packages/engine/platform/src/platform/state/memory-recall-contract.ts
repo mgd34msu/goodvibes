@@ -26,8 +26,7 @@ import { captureMemoryOperation, assertMemoryOperationCurrent, awaitMemoryOperat
  */
 
 import type { MemoryRecord, MemorySearchFilter, MemorySemanticSearchResult } from './memory-store.js';
-import { memoryRecordTemporalStatus } from './memory-store.js';
-import { assertNoArrayIterationArgs } from './memory-temporal.js';
+import { assertNoArrayIterationArgs, memoryRecordTemporalStatus } from './memory-temporal.js';
 import type { MemoryVectorStats } from './memory-vector-store.js';
 import { HASHED_MEMORY_EMBEDDING_PROVIDER } from './memory-embeddings.js';
 

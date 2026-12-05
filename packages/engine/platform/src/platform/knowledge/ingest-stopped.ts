@@ -24,6 +24,14 @@ export class KnowledgeIngestStoppedError extends Error {
   }
 }
 
+/** An extraction stopped; `reason` says why (by default the model could not settle a reading). */
+export class KnowledgeExtractionJudgmentHoldError extends KnowledgeIngestStoppedError {
+  constructor(reason: KnowledgeIngestStopReason = 'model-unsure', detail?: string, options?: { readonly cause?: unknown }) {
+    super(reason, detail, options);
+    this.name = 'KnowledgeExtractionJudgmentHoldError';
+  }
+}
+
 /** The stop an error stands for: a stop as itself, an abort as a cancellation. */
 export function knowledgeIngestStop(error: unknown, signal?: AbortSignal): KnowledgeIngestStoppedError | undefined {
   // An aborted signal decides it: whatever a layer below wrapped the abort in,

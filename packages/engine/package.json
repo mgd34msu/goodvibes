@@ -2918,6 +2918,16 @@
       "types": "./terminal-shell/dist/interactive-surface-helpers.d.ts",
       "import": "./terminal-shell/dist/interactive-surface-helpers.js"
     },
+    "./terminal-shell/interactive-wiring": {
+      "bun": "./terminal-shell/src/interactive-wiring.ts",
+      "types": "./terminal-shell/dist/interactive-wiring.d.ts",
+      "import": "./terminal-shell/dist/interactive-wiring.js"
+    },
+    "./terminal-shell/interactive-frame": {
+      "bun": "./terminal-shell/src/interactive-frame.ts",
+      "types": "./terminal-shell/dist/interactive-frame.d.ts",
+      "import": "./terminal-shell/dist/interactive-frame.js"
+    },
     "./terminal-shell/tts-settings-actions": {
       "bun": "./terminal-shell/src/tts-settings-actions.ts",
       "types": "./terminal-shell/dist/tts-settings-actions.d.ts",

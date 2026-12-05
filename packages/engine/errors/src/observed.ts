@@ -1,6 +1,4 @@
-// RefusalError lives in index.ts, which re-exports this file; the binding is
-// read only when presentOr throws, so the cycle is safe at load.
-import { RefusalError } from './index.js';
+import { RefusalError } from './goodvibes-error.js';
 import type { Refusal } from './refusal.js';
 
 /**

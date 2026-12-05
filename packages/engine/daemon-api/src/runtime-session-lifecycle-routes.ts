@@ -11,7 +11,7 @@
  */
 import { jsonErrorResponse } from './error-response.js';
 import type { DaemonRuntimeRouteContext } from './runtime-route-types.js';
-import { toSharedSessionRecordResponse } from './runtime-session-routes.js';
+import { toSharedSessionRecordResponse } from './runtime-session-record.js';
 
 export async function handleGetSharedSession(context: DaemonRuntimeRouteContext, sessionId: string): Promise<Response> {
   await context.sessionBroker.start();

@@ -2,7 +2,7 @@ import type { PreparedConfigMutationReceipt } from '../config/manager.js';
 import { withAdmittedToolDecision } from '../gate/admitted-decision.js';
 import { buildDenialErrorMessage, toolDecisionOf } from '../permissions/denial.js';
 import type { PermissionManager } from '../permissions/manager.js';
-import { clearPreToolHookNote } from '../permissions/manager-prompts.js';
+import { clearPreToolHookNote } from '../permissions/pre-tool-hook-notes.js';
 import type { PermissionCheckResult } from '../permissions/types.js';
 import type { ToolExecuteOptions, ToolResult } from '../types/tools.js';
 import { summarizeError } from '../utils/error-display.js';

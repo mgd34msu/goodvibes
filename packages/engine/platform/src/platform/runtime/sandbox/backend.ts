@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 import { buildBwrapArgv, buildSeatbeltArgv, hostSandboxAvailability, runResolverConfigPath } from '../../tools/exec/sandbox.js';
 import { goodVibesStateRoots } from '../../tools/exec/sandbox-home.js';
-import { ContainmentUnavailableError } from './contained-spawn.js';
+import { ContainmentUnavailableError } from './errors.js';
 import type {
   SandboxBackendProbe,
   SandboxLaunchPlan,

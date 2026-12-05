@@ -1,6 +1,6 @@
 import { knowledgeRowGenerationFromRows } from './store-row-revisions.js';
 import type { SQLiteStore } from '../state/sqlite-store.js';
-import { mapSourceRow } from './store-schema.js';
+import { mapSourceRow } from './store-row-mappers.js';
 import type { KnowledgeSourceRecord } from './types.js';
 import { planningSourceIdentityParams, planningSourceIdentitySql, type PlanningSourceIdentity } from './store-planning-source-selector.js';
 

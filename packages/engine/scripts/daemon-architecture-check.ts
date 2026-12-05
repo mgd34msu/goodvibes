@@ -354,16 +354,30 @@ export async function undeclaredRouteProblems(root: string): Promise<string[]> {
   return [...problems];
 }
 
+/** Runtime import cycles in engine packages (`errors/src`, `daemon-api/src`, `platform/src`). */
+export function engineRuntimeCycleProblems(root: string): string[] {
+  const packages = [
+    resolve(root, 'packages/engine/errors/src'),
+    resolve(root, 'packages/engine/daemon-api/src'),
+    resolve(root, 'packages/engine/platform/src'),
+  ];
+  return packages.flatMap((dir) =>
+    runtimeArchitectureProblems({ files: sources(dir), layer: () => undefined, rules: [] }),
+  );
+}
+
 if (import.meta.main) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
   const input = daemonArchitecture(root);
   const tui = tuiArchitecture(root);
-  const problems = [...runtimeArchitectureProblems(input), ...clusterPackageImportProblems(root), ...agentArchitectureProblems(root), ...tuiArchitectureProblems(root), ...programSpawnProblems(root), ...await undeclaredRouteProblems(root)];
+  const engineCycles = engineRuntimeCycleProblems(root);
+  const problems = [...runtimeArchitectureProblems(input), ...clusterPackageImportProblems(root), ...agentArchitectureProblems(root), ...tuiArchitectureProblems(root), ...engineCycles, ...programSpawnProblems(root), ...await undeclaredRouteProblems(root)];
   if (problems.length) { console.error(problems.join('\n')); process.exitCode = 1; }
   else {
     console.log(`Daemon architecture: ${input.files.length} runtime files, four non-vacuous boundaries (the cluster one also checked through the package specifier), no relative runtime cycles.`);
     console.log(`Agent architecture: ${agentArchitecture(root).files.length} runtime files, four non-vacuous layer boundaries, no runtime cycles, no TUI source imports.`);
     console.log(`TUI architecture: ${tui.files.length} runtime files, ${tui.rules.length} non-vacuous layer boundaries, no runtime cycles (relative or @/ imports).`);
+    console.log(`Engine packages: errors/src, daemon-api/src, and platform/src checked, no runtime cycles.`);
     console.log(`Process spawns: ${PRODUCT_PROGRAM_SPAWN_FILES.size} reviewed platform files; every other program starts through runContained.`);
     console.log(`Daemon routes: ${dispatchedDaemonRoutes(root).length} dispatched; each is a catalog method or declared in route-manifest.ts.`);
   }

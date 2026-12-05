@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AutonomousChoiceProjection } from '../permissions/autonomous-input-projection.js';
 import { captureAutonomousSource } from '../permissions/autonomous.js';
 import { bindAutonomousNestedAdmission } from '../permissions/manager.js';
-import { clearPreToolHookNote } from '../permissions/manager-prompts.js';
+import { clearPreToolHookNote } from '../permissions/pre-tool-hook-notes.js';
 import { toolAskWords } from '../permissions/tool-ask-words.js';
 import type { ToolExecuteOptions, ToolResult } from '../types/tools.js';
 import { summarizeError } from '../utils/error-display.js';

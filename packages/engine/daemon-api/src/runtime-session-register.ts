@@ -1,7 +1,7 @@
 import { SESSION_KINDS, SESSION_SURFACE_KINDS, type DaemonRuntimeRouteContext } from './runtime-route-types.js';
 import { jsonErrorResponse } from './error-response.js';
 import { isJsonRecord } from './route-helpers.js';
-import { toSharedSessionRecordResponse } from './runtime-session-routes.js';
+import { toSharedSessionRecordResponse } from './runtime-session-record.js';
 import { readCallContext, readProgramRegistration, registrantKeyOf } from './control-routes.js';
 
 function isOneOf<T extends string>(accepted: readonly T[], value: string): value is T {

@@ -23,8 +23,9 @@ import { collectLeaves, isForeignSecretRef, settingFor } from './project-layer-r
 import { readDotPath } from './shared-config-tier.js';
 import { writeRawDotPath } from './settings-io.js';
 
-/** The programs' own project settings folders until this version, the terminal app's first (its value wins a tie). */
-export const PROGRAM_PROJECT_SETTINGS_ROOTS: readonly string[] = ['tui', 'agent', 'daemon-host'];
+import { PROGRAM_PROJECT_SETTINGS_ROOTS } from './program-settings-roots.js';
+
+export { PROGRAM_PROJECT_SETTINGS_ROOTS };
 
 /** `<project>/.goodvibes/settings.json` for a folder in that project (workspace/project-identity.ts). */
 export function projectSettingsFileOf(folder: string): string {

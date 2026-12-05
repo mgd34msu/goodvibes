@@ -1,4 +1,4 @@
-import { commitExecPromptAnswer, discardExecPromptAnswer } from '../../runtime/permissions/autonomous-tool-prompts.js';
+import { commitExecPromptAnswer, discardExecPromptAnswer } from '../../runtime/permissions/exec-prompt-answers.js';
 import { snapshotJudgmentInput } from '../../gate/judgment-input.js';
 import { executePolicyCheck } from '../../gate/execute-policy-check.js';
 import { decisionOrClassic } from '../../runtime/decision-policy.js';

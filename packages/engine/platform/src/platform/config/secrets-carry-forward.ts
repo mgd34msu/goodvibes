@@ -37,7 +37,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { logger } from '../utils/logger.js';
-import { summarizeError } from '../utils/index.js';
+import { summarizeError } from '../utils/error-display.js';
 import { SecretsManager } from './secrets.js';
 import type { SecretStorageMedium } from './secrets-store-paths.js';
 

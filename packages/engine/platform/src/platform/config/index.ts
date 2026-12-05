@@ -159,15 +159,12 @@ export {
 
 import { readFileSync } from 'fs';
 import { ConfigManager } from './manager.js';
-import type { GoodVibesConfig } from './schema.js';
 import { getProviderIdFromModel } from '../providers/provider-model.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { effectivePermissionMode } from '../gate/presets.js';
 
-export function getConfigSnapshot(configManager: Pick<ConfigManager, 'getRaw'>): Readonly<GoodVibesConfig> {
-  return configManager.getRaw();
-}
+export { getConfigSnapshot, isAutoApproveEnabled } from './config-readers.js';
 
 export function getConfiguredModelId(configManager: Pick<ConfigManager, 'get'>): string {
   return configManager.get('provider.model');
@@ -186,10 +183,6 @@ export function getConfiguredEmbeddingProviderId(configManager: Pick<ConfigManag
  */
 export function getConfiguredProviderId(configManager: Pick<ConfigManager, 'get'>): string {
   return getProviderIdFromModel(configManager.get('provider.model'));
-}
-
-export function isAutoApproveEnabled(configManager: Pick<ConfigManager, 'get'>): boolean {
-  return configManager.get('behavior.autoApprove');
 }
 
 /** Whether the effective session execution mode is YOLO. */

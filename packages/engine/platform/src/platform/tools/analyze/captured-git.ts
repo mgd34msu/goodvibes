@@ -1,5 +1,4 @@
 /** Historical comparison inputs are pinned objects, never a mount of the owner's Git directory. */
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -16,26 +15,11 @@ import { CONTRACT_INPUT_EXCLUSIONS } from '../../contract/input-snapshot.js';
 import { GitService } from '../../git/service.js';
 import { assertCapturedToolAccessCurrent, assertCapturedToolReadAccess, hasCapturedToolInvocation } from '../shared/captured-input-tools.js';
 
-interface CapturedAnalysis {
-  readonly authority: ContractInputAuthority;
-  readonly root: string;
-  readonly signal?: AbortSignal | undefined;
-}
-const active = new AsyncLocalStorage<CapturedAnalysis>();
+import { capturedAnalyzeSignal, currentCapturedAnalysis, withCapturedAnalyzeInput } from './captured-git-scope.js';
+
+export { capturedAnalyzeSignal, withCapturedAnalyzeInput };
+
 const OID = /^[0-9a-f]{40,64}$/;
-
-export function withCapturedAnalyzeInput<T>(
-  authority: ContractInputAuthority,
-  root: string,
-  signal: AbortSignal | undefined,
-  operation: () => T,
-): T {
-  return active.run({ authority, root, signal }, operation);
-}
-
-export function capturedAnalyzeSignal(): AbortSignal | undefined {
-  return active.getStore()?.signal;
-}
 
 interface ComparisonInputs {
   readonly kind: 'captured-git-comparison';
@@ -156,7 +140,7 @@ function capturedSelector(file: string, projectRoot: string, root: string): stri
 /** HEAD belongs to this authorized view; explicit refs become separately identified immutable inputs. */
 export async function createAnalyzeGitReader(projectRoot: string, before: string, after: string): Promise<AnalyzeGitReader> {
   assertCapturedInputPathContext(projectRoot);
-  const context = active.getStore();
+  const context = currentCapturedAnalysis();
   if (!context) {
     if (isCapturedInputPath(projectRoot)) throw new Error('captured Git analysis requires its owned invocation');
     return new GitService(projectRoot);

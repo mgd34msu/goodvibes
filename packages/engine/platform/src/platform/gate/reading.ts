@@ -15,7 +15,8 @@ import { readExternalRequestEvidence, type ExternalRequestEvidence } from '../pe
  * fact as uncertain, so the reading is marked `unassessed` and its stakes only
  * rise; no request is made.
  */
-import { snapshotJudgmentInput } from './judgment-input.js';
+import { readingArguments, readingState } from './reading-state.js';
+export { readingArguments, readingState } from './reading-state.js';
 import { executePolicyCheck } from './execute-policy-check.js';
 import { execShellCommands } from '../runtime/permissions/exec-command-text.js';
 import { judgmentPort } from '@goodvibes/engine/errors';
@@ -89,40 +90,6 @@ export function stakesFromFacts(facts: GateFacts): Stakes {
   if (facts.irreversible || facts.secrets || facts.beyondProject || facts.outward) return 'high';
   if (facts.mutates) return 'medium';
   return 'low';
-}
-
-/** Complete, already inspected JSON; a prefix cannot authorize the full action. */
-function completeArguments(value: unknown): JsonValue {
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value;
-  if (Array.isArray(value)) {
-    const projected: JsonValue[] = new Array(value.length);
-    for (let index = 0; index < value.length; index++) {
-      if (Object.hasOwn(value, index)) projected[index] = completeArguments(value[index]);
-    }
-    Object.freeze(projected);
-    return projected;
-  }
-  if (typeof value === 'object') {
-    return Object.freeze(Object.fromEntries(Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined).map(([k, v]) => [k, completeArguments(v)])));
-  }
-  return String(value);
-}
-
-/** Full owned arguments. Existing input bounds refuse oversize data rather than shortening it. */
-export function readingArguments(value: unknown): JsonValue {
-  return completeArguments(snapshotJudgmentInput(value));
-}
-
-/** The state a gate battery reads: the tool, its arguments and the working directory. */
-export function readingState(toolName: string, args: Record<string, unknown>, workingDirectory?: string): { [key: string]: JsonValue } {
-  const snapshot = snapshotJudgmentInput({ args, workingDirectory }, toolName) as { args: unknown; workingDirectory?: string };
-  return Object.freeze({
-    tool: toolName,
-    arguments: completeArguments(snapshot.args),
-    ...(snapshot.workingDirectory ? { workingDirectory: snapshot.workingDirectory } : {}),
-  });
 }
 
 /** A yes/no fact as code uses it: true unless the reading is a no. */

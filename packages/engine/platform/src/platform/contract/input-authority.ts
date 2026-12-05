@@ -4,7 +4,20 @@ import { realpathSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Contract } from './types.js';
-import { CONTRACT_WORKTREE_KINDS, liesInProductWorktreeOfKind } from '../git/product-worktree-marker.js';
+import {
+  capturedInputRootCount,
+  isCapturedInputEntry,
+  isCapturedInputPath,
+  markCapturedInputPath,
+  rememberCapturedRoot,
+} from './captured-input-roots.js';
+
+export {
+  capturedInputRootCount,
+  isCapturedInputEntry,
+  isCapturedInputPath,
+  markCapturedInputPath,
+};
 import {
   assertContractInputObjects,
   assertContractInputGitIdentity,
@@ -59,10 +72,6 @@ const admissions = new WeakMap<Contract, Admission>();
 const authorities = new WeakMap<ContractInputAuthority, Authority>();
 const bindings = new WeakMap<object, ContractInputAuthority>();
 const activeInputAuthority = new AsyncLocalStorage<ContractInputAuthority>();
-// Revocation never makes a previously captured root an ordinary live workspace.
-// Only roots outside the product-owned layout are kept: that layout is denied by pattern alone, so
-// remembering every view and worktree of every contract would only grow the set and slow each lookup.
-const capturedRoots = new Set<string>();
 /**
  * Why a call of this view was held back: its view refused it (a fixed cause), or the permission gate refused the
  * call itself (`gate`: who decided, why and what can be done, as the gate said it to the step's agent).
@@ -78,29 +87,6 @@ export function onContractInputCallHeld(token: ContractInputAuthority, listener:
 /** A call on this view was held back: told to the view's listener, never thrown from it. */
 export function noteContractInputCallHeld(token: ContractInputAuthority, why: ContractInputCallHeld): void {
   try { heldListeners.get(token)?.(why); } catch (error) { logger.warn('Captured input: telling the run of a held call failed', { error: error instanceof Error ? error.message : String(error) }); }
-}
-/** The contract kinds of the product worktree layout (git/product-worktree-marker.ts), read from a path alone. */
-function isReservedViewPath(path: string): boolean {
-  return liesInProductWorktreeOfKind(path, CONTRACT_WORKTREE_KINDS);
-}
-
-function resolvedPath(path: string): string {
-  const absolute = resolve(path);
-  try {
-    return realpathSync(absolute);
-  } catch {
-    /* A missing reserved view still fails closed below. */
-    return absolute;
-  }
-}
-
-function rememberCapturedRoot(path: string): void {
-  if (!isReservedViewPath(resolvedPath(path))) capturedRoots.add(resolve(path));
-}
-
-/** How many roots are remembered individually; the product-owned layout is not one of them. */
-export function capturedInputRootCount(): number {
-  return capturedRoots.size;
 }
 const identity = (stat: { dev: bigint; ino: bigint }): string => `${stat.dev}:${stat.ino}`;
 
@@ -251,31 +237,6 @@ export function registerContractInputCleanup(token: ContractInputAuthority, clea
   };
   state.cleanups.add(dispose);
   return dispose;
-}
-
-export function markCapturedInputPath(path: string): void {
-  rememberCapturedRoot(path);
-}
-
-export function isCapturedInputPath(path: string): boolean {
-  const absolute = resolvedPath(path);
-  for (const root of capturedRoots) if (absolute === root || absolute.startsWith(`${root}${sep}`)) return true;
-  // Reserved runtime views also fail closed before a restored lease is rebound.
-  // This is only a denial check; prefixes never confer original-owner authority.
-  return isReservedViewPath(absolute);
-}
-
-/**
- * {@link isCapturedInputPath} for an entry a directory listing named, without
- * resolving it: `directoryRealPath` is the real path of a directory that is not
- * captured input, and the entry is not a symbolic link, so its real path is
- * that directory's joined with its name. Nothing at or above the directory is
- * captured, so only the entry itself can be a remembered root or complete the
- * reserved layout.
- */
-export function isCapturedInputEntry(directoryRealPath: string, name: string): boolean {
-  const absolute = join(directoryRealPath, name);
-  return capturedRoots.has(absolute) || isReservedViewPath(absolute);
 }
 
 function stateOf(token: ContractInputAuthority): Authority {

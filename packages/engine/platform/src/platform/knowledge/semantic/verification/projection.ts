@@ -7,7 +7,7 @@ import type { SupportReferenceLabels } from './structural-references.js';
 import type { JsonValue } from '@goodvibes/judgment';
 import { assertJudgmentInput, JudgmentInputError } from '../../../gate/judgment-input.js';
 import { getKnowledgeSpaceId } from '../../spaces.js';
-import { isGeneratedKnowledgeSource } from '../../generated-projections.js';
+import { isGeneratedKnowledgeSource } from '../../generated-source.js';
 import type { KnowledgeNodeRecord } from '../../types.js';
 import { KnowledgeGeneratedFactSupportHeldError as Held, type GeneratedFactSupportInput } from './types.js';
 

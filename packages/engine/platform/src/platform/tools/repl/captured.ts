@@ -20,7 +20,7 @@ import { REPL_HISTORY_PAGE, REPL_TOOL_SCHEMA } from './schema.js';
 import { capturedReplScript } from './captured-script.js';
 import { evaluateGraphql, isReplRuntime, pythonReplScript, sqlReplScript, type ReplRuntime } from './runtimes.js';
 
-const tools = new WeakMap<Tool, ContractInputAuthority>();
+import { isAnyCapturedReplTool, isCapturedReplTool, registerCapturedReplTool } from '../shared/captured-tool-bindings.js';
 const HELD = 'Captured REPL held: original-owner/view authority is unavailable, changed or restricted. Output withheld.';
 const CANCELLED = 'Captured REPL cancelled. Output withheld.';
 /** Bounds an eval that never finishes; an explicit timeout_ms of 0 still waits for completion or cancellation. */
@@ -114,14 +114,7 @@ function retain(history: History, entry: HistoryEntry, check: RetainedEntry['che
   history.bytes += data.length;
 }
 
-export function isCapturedReplTool(tool: Tool, authority: ContractInputAuthority): boolean {
-  return tools.get(tool) === authority;
-}
-
-/** Whether this tool is a captured step's own REPL (any authority): a wrapper must leave it as built, or it stops working. */
-export function isAnyCapturedReplTool(tool: Tool): boolean {
-  return tools.has(tool);
-}
+export { isCapturedReplTool, isAnyCapturedReplTool };
 
 export function createCapturedReplTool(
   binding: CapturedExecAuthority,
@@ -259,6 +252,6 @@ export function createCapturedReplTool(
       }
     },
   };
-  tools.set(tool, binding.authority);
+  registerCapturedReplTool(tool, binding.authority);
   return tool;
 }

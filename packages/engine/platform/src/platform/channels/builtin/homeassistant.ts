@@ -9,9 +9,17 @@ import type { BuiltinChannelRuntimeDeps } from './shared.js';
 import { resolveReachableBaseUrl } from '../../utils/reachable-base-url.js';
 import { requireSurfaceSecret } from './surface-secrets.js';
 
-export const HOME_ASSISTANT_SURFACE = 'homeassistant' as const satisfies ChannelSurface;
-export const HOME_ASSISTANT_WEBHOOK_PATH = '/webhook/homeassistant';
-export const HOME_ASSISTANT_DEFAULT_EVENT_TYPE = 'goodvibes_message';
+import {
+  HOME_ASSISTANT_DEFAULT_EVENT_TYPE,
+  HOME_ASSISTANT_SURFACE,
+  HOME_ASSISTANT_WEBHOOK_PATH,
+} from './homeassistant-constants.js';
+
+export {
+  HOME_ASSISTANT_DEFAULT_EVENT_TYPE,
+  HOME_ASSISTANT_SURFACE,
+  HOME_ASSISTANT_WEBHOOK_PATH,
+};
 
 /**
  * The home-state honesty contract, stated at the model surface. An answer about

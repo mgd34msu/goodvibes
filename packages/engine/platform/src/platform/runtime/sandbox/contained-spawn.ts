@@ -71,17 +71,9 @@ export interface ContainedResult {
   readonly hint?: string | undefined;
 }
 
-export class ContainmentUnavailableError extends Error {
-  readonly code = 'CONTAINMENT_UNAVAILABLE';
-  readonly reason: string;
-  readonly next: string;
-  constructor(reason: string, next: string) {
-    super(`${reason} ${next}`);
-    this.name = 'ContainmentUnavailableError';
-    this.reason = reason;
-    this.next = next;
-  }
-}
+import { ContainmentUnavailableError } from './errors.js';
+
+export { ContainmentUnavailableError };
 
 const SCRUBBED_ENV_NAMES = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM'] as const;
 

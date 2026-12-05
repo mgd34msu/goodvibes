@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { configKeyFacts } from '../config/config-key-facts.js';
-import { getConfigSnapshot, isAutoApproveEnabled } from '../config/index.js';
+import { getConfigSnapshot, isAutoApproveEnabled } from '../config/config-readers.js';
 import { retainPermissionConfigurationOwner, type ConfigManager, type PermissionConfigurationOwner } from '../config/manager.js';
 import { projectLayerSetting, projectSettingsInForce } from '../config/project-view.js';
 import type { ConfigKey } from '../config/schema.js';

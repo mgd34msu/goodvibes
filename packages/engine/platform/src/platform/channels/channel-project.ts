@@ -19,8 +19,7 @@ import { projectOfDecision } from '../permissions/call-project.js';
 import { currentTurn } from '../security/turn-boundary.js';
 import type { ToolResult } from '../types/tools.js';
 import type { ToolRegistry } from '../tools/registry.js';
-import { isAnyCapturedExecTool } from '../tools/exec/runtime.js';
-import { isAnyCapturedReplTool } from '../tools/repl/captured.js';
+import { isAnyCapturedExecTool, isAnyCapturedReplTool } from '../tools/shared/captured-tool-bindings.js';
 import { registeredWorkspaceRoots } from '../workspace/project-identity.js';
 import { callNeedsProject } from '../workspace/call-needs-project.js';
 

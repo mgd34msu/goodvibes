@@ -3,9 +3,18 @@ import { createKnowledgeExtractionOwner, type KnowledgeExtractionOwner } from '.
 import { assertJudgmentInput, JudgmentInputError } from '../gate/judgment-input.js';
 import { extractionReadability } from './batteries/extraction-readability.js';
 import type { KnowledgeExtractionRecord } from './types.js';
-import { KnowledgeIngestStoppedError, knowledgeIngestStop, type KnowledgeIngestStopReason } from './ingest-stopped.js';
+import {
+  KnowledgeExtractionJudgmentHoldError,
+  KnowledgeIngestStoppedError,
+  knowledgeIngestStop,
+  type KnowledgeIngestStopReason,
+} from './ingest-stopped.js';
 
-export { KnowledgeIngestStoppedError, type KnowledgeIngestStopReason } from './ingest-stopped.js';
+export {
+  KnowledgeExtractionJudgmentHoldError,
+  KnowledgeIngestStoppedError,
+  type KnowledgeIngestStopReason,
+} from './ingest-stopped.js';
 
 /**
  * The current extractor generation. Stamped onto every extraction's metadata at
@@ -27,14 +36,6 @@ export const KNOWLEDGE_MAX_STRUCTURE_SEARCH_TEXT_CHARS = 128 * 1024;
 
 /** Transport budget only; no length or character-ratio readability threshold. */
 export const KNOWLEDGE_EXTRACTION_SAMPLE_CHARS = 4_096;
-
-/** An extraction stopped; `reason` says why (by default the model could not settle a reading). */
-export class KnowledgeExtractionJudgmentHoldError extends KnowledgeIngestStoppedError {
-  constructor(reason: KnowledgeIngestStopReason = 'model-unsure', detail?: string, options?: { readonly cause?: unknown }) {
-    super(reason, detail, options);
-    this.name = 'KnowledgeExtractionJudgmentHoldError';
-  }
-}
 
 const LIMITED_EXTRACTION_MARKERS = [
   'html extraction found no main content',

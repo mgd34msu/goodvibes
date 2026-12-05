@@ -449,3 +449,106 @@ export function projectAgentToolDependencies<
     toolCallHooks: Input['services']['hookDispatcher'];
   };
 }
+
+/**
+ * Shared `setContextWindow` action backed by the daemon's `context.set-window`
+ * capability so both TUI and Agent persist context-window overrides through one path.
+ */
+export function createDaemonContextWindowSetter(options: {
+  readonly program: 'tui' | 'agent';
+  readonly missingHomeMessage: string;
+  readonly getHomeDirectory: () => string | null | undefined;
+  readonly createVerbCaller: (homeDirectory: string) => {
+    invoke<T>(
+      method: string,
+      input: Record<string, unknown>,
+      opts?: { readonly explicitUserRequest?: boolean | undefined },
+    ): Promise<T>;
+  };
+}): (registryKey: string, tokens: number) => Promise<string> {
+  return async (registryKey: string, tokens: number): Promise<string> => {
+    const homeDirectory = options.getHomeDirectory();
+    if (!homeDirectory) throw new Error(options.missingHomeMessage);
+    const answer = await options
+      .createVerbCaller(homeDirectory)
+      .invoke<{ readonly text?: string | undefined }>(
+        'capabilities.run',
+        {
+          id: 'context.set-window',
+          inputs: { size: String(tokens), model: registryKey },
+          program: options.program,
+          model: registryKey,
+        },
+        { explicitUserRequest: true },
+      );
+    return answer.text ?? '';
+  };
+}
+
+/** Common platform section projection shared by TUI and Agent command contexts. */
+export function projectCommandPlatformBase<
+  Options extends {
+    readonly configManager: unknown;
+    readonly voiceProviderRegistry?: unknown | undefined;
+    readonly voiceService?: unknown | undefined;
+    readonly voiceSetup?: unknown | undefined;
+    readonly runtimeStore?: unknown | undefined;
+    readonly artifactStore?: unknown | undefined;
+    readonly devices?: unknown | undefined;
+  },
+  ConfigSnapshot,
+  ShellPlatform extends object,
+>(
+  options: Options,
+  config: ConfigSnapshot,
+  shellPlatform: ShellPlatform,
+) {
+  return {
+    config,
+    configManager: options.configManager,
+    voiceProviderRegistry: options.voiceProviderRegistry,
+    voiceService: options.voiceService,
+    voiceSetup: options.voiceSetup,
+    runtimeStore: options.runtimeStore,
+    artifactStore: options.artifactStore,
+    ...(options.devices ? { devices: options.devices } : {}),
+    ...shellPlatform,
+  } as {
+    config: ConfigSnapshot;
+    configManager: Options['configManager'];
+    voiceProviderRegistry: Options['voiceProviderRegistry'];
+    voiceService: Options['voiceService'];
+    voiceSetup: Options['voiceSetup'];
+    runtimeStore: Options['runtimeStore'];
+    artifactStore: Options['artifactStore'];
+    devices?: NonNullable<Options['devices']>;
+  } & ShellPlatform;
+}
+
+/** Common extensions section projection shared by TUI and Agent command contexts. */
+export function projectCommandExtensionsBase<
+  Options extends {
+    readonly toolRegistry: unknown;
+    readonly mcpRegistry: unknown;
+    readonly hookDispatcher?: unknown | undefined;
+  },
+  ShellExtensions extends object,
+  ShellHookDispatcher = undefined,
+>(
+  options: Options,
+  shellServices: { readonly extensions: ShellExtensions; readonly hookDispatcher?: ShellHookDispatcher | undefined },
+) {
+  return {
+    toolRegistry: options.toolRegistry,
+    mcpRegistry: options.mcpRegistry,
+    hookDispatcher: (options.hookDispatcher ?? shellServices.hookDispatcher) as
+      | NonNullable<Options['hookDispatcher']>
+      | ShellHookDispatcher
+      | undefined,
+    ...shellServices.extensions,
+  } as {
+    toolRegistry: Options['toolRegistry'];
+    mcpRegistry: Options['mcpRegistry'];
+    hookDispatcher: NonNullable<Options['hookDispatcher']> | ShellHookDispatcher | undefined;
+  } & ShellExtensions;
+}

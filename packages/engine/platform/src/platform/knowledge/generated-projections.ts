@@ -1,6 +1,6 @@
 import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
 import { knowledgeClockIso, knowledgeClockNumber, knowledgeRawRepresentation, retainKnowledgeRepresentation, sameKnowledgeRecord } from './store-record-representation.js';
-import { KnowledgeSourceQualityHeldError } from './source-quality.js';
+import { KnowledgeSourceQualityHeldError } from './source-quality-types.js';
 import { KnowledgeRecordAdmissionHeldError } from './store-record-snapshot.js';
 import { sanitizeArtifactFilename, type ArtifactDescriptor } from '../artifacts/types.js';
 import { acquireArtifactPublication, type ArtifactOriginalObservation, type ArtifactPublicationLease, type ArtifactStore } from '../artifacts/index.js';
@@ -49,10 +49,7 @@ export interface GeneratedKnowledgeProjectionResult {
   readonly artifactCreated: boolean;
 }
 
-export function isGeneratedKnowledgeSource(source: KnowledgeSourceRecord): boolean {
-  return source.metadata.generatedKnowledgePage === true
-    || source.metadata.generatedProjection === true;
-}
+export { isGeneratedKnowledgeSource } from './generated-source.js';
 
 export async function materializeGeneratedKnowledgeProjection(
   input: GeneratedKnowledgeProjectionInput,

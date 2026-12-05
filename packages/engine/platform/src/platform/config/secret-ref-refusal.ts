@@ -1,7 +1,12 @@
 import { revealOrNull, type RevealPurpose } from '../security/secret.js';
 import { logger } from '../utils/logger.js';
-import { normalizeSecretRef, resolveSecretRef, describeSecretRef } from './secret-refs.js';
-import type { SecretRefResolutionOptions } from './secret-refs.js';
+import {
+  GOODVIBES_URI_PREFIX,
+  normalizeSecretRef,
+  resolveSecretRef,
+  describeSecretRef,
+  type SecretRefResolutionOptions,
+} from './secret-ref-core.js';
 import { summarizeError } from '../utils/error-display.js';
 
 /**
@@ -31,7 +36,7 @@ import { summarizeError } from '../utils/error-display.js';
  * Read straight off the parser's own accept list, so a scheme added there is
  * recognised here without anyone remembering.
  */
-export const GOODVIBES_URI_PREFIX = 'goodvibes://';
+export { GOODVIBES_URI_PREFIX };
 
 const REFERENCE_SCHEME_PREFIXES: readonly string[] = [
   GOODVIBES_URI_PREFIX,

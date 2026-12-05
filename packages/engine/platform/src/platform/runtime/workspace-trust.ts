@@ -39,9 +39,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 import {
   openWorkspaceRegistrationStore,
   readWorkspaceRegisterSync,
-  sharedWorkspaceRegisterPath,
   type WorkspaceRegistrationStore,
-} from '../workspace/index.js';
+} from '../workspace/registration/index.js';
+import { sharedWorkspaceRegisterPath } from '../workspace/registration/shared-register-path.js';
 import { normalizeWorkspaceRoot, pathCovers } from '../workspace/registration/resolution.js';
 import { projectIdentityOf } from '../workspace/project-identity.js';
 import { logger } from '../utils/logger.js';

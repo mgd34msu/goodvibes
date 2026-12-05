@@ -23,8 +23,11 @@ import { createPublicKey, verify } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
 import { captureOwnedJson } from '../../gate/judgment-input.js';
 import { logger } from '../../utils/logger.js';
-import type { PluginCapability } from './types.js';
-import { isHighRiskCapability } from './manifest.js';
+import { HIGH_RISK_CAPABILITIES, type PluginCapability } from './types.js';
+
+function isHighRiskCapability(capability: PluginCapability): boolean {
+  return (HIGH_RISK_CAPABILITIES as ReadonlyArray<string>).includes(capability);
+}
 
 // ── Trust Tier ────────────────────────────────────────────────────────────────
 

@@ -7,7 +7,7 @@
  * sibling item.
  */
 import type { Phase, WorkItem, Workstream } from './types.js';
-import { remainingDepths } from './graph-dynamics.js';
+import { remainingDepths } from './graph-topology.js';
 
 /** True when `dep` RELEASES its dependents under the workstream's release policy. */
 export function dependencySatisfied(workstream: Workstream, dep: WorkItem): boolean {

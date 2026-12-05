@@ -1,5 +1,6 @@
 import { HomeGraphQualityHeldError } from './home-graph/quality/types.js';
-import { KnowledgeExtractionJudgmentHoldError } from './extraction-policy.js';
+import { KnowledgeExtractionJudgmentHoldError } from './ingest-stopped.js';
+import { KnowledgeSourceQualityHeldError } from './source-quality-types.js';
 import { KnowledgeUriCanonicalizationHeldError } from './uri-canonicalization/types.js';
 import { KnowledgeExtractionValueHeldError } from './semantic/extraction-value/types.js';
 import { KnowledgeRepairFactScoringHeldError } from './semantic/repair-fact-scoring/types.js';
@@ -38,12 +39,7 @@ export interface KnowledgePageSourceReading {
   /** False when no decision model is in use: the source is kept as stored, unranked, with authority `unverified`. */
   readonly assessed?: false | undefined;
 }
-export class KnowledgeSourceQualityHeldError extends Error {
-  override readonly name = 'KnowledgeSourceQualityHeldError';
-  constructor(readonly reason: 'unsettled' | 'unavailable' | 'no-match' | 'stale' | 'aborted' = 'unsettled') {
-    super(reason === 'aborted' ? 'Knowledge source quality reading was cancelled; no source was authorized for use.' : reason === 'stale' ? 'Knowledge source changed during its quality reading; no source was written.' : reason === 'no-match' ? 'No eligible knowledge source supports the requested reference.' : 'Knowledge source quality did not settle; no source was authorized for use.');
-  }
-}
+export { KnowledgeSourceQualityHeldError } from './source-quality-types.js';
 
 /** These failures must not be swallowed before downstream knowledge writes. */
 export function isKnowledgeSourceQualityFailure(error: unknown): error is Error {

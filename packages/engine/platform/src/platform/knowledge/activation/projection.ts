@@ -2,7 +2,7 @@ import { projectKnowledgeSourceReferences } from '../source-structural-reference
 import type { JsonValue } from '@goodvibes/judgment';
 import { assertJudgmentInput, captureOwnedJson } from '../../gate/judgment-input.js';
 import { getKnowledgeSpaceId } from '../spaces.js';
-import { isGeneratedKnowledgeSource } from '../generated-projections.js';
+import { isGeneratedKnowledgeSource } from '../generated-source.js';
 import { freezeSupport } from '../semantic/verification/projection.js';
 import type { KnowledgeExtractionRecord, KnowledgeNodeRecord, KnowledgeSourceRecord } from '../types.js';
 import { KnowledgeNodeActivationHeldError as Held, NODE_ACTIVATION_LIMITS as LIMITS, type NodeActivationRequest } from './types.js';

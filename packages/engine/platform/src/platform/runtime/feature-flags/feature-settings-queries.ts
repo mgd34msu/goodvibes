@@ -20,14 +20,15 @@
  *               fetch.sanitizeMode) has no off position at all.
  */
 
-import { CONFIG_SCHEMA, type ConfigKey, type ConfigManager, type ConfigSetting } from '../../config/index.js';
+import { CONFIG_SCHEMA, type ConfigKey, type ConfigSetting } from '../../config/schema.js';
+import type { ConfigManager } from '../../config/manager.js';
 import {
   FEATURE_SETTINGS,
   deriveFeatureState,
   type FeatureSetting,
-} from '../state.js';
+} from './feature-settings.js';
 
-export type { FeatureSetting } from '../state.js';
+export type { FeatureSetting } from './feature-settings.js';
 
 // ---------------------------------------------------------------------------
 // Lookups

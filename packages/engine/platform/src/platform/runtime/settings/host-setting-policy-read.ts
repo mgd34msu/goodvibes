@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ConfigError } from '../../types/errors.js';
 import type { ManagedSettingLock, SettingsControlPlaneStore } from './control-plane-store.js';
-import { PROGRAM_PROJECT_SETTINGS_ROOTS } from '../../config/project-settings-file.js';
+import { PROGRAM_PROJECT_SETTINGS_ROOTS } from '../../config/program-settings-roots.js';
 import { resolveGoodVibesDaemonHome, resolveGoodVibesHome } from '../../config/goodvibes-home.js';
 import { resolveSurfaceDirectory } from '../surface-root.js';
 

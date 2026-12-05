@@ -3,7 +3,8 @@
  * retire stale model results without rehashing or recopying source bodies. */
 import { isDeepStrictEqual } from 'node:util';
 import { captureSQLiteActivationPublication, type SQLiteStore, type PersistedKnowledgeRecordSelector } from '../state/sqlite-store.js';
-import { captureKnowledgePendingNode, type KnowledgeStore } from './store.js';
+import { captureNativePendingNode } from './store-native-lifecycle.js';
+import type { KnowledgeStore } from './store.js';
 import type { KnowledgeNodeRecord } from './types.js';
 import { KnowledgeNodeActivationHeldError as Held } from './activation/types.js';
 import { observeKnowledgeValue } from './local-value-observation.js';
@@ -33,7 +34,7 @@ export class KnowledgeActivationReadset {
     // The right side is decoded by the native SQL mapper, not caller JSON.
     const same = isDeepStrictEqual(original.snapshot, snapshot.record);
     const pending = !same && kind === 'node' && current !== null
-      ? captureKnowledgePendingNode(this.store, current as KnowledgeNodeRecord) : undefined;
+      ? captureNativePendingNode(this.store, current as KnowledgeNodeRecord) : undefined;
     if (!same && !pending) throw new Held('stale');
     this.rows.set(key, { selector: { kind, id }, generation: snapshot.generation,
       current: () => original.matches(this.read(kind, id)), ...(pending ? { write: pending } : {}) });

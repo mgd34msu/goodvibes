@@ -15,7 +15,7 @@ import {
   structuredTransience,
   type StructuredDaemonErrorBody,
 } from '@goodvibes/engine/errors';
-import { missingScopes } from './route-helpers.js';
+import { missingScopes } from './scope-helpers.js';
 
 /** Options for `jsonErrorResponse` and `buildErrorResponseBody`. */
 export interface JsonErrorResponseOptions {

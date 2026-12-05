@@ -1,13 +1,25 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { captureCliStatusFacts, describeCliPermissionMode, describeCliSignIns, secretPolicyLabel, type CliModelInUse, type CliProviderSignInFacts } from '@goodvibes/engine/terminal-shell/cli-status-facts';
+import {
+  buildJudgmentDriftFinding,
+  buildPlaintextSecretsFinding,
+  captureCliStatusFacts,
+  describeCliPermissionMode,
+  describeCliSignIns,
+  describeJudgmentDriftStatus,
+  formatCliDoctorFindingLines,
+  readPersistedJudgmentDriftStatus,
+  secretPolicyLabel,
+  type CliAuthStatus,
+  type CliJudgmentDriftStatus,
+  type CliModelInUse,
+  type CliProviderSignInFacts,
+} from '@goodvibes/engine/terminal-shell/cli-status-facts';
+export { readPersistedJudgmentDriftStatus, type CliAuthStatus, type CliJudgmentDriftStatus };
 import type { PermissionModeInForce } from '@goodvibes/engine/platform/platform/permissions';
 import { yesNo } from '@goodvibes/engine/terminal-shell/cli-output';
 import { presetForMode } from '@goodvibes/engine/platform/platform/gate/presets';
 import { describeConfiguredPermissions } from '../permissions/configured-posture.ts';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
-import { resolveDaemonEnabled, resolveGoodVibesDaemonHome } from '@goodvibes/engine/platform/platform/config';
-import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/daemon/lifecycle-marker';
+import { resolveDaemonEnabled } from '@goodvibes/engine/platform/platform/config';
 import type { OnboardingCheckMarkerState } from '../runtime/onboarding/index.ts';
 import { formatRuntimeEndpointBinding, resolveRuntimeEndpointBinding } from '@goodvibes/engine/platform/platform/support/service-posture';
 import type { RuntimeEndpointBinding, RuntimeEndpointId } from '@goodvibes/engine/terminal-shell';
@@ -23,13 +35,6 @@ import { GOODVIBES_TUI_SURFACE_ROOT } from '../config/surface.ts';
 /** The marker that decides first-run state: the user's marker when its file exists. */
 function effectiveMarker(marker: OnboardingCheckMarkerState | undefined): OnboardingCheckMarkerState | null {
   return marker?.exists ? marker : null;
-}
-
-export interface CliJudgmentDriftStatus {
-  readonly state: 'active' | 'clear' | 'none';
-  readonly fingerprint: string | null;
-  readonly updatedAt: number | null;
-  readonly path: string | null;
 }
 
 export interface CliStatusOptions {
@@ -99,15 +104,6 @@ export interface CliWorkspaceStatus {
   readonly viaWorktreeLink: boolean;
   /** True when the root is too broad to register ($HOME, filesystem root, ~/.goodvibes). */
   readonly registrationBroad: boolean;
-}
-
-export interface CliAuthStatus {
-  readonly userStorePath: string;
-  readonly userStorePresent: boolean;
-  readonly bootstrapCredentialPath: string;
-  readonly bootstrapCredentialPresent: boolean;
-  readonly operatorTokenPath: string;
-  readonly operatorTokenPresent: boolean;
 }
 
 export interface CliDoctorFinding {
@@ -217,80 +213,6 @@ export interface CliExposureSurface {
 
 function bindLine(label: string, enabled: unknown, binding: RuntimeEndpointBinding): string {
   return `  ${label}: ${yesNo(enabled)} (${formatRuntimeEndpointBinding(binding)})`;
-}
-
-function parseDriftUpdatedAt(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    const parsed = Date.parse(raw);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
-}
-
-/** Read the daemon's persisted Jev statistical drift alert state without modifying disk. */
-export function readPersistedJudgmentDriftStatus(
-  configManager: Partial<Pick<ConfigManager, 'getControlPlaneConfigDir'>>,
-  homeDirectory: string,
-): CliJudgmentDriftStatus {
-  const candidates = new Set<string>();
-  const daemonHome = resolveGoodVibesDaemonHome(homeDirectory);
-  const isolatedDaemonHome = Boolean(process.env['GOODVIBES_DAEMON_HOME']?.trim())
-    && !process.env['GOODVIBES_HOME']?.trim();
-  if (isolatedDaemonHome) {
-    // When GOODVIBES_DAEMON_HOME is set without GOODVIBES_HOME, the daemon writes exclusively
-    // under daemonHome; never fall back to the unrelated login homeDirectory.
-    candidates.add(join(daemonHome, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
-    candidates.add(join(daemonHome, 'control-plane', 'judgment-drift-state.json'));
-  } else {
-    // When GOODVIBES_HOME is set (even alongside GOODVIBES_DAEMON_HOME), the daemon writes
-    // exclusively under GOODVIBES_HOME (homeDirectory/configDir); never read stale files
-    // from an unrelated GOODVIBES_DAEMON_HOME.
-    const configDir = configManager.getControlPlaneConfigDir?.();
-    if (configDir) candidates.add(join(configDir, 'control-plane', 'judgment-drift-state.json'));
-    candidates.add(join(homeDirectory, '.goodvibes', DAEMON_STATE_SURFACE_ROOT, 'control-plane', 'judgment-drift-state.json'));
-    candidates.add(join(homeDirectory, '.goodvibes', 'daemon', 'control-plane', 'judgment-drift-state.json'));
-    candidates.add(join(homeDirectory, '.goodvibes', 'control-plane', 'judgment-drift-state.json'));
-  }
-
-  let authoritative: CliJudgmentDriftStatus | null = null;
-  for (const path of candidates) {
-    try {
-      if (!existsSync(path)) continue;
-      const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
-      if (typeof parsed !== 'object' || parsed === null || !('lastAlertedFingerprint' in parsed)) continue;
-      const record = parsed as { lastAlertedFingerprint?: unknown; updatedAt?: unknown };
-      const fingerprint = typeof record.lastAlertedFingerprint === 'string' && record.lastAlertedFingerprint.trim().length > 0
-        ? record.lastAlertedFingerprint.trim()
-        : null;
-      const updatedAt = parseDriftUpdatedAt(record.updatedAt);
-      const current: CliJudgmentDriftStatus = fingerprint !== null
-        ? { state: 'active', fingerprint, updatedAt, path }
-        : { state: 'clear', fingerprint: null, updatedAt, path };
-      if (authoritative === null) {
-        authoritative = current;
-      } else if (
-        current.updatedAt !== null
-        && (authoritative.updatedAt === null || current.updatedAt > authoritative.updatedAt)
-      ) {
-        authoritative = current;
-      }
-    } catch {
-      // Unreadable or malformed file; try remaining candidates without failing status/doctor.
-    }
-  }
-  return authoritative ?? { state: 'none', fingerprint: null, updatedAt: null, path: null };
-}
-
-function describeJudgmentDriftStatus(drift: CliJudgmentDriftStatus): string {
-  const at = drift.updatedAt !== null ? new Date(drift.updatedAt).toISOString() : 'unknown time';
-  if (drift.state === 'active') {
-    return `active alert recorded (${at}; fingerprint: ${drift.fingerprint}) — run "bun run observe:report" to inspect full calibration metrics`;
-  }
-  if (drift.state === 'clear') {
-    return `clear (last updated ${at})`;
-  }
-  return 'none recorded (run "bun run observe:report" for calibration metrics)';
 }
 
 /** Describe registration coverage for the Workspace status section. */
@@ -557,15 +479,7 @@ export function buildCliDoctorFindings(options: CliStatusOptions): readonly CliD
   }
 
   if (secretPolicy === 'plaintext_allowed') {
-    findings.push({
-      id: 'plaintext-secrets-allowed',
-      area: 'secrets',
-      severity: 'risk',
-      summary: 'Plaintext secret storage is allowed.',
-      cause: 'storage.secretPolicy is plaintext_allowed.',
-      impact: 'Provider keys and surface tokens may be stored without secure backend protection.',
-      action: 'Use Require secure storage or Use secure storage when available for normal operation.',
-    });
+    findings.push(buildPlaintextSecretsFinding('Provider keys and surface tokens may be stored without secure backend protection.'));
   }
 
   if (listenerEnabled && isNetworkFacing(listenerEnabled, httpListenerBinding)) {
@@ -626,18 +540,8 @@ export function buildCliDoctorFindings(options: CliStatusOptions): readonly CliD
   }
 
   const judgmentDrift = options.judgmentDrift ?? readPersistedJudgmentDriftStatus(config, options.homeDirectory);
-  if (judgmentDrift.state === 'active') {
-    const recordedAt = judgmentDrift.updatedAt !== null ? new Date(judgmentDrift.updatedAt).toISOString() : 'unknown time';
-    findings.push({
-      id: 'judgment-statistical-drift',
-      area: 'judgment',
-      severity: 'warning',
-      summary: 'Active decision-model statistical calibration drift alert recorded.',
-      cause: `Persisted drift alert (${recordedAt}) in ${judgmentDrift.path ?? 'control-plane/judgment-drift-state.json'}: ${judgmentDrift.fingerprint ?? 'unknown fingerprint'}.`,
-      impact: 'Jev decision-model calibration (ECE, Brier score, rolling accuracy floor, or model-alias stability) has degraded from expected baselines.',
-      action: 'Run "bun run observe:report" to inspect per-battery drift metrics and verify the configured decision model and fallbacks.',
-    });
-  }
+  const driftFinding = buildJudgmentDriftFinding(judgmentDrift);
+  if (driftFinding) findings.push(driftFinding);
 
   return findings;
 }
@@ -810,12 +714,7 @@ export function renderCliStatus(options: CliStatusOptions): string {
       lines.push('  none');
     } else {
       for (const finding of findings) {
-        lines.push(
-          `  - [${finding.severity}:${finding.area}:${finding.id}] ${finding.summary}`,
-          `    cause: ${finding.cause}`,
-          `    impact: ${finding.impact}`,
-          `    action: ${finding.action}`,
-        );
+        lines.push(...formatCliDoctorFindingLines(finding));
       }
     }
   }

@@ -90,7 +90,7 @@ function locateCommand(command: string, userBinaryDir: string): string | null {
   const downloaded = getBinaryPath(userBinaryDir, command);
   if (existsSync(downloaded)) return downloaded;
   try {
-    return Bun.which(command);
+    return Bun.which(command, process.env['PATH'] !== undefined ? { PATH: process.env['PATH'] } : undefined);
   } catch {
     return null;
   }

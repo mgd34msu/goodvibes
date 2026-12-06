@@ -1,5 +1,10 @@
 # GoodVibes
 
+[![CI](https://github.com/mgd34msu/goodvibes/actions/workflows/ci.yml/badge.svg)](https://github.com/mgd34msu/goodvibes/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mgd34msu/goodvibes)](https://github.com/mgd34msu/goodvibes/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Website](https://img.shields.io/badge/goodvibes.sh-website-0a7ea4)](https://goodvibes.sh)
+
 GoodVibes is an AI agent you run on your own computer. In a terminal, it works
 on your code: it reads and edits files, runs commands and tests, searches the
 web and hands side jobs to helper agents. As a personal assistant, it handles
@@ -290,5 +295,5 @@ By topic:
 
 ## License
 
-MIT. Each program and package carries its own copy, for example
+[MIT](LICENSE). Each program and package also carries its own copy, for example
 [the terminal app's](products/tui/LICENSE).
